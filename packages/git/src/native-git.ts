@@ -205,6 +205,10 @@ const INHERITED = [
  * for it, and Git speaks only the transports Work itself uses.
  */
 const MANAGED_CONFIG: ReadonlyArray<readonly [string, string]> = [
+  // Who Work is when a command names no author of its own (`-c` on the
+  // command still wins): never whoever the service account is.
+  ["user.name", "Work"],
+  ["user.email", "system@work.software"],
   ["core.hooksPath", devNull],
   ["core.attributesFile", devNull],
   ["core.excludesFile", devNull],
