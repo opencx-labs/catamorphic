@@ -502,8 +502,6 @@ What the machines need:
 
 ## Limits
 
-- Codex in a sandbox runs without Work's capability tools (documents,
-  proposals); Claude Code and ACP agents have them.
 - An ACP agent runs one process per turn and cannot be steered mid-turn: a
   message sent while it works restarts the turn with it (ADR 0241).
 - An ACP agent's session lives in its sandbox. When the sandbox is

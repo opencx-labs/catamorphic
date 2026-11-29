@@ -1,7 +1,8 @@
 # @catamorphic/registry
 
-Installable source a project then owns: React components for host interfaces and
-generated apps, and project recipes (ADR 0262). Items use the standard
+Installable source its owner then adapts: React components for host interfaces and
+generated apps, project recipes (ADR 0262), and Work server host recipes for
+machines (ADRs 0349, 0350). Items use the standard
 [shadcn registry format](https://ui.shadcn.com/docs/registry/registry-item-json).
 A pack is an ordinary multi-file item with source, dependencies and usage notes.
 Once installed, the code belongs to the project and can be adapted.
@@ -13,6 +14,10 @@ Once installed, the code belongs to the project and can be adapted.
 | `pull-request-reviews-opencode` | The same reviewer as OpenCode on an open-weight model, replacing two of `pull-request-reviews`'s files |
 | `github-polling` | GitHub events for a server without inbound webhooks: a schedule workflow that records pull request and comment events of the GitHub trigger kinds (`.work/` files and a project skill) |
 | `slack-threads` | A project chat per Slack thread that answers mentions, with reading and citing guidance (`.work/` files and a project skill) |
+| `machines-ec2`, `machines-hetzner` | The machines hook's create, stop, start and destroy on Amazon EC2 or Hetzner Cloud (copied into the Work server host, not a project) |
+| `machines-workflows` | The same machine operations run through consented project workflows (Work server host) |
+| `machines-policies` | Machine plans for people, projects, waiting work and chat keys (Work server host) |
+| `machines-install` | Worker installation scripts and cloud-init for a stock or baked Linux image (Work server host) |
 | The rest | Components the host interfaces are built from: chat, runs, file explorer, editors |
 
 A recipe pack's files target `.work/` paths. Its `docs` say what to merge (an

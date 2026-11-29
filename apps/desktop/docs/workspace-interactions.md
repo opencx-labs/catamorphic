@@ -361,7 +361,8 @@ forward, including one hidden by Close window. An empty window changes profiles
 in place only when that profile has no workspace window. If an empty duplicate
 already exists, profile selection prefers a window retaining that profile's work.
 **Rename current chat…** uses the existing rename dialog
-and can name the current chat while its bubble is minimized.
+and names the chat in front, a floating chat or the focused chat tab; a
+minimized chat is renamed from its own menu.
 
 Voice shortcuts use the project shown by their workspace window, including keys
 pressed in an embedded page. From another app they use the last workspace window.
