@@ -7677,7 +7677,24 @@ export class AgentSessionsService {
       // waited for such a change and finds it was the one it needed joins
       // what that turn prepared, once the claim is free again.
       for (let round = 0; ; round += 1) {
-        if (await joinPrepared(gate)) break;
+        const joined = await withSpan(
+          {
+            tracer,
+            name: "agent.session.workspace.join",
+            attributes: {
+              "catamorphic.project.id": projectId,
+              "catamorphic.agent.session.id": sessionId,
+              "catamorphic.agent.turn.id": turn.id,
+              "catamorphic.allocation.id": gate.allocationId,
+            },
+          },
+          async (span) => {
+            const prepared = await joinPrepared(gate);
+            span.setAttribute("catamorphic.workspace.prepared", prepared);
+            return prepared;
+          },
+        );
+        if (joined) break;
         const changed = await withReplicaClaim({
           db: this.db,
           name: `workspace-setup:${gate.allocationId}`,
