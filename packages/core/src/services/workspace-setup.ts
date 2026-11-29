@@ -549,45 +549,51 @@ export async function sealSetupLog(input: {
 }): Promise<void> {
   const { provider, sandboxId, projectDir } = input;
   const raw = shellQuote(`${SESSION_FROM_PROJECT}/${RAW_LOG}`);
-  const sealed = `${RAW_LOG}.masked`;
-  const remove = () =>
-    provider.executeCommand(sandboxId, `rm -f ${raw}`, {
+  const sealed = shellQuote(`${SESSION_FROM_PROJECT}/${RAW_LOG}.masked`);
+  const log = shellQuote(`${SESSION_FROM_PROJECT}/setup.log`);
+  /** Run `command`; one that did not succeed left the raw file there. */
+  const run = async (command: string) => {
+    const ran = await provider.executeCommand(sandboxId, command, {
       cwd: projectDir,
       timeout: 60,
     });
-  const read = await provider
-    .executeCommand(
-      sandboxId,
-      `[ -f ${raw} ] || exit 0; wc -c < ${raw} | tr -d ' '; tail -c ${SETUP_LOG_KEEP_BYTES} ${raw} | base64 | tr -d '\\n'; echo`,
-      { cwd: projectDir, timeout: 60 },
-    )
-    .catch(async (error: unknown) => {
-      await remove();
-      throw error;
-    });
-  const [size, encoded] = read.result.trim().split("\n");
-  if (read.exitCode !== 0 || size === undefined || encoded === undefined) {
-    // No raw file, or one that could not be read: it does not stay.
-    if (read.result.trim() || read.exitCode !== 0) await remove();
+    if (ran.exitCode !== 0)
+      throw new Error(
+        `The setup's raw log could not be cleared (exit ${ran.exitCode}): ${ran.result.trim().slice(-300)}`,
+      );
+    return ran.result;
+  };
+  const remove = () => run(`rm -f ${sealed} ${raw}`);
+  const read = await run(
+    `[ -f ${raw} ] || exit 0; wc -c < ${raw} | tr -d ' '; tail -c ${SETUP_LOG_KEEP_BYTES} ${raw} | base64 | tr -d '\\n'; echo`,
+  ).catch(async (error: unknown) => {
+    // Not read, so not kept: it leaves the sandbox all the same.
+    await remove();
+    throw error;
+  });
+  if (!read.trim()) return;
+  const [size, encoded] = read.trim().split("\n");
+  if (size === undefined || !encoded) {
+    await remove();
     return;
   }
   const text = Buffer.from(encoded, "base64").toString("utf8");
   const cut = Number(size) > SETUP_LOG_KEEP_BYTES;
-  const kept = cut ? text.slice(text.indexOf("\n") + 1) : text;
+  // The first line of a cut tail may begin inside a value: it is left out,
+  // and with no line break in it nothing of the tail is kept.
+  const firstBreak = text.indexOf("\n");
+  const kept = !cut ? text : firstBreak < 0 ? "" : text.slice(firstBreak + 1);
   const masked = `${cut ? "[… the start of this setup's output is left out …]\n" : ""}${input.mask ? input.mask(kept) : kept}`;
   try {
     await provider.uploadFiles(
       sandboxId,
-      { [sealed]: masked },
+      { [`${RAW_LOG}.masked`]: masked },
       sessionDirectory(provider),
     );
+    await run(`cat ${sealed} >> ${log}`);
   } finally {
     // Appended whole or not at all; the raw file goes either way.
-    await provider.executeCommand(
-      sandboxId,
-      `if [ -f ${shellQuote(`${SESSION_FROM_PROJECT}/${sealed}`)} ]; then cat ${shellQuote(`${SESSION_FROM_PROJECT}/${sealed}`)} >> ${shellQuote(`${SESSION_FROM_PROJECT}/setup.log`)}; fi; rm -f ${shellQuote(`${SESSION_FROM_PROJECT}/${sealed}`)} ${raw}`,
-      { cwd: projectDir, timeout: 60 },
-    );
+    await remove();
   }
 }
 
