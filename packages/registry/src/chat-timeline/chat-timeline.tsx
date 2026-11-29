@@ -1417,25 +1417,6 @@ function ChatNavigation({
   const held = useRef<-1 | 1 | null>(null);
   const [seekingTop, setSeekingTop] = useState(false);
   useEffect(() => () => settling.current?.(), []);
-  // A held key names the end, not every message on the way there. Fetch
-  // earlier pages before making that one move, rather than walking the view
-  // through each newly loaded page. The existing loader owns deduplication.
-  useEffect(() => {
-    if (!seekingTop || loadingOlder) return;
-    if (hasOlder && onLoadOlder) {
-      void Promise.resolve()
-        .then(onLoadOlder)
-        .catch(() => setSeekingTop(false));
-      return;
-    }
-    setSeekingTop(false);
-    scrollRef.current?.scrollTo({
-      top: 0,
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "instant"
-        : "smooth",
-    });
-  }, [seekingTop, hasOlder, loadingOlder, onLoadOlder, scrollRef]);
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
@@ -1451,6 +1432,116 @@ function ChatNavigation({
         scroller.removeEventListener(name, cancel, true);
     };
   }, [scrollRef]);
+  // One move at a time: to a message, to the conversation's start, or to its
+  // end. Every move keeps its destination until it has arrived there.
+  const glide = useCallback(
+    (target: HTMLElement | "start" | "end") => {
+      const scroller = scrollRef.current;
+      const content = contentRef.current;
+      if (!scroller || !content) return;
+      const clearance = 12 + edgeFadeLength(scroller);
+      const instant = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      settling.current?.();
+      stopScroll();
+      anchor.current = typeof target === "string" ? null : target;
+      // The endpoint uses the same native glide as adjacent messages.
+      // Starting the follow spring here lets a delayed upward-scroll
+      // handler cancel it. Resume following only after this glide arrives.
+      const off = () =>
+        target === "start"
+          ? -scroller.scrollTop
+          : target === "end"
+            ? scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop
+            : target.getBoundingClientRect().top -
+              scroller.getBoundingClientRect().top -
+              clearance;
+      const behavior = instant ? "instant" : "smooth";
+      const distance = off();
+      const destination = scroller.scrollTop + distance;
+      scroller.scrollTo({ top: destination, behavior });
+      // A shrinking row near the end makes the scroll library follow again.
+      // The person's destination keeps priority throughout this navigation.
+      const observer = new ResizeObserver(() => stopScroll());
+      observer.observe(content);
+      // Virtualized turns take their measured heights as they come into
+      // view, and a layout change as the glide starts can cut it short
+      // where it began. Finish at the destination after that layout, unless
+      // another navigation or the reader's pointer/scroll has taken over.
+      const interrupts = ["wheel", "touchstart", "pointerdown"];
+      let fallback: number;
+      // The fallback is for a glide that stopped without saying so. One
+      // still moving puts it off, and is left to finish as it is.
+      const wait = () => {
+        window.clearTimeout(fallback);
+        fallback = window.setTimeout(settle, 1_000);
+      };
+      const stop = () => {
+        settling.current = undefined;
+        anchor.current = null;
+        window.clearTimeout(fallback);
+        observer.disconnect();
+        scroller.removeEventListener("scroll", wait);
+        scroller.removeEventListener("scrollend", settle);
+        for (const name of interrupts)
+          scroller.removeEventListener(name, stop, true);
+      };
+      const settle = () => {
+        if (target === "end") {
+          // A scrollend from the previous glide may still be queued.
+          // Keep this move until its own destination has arrived; clamp
+          // for content that shrank meanwhile. Growing layout can carry
+          // the viewport past that point, which also means it arrived.
+          const end = Math.min(
+            destination,
+            scroller.scrollHeight - scroller.clientHeight,
+          );
+          if (scroller.scrollTop < end - 2) {
+            wait();
+            return;
+          }
+          stop();
+          // The answer may have grown during the glide. Following takes
+          // over here and tracks further growth without another native
+          // glide chasing the moving endpoint.
+          void scrollToBottom({ animation: instant ? "instant" : "smooth" });
+          return;
+        }
+        stopScroll();
+        const remaining = off();
+        const top = Math.max(
+          0,
+          Math.min(
+            scroller.scrollHeight - scroller.clientHeight,
+            scroller.scrollTop + remaining,
+          ),
+        );
+        // The start is the absolute top, which the next Down reads.
+        if (
+          target === "start"
+            ? scroller.scrollTop < 1
+            : Math.abs(top - scroller.scrollTop) <= 2
+        ) {
+          stop();
+          return;
+        }
+        // A late layout can require another glide. Retain the target and
+        // resize guard until that glide finishes, including on a slow frame.
+        scroller.scrollTo({ top, behavior });
+        wait();
+      };
+      wait();
+      settling.current = stop;
+      scroller.addEventListener("scroll", wait, { passive: true });
+      scroller.addEventListener("scrollend", settle);
+      for (const name of interrupts)
+        scroller.addEventListener(name, stop, { capture: true, passive: true });
+      // An instant move or an endpoint already in view need not emit
+      // scrollend. Pin immediately instead of waiting for the fallback.
+      if (typeof target === "string" && (instant || Math.abs(distance) <= 2))
+        settle();
+    },
+    [scrollRef, contentRef, stopScroll, scrollToBottom],
+  );
   const jump = useCallback(
     (direction: -1 | 1, repeat = false) => {
       const scroller = scrollRef.current;
@@ -1467,20 +1558,21 @@ function ChatNavigation({
           return;
         }
         setSeekingTop(false);
-      } else {
-        held.current = null;
-        setSeekingTop(false);
+        glide("end");
+        return;
       }
-      const targets = repeat
-        ? []
-        : [...content.querySelectorAll<HTMLElement>("[data-user-message]")];
+      held.current = null;
+      setSeekingTop(false);
+      const targets = [
+        ...content.querySelectorAll<HTMLElement>("[data-user-message]"),
+      ];
       const clearance = 12 + edgeFadeLength(scroller);
       const viewTop = scroller.getBoundingClientRect().top + clearance;
       // Rapid taps advance from the preceding destination while it glides.
       const current = anchor.current;
       const index = current ? targets.indexOf(current) : -1;
       let target = index >= 0 ? targets[index + direction] : undefined;
-      if (!repeat && index < 0) {
+      if (index < 0) {
         // The rows are in reading order. Measuring every message renders all
         // offscreen turns on the first keypress; binary search only touches
         // a few row boxes, leaving the rest's contained layout alone.
@@ -1524,94 +1616,26 @@ function ChatNavigation({
           target = targets[candidate];
         }
       }
-      const instant = matchMedia("(prefers-reduced-motion: reduce)").matches;
       settling.current?.();
       if (!target && direction < 0) return;
-      stopScroll();
-      anchor.current = target ?? null;
-      // The endpoint uses the same native glide as adjacent messages.
-      // Starting the follow spring here lets a delayed upward-scroll
-      // handler cancel it. Resume following only after this glide arrives.
-      const off = () =>
-        target
-          ? target.getBoundingClientRect().top -
-            scroller.getBoundingClientRect().top -
-            clearance
-          : scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
-      const behavior = instant ? "instant" : "smooth";
-      const distance = off();
-      const destination = scroller.scrollTop + distance;
-      scroller.scrollTo({ top: destination, behavior });
-      // A shrinking row near the end makes the scroll library follow again.
-      // The person's destination keeps priority throughout this navigation.
-      const observer = new ResizeObserver(() => stopScroll());
-      observer.observe(content);
-      // Virtualized turns take their measured heights as they come into
-      // view. Finish at the destination after that layout, unless another
-      // navigation or the reader's pointer/scroll has taken over.
-      const interrupts = ["wheel", "touchstart", "pointerdown"];
-      let fallback: number;
-      const stop = () => {
-        settling.current = undefined;
-        anchor.current = null;
-        window.clearTimeout(fallback);
-        observer.disconnect();
-        scroller.removeEventListener("scrollend", settle);
-        for (const name of interrupts)
-          scroller.removeEventListener(name, stop, true);
-      };
-      const settle = () => {
-        if (!target) {
-          // A scrollend from the previous glide may still be queued.
-          // Keep this move until its own destination has arrived; clamp
-          // for content that shrank meanwhile. Growing layout can carry
-          // the viewport past that point, which also means it arrived.
-          const end = Math.min(
-            destination,
-            scroller.scrollHeight - scroller.clientHeight,
-          );
-          if (scroller.scrollTop < end - 2) {
-            window.clearTimeout(fallback);
-            fallback = window.setTimeout(settle, 1_000);
-            return;
-          }
-          stop();
-          // The answer may have grown during the glide. Following takes
-          // over here and tracks further growth without another native
-          // glide chasing the moving endpoint.
-          void scrollToBottom({ animation: instant ? "instant" : "smooth" });
-          return;
-        }
-        stopScroll();
-        const remaining = off();
-        const top = Math.max(
-          0,
-          Math.min(
-            scroller.scrollHeight - scroller.clientHeight,
-            scroller.scrollTop + remaining,
-          ),
-        );
-        if (Math.abs(top - scroller.scrollTop) <= 2) {
-          stop();
-          return;
-        }
-        // A late layout can require another glide. Retain the target and
-        // resize guard until that glide finishes, including on a slow frame.
-        scroller.scrollTo({ top, behavior });
-        window.clearTimeout(fallback);
-        fallback = window.setTimeout(settle, 1_000);
-      };
-      fallback = window.setTimeout(settle, 1_000);
-      settling.current = stop;
-      scroller.addEventListener("scrollend", settle);
-      for (const name of interrupts)
-        scroller.addEventListener(name, stop, { capture: true, passive: true });
-      // An instant move or an endpoint already in view need not emit
-      // scrollend. Pin immediately instead of waiting for the fallback.
-      if (!target && (instant || Math.abs(distance) <= 2)) settle();
+      glide(target ?? "end");
     },
-    [scrollRef, contentRef, stopScroll, scrollToBottom],
+    [scrollRef, contentRef, stopScroll, glide],
   );
+  // A held key names the end, not every message on the way there. Fetch
+  // earlier pages before making that one move, rather than walking the view
+  // through each newly loaded page. The existing loader owns deduplication.
+  useEffect(() => {
+    if (!seekingTop || loadingOlder) return;
+    if (hasOlder && onLoadOlder) {
+      void Promise.resolve()
+        .then(onLoadOlder)
+        .catch(() => setSeekingTop(false));
+      return;
+    }
+    setSeekingTop(false);
+    glide("start");
+  }, [seekingTop, hasOlder, loadingOlder, onLoadOlder, glide]);
   useEffect(() => {
     register?.({
       previous: (repeat) => jump(-1, repeat),
