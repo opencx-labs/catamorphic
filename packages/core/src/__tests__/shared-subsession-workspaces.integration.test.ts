@@ -885,6 +885,99 @@ describe("subagents of a server agent (ADR 0322)", () => {
     expect(calls).toBe(2);
   }, 120_000);
 
+  it("runs no such setup beside a turn that found the workspace prepared and is about to work in it (ADR 0358)", async () => {
+    let calls = 0;
+    sessions.setSetupHooks(
+      setupHooks({
+        record: async () => {
+          calls += 1;
+        },
+      }),
+    );
+    const parent = await sessions.create(identity, projectId, {
+      workspace: { ref: "pr" },
+      environment: "prepared",
+    });
+    await sessions.sendMessage(identity, projectId, parent.id, "Look around");
+    const child = await sessions.createSubsession(
+      identity,
+      projectId,
+      parent.id,
+      { task: "First look" },
+    );
+    await until(
+      "both rest",
+      async () => (await idle(parent.id)) && (await idle(child.session.id)),
+    );
+    expect(calls).toBe(1);
+    // The child's next turn joins the prepared workspace and is held there,
+    // still preparing: its harness has not started.
+    const service = sessions as unknown as {
+      keepConnectionGrants(sessionId: string): Promise<void>;
+    };
+    const held: { release: () => void } = { release: () => {} };
+    const holding = new Promise<void>((resolve) => {
+      held.release = resolve;
+    });
+    const original = service.keepConnectionGrants.bind(sessions);
+    const grants = vi
+      .spyOn(service, "keepConnectionGrants")
+      .mockImplementation(async (sessionId) => {
+        if (sessionId === child.session.id) await holding;
+        return original(sessionId);
+      });
+    try {
+      const childTurn = sessions.sendMessage(
+        identity,
+        projectId,
+        child.session.id,
+        "Keep looking",
+      );
+      await until("the child's turn joined the workspace", async () =>
+        Boolean(
+          await db
+            .selectFrom("agent_turn_attempts")
+            .innerJoin(
+              "agent_turns",
+              "agent_turns.active_attempt_id",
+              "agent_turn_attempts.id",
+            )
+            .select("agent_turn_attempts.id")
+            .where("agent_turn_attempts.session_id", "=", child.session.id)
+            .where("agent_turns.status", "=", "preparing")
+            .where("agent_turn_attempts.workspace_joined_at", "is not", null)
+            .executeTakeFirst(),
+        ),
+      );
+      // The setup is due again meanwhile. It would take every grant out of
+      // the sandbox the child is about to work in: it waits for a turn with
+      // nobody beside it.
+      await machine.executeCommand(
+        await sandboxOf(parent.id),
+        "rm -f .work-session/setup.done",
+        { cwd: "/workspace" },
+      );
+      await db
+        .updateTable("execution_allocations")
+        .set({ workspace_prepared: null })
+        .where("id", "=", (await session(parent.id)).allocation_id ?? "")
+        .execute();
+      await sessions.sendMessage(identity, projectId, parent.id, "Next");
+      expect(calls).toBe(1);
+      held.release();
+      expect((await childTurn).turn.status).toBe("completed");
+    } finally {
+      held.release();
+      grants.mockRestore();
+    }
+    await until(
+      "both rest",
+      async () => (await idle(parent.id)) && (await idle(child.session.id)),
+    );
+    await sessions.sendMessage(identity, projectId, parent.id, "And now");
+    expect(calls).toBe(2);
+  }, 120_000);
+
   it("delivers nothing more to a sandbox once its workspace claim could be lost", async () => {
     const service = sessions as unknown as {
       prepareSandboxGit(input: unknown): Promise<unknown>;

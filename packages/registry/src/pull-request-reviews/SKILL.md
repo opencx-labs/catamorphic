@@ -107,7 +107,11 @@ whichever lockfile the change has, and pulls the Compose file's images
 (one it cannot pull is left for the agent to report); replace it with the
 repository's own install, and add every host the install reaches (a
 private registry and the secret it needs in `setup.secrets`, a binary
-host such as `binaries.prisma.sh`, another image registry). A setup that
+host such as `binaries.prisma.sh`, another image registry). A secret named
+in `setup.secrets` and not in the Environment's own `secrets` reaches the
+setup alone, never the agent that reads the change; Work does not remove a
+file the setup writes with it, so have the command delete what it wrote
+(`trap 'rm -f .npmrc' EXIT`). A setup that
 fails runs again before every turn, each time in a new sandbox, so a host
 missing from the list costs every turn. With a setup network the
 Environment keeps no volumes: what the pull request's install scripts write

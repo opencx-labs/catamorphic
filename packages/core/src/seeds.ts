@@ -605,8 +605,11 @@ provide it take the work:
   ["registry.npmjs.org"] }\` lets the setup reach those hosts alone while it
   runs, in a workspace at a ref of the project's remote: a new sandbox
   holding the base commit, with only the secrets \`"secrets"\` names, narrow
-  again before the session's work arrives. Such an Environment declares no
-  volumes; it declares read-only \`caches\` instead.
+  again before the session's work arrives. A secret named there and not in
+  the Environment's own \`secrets\` reaches setup alone, never the agent;
+  a file the setup writes with it stays unless the setup removes it. Such
+  an Environment declares no volumes; it declares read-only \`caches\`
+  instead.
 - \`volumes\`: directories kept on the machine for each owner and project,
   so later workspaces start warm: \`{ "pnpm": "~/.local/share/pnpm/store",
   "docker": { "path": "/var/lib/docker", "exclusive": true, "sizeMb":

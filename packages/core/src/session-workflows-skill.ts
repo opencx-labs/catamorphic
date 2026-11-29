@@ -272,15 +272,20 @@ export const closePullRequestChats = defineWorkflow(({ defineBoundary }) => ({
 ### Commands in a chat's workspace
 
 exec runs a shell command in a chat's workspace and answers { exitCode, stdout,
-stderr, durationMs, timedOut } (the last 16 000 characters of each stream, the
-chat's secret values masked), and outOfDisk when it failed while its machine
+stderr, durationMs, waitedMs, timedOut } (the last 16 000 characters of each
+stream, the chat's secret values masked; durationMs is how long the command
+ran, waitedMs how long the call waited before it started: for the workspace
+or a new sandbox, the program's copy and the workspace's network), and
+outOfDisk when it failed while its machine
 is short of disk or its output says no space was left. Name
 the chat by sessionId or key, pass command, in, idempotencyKey, and optionally
 cwd (beneath the checkout), env and timeoutSeconds (default 600, at most 14 400).
 in: "session" runs as the agent's commands do: the chat's network, grants and
 secrets, from its checkout, starting its workspace when it has none. in: "setup"
 runs as the Environment's setup does (on the setup's own network, with only the
-secrets setup.secrets names, no grants) and only from a run the chat's setup
+secrets setup.secrets names, no grants; a secret named there and not in the
+Environment's own secrets reaches setup alone, never a turn or a command in the
+session) and only from a run the chat's setup
 event started (below) while Work sets the workspace up, ending by the setup's
 own time; anywhere else it is refused. When the setup ends, whatever it started
 there is stopped. Installing new dependencies
@@ -502,11 +507,15 @@ lines, kept for attempts that did not complete. Each attempt also has phases,
 how long each part of its preparation took: [{ phase, startedAt, endedAt }],
 oldest first, endedAt null while one runs, so a turn stuck preparing shows
 where. The phases, each where it applied: machine.wait (the chat waited for a
-machine), workspace.wait (another chat's turn was making or setting up the
-workspace they share), sandbox.create (its image pulled or built too),
+machine), workspace.wait (another chat's turn was changing the workspace they
+share: making its sandbox, setting it up, moving its base or changing what is
+delivered into it; a turn that finds it prepared records none),
+sandbox.create (its image pulled or built too),
 sandbox.start, workspace.checkout (the base commit), workspace.restore (the
-chat's saved work), setup.environment, setup.workflow (the time the turn
-waited for its setup event's runs), setup.personal,
+chat's saved work), setup.environment, setup.dispatch (from the setup event
+being recorded until every run it starts had begun), setup.workflow (the time
+those runs then took; each exec result of theirs says how long its command
+waited and ran), setup.personal,
 harness.start and harness.first-output (until the agent's first item). Time
 between phases is Work's own preparation. Keep the diagnostics as the evidence,
 not exec output: code the chat runs can forge what a command prints, and

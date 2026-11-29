@@ -471,7 +471,8 @@ export interface SetupHooks {
   events: Pick<
     WaitedEventsService,
     "bound" | "listeners" | "record" | "settle" | "cancel"
-  >;
+  > &
+    Partial<Pick<WaitedEventsService, "hurry">>;
   /**
    * After the event's runs ended however they ended: stop every command
    * they started in the chat's sandbox, and narrow a sandbox they widened,
@@ -10216,10 +10217,15 @@ export class AgentSessionsService {
       })
       .where("id", "=", session.id)
       .execute();
-    // The wait for the event's runs is the attempt's `setup.workflow`
-    // phase (ADR 0354); a sandbox made meanwhile is timed as its own.
+    // The wait for the event's runs is two phases of the attempt (ADRs
+    // 0354, 0358): `setup.dispatch` until every run has started, then
+    // `setup.workflow` while they run. A sandbox made meanwhile is timed as
+    // its own.
     const phases = input.phases ?? UNTIMED;
-    const waiting = { end: await phases.start("setup.workflow") };
+    const waiting = {
+      end: await phases.start("setup.dispatch"),
+      started: false,
+    };
     const made: { sandboxId?: string; underWay?: boolean } = {};
     const cancel = (reason: string) =>
       hooks.events.cancel({
@@ -10234,6 +10240,11 @@ export class AgentSessionsService {
         listeners,
         deadlineAt: () => clock.deadline,
         signal: input.signal,
+        onStarted: async () => {
+          await waiting.end();
+          waiting.started = true;
+          waiting.end = await phases.start("setup.workflow");
+        },
         onPoll: async () => {
           if (!input.replace || made.sandboxId) return;
           const chat = await this.db
@@ -10264,7 +10275,11 @@ export class AgentSessionsService {
             .where("id", "=", session.id)
             .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
             .execute();
-          waiting.end = await phases.start("setup.workflow");
+          waiting.end = await phases.start(
+            waiting.started ? "setup.workflow" : "setup.dispatch",
+          );
+          // The command that asked starts now, not at its next retry.
+          await hooks.events.hurry?.({ event });
         },
       });
       if (outcome.status === "aborted") {
@@ -14209,6 +14224,9 @@ export class AgentSessionsService {
           .where("id", "=", session.id)
           .where(sql<boolean>`setup_run->>'event' = ${setupRun.event}`)
           .execute();
+      // The turn that waits for this run makes the sandbox: it looks now
+      // (ADR 0358).
+      this.wakeups?.notify("runs");
       if (input.in === "setup" || setupRun.requested)
         throw new SetupSandboxPendingError();
     }

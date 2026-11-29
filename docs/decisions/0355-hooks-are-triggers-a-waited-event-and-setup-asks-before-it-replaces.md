@@ -3,6 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-11-28
 - **Amends:** 0257, 0324, 0331, 0352, 0354 (and 0039 in spirit)
+- **Amended by:** [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md): a waited event's dispatcher, workers and emitter are woken by hints rather than at their next poll, and `setup.secrets` may name a secret that is the setup's alone
 
 ## Context
 

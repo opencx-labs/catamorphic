@@ -231,6 +231,9 @@ export class ExecutionWorkerService {
       signal,
       wakeups: this.pacing.wakeups,
       topic: "execution",
+      // A job somebody is blocked on (a waited event's run, ADR 0358) is
+      // claimed at once, not at the end of a quick wait.
+      urgentTopic: "waited",
     });
     let consecutiveFailures = 0;
     while (!signal.aborted) {
@@ -394,6 +397,16 @@ export class ExecutionWorkerService {
     signal: AbortSignal;
   }): Promise<void> {
     await this.runClaimedJob(args).catch(() => undefined);
+    this.hintRunMoved();
+  }
+
+  /**
+   * Tell whoever in this process waits for a run (a waited event's
+   * emitter, ADR 0358) that one moved on: a step of it began, or a job of
+   * it was processed. A hint, never the record: the waiter reads Postgres.
+   */
+  hintRunMoved(): void {
+    this.pacing.wakeups?.notify("runs");
   }
 
   /**

@@ -233,6 +233,8 @@ export class BoundaryExecutionHandler {
     ) {
       return;
     }
+    // The run has started, or goes on: whoever waits for it looks now.
+    this.deps.worker.hintRunMoved();
 
     const deadlineAt = await this.deps.coordinator.boundaryDeadline({
       job: args.job,
