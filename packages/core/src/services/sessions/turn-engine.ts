@@ -4203,8 +4203,11 @@ export class TurnEngine {
    * 0357): a notice and a queued turn, when its agent recovers by
    * continuing, its native thread can be resumed exactly, nothing newer
    * waits, and it was not continued already. Empty otherwise. A
-   * continuation whose own process ended is not continued again: an agent
-   * that keeps dying would never stop.
+   * continuation whose own process ended, or that Work's stopping cut short
+   * in its turn, is not continued again: a turn that ends its own process
+   * or Work itself (an agent restarting the app it works on) would
+   * otherwise run again at every start, with no end. It settles with the
+   * reason, and the next turn's input begins with the note.
    */
   private async continuation(
     trx: Transaction<DB>,
@@ -4225,7 +4228,10 @@ export class TurnEngine {
       input.requeued > 0 ||
       input.session.status !== "active" ||
       !input.providerThreadId ||
-      (input.ending.cause === "process_ended" && turn.continuationOf !== null)
+      // One continuation for what the turn itself may have caused: its
+      // process ending, or Work stopping. A lost machine is not the turn's
+      // doing and continues as before (ADR 0348).
+      (input.ending.cause !== "machine_lost" && turn.continuationOf !== null)
     )
       return [];
     const thread = await trx

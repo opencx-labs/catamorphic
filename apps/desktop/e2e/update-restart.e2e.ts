@@ -150,7 +150,7 @@ describe("update restart", () => {
         const logged = detail.snapshot.items;
         return logged.some((item) => item.kind === 'notice' && item.code === 'turn_continued') &&
           logged.some((item) => item.kind === 'assistant_message' &&
-            item.text.includes('You said: Your previous turn was interrupted'));
+            item.text.includes('You said: Your previous turn was cut short because Work itself stopped'));
       });`,
       { timeoutMs: 60_000, label: "the relaunch continued the agent's turn" },
     );

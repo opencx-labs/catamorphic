@@ -100,6 +100,12 @@ describe("the words for a turn nobody stopped", () => {
     ).toContain("your own process ended unexpectedly (exit code 137)");
   });
 
+  it("say plainly that quitting Work is not a stop of the turn", () => {
+    expect(cutShortMessage({ cause: "host_stopped" })).toBe(
+      "Work stopped (it quit, restarted or was ended) while this turn was running, so the turn was cut short. Quitting Work does not stop a turn: nobody stopped this one.",
+    );
+  });
+
   it("say a lost machine's turn was cut short, as before, and now that nobody asked", () => {
     expect(continuationPrompt(null)).toBe(
       continuationPrompt({ cause: "machine_lost" }),

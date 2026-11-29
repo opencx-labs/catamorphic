@@ -241,7 +241,7 @@ describe("why a turn ended, for the chat's readers (ADR 0357)", () => {
         ending: { cause: "host_stopped" },
         error: {
           message:
-            "Work stopped while this turn was running, so the turn was cut short. Nobody stopped it.",
+            "Work stopped (it quit, restarted or was ended) while this turn was running, so the turn was cut short. Quitting Work does not stop a turn: nobody stopped this one.",
         },
       });
     }
@@ -292,7 +292,7 @@ describe("why a turn ended, for the chat's readers (ADR 0357)", () => {
     expect(transcript.at(-1)).toMatchObject({
       role: "system",
       content:
-        "Work stopped while this turn was running, so the turn was cut short. Nobody stopped it. It did not continue by itself: it waits for a message.",
+        "Work stopped (it quit, restarted or was ended) while this turn was running, so the turn was cut short. Quitting Work does not stop a turn: nobody stopped this one. It did not continue by itself: it waits for a message.",
     });
     const continued = await sessions.transcript(
       identity,
@@ -300,7 +300,7 @@ describe("why a turn ended, for the chat's readers (ADR 0357)", () => {
       continuing.session.id,
     );
     expect(continued.map((line) => line.content)).toContain(
-      "Work stopped while this turn was running, so the turn was cut short. Nobody stopped it. It continued by itself.",
+      "Work stopped (it quit, restarted or was ended) while this turn was running, so the turn was cut short. Quitting Work does not stop a turn: nobody stopped this one. It continued by itself.",
     );
   }, 60_000);
 });

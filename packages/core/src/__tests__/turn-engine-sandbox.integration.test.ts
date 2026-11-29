@@ -378,7 +378,7 @@ describe("the turn engine over sandbox runners", () => {
     ]);
   }, 60_000);
 
-  it("continues again after a second machine stop without resending the person's input", async () => {
+  it("continues once after its host stops, not again after a second stop, and never resends the person's input", async () => {
     const { sessionId } = await chat("do this once");
     const echo = new EchoAdapter();
     let starts = 0;
@@ -429,15 +429,21 @@ describe("the turn engine over sandbox runners", () => {
     }
     const returned = replica("returned", overrides);
     await returned.runNext({ sessionId }); // Recover the second lost runner.
-    await returned.runNext({ sessionId });
+    // A runner in the host's process went with the host: Work itself
+    // stopped (ADR 0357). Its turn continued once; the continuation, cut
+    // short the same way, settles and waits for a message, or a turn that
+    // ends Work would run again at every start.
+    expect(await returned.runNext({ sessionId })).toBe(false);
     const completed = await turns();
     expect(completed.map((turn) => turn.status)).toEqual([
       "interrupted",
       "interrupted",
-      "completed",
     ]);
     expect(completed[1]?.continuation_of).toBe(completed[0]?.id);
-    expect(completed[2]?.continuation_of).toBe(completed[1]?.id);
+    expect(completed.map((turn) => turn.ending)).toEqual([
+      { cause: "host_stopped" },
+      { cause: "host_stopped" },
+    ]);
     const inputs = await db
       .selectFrom("agent_items")
       .select("id")

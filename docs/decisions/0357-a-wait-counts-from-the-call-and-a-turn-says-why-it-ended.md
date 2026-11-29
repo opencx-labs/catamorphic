@@ -57,9 +57,13 @@ it settles with the reason and the next turn's input begins with a note saying
 so. When Work stopped before its harness had begun it, the same turn runs
 again. A harness whose process ended before it began settles the turn as it
 said (one that cannot start still fails it), a failure the harness named (a
-lost sign-in, a provider's limit) stays that failure, and a continuation whose
-process ends too is not continued again. A subsession tells its parent
-at once, and its delegation stays running.
+lost sign-in, a provider's limit) stays that failure. A continuation that
+Work's stopping or its own process ending cuts short in its turn is not
+continued again: a turn that ends Work or its process (an agent restarting the
+app it works on) would otherwise run again at every start. It settles with the
+reason and the next turn hears it. A lost machine's chain is unchanged (ADR
+0348). A subsession tells its parent at once, and its delegation stays
+running.
 
 **A harness is told whether anyone asked** (`interrupt({ cause })`). When
 nobody did, Claude Code's CLI is aborted, Codex is closed and an ACP agent is
@@ -79,5 +83,9 @@ Breaking: runner protocol 4, `AttemptControl.interrupt` takes a cause,
 `toolAnswerMs` takes an object, `CONTINUATION_PROMPT` became
 `continuationPrompt`, `INTERRUPTED_TURN_MESSAGE` is gone, and turns and
 attempts gain `ending` (migration 099). A call in the first frames a holder
-reads is still timed from its reading. Quitting the desktop mid-turn now
-continues those turns at the next start.
+reads is still timed from its reading.
+
+Quitting Work is not a recorded stop. A person who quits while an agent works
+gets that turn continued, once, at the next start; stopping the turn first is
+how they stop it. A second restart during that continuation (two updates in a
+row) leaves it settled with the reason, for the person's next message.

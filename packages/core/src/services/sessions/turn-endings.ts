@@ -57,7 +57,7 @@ export function cutShortNote(ending: UnaskedEnding): string {
 export function cutShortMessage(ending: UnaskedEnding): string {
   switch (ending.cause) {
     case "host_stopped":
-      return "Work stopped while this turn was running, so the turn was cut short. Nobody stopped it.";
+      return "Work stopped (it quit, restarted or was ended) while this turn was running, so the turn was cut short. Quitting Work does not stop a turn: nobody stopped this one.";
     case "process_ended":
       return `The agent's process ended before this turn finished${exitWords(ending)}. Nobody stopped it.`;
     case "machine_lost":
@@ -69,7 +69,7 @@ export function cutShortMessage(ending: UnaskedEnding): string {
 export function continuedNotice(ending: UnaskedEnding): string {
   switch (ending.cause) {
     case "host_stopped":
-      return "Work stopped while the last turn was running. The agent continues where it left off.";
+      return "Work stopped (it quit, restarted or was ended) while the last turn was running. The agent continues where it left off. To end its work, stop the turn.";
     case "process_ended":
       return "The agent's process ended before the last turn finished. The agent continues where it left off.";
     case "machine_lost":
