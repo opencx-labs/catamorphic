@@ -128,7 +128,7 @@ background access keep their normal grant lifetime. The gateway
 can pin the providers an aggregator routes to; work that needs a machine can
 wait for one. The host's machine plan can create, stop, resume, and
 destroy machines on its own infrastructure. Copyable recipes cover EC2,
-Hetzner Cloud, project workflows and worker installation. Machines manage their disk too:
+Hetzner Cloud, project workflows, warm spares, a shared cache store and worker installation. Machines manage their disk too:
 each keeps a floor of free space below which it takes no new workspace,
 reserves what an Environment's `storageMb` asks, removes the images and
 leftovers Work no longer uses, names a full disk in the failures it causes,
@@ -321,6 +321,10 @@ agent submits them with `submit_result`, Work records only a value its schema
 accepts and returns field errors to the agent in the same turn, and parents,
 workflows (`results`, `session.result-recorded`), the project MCP and REST read
 them with the chat, turn and input that produced them.
+A project can check a result before it is recorded: a workflow bound to
+`session.result-check`, turned on for the project, runs when an agent submits a
+value its schema accepts and refuses it with a reason the agent reads and
+corrects in the same turn (`refuseResult`).
 A running turn shows when it last made progress and the tool calls and
 commands it is in; an agent's definition can set a stall threshold
 (`"stall": { "minutes": 20 }`), after which Work emits
