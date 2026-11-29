@@ -7,6 +7,7 @@ import {
   createProjectWorkspace,
   focusWindow,
   launchApp,
+  pageHoldsKeys,
   setReactValueJs,
   type WaitOptions,
   workspaceDomHelpersJs,
@@ -855,10 +856,7 @@ it("anchors each group to its own chip through switching and wrapped reflow", as
     // pressed only once it has landed: a press does not stop a focus
     // already on its way, which then took the keys from the composer and
     // sent the next message to the page.
-    await app.waitFor(
-      "document.activeElement?.tagName === 'WEBVIEW' && !document.hasFocus()",
-      { label: "the opened page holds the keys", explain: chatState },
-    );
+    await pageHoldsKeys(app, { explain: chatState });
     await clickComposer();
     await app.insertText("perf turn steps=0 quiet=60 stream=0");
     await app.press("Enter");

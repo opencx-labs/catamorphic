@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   type AppHandle,
   focusWindow,
+  pageHoldsKeys as holdsKeys,
   launchApp,
   pointerOnPage,
   removeE2eDirectory,
@@ -99,11 +100,7 @@ const recordInput = () =>
  * closes when a frame takes focus). A list opened between the two closed
  * again at once.
  */
-const pageHoldsKeys = () =>
-  app.waitFor(
-    "document.activeElement?.tagName === 'WEBVIEW' && !document.hasFocus()",
-    { label: "the page holds the keys", explain: windowState },
-  );
+const pageHoldsKeys = () => holdsKeys(app, { explain: windowState });
 /** Settled at full or no opacity: shown or hidden, not mid-fade. */
 const shown = (label: string) =>
   `getComputedStyle(${copyButton(label)}).opacity === '1'`;

@@ -856,6 +856,33 @@ export const turnStateJs = `const turnState = (section) => JSON.stringify({
   });`;
 
 /**
+ * Waits until the page in front holds the keys.
+ *
+ * A page takes the keys once it is ready, however long its load takes
+ * (opened from the address bar or by the app), and that focus finishes
+ * later, in the page's own process: the app's window blurs then. A page on
+ * its way yields only to a person's key or press, so whatever a test does
+ * from script before the focus has landed loses to it: a composer it
+ * focused loses the keys, a popover it opened closes on the window's blur,
+ * a message it typed goes to the page. `explain` is the suite's own state
+ * for a wait that timed out.
+ */
+export async function pageHoldsKeys(
+  app: Pick<AppHandle, "waitFor">,
+  opts: { explain?: string } = {},
+): Promise<void> {
+  await app.waitFor(
+    "document.activeElement?.tagName === 'WEBVIEW' && !document.hasFocus()",
+    {
+      label: "the page holds the keys",
+      explain:
+        opts.explain ??
+        "(() => { const active = document.activeElement; return { active: active && [active.tagName, active.getAttribute('aria-label')], windowHasFocus: document.hasFocus(), pages: [...document.querySelectorAll('webview')].map((view) => view.getAttribute('src')) }; })()",
+    },
+  );
+}
+
+/**
  * Makes the app's window the key window, as a person working in it has.
  * Electron's `sendInputEvent` reaches a page only while its window is
  * focused, and on macOS a test app can start out inactive.
