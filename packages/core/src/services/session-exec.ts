@@ -54,7 +54,12 @@ import {
   SessionWorkspaceUnavailableError,
 } from "./session-workspace.js";
 import { EnvironmentCapacityError } from "./worker-capacity.js";
-import { narrowSandboxEgress } from "./workspace-setup.js";
+import {
+  endSetupProcesses,
+  narrowSandboxEgress,
+  SETUP_RUN_VARIABLE,
+  setupRunMarker,
+} from "./workspace-setup.js";
 
 const tracer = getTracer("@catamorphic/core");
 
@@ -592,6 +597,16 @@ export class SessionExecService {
         env: {
           ...(setup && args.in === "setup" ? setup.env : {}),
           ...(args.env ?? {}),
+          // Marked, so what it starts is found again when its setup ends
+          // (ADR 0358): nothing holding the setup's secrets runs on.
+          ...(args.in === "setup"
+            ? {
+                [SETUP_RUN_VARIABLE]: setupRunMarker({
+                  sandboxId: handle.sandboxId,
+                  part: action.id,
+                }),
+              }
+            : {}),
         },
       });
       const progress: ExecProgress = {
@@ -896,12 +911,20 @@ export class SessionExecService {
         },
       });
     }
-    if (!input.network) return;
     const sandbox = await this.deps.sessions.chatSandbox({
       projectId: input.projectId,
       sessionId: input.sessionId,
     });
     if (!sandbox) return;
+    // Nothing any part of the setup started runs on once it ended (ADR
+    // 0358): the chat's credentials and the agent arrive next. A failure
+    // fails the preparation, as a sandbox left wide does.
+    await endSetupProcesses({
+      provider: sandbox.provider,
+      sandboxId: sandbox.sandboxId,
+      projectDir: sandbox.projectDirectory,
+    });
+    if (!input.network) return;
     await this.withNetworkLock(shared.key, () =>
       narrowSandboxEgress({
         provider: sandbox.provider,
@@ -925,6 +948,18 @@ export class SessionExecService {
     handle?: SessionWorkspaceHandle;
   }): Promise<HostCallFollowOutcome> {
     const { action } = args;
+    // What a command in setup left running holds the setup's secrets in its
+    // environment (ADR 0358): ended with it, before its network narrows.
+    if (args.progress.in === "setup" && args.progress.sandboxId)
+      await this.endLeftovers({
+        action,
+        sandboxId: args.progress.sandboxId,
+      }).catch((error: unknown) =>
+        console.warn(
+          `[catamorphic] Could not end what a setup command left running in session ${action.session_id}`,
+          error,
+        ),
+      );
     if (args.progress.widening) await this.endWidening(args);
     const mask = await this.deps.sessions.chatSecretMask({
       tenantId: await this.tenantOf(action.project_id),
@@ -1002,6 +1037,27 @@ export class SessionExecService {
     return final.status === "completed"
       ? { status: "done", output: final.result }
       : { status: "failed", error: final.error ?? "The command failed" };
+  }
+
+  /**
+   * End what one command in setup left running in its sandbox, where the
+   * chat still works in that sandbox.
+   */
+  private async endLeftovers(input: {
+    action: ActionRow;
+    sandboxId: string;
+  }): Promise<void> {
+    const sandbox = await this.deps.sessions.chatSandbox({
+      projectId: input.action.project_id,
+      sessionId: input.action.session_id,
+    });
+    if (sandbox?.sandboxId !== input.sandboxId) return;
+    await endSetupProcesses({
+      provider: sandbox.provider,
+      sandboxId: sandbox.sandboxId,
+      projectDir: sandbox.projectDirectory,
+      part: input.action.id,
+    });
   }
 
   /**

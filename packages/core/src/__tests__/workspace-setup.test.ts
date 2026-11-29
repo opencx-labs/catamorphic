@@ -12,6 +12,7 @@ import {
   parseSetupRecord,
   planWorkspaceSetup,
   runWorkspaceSetup,
+  SETUP_LOG_KEEP_BYTES,
   SETUP_PROCESS_NAME,
   type SetupCause,
   type SetupHookOutcome,
@@ -709,6 +710,46 @@ describe("running a workspace's setup", () => {
   afterAll(async () => {
     await ownedSandboxes.cleanup();
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("leaves the agent a masked log and no raw one, and nothing of a value the cut went through (ADR 0358)", async () => {
+    const { id } = await provider.createSandbox({});
+    // Letters nothing else in a setup's log uses.
+    const token = "QZQZQZQZQZQZQZQZQZ";
+    const setup = {
+      provider,
+      sandboxId: id,
+      projectDir,
+      personalAllowed: false,
+      timeoutMinutes: 1,
+      // The secret the setup runs with: masked in its log whatever else is.
+      isolated: { env: { REGISTRY_TOKEN: token } },
+    };
+    // A setup that prints its secret, as a package's install script might.
+    expect(
+      await runWorkspaceSetup({
+        ...setup,
+        environment: 'echo "token is $REGISTRY_TOKEN"',
+      }),
+    ).toEqual({ status: "succeeded" });
+    const log = await read(id, "../.work-session/setup.log");
+    expect(log).toContain("token is [secret REGISTRY_TOKEN]");
+    expect(log).not.toContain(token);
+    expect(await read(id, "../.work-session/setup.log.raw")).toBe("");
+    // One whose output is longer than the log keeps, one long line of the
+    // value over and over: wherever the cut falls, it goes through one. The
+    // line the cut went through is left out whole.
+    expect(
+      await runWorkspaceSetup({
+        ...setup,
+        environment: `printf 'start\\n'; yes "$REGISTRY_TOKEN" | tr -d '\\n' | head -c ${SETUP_LOG_KEEP_BYTES + 100}; printf '\\nlast line\\n'`,
+      }),
+    ).toEqual({ status: "succeeded" });
+    const after = await read(id, "../.work-session/setup.log");
+    expect(after).toContain("the start of this setup's output is left out");
+    expect(after).toContain("last line");
+    expect(after).not.toMatch(/[QZ]/);
+    expect(await read(id, "../.work-session/setup.log.raw")).toBe("");
   });
 
   it("runs once per workspace, in the project folder, logging to the session directory", async () => {

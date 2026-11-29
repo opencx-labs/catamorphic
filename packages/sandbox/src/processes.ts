@@ -10,6 +10,11 @@ import type { ExecOpts, ExecResult, SandboxSide } from "./types.js";
  * them unchanged.
  */
 export interface SandboxProcessProvider {
+  /**
+   * Starts a process in a group of its own. When it ends, whatever it left
+   * running in that group is stopped: only a process that moved itself to
+   * another session outlives it.
+   */
   startProcess(args: StartProcessArgs): Promise<SandboxProcess>;
   /**
    * Output from `cursor` (default 0). With `waitMs`, answers as soon as

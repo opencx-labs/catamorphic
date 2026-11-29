@@ -1029,6 +1029,71 @@ describe("subagents of a server agent (ADR 0322)", () => {
     }
   }, 120_000);
 
+  it("records nothing as prepared for a turn whose claim lapsed and whose workspace another turn has started to change (ADR 0358)", async () => {
+    const service = sessions as unknown as {
+      recordPrepared(input: { allocationId: string }): Promise<boolean>;
+      prepareSandboxGit(input: unknown): Promise<unknown>;
+    };
+    const stored = async (allocationId: string) =>
+      (
+        await db
+          .selectFrom("execution_allocations")
+          .select("workspace_prepared")
+          .where("id", "=", allocationId)
+          .executeTakeFirstOrThrow()
+      ).workspace_prepared;
+    const original = service.recordPrepared.bind(sessions);
+    const recorded: boolean[] = [];
+    const record = vi
+      .spyOn(service, "recordPrepared")
+      .mockImplementationOnce(async (input) => {
+        // Past its last check of the claim, this turn stalls. Its claim
+        // lapses, and another turn takes it and starts to change the
+        // workspace: it leaves its own mark where the record was.
+        await db
+          .updateTable("execution_allocations")
+          .set({ workspace_prepared: { changing: "another-turn" } })
+          .where("id", "=", input.allocationId)
+          .execute();
+        const written = await original(input);
+        recorded.push(written);
+        return written;
+      });
+    try {
+      const parent = await sessions.create(identity, projectId, {
+        workspace: { ref: "pr" },
+      });
+      await sessions.sendMessage(identity, projectId, parent.id, "Look around");
+      const allocationId = (await session(parent.id)).allocation_id ?? "";
+      // It recorded nothing: what the other turn does to the workspace is
+      // not what this one prepared.
+      expect(recorded).toEqual([false]);
+      expect(await stored(allocationId)).toEqual({ changing: "another-turn" });
+      // So the next turn finds nothing prepared: it takes the claim and
+      // prepares the workspace itself, then records it.
+      const git = vi.spyOn(service, "prepareSandboxGit");
+      try {
+        await sessions.sendMessage(identity, projectId, parent.id, "Again");
+        expect(git).toHaveBeenCalled();
+      } finally {
+        git.mockRestore();
+      }
+      expect(await stored(allocationId)).toMatchObject({
+        build: await sandboxOf(parent.id),
+      });
+      // And the one after that joins it as it stands.
+      const later = vi.spyOn(service, "prepareSandboxGit");
+      try {
+        await sessions.sendMessage(identity, projectId, parent.id, "Once more");
+        expect(later).not.toHaveBeenCalled();
+      } finally {
+        later.mockRestore();
+      }
+    } finally {
+      record.mockRestore();
+    }
+  }, 120_000);
+
   it("keeps a shared workspace someone uses through a subagent from being given back as idle", async () => {
     const parent = await sessions.create(identity, projectId, {
       workspace: { ref: "pr" },

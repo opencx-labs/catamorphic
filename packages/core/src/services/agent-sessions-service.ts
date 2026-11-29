@@ -461,6 +461,7 @@ import {
   type SetupCause,
   type SetupHook,
   type SetupHookOutcome,
+  SetupLeftoverError,
   SetupNetworkError,
   type SetupNetworkRefusal,
   type SetupRecord,
@@ -7366,13 +7367,16 @@ export class AgentSessionsService {
       // The workspace is being changed from here on (ADR 0358): no turn
       // finds it prepared until this one has prepared it whole, and every
       // turn that joined it before is seen working there by what follows.
-      const preparedBefore =
+      // What it leaves in the record's place is this turn's own: only while
+      // it still stands may this turn record what it prepared.
+      const cleared =
         setupGate && claim
           ? await clearPreparedWorkspace({
               db: this.db,
               allocationId: setupGate.allocationId,
             })
           : null;
+      const preparedBefore = cleared?.before ?? null;
       workspace = await this.ensureWorkspace(
         identity,
         projectId,
@@ -7738,17 +7742,20 @@ export class AgentSessionsService {
         const standsOn = parseWorkspaceBase(
           (await this.workspaceSession(session)).workspace,
         )?.commit;
-        if (setupGate && claim && settled && standsOn) {
+        if (setupGate && cleared && settled && standsOn) {
           const stamp = {
             build: sandboxProviderId,
             base: standsOn,
             environment: setupFingerprint(runtime.setup?.command),
             deliveries: deliveries.fingerprint,
           };
-          await recordPreparedWorkspace({
-            db: this.db,
+          // Fenced, not only checked: a turn whose claim lapsed since the
+          // check above, and whose workspace another turn has started to
+          // change, records nothing.
+          await this.recordPrepared({
             allocationId: setupGate.allocationId,
             attemptId: input.attempt.id,
+            fence: cleared.fence,
             prepared: {
               ...stamp,
               // The owner's own setup ran here only where this turn might
@@ -10191,6 +10198,16 @@ export class AgentSessionsService {
               logPath: "",
             }));
         const logPath = `${sessionDirectory(runner.provider)}/setup.log`;
+        // The log an agent reads in its sandbox holds no secret the chat
+        // could hold as the setup printed it (ADR 0358): the values it
+        // ran with were remembered before it started.
+        const mask = new SecretMask(
+          await this.sessionSecretValues({
+            identity: input.identity,
+            projectId: input.projectId,
+            sessionId: session.id,
+          }),
+        );
         return runWorkspaceSetup({
           provider: runner.provider,
           sandboxId: runner.sandboxProviderId,
@@ -10198,6 +10215,7 @@ export class AgentSessionsService {
           ...commands,
           personalAllowed,
           timeoutMinutes,
+          mask: (text) => mask.text(text),
           ...(widening ? { network: widening } : {}),
           ...(runner.isolated ? { isolated: runner.isolated } : {}),
           rebuilt: setUpFor.workspace_generation > 1,
@@ -10209,8 +10227,13 @@ export class AgentSessionsService {
         }).then(
           (outcome) => ({ outcome, logPath }),
           (error: unknown) => {
-            // A sandbox left wide fails the preparation (ADR 0257).
-            if (error instanceof SetupNetworkError) throw error;
+            // A sandbox left wide fails the preparation (ADR 0257), and so
+            // does one still holding what a setup with secrets left.
+            if (
+              error instanceof SetupNetworkError ||
+              error instanceof SetupLeftoverError
+            )
+              throw error;
             return { outcome: unavailable(error), logPath };
           },
         );
@@ -10481,7 +10504,12 @@ export class AgentSessionsService {
       await cancel("Setup failed");
       // A sandbox that may still be wide fails the preparation (ADR 0257),
       // and so does one that could not be made again: the old one is gone.
-      if (error instanceof SetupNetworkError || made.underWay) throw error;
+      if (
+        error instanceof SetupNetworkError ||
+        error instanceof SetupLeftoverError ||
+        made.underWay
+      )
+        throw error;
       if (input.signal.aborted) return { status: "aborted" };
       return {
         status: "failed",
@@ -10671,7 +10699,10 @@ export class AgentSessionsService {
       return { settled: ran.settled, ...(note ? { note } : {}) };
     } catch (error) {
       // A sandbox that may still be wide fails the attempt (ADR 0257).
-      if (error instanceof SetupNetworkError)
+      if (
+        error instanceof SetupNetworkError ||
+        error instanceof SetupLeftoverError
+      )
         await this.connectionGrants
           ?.revokeSession({ agentSessionId: session.id, channel: "sandbox" })
           .catch(() => {});
@@ -17058,6 +17089,16 @@ export class AgentSessionsService {
       populate: options.populate ?? true,
       phases,
     });
+  }
+
+  /**
+   * Record what a workspace is prepared with (ADR 0358), for the turn
+   * whose mark still stands in the record's place.
+   */
+  private async recordPrepared(
+    input: Omit<Parameters<typeof recordPreparedWorkspace>[0], "db">,
+  ): Promise<boolean> {
+    return recordPreparedWorkspace({ db: this.db, ...input });
   }
 
   /**

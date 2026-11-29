@@ -8,6 +8,7 @@ import {
 import { SESSION_DIRECTORY } from "./sandbox-git.js";
 import { sandboxSecretsPrelude } from "./sandbox-secrets.js";
 import { type PhaseTimer, UNTIMED } from "./sessions/attempt-phases.js";
+import { SecretMask } from "./sessions/secret-mask.js";
 import { WORKSPACE_SETUP_EVENT as SETUP_EVENT_KIND } from "./workspace-events.js";
 
 /*
@@ -17,7 +18,9 @@ import { WORKSPACE_SETUP_EVENT as SETUP_EVENT_KIND } from "./workspace-events.js
  * workspace's base moves (ADR 0257). What last succeeded is recorded in the
  * session directory (`setup.done`), beside the project and gone with the
  * sandbox, so a workspace rebuilt after idle release sets up again. Output
- * is appended to `setup.log` there. A setup with its own network (ADR 0257)
+ * is appended to `setup.log` there, by Work and through the mask of the
+ * chat's secrets (ADR 0358): the commands write to a raw file that leaves
+ * the sandbox when they end. A setup with its own network (ADR 0257)
  * runs the Environment's part alone, on that network, before anything but
  * the base checkout is in the sandbox; the member's part runs later, once
  * the sandbox is narrow and holds the session's work.
@@ -28,6 +31,22 @@ export const SETUP_PROCESS_NAME = "Workspace setup";
 
 /** How many lines of the log the agent is shown after a failure. */
 export const SETUP_LOG_TAIL_LINES = 60;
+
+/**
+ * Where a setup's commands write while they run, in the session directory:
+ * never read by an agent as it is. Work appends it to `setup.log` masked,
+ * and removes it, when the commands end (ADR 0358).
+ */
+const RAW_LOG = "setup.log.raw";
+
+/** How much of one run's output `setup.log` keeps, from its end. */
+export const SETUP_LOG_KEEP_BYTES = 256 * 1024;
+
+/**
+ * The variable that marks every process a setup's commands start (ADR
+ * 0358): what still carries it when they end is ended, wherever it went.
+ */
+export const SETUP_RUN_VARIABLE = "WORK_SETUP_RUN";
 
 const NONE = "none";
 
@@ -402,7 +421,10 @@ export function workspaceSetupScript(input: {
   return [
     `mkdir -p ${SESSION_FROM_PROJECT}`,
     `work_session=$(cd ${SESSION_FROM_PROJECT} && pwd -P) || exit 1`,
-    'exec >>"$work_session/setup.log" 2>&1',
+    // Raw, so only its owner reads it: Work masks it into the log and
+    // removes it once the commands ended (ADR 0358).
+    `(umask 077 && : >>"$work_session/${RAW_LOG}")`,
+    `exec >>"$work_session/${RAW_LOG}" 2>&1`,
     ...stale.map((file) => `rm -f "$work_session/setup/${file}"`),
     `printf '\\n== Workspace setup started %s ==\\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"`,
     // The Environment's secrets (ADR 0206) and the gateway's variables
@@ -456,6 +478,125 @@ export function sessionDirectory(provider: SandboxProvider): string {
   return `${provider.workspaceRoot}/${SESSION_DIRECTORY}`;
 }
 
+/** The part of a setup that is the Environment's and the owner's commands. */
+const SETUP_PART = "setup";
+
+/**
+ * What marks the processes of one part of a sandbox's setup (ADR 0358):
+ * the Environment's and the owner's commands (`setup`), or one command a
+ * setup run started (its action). The sandbox names it, so two sandboxes
+ * on one machine never end each other's.
+ */
+export function setupRunMarker(input: {
+  sandboxId: string;
+  part: string;
+}): string {
+  return `${input.sandboxId}:${input.part}`;
+}
+
+/**
+ * End every process that still carries a setup's mark in its environment
+ * (ADR 0358): what a setup's command started and left behind, wherever it
+ * went, so nothing holding the setup's secrets runs on beside the agent.
+ * `part` names one part's processes; without it, every part's of this
+ * sandbox. A process that ended with its command's group is gone already;
+ * this finds one that moved to a session of its own. Where the machine
+ * shows no process's environment (no `/proc`), only the group is ended.
+ * It finds a process by what it inherited: one that cleared its own
+ * environment is not found, and nothing here stops what a setup wrote.
+ */
+export async function endSetupProcesses(input: {
+  provider: SandboxProvider;
+  sandboxId: string;
+  projectDir: string;
+  part?: string;
+}): Promise<void> {
+  const marker = setupRunMarker({
+    sandboxId: input.sandboxId,
+    part: input.part ?? "",
+  });
+  await input.provider.executeCommand(
+    input.sandboxId,
+    [
+      // In two pieces, so this command's own text never holds the mark.
+      `mark=${shellQuote(`${SETUP_RUN_VARIABLE}=`)}${shellQuote(marker)}`,
+      "for entry in /proc/[0-9]*/environ; do",
+      '  [ -r "$entry" ] || continue',
+      '  pid=$(basename "$(dirname "$entry")")',
+      '  [ "$pid" = "$$" ] && continue',
+      '  if tr \'\\0\' \'\\n\' < "$entry" 2>/dev/null | grep -qF -- "$mark"; then kill -KILL "$pid" 2>/dev/null; fi',
+      "done",
+      "true",
+    ].join("\n"),
+    { cwd: input.projectDir, timeout: 60 },
+  );
+}
+
+/**
+ * Move what a setup's commands wrote into `setup.log`, masked, and remove
+ * the raw file (ADR 0358): an agent reads the log, so it never holds a
+ * secret the setup ran with as the setup printed it. Each run keeps the end
+ * of its output ({@link SETUP_LOG_KEEP_BYTES}); a line cut at its start is
+ * left out, since a value cut in two is not masked. Does nothing when there
+ * is no raw file. The raw file goes whether or not its text could be read.
+ */
+export async function sealSetupLog(input: {
+  provider: SandboxProvider;
+  sandboxId: string;
+  projectDir: string;
+  /** Masks every secret value the chat could hold. */
+  mask?: (text: string) => string;
+}): Promise<void> {
+  const { provider, sandboxId, projectDir } = input;
+  const raw = shellQuote(`${SESSION_FROM_PROJECT}/${RAW_LOG}`);
+  const sealed = shellQuote(`${SESSION_FROM_PROJECT}/${RAW_LOG}.masked`);
+  const log = shellQuote(`${SESSION_FROM_PROJECT}/setup.log`);
+  /** Run `command`; one that did not succeed left the raw file there. */
+  const run = async (command: string) => {
+    const ran = await provider.executeCommand(sandboxId, command, {
+      cwd: projectDir,
+      timeout: 60,
+    });
+    if (ran.exitCode !== 0)
+      throw new Error(
+        `The setup's raw log could not be cleared (exit ${ran.exitCode}): ${ran.result.trim().slice(-300)}`,
+      );
+    return ran.result;
+  };
+  const remove = () => run(`rm -f ${sealed} ${raw}`);
+  const read = await run(
+    `[ -f ${raw} ] || exit 0; wc -c < ${raw} | tr -d ' '; tail -c ${SETUP_LOG_KEEP_BYTES} ${raw} | base64 | tr -d '\\n'; echo`,
+  ).catch(async (error: unknown) => {
+    // Not read, so not kept: it leaves the sandbox all the same.
+    await remove();
+    throw error;
+  });
+  if (!read.trim()) return;
+  const [size, encoded] = read.trim().split("\n");
+  if (size === undefined || !encoded) {
+    await remove();
+    return;
+  }
+  const text = Buffer.from(encoded, "base64").toString("utf8");
+  const cut = Number(size) > SETUP_LOG_KEEP_BYTES;
+  // The first line of a cut tail may begin inside a value: it is left out,
+  // and with no line break in it nothing of the tail is kept.
+  const firstBreak = text.indexOf("\n");
+  const kept = !cut ? text : firstBreak < 0 ? "" : text.slice(firstBreak + 1);
+  const masked = `${cut ? "[… the start of this setup's output is left out …]\n" : ""}${input.mask ? input.mask(kept) : kept}`;
+  try {
+    await provider.uploadFiles(
+      sandboxId,
+      { [`${RAW_LOG}.masked`]: masked },
+      sessionDirectory(provider),
+    );
+    await run(`cat ${sealed} >> ${log}`);
+  } finally {
+    // Appended whole or not at all; the raw file goes either way.
+    await remove();
+  }
+}
+
 /** What a sandbox workspace last set up with; null when nothing is recorded. */
 export async function readSetupRecord(input: {
   provider: SandboxProvider;
@@ -481,6 +622,20 @@ export class SetupNetworkError extends Error {
       `The workspace could not be returned to its Environment's network, so it was stopped: ${args.cause instanceof Error ? args.cause.message : String(args.cause)}`,
     );
     this.name = "SetupNetworkError";
+  }
+}
+
+/**
+ * What a setup that ran with secrets left in its sandbox could not be
+ * taken out (ADR 0358): its raw log, or a process it left running. The
+ * preparation fails rather than let an agent work beside them.
+ */
+export class SetupLeftoverError extends Error {
+  constructor(args: { cause: unknown }) {
+    super(
+      `What the workspace's setup left behind could not be removed, so the workspace was not handed to the agent: ${args.cause instanceof Error ? args.cause.message : String(args.cause)}`,
+    );
+    this.name = "SetupLeftoverError";
   }
 }
 
@@ -616,12 +771,45 @@ export async function runWorkspaceSetup(input: {
   hook?: SetupHook | "under-way";
   /** Times each command as a phase of the attempt it prepares (ADR 0354). */
   phases?: PhaseTimer;
+  /**
+   * Masks every secret value the chat could hold, for the log that stays
+   * in the sandbox (ADR 0358). The setup's own `env` is masked regardless.
+   */
+  mask?: (text: string) => string;
   signal?: AbortSignal;
   onRun?: () => Promise<void>;
 }): Promise<WorkspaceSetupOutcome> {
   const { provider, sandboxId, projectDir, network } = input;
   const alone = Boolean(network || input.isolated);
   const env = network?.env ?? input.isolated?.env;
+  // What a setup's commands leave behind does not stay (ADR 0358): a
+  // process still carrying this setup's mark is ended, and the raw log is
+  // masked into `setup.log` and removed. After a setup that ran with
+  // secrets, a failure of either fails the preparation.
+  const own = new SecretMask(env ?? {});
+  const leftover = async (options: { processes: boolean }) => {
+    try {
+      if (options.processes)
+        await endSetupProcesses({
+          provider,
+          sandboxId,
+          projectDir,
+          part: SETUP_PART,
+        });
+      await sealSetupLog({
+        provider,
+        sandboxId,
+        projectDir,
+        mask: (text) => own.text(input.mask ? input.mask(text) : text),
+      });
+    } catch (error) {
+      if (!own.empty) throw new SetupLeftoverError({ cause: error });
+      console.warn(
+        "[catamorphic] Could not clear what a workspace's setup left behind",
+        error,
+      );
+    }
+  };
   const personal = input.personalAllowed && !alone ? input.personal : undefined;
   const hook = input.hook === "under-way" ? undefined : input.hook;
   if (!input.environment?.trim() && !personal?.trim() && !input.hook)
@@ -660,6 +848,9 @@ export async function runWorkspaceSetup(input: {
         })
         .catch(() => {});
   }
+  // Whatever an earlier setup left: one followed to its end just now, or
+  // one whose preparation stopped before it could clear up after it.
+  await leftover({ processes: running !== undefined });
   const recorded = await readSetupRecord({ provider, sandboxId, projectDir });
   const plan = planWorkspaceSetup({
     ...(input.environment ? { environment: input.environment } : {}),
@@ -720,16 +911,29 @@ export async function runWorkspaceSetup(input: {
       },
       `${sessionDirectory(provider)}/setup`,
     );
-    const run = () =>
-      runSetupCommand({
-        provider,
-        sandboxId,
-        projectDir,
-        command: `bash ${shellQuote(`${session}/setup/run.sh`)}`,
-        timeoutMs,
-        ...(env ? { env } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
+    const run = async () => {
+      try {
+        return await runSetupCommand({
+          provider,
+          sandboxId,
+          projectDir,
+          command: `bash ${shellQuote(`${session}/setup/run.sh`)}`,
+          timeoutMs,
+          // Marked, so what it starts is found again when it ends.
+          env: {
+            ...(env ?? {}),
+            [SETUP_RUN_VARIABLE]: setupRunMarker({
+              sandboxId,
+              part: SETUP_PART,
+            }),
+          },
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+      } finally {
+        // However it ended, and before its network narrows again.
+        await leftover({ processes: true });
+      }
+    };
     return network && only.includes("environment")
       ? onSetupNetwork({
           provider,
