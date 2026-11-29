@@ -342,6 +342,46 @@ describe.each([
       ).rejects.toThrow(/is not in the project's history/);
     });
 
+    it("never acts on the project's own repository when a chat's folder holds none", async () => {
+      await deliver();
+      const project = path.join(directory, "one", "projects", TENANT, PROJECT);
+      const copy = path.join(project, "dev", `session-${SESSION}`);
+      const before = {
+        main: await git(project, ["rev-parse", "refs/heads/main"]),
+        head: await git(project, ["rev-parse", "HEAD"]),
+        status: await git(project, ["status", "--porcelain"]),
+        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
+      };
+      expect(before.main).toBe(upstream.main);
+      // The chat's folder outlives its repository: a removal that stopped
+      // half way. It sits inside the project's own copy.
+      await fs.rm(path.join(copy, ".git"), { recursive: true, force: true });
+      // Git does not look above the folder for a repository to use.
+      await expect(git(copy, ["rev-parse", "HEAD"])).rejects.toThrow(
+        /not a git repository/i,
+      );
+      const commit = await deliver();
+      expect({
+        main: await git(project, ["rev-parse", "refs/heads/main"]),
+        head: await git(project, ["rev-parse", "HEAD"]),
+        status: await git(project, ["status", "--porcelain"]),
+        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
+      }).toEqual(before);
+      // The copy was made again, and stands on the branch.
+      const again = await manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+      });
+      try {
+        expect(again.repoPath).toBe(copy);
+        expect(await git(copy, ["rev-parse", "HEAD^"])).toBe(commit);
+        expect(await again.readFile("src/feature.ts")).toBe("export {};\n");
+      } finally {
+        await again.dispose();
+      }
+    });
+
     it("saves a chat's work and brings it back on another machine", async () => {
       const base = await deliver();
       const copy = await manager.openSession({
@@ -645,5 +685,147 @@ describe("a host that keeps projects without an origin", () => {
     expect(files.filter((file) => /^(dev|cache)\//.test(file))).toEqual([]);
     expect((await repo.status()).dirty).toBe(false);
     await repo.dispose();
+  });
+});
+
+describe("Git in a repository Work manages runs with Work's environment, not the machine's", () => {
+  let directory: string;
+  let saved: Record<string, string | undefined>;
+  const ran = (name: string) =>
+    fs.access(path.join(directory, name)).then(
+      () => true,
+      () => false,
+    );
+
+  beforeEach(async () => {
+    directory = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-env-")),
+    );
+    // The service account's Git: a filter every checkout must run, and a
+    // hook on every checkout, as a machine with large-file storage
+    // installed for everyone has.
+    const hooks = path.join(directory, "hooks");
+    await fs.mkdir(hooks);
+    await fs.writeFile(
+      path.join(hooks, "post-checkout"),
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(directory, "hook-ran"))}\n`,
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(hooks, "reference-transaction"),
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(directory, "hook-ran"))}\n`,
+      { mode: 0o755 },
+    );
+    const filter = path.join(directory, "filter.sh");
+    await fs.writeFile(
+      filter,
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(directory, "filter-ran"))}\ncat\n`,
+      { mode: 0o755 },
+    );
+    const config = path.join(directory, "gitconfig");
+    await fs.writeFile(
+      config,
+      [
+        '[filter "machine"]',
+        `\tsmudge = ${filter}`,
+        `\tclean = ${filter}`,
+        "\trequired = true",
+        "[core]",
+        `\thooksPath = ${hooks}`,
+        "",
+      ].join("\n"),
+    );
+    saved = {
+      GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+      GIT_DIR: process.env.GIT_DIR,
+    };
+    process.env.GIT_CONFIG_GLOBAL = config;
+  });
+
+  afterEach(async () => {
+    for (const [name, value] of Object.entries(saved))
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  /** A repository an agent wrote: every file asks for the machine's filter. */
+  const agentRepository = async () => {
+    const work = path.join(directory, "agent");
+    await fs.mkdir(work);
+    // Made with nothing of the machine's, as a sandbox makes it.
+    const plain = (args: readonly string[]) =>
+      nativeGit(work, [...person, ...args], undefined, { managed: true });
+    await plain(["init", "--quiet", "--initial-branch=main"]);
+    await fs.writeFile(path.join(work, ".gitattributes"), "* filter=machine\n");
+    await fs.writeFile(path.join(work, "data.txt"), "data\n");
+    await plain(["add", "-A"]);
+    await plain(["commit", "--quiet", "-m", "Ask for the filter"]);
+    return work;
+  };
+
+  it("runs neither the machine's filter nor its hooks for a checkout", async () => {
+    const upstream = await agentRepository();
+    expect(await ran("filter-ran")).toBe(false);
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "projects")),
+      new FsRemoteBackend(path.join(directory, "origins")),
+    );
+    const repo = await manager.create(TENANT, PROJECT, {
+      name: "attached",
+      cloneFrom: { url: upstream },
+    });
+    expect(await repo.readFile("data.txt")).toBe("data\n");
+    await repo.dispose();
+    await manager.setSessionBase({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: SESSION,
+      commit: await manager.mainCommit({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      }),
+    });
+    const copy = await manager.openSession({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: SESSION,
+    });
+    await copy.writeFile("data.txt", "changed\n");
+    await copy.commit("Change it", AUTHOR);
+    expect((await copy.status()).dirty).toBe(false);
+    await copy.dispose();
+    expect({
+      filter: await ran("filter-ran"),
+      hook: await ran("hook-ran"),
+    }).toEqual({ filter: false, hook: false });
+  });
+
+  it("leaves a person's own folder its filter and its hooks", async () => {
+    const upstream = await agentRepository();
+    const own = path.join(directory, "own");
+    await fs.mkdir(own);
+    await nativeGit(own, ["init", "--quiet", "--initial-branch=main"]);
+    await nativeGit(own, ["fetch", "--quiet", upstream, "main"]);
+    await nativeGit(own, ["checkout", "--quiet", "FETCH_HEAD"]);
+    expect({
+      filter: await ran("filter-ran"),
+      hook: await ran("hook-ran"),
+    }).toEqual({ filter: true, hook: true });
+  });
+
+  it("is not pointed at another repository by an inherited variable", async () => {
+    const upstream = await agentRepository();
+    const backend = new FsBackend(path.join(directory, "projects"));
+    const repoPath = await backend.initProject(TENANT, PROJECT);
+    process.env.GIT_DIR = path.join(upstream, ".git");
+    // In a managed repository the variable is not inherited: the copy is
+    // empty, whatever `GIT_DIR` names.
+    await expect(
+      nativeGit(repoPath, ["rev-parse", "--verify", "HEAD"]),
+    ).rejects.toThrow();
+    expect(await git(repoPath, ["rev-parse", "--absolute-git-dir"])).toBe(
+      path.join(await fs.realpath(repoPath), ".git"),
+    );
   });
 });

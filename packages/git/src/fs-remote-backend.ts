@@ -12,6 +12,7 @@ import {
   borrowObjects,
   gitErrorText,
   initManagedRepository,
+  markManagedRepository,
   nativeGit,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
@@ -99,6 +100,8 @@ export class FsRemoteBackend implements RemoteBackend {
     fn: (origin: OriginRepo) => Promise<T>,
   ): Promise<T> {
     const barePath = this.resolveBarePath(tenantId, projectId);
+    // An origin made before Work marked its repositories is marked now.
+    await markManagedRepository(barePath);
     const origin = new FsOriginRepo(barePath);
     return fn(origin);
   }

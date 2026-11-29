@@ -319,7 +319,14 @@ export class ProjectManager {
       if (!unfinished) {
         // Only a copy Work made and can make again: never a person's folder.
         if (await this.localPath({ tenantId, projectId })) return;
-        if (!(await borrowsFromMissing(repoPath))) return;
+        // A folder that holds no repository (its creation or its removal
+        // stopped half way) is no copy: Git there would otherwise have
+        // nothing of its own to act on.
+        const whole = await fs.access(path.join(repoPath, ".git", "HEAD")).then(
+          () => true,
+          () => false,
+        );
+        if (whole && !(await borrowsFromMissing(repoPath))) return;
       }
       await this.storage.deleteCopy(tenantId, projectId, externalUserId);
       // Storage that would not remove it holds it for someone: leave it.

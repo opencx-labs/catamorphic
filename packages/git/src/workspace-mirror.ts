@@ -2,7 +2,14 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gitErrorText, nativeGit, TRANSFER_TIMEOUT_MS } from "./native-git.js";
+import {
+  gitErrorText,
+  initManagedRepository,
+  markManagedRepository,
+  nativeGit,
+  nativeGitEnvironment,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -88,11 +95,11 @@ async function ensureMirror(mirrorPath: string): Promise<void> {
     () => true,
     () => false,
   );
-  if (exists) return;
-  await fs.mkdir(mirrorPath, { recursive: true });
-  await nativeGit(mirrorPath, ["init", "--bare", "--quiet"]);
-  // Pinned refs keep what sessions stand on; nothing else is kept.
-  await nativeGit(mirrorPath, ["config", "gc.auto", "0"]);
+  // A mirror made before Work marked its repositories is marked now.
+  if (exists) return markManagedRepository(mirrorPath);
+  // Pinned refs keep what sessions stand on; nothing else is kept, and
+  // nothing is ever pruned.
+  await initManagedRepository({ path: mirrorPath, bare: true });
 }
 
 /**
@@ -155,12 +162,11 @@ export async function fetchIntoMirror(opts: {
     if (readable) {
       const probe = await fs.mkdtemp(path.join(tmpdir(), "work-probe-"));
       try {
-        await nativeGit(probe, [
-          "init",
-          "--bare",
-          "--quiet",
-          ...(ref.length === 64 ? ["--object-format=sha256"] : []),
-        ]);
+        await initManagedRepository({
+          path: probe,
+          bare: true,
+          objectFormat: ref.length === 64 ? "sha256" : "sha1",
+        });
         await nativeGit(
           probe,
           [
@@ -385,12 +391,11 @@ export async function buildSeedPack(opts: {
     // A repository of its own that borrows the copy's objects and ends
     // history at the base, so the walk below stops there without a ref or
     // a shallow file ever being written into the copy itself.
-    await nativeGit(directory, [
-      "init",
-      "--bare",
-      "--quiet",
-      ...(opts.base.length === 64 ? ["--object-format=sha256"] : []),
-    ]);
+    await initManagedRepository({
+      path: directory,
+      bare: true,
+      objectFormat: opts.base.length === 64 ? "sha256" : "sha1",
+    });
     await fs.writeFile(
       path.join(directory, "objects", "info", "alternates"),
       `${objects}\n`,
@@ -507,11 +512,12 @@ function assertPinRef(ref: string): void {
 }
 
 /** Run Git and collect its binary standard output (a pack may be large). */
-function gitOutput(opts: {
+async function gitOutput(opts: {
   cwd: string;
   args: readonly string[];
   input?: string;
 }): Promise<Uint8Array> {
+  const env = await nativeGitEnvironment({ cwd: opts.cwd });
   return new Promise((resolve, reject) => {
     const child = execFile(
       "git",
@@ -520,7 +526,7 @@ function gitOutput(opts: {
         encoding: "buffer",
         maxBuffer: 2 * 1024 * 1024 * 1024,
         timeout: 15 * 60_000,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env,
       },
       (error, stdout) => {
         if (error) reject(error);

@@ -506,7 +506,7 @@ export class ObjectOriginRepo implements OriginRepo {
     repoPath: string;
     objects: readonly string[];
   }): Promise<boolean> {
-    const headers = openObjectReader({
+    const headers = await openObjectReader({
       gitdir: input.repoPath,
       contents: false,
     });
@@ -519,7 +519,7 @@ export class ObjectOriginRepo implements OriginRepo {
     } finally {
       headers.stop();
     }
-    const contents = openObjectReader({
+    const contents = await openObjectReader({
       gitdir: input.repoPath,
       contents: true,
     });

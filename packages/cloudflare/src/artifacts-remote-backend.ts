@@ -11,6 +11,7 @@ import {
   FsOriginRepo,
   gitErrorText,
   initManagedRepository,
+  markManagedRepository,
   nativeGit,
   RefMovedError,
 } from "@catamorphic/git";
@@ -182,6 +183,8 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
   private async ensureMirror(gitdir: string): Promise<void> {
     try {
       await fs.access(path.join(gitdir, "HEAD"));
+      // A mirror made before Work marked its repositories is marked now.
+      await markManagedRepository(gitdir);
     } catch {
       await initManagedRepository({ path: gitdir, bare: true });
     }

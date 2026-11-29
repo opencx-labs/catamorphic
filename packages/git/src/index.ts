@@ -12,6 +12,7 @@ export {
   hasLocalGit,
   initManagedRepository,
   type LocalFolder,
+  markManagedRepository,
   type NativeGitAuth,
   NativeGitUnavailableError,
   nativeGit,

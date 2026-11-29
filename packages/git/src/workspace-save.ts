@@ -9,8 +9,10 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  initManagedRepository,
   nativeGit,
   nativeGitBytes,
+  nativeGitEnvironment,
   nativeGitLines,
   objectsDirectory,
 } from "./native-git.js";
@@ -244,11 +246,6 @@ export async function assertHeldCommit(input: {
   if (beyond.trim()) throw refused();
 }
 
-/** Git with nothing inherited that could prompt or lock. */
-function gitEnvironment(): NodeJS.ProcessEnv {
-  return { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
-}
-
 /**
  * A pack a sandbox sent, indexed in a repository of its own under the
  * host's temporary directory. Native Git verifies the pack's checksum and
@@ -270,6 +267,8 @@ export class ReceivedPack {
      * it is.
      */
     private readonly own: ReadonlySet<string>,
+    /** What Git runs with in this repository: Work's, nothing inherited. */
+    private readonly env: NodeJS.ProcessEnv,
   ) {}
 
   /** Index the pack arriving as `chunks`, in order. */
@@ -285,12 +284,11 @@ export class ReceivedPack {
   }): Promise<ReceivedPack> {
     const directory = await fs.mkdtemp(path.join(tmpdir(), "work-save-"));
     try {
-      await nativeGit(directory, [
-        "init",
-        "--bare",
-        "--quiet",
-        ...(input.objectFormat === "sha256" ? ["--object-format=sha256"] : []),
-      ]);
+      await initManagedRepository({
+        path: directory,
+        bare: true,
+        objectFormat: input.objectFormat,
+      });
       // The pack is self-contained: it is indexed, and what it brought
       // listed, before this repository can see any other object.
       await indexPack({ directory, chunks: input.chunks });
@@ -315,6 +313,7 @@ export class ReceivedPack {
         directory,
         input.objectFormat === "sha256" ? 32 : 20,
         own,
+        await nativeGitEnvironment({ cwd: directory, managed: true }),
       );
     } catch (error) {
       await fs.rm(directory, { recursive: true, force: true });
@@ -562,12 +561,15 @@ export class ReceivedPack {
     const packer = spawn(
       "git",
       ["-C", this.directory, "pack-objects", "--revs", "--stdout", "--quiet"],
-      { env: gitEnvironment(), stdio: ["pipe", "pipe", "ignore"] },
+      { env: this.env, stdio: ["pipe", "pipe", "ignore"] },
     );
     const unpacker = spawn(
       "git",
       ["-C", input.repoPath, "unpack-objects", "--strict", "-q"],
-      { env: gitEnvironment(), stdio: ["pipe", "ignore", "pipe"] },
+      {
+        env: await nativeGitEnvironment({ cwd: input.repoPath }),
+        stdio: ["pipe", "ignore", "pipe"],
+      },
     );
     const stderr: Buffer[] = [];
     unpacker.stderr.on("data", (chunk: Buffer) => {
@@ -640,7 +642,7 @@ export class ReceivedPack {
     maxBytes: number;
     write: (chunk: Uint8Array) => Promise<void>;
   }): Promise<void> {
-    this.reader ??= new BlobReader(this.directory);
+    this.reader ??= new BlobReader(this.directory, this.env);
     const reader = this.reader;
     try {
       await reader.copy(input);
@@ -679,7 +681,10 @@ async function indexPack(input: {
     "git",
     // Git checks every object's form as it indexes, not only its checksum.
     ["-C", input.directory, "index-pack", "--stdin", "--fsck-objects"],
-    { env: gitEnvironment(), stdio: ["pipe", "ignore", "pipe"] },
+    {
+      env: await nativeGitEnvironment({ cwd: input.directory }),
+      stdio: ["pipe", "ignore", "pipe"],
+    },
   );
   const stderr: Buffer[] = [];
   child.stderr.on("data", (chunk: Buffer) => {
@@ -731,9 +736,9 @@ class BlobReader {
   /** Reads are answered in order: one waits for the one before it. */
   private last: Promise<void> = Promise.resolve();
 
-  constructor(directory: string) {
+  constructor(directory: string, env: NodeJS.ProcessEnv) {
     this.child = spawn("git", ["-C", directory, "cat-file", "--batch"], {
-      env: gitEnvironment(),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.on("error", () => {});
