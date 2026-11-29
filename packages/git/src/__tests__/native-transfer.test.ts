@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
+import { closeObjectReaders, ObjectTooLargeError } from "../git-objects.js";
 import { fetchRemote, push } from "../git-sync.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import {
@@ -16,6 +17,8 @@ import {
 import { NativeProjectRepo } from "../native-project-repo.js";
 import { cloneFromRemote, fetchFromRemote, pushToRemote } from "../network.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+import { OriginDraftRepo } from "../origin-draft.js";
+import { GitObjectCache } from "../origin-objects.js";
 import { ProjectManager } from "../project-manager.js";
 import { RefMovedError } from "../ref-moved-error.js";
 import type { RemoteBackend } from "../types.js";
@@ -841,6 +844,158 @@ describe("an origin in an object store (ADR 0356)", () => {
     } finally {
       await again.dispose();
     }
+  });
+
+  it("brings a pack again when its file is gone, though its mark says it arrived", async () => {
+    const { large } = await mixedHistory();
+    const reader = backend("reader");
+    await reader.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.readObject(large),
+    );
+    // Something removed the pack from under the cache: a cleaner, a
+    // restore that skipped large files.
+    const packs: string[] = [];
+    for await (const file of fs.glob(
+      path.join(directory, "reader", "**", "objects", "pack", "pack-*"),
+    ))
+      packs.push(file);
+    expect(packs.length).toBeGreaterThan(0);
+    for (const file of packs) await fs.rm(file, { force: true });
+    // Later: no Git process still holds the removed files open.
+    for await (const cache of fs.glob(
+      path.join(directory, "reader", "**", "*.git"),
+    ))
+      closeObjectReaders(cache);
+    await reader.withOrigin(TENANT, PROJECT, async (origin) => {
+      expect((await origin.readObject(large)).type).toBe("commit");
+      const target = path.join(directory, "after");
+      await fs.mkdir(target);
+      await git(target, ["init", "--quiet"]);
+      await origin.send({ repoPath: target, commit: large });
+      await git(target, ["update-ref", "refs/heads/main", large]);
+      await git(target, ["fsck", "--connectivity-only"]);
+    });
+  });
+
+  it("refuses to read into memory an object larger than its reader allows, before reading it", async () => {
+    const { large } = await mixedHistory();
+    for (const origin of ["store", "disk"] as const) {
+      const remote: RemoteBackend =
+        origin === "store"
+          ? backend("reader-cap")
+          : new FsRemoteBackend(path.join(directory, "disk-origins"));
+      if (origin === "disk") {
+        const manager = new ProjectManager(
+          new FsBackend(path.join(directory, "disk-projects")),
+          remote,
+        );
+        const repo = await manager.create(TENANT, PROJECT, { name: "disk" });
+        await repo.writeFile("big.bin", "x".repeat(300_000));
+        await repo.commit("Big", AUTHOR);
+        await push({ dev: repo, remote, tenantId: TENANT, projectId: PROJECT });
+        await repo.dispose();
+      }
+      await remote.withOrigin(TENANT, PROJECT, async (held) => {
+        const tip = await held.resolveRef("refs/heads/main");
+        expect(tip).toMatch(/^[0-9a-f]{40}$/);
+        // The commit itself is small and is read; a limit below its size
+        // refuses it, by a name its caller can tell apart.
+        expect((await held.readObject(tip ?? "")).type).toBe("commit");
+        await expect(
+          held.readObject(tip ?? "", { maxBytes: 8 }),
+        ).rejects.toBeInstanceOf(ObjectTooLargeError);
+      });
+      // A draft asks before it reads: a file over the limit is refused
+      // with the file's name, not after it was loaded.
+      const draft = new OriginDraftRepo({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        externalUserId: null,
+        remote,
+        cache: new GitObjectCache(),
+      });
+      const file = origin === "store" ? "data/1/1.txt" : "big.bin";
+      await expect(
+        draft.readBlobAtRef("refs/heads/main", file, { maxBytes: 3 }),
+      ).rejects.toThrow(
+        `Project file '${file}' exceeds the 3-byte snapshot limit`,
+      );
+      expect(
+        (await draft.readBlobAtRef("refs/heads/main", file))?.byteLength,
+      ).toBeGreaterThan(3);
+    }
+    expect(large).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("clears what a stopped process left in the cache and in the store, and nothing in use", async () => {
+    const hoursAgo = (hours: number) =>
+      new Date(Date.now() - hours * 3_600_000);
+    // In the store: parts of two uploads that never got a description,
+    // one long abandoned and one that began a moment ago.
+    const base = `${TENANT}/${PROJECT}`;
+    const id = (began: Date) =>
+      `${began.getTime().toString(36)}-11111111-2222-4333-8444-555555555555`;
+    const abandoned = `${base}/pack-parts/${id(hoursAgo(9))}/000000`;
+    const underWay = `${base}/pack-parts/${id(new Date())}/000000`;
+    await store.put(abandoned, new Uint8Array([1]));
+    await store.put(underWay, new Uint8Array([1]));
+    // The first large save to this origin from this process clears them.
+    await mixedHistory();
+    expect(await store.has(abandoned)).toBe(false);
+    expect(await store.has(underWay)).toBe(true);
+    expect((await store.list(`${base}/pack-parts/`)).length).toBeGreaterThan(1);
+
+    // On disk: scratch and a temporary pack from a transfer that died,
+    // in a cache this process has not worked in yet.
+    const reader = backend("sweeper");
+    await reader.withOrigin(TENANT, PROJECT, async (origin) => {
+      const tip = await origin.resolveRef("refs/heads/main");
+      await origin.readObject(tip ?? "");
+    });
+    const caches: string[] = [];
+    for await (const found of fs.glob(
+      path.join(directory, "sweeper", "**", "*.git"),
+    ))
+      caches.push(found);
+    const cache = caches[0] ?? "";
+    const leftovers = {
+      staleScratch: path.join(cache, "incoming-stale"),
+      freshScratch: path.join(cache, "incoming-fresh"),
+      stalePack: path.join(cache, "objects", "pack", "tmp_pack_stale"),
+      freshPack: path.join(cache, "objects", "pack", "tmp_pack_fresh"),
+    };
+    await fs.mkdir(leftovers.staleScratch);
+    await fs.mkdir(leftovers.freshScratch);
+    await fs.writeFile(leftovers.stalePack, "half a pack");
+    await fs.writeFile(leftovers.freshPack, "half a pack");
+    for (const stale of [leftovers.staleScratch, leftovers.stalePack])
+      await fs.utimes(stale, hoursAgo(9), hoursAgo(9));
+    // The cache is next asked to lend a history to a copy.
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "sweeper-projects")),
+      reader,
+    );
+    const repo = await manager.openEphemeral({
+      tenantId: TENANT,
+      projectId: PROJECT,
+    });
+    await repo.dispose();
+    const present = async (file: string) =>
+      fs.access(file).then(
+        () => true,
+        () => false,
+      );
+    expect({
+      staleScratch: await present(leftovers.staleScratch),
+      freshScratch: await present(leftovers.freshScratch),
+      stalePack: await present(leftovers.stalePack),
+      freshPack: await present(leftovers.freshPack),
+    }).toEqual({
+      staleScratch: false,
+      freshScratch: true,
+      stalePack: false,
+      freshPack: true,
+    });
   });
 
   it("says which object is missing when the store has lost one", async () => {

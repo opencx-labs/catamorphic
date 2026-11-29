@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
+import { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
 import {
   hasLocalGit,
   nativeGit,
@@ -122,8 +123,14 @@ class CheckoutOrigin implements OriginRepo {
   }
   async readObject(
     sha: string,
+    options?: { maxBytes?: number },
   ): Promise<{ type: "blob" | "tree" | "commit" | "tag"; data: Uint8Array }> {
     assertObjectId(sha);
+    const maxBytes = options?.maxBytes ?? OBJECT_MAX_BYTES;
+    const size = Number(
+      (await nativeGit(this.root, ["cat-file", "-s", sha])).trim(),
+    );
+    if (size > maxBytes) throw new ObjectTooLargeError(sha, size, maxBytes);
     const type = (await nativeGit(this.root, ["cat-file", "-t", sha])).trim();
     if (
       type !== "blob" &&

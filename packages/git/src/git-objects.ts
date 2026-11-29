@@ -24,6 +24,27 @@ export interface ObjectAnswer {
   data: Uint8Array;
 }
 
+/**
+ * The most one object may weigh to be read into this process's memory
+ * where its reader names no limit of its own: a repository may hold files
+ * of any size, and reading one whole must never be what exhausts the host.
+ */
+export const OBJECT_MAX_BYTES = 64 * 1024 * 1024;
+
+/** An object is larger than its reader may hold in memory. */
+export class ObjectTooLargeError extends Error {
+  constructor(
+    readonly oid: string,
+    readonly size: number | null,
+    readonly maxBytes: number,
+  ) {
+    super(
+      `Object ${oid.slice(0, 12)} is larger than the ${Math.floor(maxBytes / (1024 * 1024))} MiB that can be read here`,
+    );
+    this.name = "ObjectTooLargeError";
+  }
+}
+
 /** How long an idle reader keeps its Git process. */
 const IDLE_MS = 5_000;
 
@@ -250,11 +271,21 @@ export async function objectHeader(input: {
   return (await reader(input.gitdir, false)).ask(input.name);
 }
 
-/** An object's content in the repository at `gitdir`, or null when absent. */
+/**
+ * An object's content in the repository at `gitdir`, or null when absent.
+ * Its size is asked first: one over `maxBytes` (see
+ * {@link OBJECT_MAX_BYTES}) is refused before a byte of it is read.
+ */
 export async function objectContent(input: {
   gitdir: string;
   name: string;
+  maxBytes?: number;
 }): Promise<ObjectAnswer | null> {
+  const maxBytes = input.maxBytes ?? OBJECT_MAX_BYTES;
+  const header = await objectHeader(input);
+  if (!header) return null;
+  if (header.size > maxBytes)
+    throw new ObjectTooLargeError(header.oid, header.size, maxBytes);
   return (await reader(input.gitdir, true)).ask(input.name);
 }
 

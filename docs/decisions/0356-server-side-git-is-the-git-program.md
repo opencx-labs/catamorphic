@@ -51,8 +51,24 @@ no Git and no disk. Packs under `packs/<pack>.json` with their bytes in
 or 16 MiB is stored as. A pack records the commits it was built on, so it is
 whole once they are. What the origin already holds is read off its refs,
 never off single objects. Each replica keeps the packs in a bare repository
-(`cachePath`): a cache the store refills, always whole, from which copies
-borrow. A cache made again is a new folder, so its borrowers see it gone.
+(`cachePath`, required): a cache the store refills, always whole, from which
+copies borrow. A cache made again is a new folder, so its borrowers see it
+gone; a pack counts as held only while its file is there.
+
+**Reading an object proves nothing about whose it is.** Borrowing lets a
+copy, and the mirror, read everything their origin holds: other chats'
+checkpoints, members' drafts. So a commit is taken as a chat's only by
+reachability: a save may name as new only what its own pack brought (listed
+before the pack's repository borrows anything), a base must be in the history
+brought for it, and the mirror knows a commit id only under a ref of its own,
+asking the remote from an empty repository otherwise.
+
+**A managed repository runs Git with an environment Work builds**, never the
+service account's: no system or global configuration, hooks, filters, signing
+or credential helpers, only the https, http and local-path transports, and no
+looking above its own folder for a repository. Repositories Work makes are
+marked (`work-managed` in the Git directory); a person's folder keeps the
+person's configuration. Ids and ref names are checked where they reach Git.
 
 Considered and rejected: keeping the library for small repositories (two
 paths, and the limit stays a cliff); storing every object singly from Git
@@ -71,7 +87,9 @@ packs from the store by range (a pack reader of our own).
 - Hosts must have Git on the machine that runs Work, including for an
   object-store origin once it holds a pack. Drafts on an object-store origin
   without packs still need neither Git nor disk.
-- Breaking: managed copies follow Git's ignore rules and index (dot-files
+- Breaking: `ObjectRemoteBackend` requires `cachePath`; an object over 64 MiB
+  is refused by `OriginRepo.readObject` unless its caller raises the limit;
+  managed copies follow Git's ignore rules and index (dot-files
   are content, a nested repository is a link, a commit of named paths leaves
   other staged changes alone); `readAllFiles` skips binary and oversized
   files instead of failing; `pull`, `ProjectRepoImpl` and

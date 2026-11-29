@@ -1,6 +1,7 @@
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseCommit, wrapObject } from "../git-object-codec.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
@@ -14,6 +15,9 @@ import {
 } from "../index.js";
 import { nativeGitBytes } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const PROJECT = "22222222-2222-2222-2222-222222222222";
@@ -60,6 +64,7 @@ describe("git object codec", () => {
 describe("ObjectRemoteBackend lifecycle", () => {
   it("initRemote is idempotent and exists/deleteRemote work", async () => {
     const backend = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     expect(await backend.exists(TENANT, PROJECT)).toBe(false);
@@ -72,6 +77,7 @@ describe("ObjectRemoteBackend lifecycle", () => {
 
   it("rejects non-uuid tenant/project ids", async () => {
     const backend = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     await expect(backend.initRemote("../evil", PROJECT)).rejects.toThrow(
@@ -86,6 +92,7 @@ describe("ObjectOriginRepo ref CAS", () => {
 
   async function origin() {
     const backend = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     await backend.initRemote(TENANT, PROJECT);
@@ -165,6 +172,7 @@ describe("git-sync over ObjectRemoteBackend", () => {
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-s3-"));
     remote = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
       keyPrefix: "test/",
     });

@@ -1,12 +1,16 @@
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import { nativeGit } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import { ProjectManager } from "../project-manager.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -56,6 +60,7 @@ describe("ProjectManager", () => {
   it("discards temporary work without touching a host-mapped project folder", async () => {
     const rootPath = path.join(tmpDir, "user-project");
     const remote = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     manager = new ProjectManager(new FsBackend(tmpDir), remote);
@@ -158,7 +163,10 @@ describe("ProjectManager", () => {
 
 it("moves session checkpoints between machine caches without publishing or mixing sessions", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cat-session-work-"));
-  const remote = new ObjectRemoteBackend({ store: new InMemoryObjectStore() });
+  const remote = new ObjectRemoteBackend({
+    store: new InMemoryObjectStore(),
+    cachePath: originCache(),
+  });
   const a = new ProjectManager(new FsBackend(path.join(dir, "a")), remote);
   const b = new ProjectManager(new FsBackend(path.join(dir, "b")), remote);
   const args = {

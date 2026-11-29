@@ -276,8 +276,16 @@ export interface OriginRepo {
   deleteRef(input: { ref: string; expected?: string }): Promise<void>;
   /** Whether the object is present locally. */
   hasObject(sha: string): Promise<boolean>;
-  /** Read the raw git object (returns { type, data }). */
-  readObject(sha: string): Promise<{
+  /**
+   * Read the raw git object (returns { type, data }) into memory. One
+   * larger than `maxBytes` (64 MiB when left out) is refused with
+   * `ObjectTooLargeError`, before it is read wherever the origin can know
+   * its size first.
+   */
+  readObject(
+    sha: string,
+    options?: { maxBytes?: number },
+  ): Promise<{
     type: "blob" | "tree" | "commit" | "tag";
     data: Uint8Array;
   }>;

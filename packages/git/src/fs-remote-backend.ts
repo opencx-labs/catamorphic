@@ -220,12 +220,21 @@ export class FsOriginRepo implements OriginRepo {
     return (await objectHeader({ gitdir: this.gitdir, name: sha })) !== null;
   }
 
-  async readObject(sha: string): Promise<{
+  async readObject(
+    sha: string,
+    options?: { maxBytes?: number },
+  ): Promise<{
     type: GitObjectType;
     data: Uint8Array;
   }> {
     assertObjectId(sha);
-    const object = await objectContent({ gitdir: this.gitdir, name: sha });
+    const object = await objectContent({
+      gitdir: this.gitdir,
+      name: sha,
+      ...(options?.maxBytes !== undefined
+        ? { maxBytes: options.maxBytes }
+        : {}),
+    });
     if (!object) throw new Error(`Object not found: ${sha}`);
     return { type: object.type, data: object.data };
   }

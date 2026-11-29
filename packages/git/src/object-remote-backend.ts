@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import {
@@ -9,7 +7,11 @@ import {
   unwrapObject,
   wrapObject,
 } from "./git-object-codec.js";
-import { openObjectReader } from "./git-objects.js";
+import {
+  OBJECT_MAX_BYTES,
+  ObjectTooLargeError,
+  openObjectReader,
+} from "./git-objects.js";
 import {
   borrowObjects,
   gitErrorText,
@@ -120,11 +122,13 @@ export interface ObjectRemoteBackendOpts {
   /**
    * A folder on this machine for the packs of large histories (ADR 0356):
    * Git reads them there, and copies on this machine borrow from it. It is
-   * a cache the store refills, never the only copy of anything. Left out,
-   * a folder under the system's temporary directory is used, which a
-   * restart may empty.
+   * a cache the store refills, never the only copy of anything, but it is
+   * the host's to place: somewhere nothing else removes files from one by
+   * one (not the system's temporary folder, which cleaners prune), and
+   * that is deleted whole or not at all. Nothing is written there until an
+   * origin holds a pack or lends its history to a copy.
    */
-  cachePath?: string;
+  cachePath: string;
 }
 
 /**
@@ -144,8 +148,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
   private readonly store: ObjectStore;
   private readonly keyPrefix: string;
   private draftCheck: Promise<DraftSupport> | undefined;
-  private cacheRoot: Promise<string> | undefined;
-  private readonly cachePath: string | undefined;
+  private readonly cachePath: string;
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
@@ -155,10 +158,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
 
   /** Where this backend keeps its origins' packs on this machine. */
   private cacheDirectory(tenantId: string, projectId: string): Promise<string> {
-    this.cacheRoot ??= this.cachePath
-      ? Promise.resolve(this.cachePath)
-      : fs.mkdtemp(path.join(tmpdir(), "work-origin-cache-"));
-    return this.cacheRoot.then((root) => path.join(root, tenantId, projectId));
+    return Promise.resolve(path.join(this.cachePath, tenantId, projectId));
   }
 
   private cache(tenantId: string, projectId: string): ObjectOriginCache {
@@ -260,23 +260,13 @@ export class ObjectOriginRepo implements OriginRepo {
   constructor(opts: {
     store: ObjectStore;
     basePath: string;
-    /** This origin's packs on this machine; a temporary folder when left out. */
-    cache?: ObjectOriginCache;
+    /** This origin's packs on this machine. */
+    cache: ObjectOriginCache;
   }) {
     this.store = opts.store;
     this.basePath = opts.basePath;
     this.gitdir = `objectstore://${opts.basePath}`;
-    let temporary: Promise<string> | undefined;
-    this.cache =
-      opts.cache ??
-      new ObjectOriginCache({
-        store: opts.store,
-        basePath: opts.basePath,
-        directory: () => {
-          temporary ??= fs.mkdtemp(path.join(tmpdir(), "work-origin-cache-"));
-          return temporary;
-        },
-      });
+    this.cache = opts.cache;
   }
 
   private refKey(ref: string): string {
@@ -390,16 +380,26 @@ export class ObjectOriginRepo implements OriginRepo {
     return (await this.cache.refreshPacks()) && this.cache.has(sha);
   }
 
-  async readObject(sha: string): Promise<{
+  async readObject(
+    sha: string,
+    options?: { maxBytes?: number },
+  ): Promise<{
     type: GitObjectType;
     data: Uint8Array;
   }> {
-    const held = await this.cache.read(sha);
+    const maxBytes = options?.maxBytes ?? OBJECT_MAX_BYTES;
+    // A packed object's size is asked before it is read.
+    const held = await this.cache.read(sha, maxBytes);
     if (held) return { type: held.type, data: held.data };
     const entry = await this.store.get(this.objectKey(sha));
-    if (entry) return unwrapObject(entry.data);
+    if (entry) {
+      // A single object arrives whole: the store names no size first.
+      if (entry.data.byteLength > maxBytes + 64)
+        throw new ObjectTooLargeError(sha, null, maxBytes);
+      return unwrapObject(entry.data);
+    }
     if (await this.cache.refreshPacks()) {
-      const packed = await this.cache.read(sha);
+      const packed = await this.cache.read(sha, maxBytes);
       if (packed) return { type: packed.type, data: packed.data };
     }
     throw new Error(`Object not found: ${sha}`);
