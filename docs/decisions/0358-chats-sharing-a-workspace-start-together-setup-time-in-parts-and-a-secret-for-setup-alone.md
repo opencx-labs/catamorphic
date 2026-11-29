@@ -28,7 +28,10 @@ with no claim, and delivers only what is its own, its attempt's model grant
 (the workspace's grants are renewed beside it). Different, or nothing
 recorded: it takes the claim, clears the record, prepares as before and
 records again, only once its setup settled and never from a claim that could
-be lost. A failed or deferred setup leaves no record, so the next start asks
+be lost: clearing leaves the turn's own mark in the record's place, and it
+records only where that mark still stands, so a holder whose claim lapsed
+after its last check writes nothing over another turn's change. A failed or
+deferred setup leaves no record, so the next start asks
 again under the claim, as before. Two orders keep this sound: a turn is active
 before it reads the record, and a turn that changes the workspace clears the
 record before it reads who works there. So a turn its owner did not write
@@ -66,6 +69,22 @@ setup's process. In a member's chat it is given only to the setup of a turn
 the owner wrote, on a placement that isolates them, as before; the agent is
 now told when a setup ran without it.
 
+**What a setup leaves behind does not stay.** A setup's commands write to a
+raw file; when they end, however they end, Work appends it to `setup.log`
+through the mask of every secret the chat could hold and removes it, so the
+log an agent reads holds no secret as the setup printed it. Every process a
+setup's command starts carries a mark in its environment (`WORK_SETUP_RUN`):
+when the command ends its process group is ended, on every backend, and what
+still carries the mark elsewhere is ended too, before the chat's credentials
+arrive. After a setup that ran with secrets, failing to do either fails the
+preparation. **The limit:** code the setup runs from the checkout, such as a
+package's install scripts, runs with the secret and can write it anywhere
+the setup can, or keep it in a process that dropped its environment. The
+manifest and the command are the project's; the checkout is the chat's base.
+On a base the project does not control, a pull request's head, a setup with
+secrets must not run the base's scripts (`--ignore-scripts`). Work cannot
+make that guarantee for it.
+
 Considered: the claim taken shared by readers (`replica_claims` is one holder
 per name; counted readers with leases would be a second lock, and each reader
 would still make its calls into the sandbox); a setup-only secret without a
@@ -87,6 +106,8 @@ sandbox by hand (its `setup.done`, its secrets file) is not seen until
 something Work knows changes. While a setup is failed or deferred, starts
 take the claim one at a time, as before. Work does not look at what a setup
 writes: a file it leaves with a secret in it stays for the agent to read
-unless the setup removes it. Breaking: `setup.workflow` no longer includes
+unless the setup removes it. `setup.log` keeps the last 256 KiB of each
+run's output. A background process on a local-process machine no longer
+outlives the process that started it, as on the other backends. Breaking: `setup.workflow` no longer includes
 the wait for the runs to start; `setup.secrets` names are checked as secret
 names, and a name outside the Environment's `secrets` is valid.

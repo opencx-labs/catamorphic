@@ -664,6 +664,10 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       entry.process.endedAt = new Date().toISOString();
     };
     child.once("exit", (code, signal) => ended(code, signal));
+    // A finished process leaves nothing running behind it in its group, as
+    // on every other backend: what it started and did not wait for (a
+    // setup's stray child, with the setup's environment) ends with it.
+    child.once("exit", () => this.killProcessTree(child));
     // Writing to a process that stopped reading is not this host's error.
     child.stdin?.on("error", () => {});
     child.once("error", (error) => {

@@ -117,10 +117,28 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
   const allocations = new ExecutionAllocationsService(db);
   /** What the agent found in its project folder, turn by turn. */
   const found: string[] = [];
+  /** Where a setup under test writes the id of a process it leaves behind. */
+  let strayFile = "";
+  /** Whether that process still ran as each turn's agent started. */
+  const strayAlive: boolean[] = [];
+  const alive = async (file: string) => {
+    const pid = Number(
+      (await fs.readFile(file, "utf8").catch(() => "")).trim(),
+    );
+    if (!pid) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const adapter = new RecordingAdapter({
     // The agent reads what it gathered, then gathers some (rows a query
     // through the gateway returned, say).
     before: async (attempt) => {
+      // The chat's credentials are in the sandbox by now.
+      strayAlive.push(await alive(strayFile));
       const sandbox = await sandboxOf(attempt.sessionId);
       const seen = await machine.executeCommand(
         sandbox,
@@ -215,6 +233,7 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
     await migrateToLatest({ db, schema });
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "setup-network-"));
     runs = path.join(tmpDir, "runs.log");
+    strayFile = path.join(tmpDir, "stray.pid");
     // The project's linked remote: the pull request's code.
     const seed = path.join(tmpDir, "seed");
     await fs.mkdir(seed);
@@ -621,7 +640,50 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
       expect(told).toContain("failed with exit code 3");
       expect(told).toContain("the registry refused [secret SETUP_TOKEN]");
       expect(told).not.toContain("setup-token-value");
+      // The log that stays in the sandbox, where the agent reads it, is
+      // masked too, and what the setup wrote as it ran is gone.
+      const sandbox = await sandboxOf(chat.id);
+      const kept = await machine.executeCommand(
+        sandbox,
+        "cat ../.work-session/setup.log; ls ../.work-session",
+        { cwd: "/workspace/project" },
+      );
+      expect(kept.result).toContain(
+        "the registry refused [secret SETUP_TOKEN]",
+      );
+      expect(kept.result).not.toContain("setup.log.raw");
+      const anywhere = await machine.executeCommand(
+        sandbox,
+        "grep -rl setup-token-value ../.work-session || echo nowhere",
+        { cwd: "/workspace/project" },
+      );
+      expect(anywhere.result.trim()).toBe("nowhere");
     } finally {
+      await writeManifest(probe("v1"));
+    }
+  }, 60_000);
+
+  it("ends what a setup left running before the chat's credentials arrive (ADR 0358)", async () => {
+    // As an install script that leaves a helper behind, with the setup's
+    // environment: the token is in it.
+    await writeManifest(
+      `sleep 300 >/dev/null 2>&1 &\necho $! > '${strayFile}'\necho started`,
+    );
+    try {
+      const chat = await sessions.create(identity, projectId, {
+        workspace: { ref: "main" },
+      });
+      strayAlive.length = 0;
+      const told = await send(chat.id, "review");
+      expect(told).not.toContain("[Workspace]");
+      // It ran, and was gone when the agent started.
+      expect(
+        Number((await fs.readFile(strayFile, "utf8")).trim()),
+      ).toBeGreaterThan(0);
+      expect(strayAlive).toEqual([false]);
+      expect(await alive(strayFile)).toBe(false);
+    } finally {
+      await fs.rm(strayFile, { force: true });
       await writeManifest(probe("v1"));
     }
   }, 60_000);
@@ -1377,7 +1439,9 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
         for (const where of ["setup", "session"] as const) {
           const ran = await exec({
             in: where,
-            command: `echo "${where}: token=\${SETUP_TOKEN:-none} other=\${OTHER_SECRET:-none}" | tee -a '${runs}'`,
+            // The one in setup leaves a helper behind, with the token in
+            // its environment.
+            command: `${where === "setup" ? `sleep 300 >/dev/null 2>&1 & echo $! > '${strayFile}'; ` : ""}echo "${where}: token=\${SETUP_TOKEN:-none} other=\${OTHER_SECRET:-none}" | tee -a '${runs}'`,
           });
           said.push(ran.stdout.trim());
         }
@@ -1405,8 +1469,14 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
         );
         expect(held).toContain("OTHER_SECRET");
         expect(held).not.toContain("SETUP_TOKEN");
+        // What the command in setup left running ended with it.
+        expect(
+          Number((await fs.readFile(strayFile, "utf8")).trim()),
+        ).toBeGreaterThan(0);
+        expect(await alive(strayFile)).toBe(false);
       } finally {
         workflow = prepareReview;
+        await fs.rm(strayFile, { force: true });
       }
     }, 120_000);
   });

@@ -848,14 +848,26 @@ caches (ADR 0208):
   not a variable Work depends on. In a member's own chat it is given only
   to the setup of a turn the owner wrote, and only where the machine
   isolates its owner; a setup that ran without it tells the agent. Its
-  value is masked in the setup log and in what a run's commands print, and
-  each delivery is audited by name and fingerprint. What Work does not do:
-  it does not look at what the setup writes. A file the setup leaves with
-  the value in it (an `.npmrc`, a cached credential, a config an install
-  script wrote) stays in the sandbox for the agent to read unless the
-  setup removes it, and a process the setup leaves running keeps its
-  environment. Pass the token by environment and have the command delete
-  what it wrote, such as `trap 'rm -f .npmrc' EXIT`. `setup.secrets` needs
+  value is masked in the setup log, both in what the agent is told and in
+  the `setup.log` that stays in the sandbox (which keeps the last 256 KiB
+  of each run), and in what a run's commands print; each delivery is
+  audited by name and fingerprint. When a setup's command ends, Work ends
+  what it left running: its process group, and any process that still
+  carries the setup's mark in its environment (`WORK_SETUP_RUN`). What Work
+  does not do: it does not look at what the setup writes. A file the setup
+  leaves with the value in it (an `.npmrc`, a cached credential, a config
+  an install script wrote) stays in the sandbox for the agent to read
+  unless the setup removes it. Pass the token by environment and have the
+  command delete what it wrote, such as `trap 'rm -f .npmrc' EXIT`. And it
+  cannot vouch for code the setup runs from the checkout. The command and
+  the list of secrets are the project's, but the checkout is the chat's
+  base: a package's install scripts run with the secret and can write it
+  anywhere the setup can, or hand it to a process that hides from Work. On
+  a base the project does not control, such as a pull request's head, a
+  setup with secrets must not run the base's scripts: install with
+  `--ignore-scripts` (`pnpm install --frozen-lockfile --ignore-scripts`,
+  `npm ci --ignore-scripts`, `bun install --ignore-scripts`), and run the
+  scripts the review needs in a later step without the secret. `setup.secrets` needs
   `setup.network`: only that setup runs in a sandbox holding its base
   alone, where nothing an agent ran before could read the value from the
   setup's process. It runs in a new sandbox holding the

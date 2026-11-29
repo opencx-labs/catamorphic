@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { followProcess } from "@catamorphic/sandbox";
 import { TestSandboxes } from "@catamorphic/sandbox/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LocalProcessSandboxProvider } from "../sandbox-provider.js";
 
 const ownedSandboxes = new TestSandboxes();
@@ -88,6 +88,29 @@ describe("LocalProcessSandboxProvider background processes (ADR 0174)", () => {
       status: "exited",
       exitCode: 7,
       outputBytes: again.nextCursor,
+    });
+    await provider.destroySandbox(sandbox.id);
+  }, 20_000);
+
+  it("leaves nothing running in a process's group once it ended", async () => {
+    const sandbox = await provider.createSandbox({});
+    const started = await provider.processes.startProcess({
+      sandboxId: sandbox.id,
+      // It starts a child, does not wait for it, and ends.
+      command: 'sleep 300 >/dev/null 2>&1 & echo "child $!"',
+    });
+    const ended = await followProcess({
+      processes: provider.processes,
+      sandboxId: sandbox.id,
+      processId: started.processId,
+      cursor: 0,
+      timeoutMs: 10_000,
+    });
+    expect(ended).toMatchObject({ status: "exited", exitCode: 0 });
+    const child = Number(ended.output.match(/child (\d+)/)?.[1]);
+    expect(child).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(alive(child)).toBe(false), {
+      timeout: 5_000,
     });
     await provider.destroySandbox(sandbox.id);
   }, 20_000);

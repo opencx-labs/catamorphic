@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DB, Json } from "@catamorphic/db";
-import type { Kysely, Transaction } from "kysely";
+import { type Kysely, sql, type Transaction } from "kysely";
 
 /*
  * What a workspace was last prepared with (ADR 0358), kept on its
@@ -16,6 +16,11 @@ import type { Kysely, Transaction } from "kysely";
  * stamp, and a turn that changes the workspace clears the stamp before it
  * reads who else works there. So either the reader finds no stamp and
  * waits for the change, or the one changing finds the reader.
+ *
+ * Clearing leaves a mark of its own in the stamp's place (`{ changing }`),
+ * and only the turn whose mark still stands may record: a holder whose
+ * claim lapsed while it worked, and whose workspace another turn has
+ * started to change since, records nothing.
  */
 
 /** What a workspace is prepared with, as fingerprints. */
@@ -177,12 +182,14 @@ export async function readPreparedWorkspace(input: {
  * Say the workspace is being changed: no turn finds it prepared until
  * {@link recordPreparedWorkspace}. It waits for every join under way, so
  * whoever joined before it is seen working there by what reads after it.
- * Returns what it was prepared with.
+ * Returns what it was prepared with, and `fence`, the mark it left in the
+ * stamp's place: only the one holding the mark that still stands records.
  */
 export async function clearPreparedWorkspace(input: {
   db: Kysely<DB>;
   allocationId: string;
-}): Promise<PreparedWorkspace | null> {
+}): Promise<{ before: PreparedWorkspace | null; fence: string }> {
+  const fence = randomUUID();
   return input.db.transaction().execute(async (trx) => {
     const row = await trx
       .selectFrom("execution_allocations")
@@ -192,23 +199,31 @@ export async function clearPreparedWorkspace(input: {
       .executeTakeFirst();
     await trx
       .updateTable("execution_allocations")
-      .set({ workspace_prepared: null })
+      .set({ workspace_prepared: { changing: fence } })
       .where("id", "=", input.allocationId)
       .execute();
-    return parsePreparedWorkspace(row?.workspace_prepared ?? null);
+    return {
+      before: parsePreparedWorkspace(row?.workspace_prepared ?? null),
+      fence,
+    };
   });
 }
 
 /**
  * Record what the workspace is prepared with now, and the attempt that
- * prepared it as working there.
+ * prepared it as working there, if `fence` is still the mark in the
+ * stamp's place: nobody started to change the workspace since this turn
+ * did. False, and nothing written, when another turn did (this one's claim
+ * lapsed while it worked): what that turn does to the workspace is not what
+ * this one would record.
  */
 export async function recordPreparedWorkspace(input: {
   db: Kysely<DB>;
   allocationId: string;
   attemptId: string;
+  fence: string;
   prepared: PreparedWorkspace;
-}): Promise<void> {
+}): Promise<boolean> {
   const stored: Json = {
     build: input.prepared.build,
     base: input.prepared.base,
@@ -220,14 +235,18 @@ export async function recordPreparedWorkspace(input: {
       ...(input.prepared.files.note ? { note: input.prepared.files.note } : {}),
     },
   };
-  await input.db.transaction().execute(async (trx) => {
-    await trx
+  return input.db.transaction().execute(async (trx) => {
+    const recorded = await trx
       .updateTable("execution_allocations")
       .set({ workspace_prepared: stored })
       .where("id", "=", input.allocationId)
       .where("status", "=", "active")
-      .execute();
+      .where(sql<boolean>`workspace_prepared->>'changing' = ${input.fence}`)
+      .returning("id")
+      .executeTakeFirst();
+    if (!recorded) return false;
     await markJoined(trx, input.attemptId);
+    return true;
   });
 }
 
