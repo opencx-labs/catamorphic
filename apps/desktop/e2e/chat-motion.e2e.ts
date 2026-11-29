@@ -96,7 +96,7 @@ const run = <T = unknown>(body: string) =>
   app.eval<T>(`(() => { ${helpers}\n${body} })()`);
 const runWait = <T = unknown>(
   body: string,
-  opts?: { timeoutMs?: number; label?: string },
+  opts?: { timeoutMs?: number; label?: string; explain?: string },
 ) => app.waitFor<T>(`(() => { ${helpers}\n${body} })()`, opts);
 
 type Box = [number, number, number, number] | null;
@@ -1807,6 +1807,60 @@ describe("chat motion", () => {
     await runWait("return document.activeElement === composer();", {
       label: "tab navigation composer has focus",
     });
+    // A layout change as a held key's move starts ends the browser's glide
+    // where it began: the transcript shrinks under a view still near its
+    // end, which is brought back to the new end by script. The move must
+    // arrive all the same. The row that folds is taller than the glide's
+    // first quarter second covers, so it folds under the view however late
+    // the held key lands. What the keys, the view and the layout did is
+    // kept, so a move that does not arrive says why.
+    await run(`
+      const s=logScroller(), content=s.firstElementChild;
+      const began=performance.now(), trace=window.__navigationTrace=[];
+      const note=(what,more)=>{
+        if(trace.length<80) trace.push({ms:Math.round(performance.now()-began),what,top:Math.round(s.scrollTop),...more});
+      };
+      window.addEventListener('keydown',event=>note('key',{key:event.key,repeat:event.repeat,on:event.target===composer()?'composer':event.target?.tagName,focused:document.hasFocus()}),true);
+      window.addEventListener('keydown',event=>note('key handled',{handled:event.defaultPrevented}));
+      s.addEventListener('scrollend',()=>note('scroll ended'),true);
+      let height=content.getBoundingClientRect().height, room=s.clientHeight;
+      new ResizeObserver(()=>{
+        const now=content.getBoundingClientRect().height;
+        if(now!==height) note('transcript resized',{from:height,to:now});
+        height=now;
+      }).observe(content);
+      new ResizeObserver(()=>{
+        if(s.clientHeight!==room) note('view resized',{from:room,to:s.clientHeight});
+        room=s.clientHeight;
+      }).observe(s);
+      new MutationObserver(()=>note(content.hasAttribute('data-pinned')?'following':'let go'))
+        .observe(content,{attributes:true,attributeFilter:['data-pinned']});
+      const scrollTo=s.scrollTo;
+      s.scrollTo=function(...args){note('glide',{to:args[0]?.top});return scrollTo.apply(this,args);};
+      const scrollTop=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+      Object.defineProperty(s,'scrollTop',{configurable:true,
+        get(){return scrollTop.get.call(this);},
+        set(value){note('scroll set by script',{to:Math.round(value)});scrollTop.set.call(this,value);}});
+      const folding=document.createElement('div'); folding.style.height='480px';
+      content.insertBefore(folding,content.lastElementChild);
+      window.addEventListener('keydown',function fold(event){
+        if(event.key!=='ArrowUp'||!event.repeat)return;
+        window.removeEventListener('keydown',fold);
+        // The glide has begun and is still within the row of the end.
+        requestAnimationFrame(()=>{
+          note('row folded',{fromEnd:Math.round(s.scrollHeight-s.clientHeight-s.scrollTop)});
+          folding.remove();
+        });
+      });
+      return true;`);
+    const explain = `(() => { ${helpers}
+      const s=logScroller();
+      return {top:s.scrollTop,end:s.scrollHeight-s.clientHeight,following:following(),focused:document.hasFocus(),composer:document.activeElement===composer(),trace:window.__navigationTrace};
+    })()`;
+    await runWait("return following();", {
+      label: "tab navigation starts from the end before the row folds",
+      explain,
+    });
     await key("ArrowUp", false, 1);
     await key("ArrowUp", true, 1);
     await app.cdp("Input.dispatchKeyEvent", {
@@ -1818,7 +1872,13 @@ describe("chat motion", () => {
     });
     await runWait("return logScroller().scrollTop < 1;", {
       label: "held Up reaches the tab's absolute top",
+      explain,
     });
+    expect(
+      await run<string[]>(
+        "return window.__navigationTrace.map(entry=>entry.what);",
+      ),
+    ).toContain("row folded");
     await key("ArrowDown", false, 1);
     await atMessage(1);
     expect(await run(`return composer().textContent;`)).toBe("Keep this draft");
