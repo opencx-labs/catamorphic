@@ -86,21 +86,48 @@ it("costs the same in a folder of thousands: no folder is read whole", async () 
   };
   const one = await fill("store/one/", 1);
   const many = await fill("store/many/", 4000);
-  const readdir = vi.spyOn(fs, "readdir");
-  /** Milliseconds per check of 400 files in the folder. */
-  const perCall = async (folder: string, names: string[]) => {
-    const started = performance.now();
-    for (let index = 0; index < 400; index++)
-      await localDocumentPath(root, `${folder}${names[index % names.length]}`);
-    return (performance.now() - started) / 400;
+  // What a check costs is what it asks of the filesystem: a folder listed
+  // (the cost that grows with what the folder holds) and the entries it
+  // looks at. Counted, not timed: a clock on a shared machine measures the
+  // machine.
+  const listed = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "opendir")];
+  const lstat = vi.spyOn(fs, "lstat");
+  /** The entries each check of 400 files in the folder looked at. */
+  const looks = async (folder: string, names: string[]) => {
+    const checks: Array<{ target: string; entries: string[] }> = [];
+    for (let index = 0; index < 400; index++) {
+      lstat.mockClear();
+      const target = await localDocumentPath(
+        root,
+        `${folder}${names[index % names.length]}`,
+      );
+      checks.push({
+        target,
+        entries: lstat.mock.calls.map(([entry]) => String(entry)),
+      });
+    }
+    return checks;
   };
-  await perCall("store/one/", one);
-  const small = await perCall("store/one/", one);
-  const large = await perCall("store/many/", many);
-  expect(readdir).not.toHaveBeenCalled();
-  readdir.mockRestore();
-  // Reading the folder for each check made one in 4000 files 7 times slower.
-  expect(large).toBeLessThan(small * 3 + 0.2);
+  try {
+    const small = await looks("store/one/", one);
+    const large = await looks("store/many/", many);
+    // Reading the folder for each check made one in 4000 files 7 times
+    // slower: no folder is listed, beside one file or among thousands.
+    for (const list of listed) expect(list).not.toHaveBeenCalled();
+    // A check looks at the parts of its own path and at nothing beside
+    // them, so it asks as much among thousands as beside one file.
+    for (const { target, entries } of large)
+      for (const entry of entries)
+        expect(
+          entry === target || target.startsWith(`${entry}${path.sep}`),
+        ).toBe(true);
+    expect(large.map((check) => check.entries.length)).toEqual(
+      small.map((check) => check.entries.length),
+    );
+    expect(large[0]?.entries.length).toBeGreaterThan(0);
+  } finally {
+    for (const spy of [...listed, lstat]) spy.mockRestore();
+  }
 }, 120_000);
 
 it("a folder removed while it is checked is simply not found", async () => {
