@@ -96,7 +96,7 @@ const run = <T = unknown>(body: string) =>
   app.eval<T>(`(() => { ${helpers}\n${body} })()`);
 const runWait = <T = unknown>(
   body: string,
-  opts?: { timeoutMs?: number; label?: string },
+  opts?: { timeoutMs?: number; label?: string; explain?: string },
 ) => app.waitFor<T>(`(() => { ${helpers}\n${body} })()`, opts);
 
 type Box = [number, number, number, number] | null;
@@ -1500,58 +1500,108 @@ describe("chat motion", () => {
          s.scrollHeight > s.clientHeight + 120 && following();`,
       { label: "a long answer settled, followed", timeoutMs: 30_000 },
     );
-    /** Every painted frame while the composer glides to `text`'s height. */
-    const glide = (text: string) =>
-      run<Array<{ height: number; fromEnd: number; pinned: boolean }>>(`
+    interface GlideFrame {
+      height: number;
+      /** The view's height and the composer frame's, added up. */
+      room: number;
+      fromEnd: number;
+      pinned: boolean;
+    }
+    /**
+     * Every painted frame while the composer glides to `text`'s height:
+     * from the edit until its frame rests at the draft's new height and
+     * the view has been drawn at the height that leaves it. Not for a
+     * length of time: a renderer that stalls as the edit lands (macOS CI's
+     * does, for 600 ms) draws the glide later, and a fixed 600 ms saw none
+     * of it. `stall` is that stall, so every host tests it.
+     */
+    const glide = async (text: string, label: string, stall: number) => {
+      await run(`
         const s = logScroller();
         const input = composer(); input.focus();
-        const frames = [];
-        // Each frame the view resizes, after the chat's own observer and
-        // before paint: what that frame paints. A task between frames would
-        // read a layout the glide has since moved on, one no frame paints.
-        const observer = new ResizeObserver(() => {
-          frames.push({
+        const frame = input.parentElement;
+        const glide = window.__composerGlide = {
+          from: input.offsetHeight, frames: [], started: 0, ended: 0,
+          listening: new AbortController(),
+        };
+        // Each frame the view or the composer's frame resizes, after the
+        // chat's own observer and before paint: what that frame paints. A
+        // task between frames would read a layout the glide has since
+        // moved on, one no frame paints.
+        glide.observer = new ResizeObserver(() => {
+          glide.frames.push({
             height: s.clientHeight,
+            room: s.getBoundingClientRect().height + frame.getBoundingClientRect().height,
             fromEnd: s.scrollHeight - s.clientHeight - s.scrollTop,
             // Still following: the library never took the taller view's
             // pull back to its end for the person scrolling up.
             pinned: s.firstElementChild.hasAttribute('data-pinned'),
           });
         });
-        observer.observe(s);
+        glide.observer.observe(s);
+        glide.observer.observe(frame);
+        const counts = (type, key) => frame.addEventListener(type, (event) => {
+          if (event.target === frame && event.propertyName === 'height') glide[key]++;
+        }, { signal: glide.listening.signal });
+        counts('transitionrun', 'started');
+        counts('transitionend', 'ended');
         setReactValue(input, ${JSON.stringify(text)});
-        return new Promise((resolve) => setTimeout(() => {
-          observer.disconnect();
-          resolve(frames);
-        }, 600));`);
-    for (const [text, label] of [
-      ["one\ntwo\nthree\nfour", "growing"],
-      ["", "shrinking"],
+        if (${stall}) setTimeout(() => {
+          const until = performance.now() + ${stall};
+          while (performance.now() < until);
+        }, 0);
+        return true;`);
+      const state = `
+        const s = logScroller(), input = composer(), frame = input.parentElement;
+        const glide = window.__composerGlide;
+        const moving = frame.getAnimations().filter((animation) => animation.playState === 'running').length;`;
+      await runWait(
+        `${state}
+         return input.offsetHeight !== glide.from &&
+           Math.abs(frame.getBoundingClientRect().height - input.offsetHeight) < 0.5 &&
+           moving === 0 && glide.frames.at(-1)?.height === s.clientHeight;`,
+        {
+          label: `${label}: the composer at rest at its draft's height, and the view drawn beside it`,
+          explain: `(() => { ${helpers}\n${state}
+            return { from: glide.from, draft: input.offsetHeight, frame: frame.getBoundingClientRect().height, moving, view: s.clientHeight, started: glide.started, ended: glide.ended, frames: glide.frames.slice(-12) };
+          })()`,
+        },
+      );
+      return run<{ frames: GlideFrame[]; started: number; ended: number }>(`
+        const glide = window.__composerGlide;
+        glide.observer.disconnect(); glide.listening.abort();
+        return { frames: glide.frames, started: glide.started, ended: glide.ended };`);
+    };
+    for (const [text, label, stall] of [
+      ["one\ntwo\nthree\nfour", "growing", 0],
+      ["", "shrinking", 0],
+      ["one\ntwo\nthree\nfour", "growing on a stalled renderer", 650],
+      ["", "shrinking on a stalled renderer", 650],
     ] as const) {
-      const frames = await glide(text);
-      const heights = frames.map((frame) => frame.height);
-      const [first = 0, last = 0] = [heights[0], heights.at(-1)];
+      const { frames, started, ended } = await glide(text, label, stall);
+      const said = `${label}: ${JSON.stringify({ started, ended, frames })}`;
+      const [first, last] = [frames[0], frames.at(-1)];
+      if (!first || !last) throw new Error(said);
+      expect(Math.abs(last.height - first.height), said).toBeGreaterThan(30);
+      // The composer's frame glides to its draft's height, and the view
+      // gives it that room in the same frame: in every painted frame the
+      // two add up to the same, so the view is mid-way wherever a frame
+      // is drawn mid-glide. However few frames a slow renderer draws,
+      // none shows the one having moved without the other.
+      expect(Math.min(started, ended), said).toBeGreaterThan(0);
       expect(
-        Math.abs(last - first),
-        `${label}: the view resized`,
-      ).toBeGreaterThan(30);
-      expect(
-        heights.some(
-          (height) =>
-            height > Math.min(first, last) + 1 &&
-            height < Math.max(first, last) - 1,
-        ),
-        `${label}: through the frames between`,
-      ).toBe(true);
+        Math.max(...frames.map((frame) => Math.abs(frame.room - first.room))),
+        said,
+      ).toBeLessThan(1);
       // The latest words ride the composer's edge on every frame, rather
       // than slipping under it and catching up once it stops.
       expect(
         Math.max(...frames.map((frame) => frame.fromEnd)),
-        `${label}: ${JSON.stringify(frames)}`,
+        said,
       ).toBeLessThan(2);
       expect(
         frames.every((frame) => frame.pinned),
-        `${label}: ${JSON.stringify(frames)}`,
+        said,
       ).toBe(true);
     }
     expect(await run<boolean>("return following();")).toBe(true);
@@ -1807,6 +1857,60 @@ describe("chat motion", () => {
     await runWait("return document.activeElement === composer();", {
       label: "tab navigation composer has focus",
     });
+    // A layout change as a held key's move starts ends the browser's glide
+    // where it began: the transcript shrinks under a view still near its
+    // end, which is brought back to the new end by script. The move must
+    // arrive all the same. The row that folds is taller than the glide's
+    // first quarter second covers, so it folds under the view however late
+    // the held key lands. What the keys, the view and the layout did is
+    // kept, so a move that does not arrive says why.
+    await run(`
+      const s=logScroller(), content=s.firstElementChild;
+      const began=performance.now(), trace=window.__navigationTrace=[];
+      const note=(what,more)=>{
+        if(trace.length<80) trace.push({ms:Math.round(performance.now()-began),what,top:Math.round(s.scrollTop),...more});
+      };
+      window.addEventListener('keydown',event=>note('key',{key:event.key,repeat:event.repeat,on:event.target===composer()?'composer':event.target?.tagName,focused:document.hasFocus()}),true);
+      window.addEventListener('keydown',event=>note('key handled',{handled:event.defaultPrevented}));
+      s.addEventListener('scrollend',()=>note('scroll ended'),true);
+      let height=content.getBoundingClientRect().height, room=s.clientHeight;
+      new ResizeObserver(()=>{
+        const now=content.getBoundingClientRect().height;
+        if(now!==height) note('transcript resized',{from:height,to:now});
+        height=now;
+      }).observe(content);
+      new ResizeObserver(()=>{
+        if(s.clientHeight!==room) note('view resized',{from:room,to:s.clientHeight});
+        room=s.clientHeight;
+      }).observe(s);
+      new MutationObserver(()=>note(content.hasAttribute('data-pinned')?'following':'let go'))
+        .observe(content,{attributes:true,attributeFilter:['data-pinned']});
+      const scrollTo=s.scrollTo;
+      s.scrollTo=function(...args){note('glide',{to:args[0]?.top});return scrollTo.apply(this,args);};
+      const scrollTop=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+      Object.defineProperty(s,'scrollTop',{configurable:true,
+        get(){return scrollTop.get.call(this);},
+        set(value){note('scroll set by script',{to:Math.round(value)});scrollTop.set.call(this,value);}});
+      const folding=document.createElement('div'); folding.style.height='480px';
+      content.insertBefore(folding,content.lastElementChild);
+      window.addEventListener('keydown',function fold(event){
+        if(event.key!=='ArrowUp'||!event.repeat)return;
+        window.removeEventListener('keydown',fold);
+        // The glide has begun and is still within the row of the end.
+        requestAnimationFrame(()=>{
+          note('row folded',{fromEnd:Math.round(s.scrollHeight-s.clientHeight-s.scrollTop)});
+          folding.remove();
+        });
+      });
+      return true;`);
+    const explain = `(() => { ${helpers}
+      const s=logScroller();
+      return {top:s.scrollTop,end:s.scrollHeight-s.clientHeight,following:following(),focused:document.hasFocus(),composer:document.activeElement===composer(),trace:window.__navigationTrace};
+    })()`;
+    await runWait("return following();", {
+      label: "tab navigation starts from the end before the row folds",
+      explain,
+    });
     await key("ArrowUp", false, 1);
     await key("ArrowUp", true, 1);
     await app.cdp("Input.dispatchKeyEvent", {
@@ -1818,7 +1922,16 @@ describe("chat motion", () => {
     });
     await runWait("return logScroller().scrollTop < 1;", {
       label: "held Up reaches the tab's absolute top",
+      explain,
     });
+    const arrived = await app.eval<{ trace: Array<{ what: string }> }>(explain);
+    const artifacts = process.env.CATAMORPHIC_E2E_ARTIFACTS_DIR;
+    if (artifacts)
+      fs.writeFileSync(
+        path.join(artifacts, "chat-motion-navigation.json"),
+        JSON.stringify(arrived, null, 1),
+      );
+    expect(arrived.trace.map((entry) => entry.what)).toContain("row folded");
     await key("ArrowDown", false, 1);
     await atMessage(1);
     expect(await run(`return composer().textContent;`)).toBe("Keep this draft");

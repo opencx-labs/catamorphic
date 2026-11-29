@@ -877,6 +877,80 @@ describe("ChatTimeline for embedders", () => {
     expect(scroll).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
   });
 
+  it("finishes a held top request whose glide was cut short", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    const register = vi.fn();
+    await render({
+      timeline: timelineOf({
+        turns: [turn("t1", 1)],
+        items: [input("t1", "hello"), reply("a1", "t1", "Done.")],
+      }),
+      registerMessageNavigation: register,
+    });
+    const scroller = container.querySelector('[role="log"]')?.firstElementChild;
+    if (!scroller) throw Error("Missing chat scroller");
+    const scroll = vi.fn();
+    let top = 500;
+    Object.defineProperties(scroller, {
+      scrollTo: { value: scroll, configurable: true },
+      scrollTop: { get: () => top, configurable: true },
+      scrollHeight: { value: 900, configurable: true },
+      clientHeight: { value: 400, configurable: true },
+    });
+    await act(async () => register.mock.calls.at(-1)?.[0].previous(true));
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(scroll).toHaveBeenLastCalledWith({ top: 0, behavior: "smooth" });
+    // A layout change as the glide starts ends it where it began: the
+    // browser says the scroll is over, and the view has not moved.
+    scroller.dispatchEvent(new Event("scrollend"));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(scroll).toHaveBeenLastCalledWith({ top: 0, behavior: "smooth" });
+    // Arrived: the move is over, and a later scroll of the person's own is
+    // not taken back to the top.
+    top = 0;
+    scroller.dispatchEvent(new Event("scrollend"));
+    top = 300;
+    scroller.dispatchEvent(new Event("scrollend"));
+    expect(scroll).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a held top request's glide to finish while it still moves", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    const register = vi.fn();
+    await render({
+      timeline: timelineOf({
+        turns: [turn("t1", 1)],
+        items: [input("t1", "hello"), reply("a1", "t1", "Done.")],
+      }),
+      registerMessageNavigation: register,
+    });
+    const scroller = container.querySelector('[role="log"]')?.firstElementChild;
+    if (!scroller) throw Error("Missing chat scroller");
+    const scroll = vi.fn();
+    let top = 9_000;
+    Object.defineProperties(scroller, {
+      scrollTo: { value: scroll, configurable: true },
+      scrollTop: { get: () => top, configurable: true },
+      scrollHeight: { value: 9_400, configurable: true },
+      clientHeight: { value: 400, configurable: true },
+    });
+    vi.useFakeTimers();
+    try {
+      await act(async () => register.mock.calls.at(-1)?.[0].previous(true));
+      // A long glide takes more than a second, and says so as it goes.
+      for (top = 8_000; top > 2_000; top -= 1_000) {
+        vi.advanceTimersByTime(300);
+        scroller.dispatchEvent(new Event("scroll"));
+      }
+      expect(scroll).toHaveBeenCalledTimes(1);
+      // One that stopped short without a word is taken up again.
+      vi.advanceTimersByTime(1_000);
+      expect(scroll).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["sync", "async"])(
     "stops a held top request after a %s history-load failure",
     async (kind) => {

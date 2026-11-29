@@ -15,7 +15,9 @@ making its endpoint move and yields to pointer or wheel input. A failed history
 load stops that request. Reduced motion
 uses immediate scrolling. Finding a nearby message measures a bounded set of
 ordered row boxes, leaving offscreen message layout contained.
-Adjacent messages and a move to the end use the same browser glide. Following
+Adjacent messages, a top request and a move to the end use the same browser
+glide, and each keeps its destination until it arrives: a glide that a layout
+change cut short is taken up again, and one still moving is left to finish. Following
 resumes from that glide, so a delayed upward-scroll handler cannot cancel a new
 request for the latest response, and new words keep following as they arrive.
 Layout that carries the view past its saved endpoint also counts as arrival.
