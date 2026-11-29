@@ -35,7 +35,9 @@ then the ref's compare-and-swap; nothing walks a history in this process.
 
 **A managed copy borrows its origin's objects** (Git alternates) instead of
 copying them: a chat's copy of a large repository costs its files and what
-the chat adds. A copy whose lender is gone is rebuilt from the origin.
+the chat adds. The host's mirror of the linked repository borrows too, so
+the history that arrived at attach is not downloaded again for the first
+chat. A copy or mirror whose lender is gone is rebuilt.
 
 **An origin on disk** (`FsRemoteBackend`, the Artifacts mirror) is a bare
 repository: `receive` is a fetch into it, refs move with `git update-ref`
@@ -50,7 +52,7 @@ or 16 MiB is stored as. A pack records the commits it was built on, so it is
 whole once they are. What the origin already holds is read off its refs,
 never off single objects. Each replica keeps the packs in a bare repository
 (`cachePath`): a cache the store refills, always whole, from which copies
-borrow.
+borrow. A cache made again is a new folder, so its borrowers see it gone.
 
 Considered and rejected: keeping the library for small repositories (two
 paths, and the limit stays a cliff); storing every object singly from Git
@@ -61,8 +63,8 @@ packs from the store by range (a pack reader of our own).
 ## Consequences
 
 - A history's size no longer bounds a server: memory stays with Git, which
-  streams. Disk holds a large history once per origin on that machine, plus
-  the mirror of its remote.
+  streams. Disk holds a large history once per origin on that machine (and
+  once more in the project's own copy, made at attach).
 - Existing origins need no migration: bare repositories and stored single
   objects are read as before. A stock server on network Postgres gains a
   cache folder under `projects/.origins`.
@@ -74,5 +76,6 @@ packs from the store by range (a pack reader of our own).
   other staged changes alone); `readAllFiles` skips binary and oversized
   files instead of failing; `pull`, `ProjectRepoImpl` and
   `cloneFromRemote({ native })` are gone.
-- Not done here: origins and caches are never repacked, and the mirror of a
-  remote still holds its history a second time. Both are follow-ups.
+- Not done here: origins and caches are never repacked, and the project's
+  own copy keeps the objects it cloned instead of borrowing them once they
+  are published. Both are follow-ups.

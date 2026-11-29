@@ -522,9 +522,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
       await expect
         .poll(() => status(failing.id), { timeout: 20_000 })
         .toBe("failed");
-      // The failure freed the key for the next in line.
+      // The failure freed the key for the next in line. Its machine gives
+      // room back a moment after the run settles; a head that tried in
+      // that moment starts at the worker's next sweep, which this waits out.
       await expect
-        .poll(() => status(canceledLater.id), { timeout: 20_000 })
+        .poll(() => status(canceledLater.id), { timeout: 45_000 })
         .toBe("waiting");
       expect(await status(last.id)).toBe("queued");
       await core.runs.cancel({ identity, runId: canceledLater.id });

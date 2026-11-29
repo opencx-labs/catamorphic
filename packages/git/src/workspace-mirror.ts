@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { nativeGit } from "./native-git.js";
+import { gitErrorText, nativeGit, TRANSFER_TIMEOUT_MS } from "./native-git.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -75,6 +75,14 @@ async function withMirrorLock<T>(
   }
 }
 
+/**
+ * Make the mirror when it is missing. Callers that then write into it do so
+ * under {@link withMirrorLock}.
+ */
+export function prepareMirror(mirrorPath: string): Promise<void> {
+  return withMirrorLock(mirrorPath, () => ensureMirror(mirrorPath));
+}
+
 async function ensureMirror(mirrorPath: string): Promise<void> {
   const exists = await fs.access(path.join(mirrorPath, "HEAD")).then(
     () => true,
@@ -127,6 +135,7 @@ export async function fetchIntoMirror(opts: {
           `+${ref}:${opts.pin}`,
         ],
         opts.credentials ? { ...opts.credentials, url: opts.url } : undefined,
+        { timeoutMs: TRANSFER_TIMEOUT_MS },
       ).catch((error: unknown) => {
         throw new Error(
           `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
@@ -426,20 +435,6 @@ function assertPinRef(ref: string): void {
   if (!/^refs\/[A-Za-z0-9._/-]+$/.test(ref) || ref.includes("..")) {
     throw new Error(`Invalid mirror ref '${ref}'`);
   }
-}
-
-function gitErrorText(error: unknown): string {
-  const stderr =
-    error && typeof error === "object" && "stderr" in error
-      ? String(error.stderr)
-      : "";
-  const text = (stderr || (error instanceof Error ? error.message : ""))
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !/authorization/i.test(line))
-    .slice(-2)
-    .join(" ");
-  return text || "the remote refused the request";
 }
 
 /** Run Git and collect its binary standard output (a pack may be large). */

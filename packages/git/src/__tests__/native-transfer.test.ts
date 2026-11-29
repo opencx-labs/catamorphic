@@ -198,6 +198,8 @@ describe.each([
       });
       if (!mirrorPath) throw new Error("no mirror");
       const pin = `refs/sessions/${SESSION}`;
+      // The mirror borrows what the origin holds, as a server's does.
+      await on.lendToMirror({ tenantId: TENANT, projectId: PROJECT });
       const { commit } = await fetchIntoMirror({
         mirrorPath,
         url: upstream.url,
@@ -268,6 +270,13 @@ describe.each([
       } finally {
         await copy.dispose();
       }
+      // The mirror of the repository fetched only the pull request: the
+      // history that came with the attach was not downloaded again.
+      const mirror = manager.mirrorPath({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      expect(await ownObjects(mirror ?? "")).toBeLessThan(50);
       // The pull request reached the origin as a few objects, not a pack
       // of the history again.
       expect(await packsStored()).toBe(packsBefore);

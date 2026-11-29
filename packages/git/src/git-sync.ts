@@ -145,9 +145,7 @@ export async function fetchRemote(opts: FetchOpts): Promise<{
           sha: remoteSha,
         });
 
-        // A borrowing copy is linked every time: lending costs nothing,
-        // and an origin whose cache was emptied refills it here.
-        if (!alreadyUpToDate || opts.borrow)
+        if (!alreadyUpToDate)
           await origin.send({
             repoPath: opts.dev.repoPath,
             commit: remoteSha,

@@ -16,6 +16,7 @@ import {
 import {
   gitErrorText,
   initManagedRepository,
+  nativeGit,
   nativeGitStream,
 } from "./native-git.js";
 import type { ObjectStore } from "./object-store.js";
@@ -44,6 +45,8 @@ interface PackManifest {
   parts: number;
   bytes: number;
   bases: string[];
+  /** The commit the pack was built for. */
+  tip?: string;
 }
 
 function parseManifest(data: Uint8Array): PackManifest {
@@ -53,6 +56,7 @@ function parseManifest(data: Uint8Array): PackManifest {
   const parts = "parts" in value ? value.parts : undefined;
   const bytes = "bytes" in value ? value.bytes : undefined;
   const bases = "bases" in value ? value.bases : undefined;
+  const tip = "tip" in value ? value.tip : undefined;
   if (
     typeof parts !== "number" ||
     !Number.isSafeInteger(parts) ||
@@ -69,6 +73,7 @@ function parseManifest(data: Uint8Array): PackManifest {
       (base): base is string =>
         typeof base === "string" && OBJECT_ID.test(base),
     ),
+    ...(typeof tip === "string" && OBJECT_ID.test(tip) ? { tip } : {}),
   };
 }
 
@@ -137,7 +142,7 @@ export class ObjectOriginCache {
   constructor(opts: {
     store: ObjectStore;
     basePath: string;
-    /** Where this origin's cache lives on this machine. */
+    /** The folder on this machine that holds this origin's cache. */
     directory: () => Promise<string>;
   }) {
     this.store = opts.store;
@@ -168,8 +173,14 @@ export class ObjectOriginCache {
     return this.ensure();
   }
 
+  /** The cache's repository, named by the folder's `current`, or null. */
   private async exists(): Promise<string | null> {
-    const directory = await this.locate();
+    const folder = await this.locate();
+    const generation = (
+      await fs.readFile(path.join(folder, "current"), "utf8").catch(() => "")
+    ).trim();
+    if (!PACK_ID.test(generation)) return null;
+    const directory = path.join(folder, `${generation}.git`);
     return fs.access(path.join(directory, "HEAD")).then(
       () => directory,
       () => null,
@@ -177,13 +188,29 @@ export class ObjectOriginCache {
   }
 
   private async ensure(): Promise<string> {
-    const directory = await this.locate();
-    if (await this.exists()) return directory;
-    // A reader left from a cache that was since emptied would answer from
-    // files that are gone.
-    closeObjectReaders(directory);
-    await initManagedRepository({ path: directory, bare: true });
-    return directory;
+    const existing = await this.exists();
+    if (existing) return existing;
+    const folder = await this.locate();
+    return withCacheLock(`${folder}\0create`, async () => {
+      const made = await this.exists();
+      if (made) return made;
+      // A cache made again is a new folder, never the old one refilled: a
+      // copy that borrowed from the one before finds it gone and is
+      // rebuilt, instead of reading from a cache that no longer holds
+      // what it lent.
+      const generation = randomUUID();
+      const directory = path.join(folder, `${generation}.git`);
+      await initManagedRepository({ path: directory, bare: true });
+      const staged = path.join(folder, `current-${generation}`);
+      await fs.writeFile(staged, `${generation}\n`);
+      await fs.rename(staged, path.join(folder, "current"));
+      for (const name of await fs.readdir(folder)) {
+        if (!name.endsWith(".git") || name === `${generation}.git`) continue;
+        closeObjectReaders(path.join(folder, name));
+        await fs.rm(path.join(folder, name), { recursive: true, force: true });
+      }
+      return directory;
+    });
   }
 
   /** An object held here, with its content, or null. Never asks the store. */
@@ -202,9 +229,9 @@ export class ObjectOriginCache {
 
   /** Remove the cache; the store refills it. */
   async remove(): Promise<void> {
-    const directory = await this.locate();
-    closeObjectReaders(directory);
-    await fs.rm(directory, { recursive: true, force: true });
+    const directory = await this.exists();
+    if (directory) closeObjectReaders(directory);
+    await fs.rm(await this.locate(), { recursive: true, force: true });
   }
 
   /**
@@ -288,7 +315,7 @@ export class ObjectOriginCache {
           `Could not read a pack from the project's origin store: ${gitErrorText(error)}`,
         );
       });
-      await this.markInstalled({ directory, id });
+      await this.markInstalled({ directory, id, tip: manifest.tip });
     }
     return pending.length > 0;
   }
@@ -296,7 +323,17 @@ export class ObjectOriginCache {
   private async markInstalled(input: {
     directory: string;
     id: string;
+    tip?: string;
   }): Promise<void> {
+    // A ref at the history a pack brought: a repository that borrows from
+    // this cache then tells a remote it already has it, and is sent only
+    // what is new.
+    if (input.tip)
+      await nativeGit(input.directory, [
+        "update-ref",
+        `refs/work/packs/${input.id}`,
+        input.tip,
+      ]).catch(() => "");
     const folder = path.join(input.directory, "work-packs");
     await fs.mkdir(folder, { recursive: true });
     await fs.writeFile(path.join(folder, input.id), "");
@@ -428,6 +465,7 @@ export class ObjectOriginCache {
         parts,
         bytes: size,
         bases: [...input.bases],
+        tip: input.commit,
       };
       await this.store.put(
         this.manifestKey(id),
@@ -438,7 +476,7 @@ export class ObjectOriginCache {
         for (const base of input.bases)
           await this.materializeLocked({ directory, commit: base, installing });
         await placePack({ directory, pack });
-        await this.markInstalled({ directory, id });
+        await this.markInstalled({ directory, id, tip: input.commit });
       });
       return { bytes: size };
     } catch (error) {

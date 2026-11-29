@@ -37,6 +37,7 @@ import {
   type BaseMoveOutcome,
   copyFromMirror,
   moveCheckoutBase,
+  prepareMirror,
 } from "./workspace-mirror.js";
 
 /**
@@ -61,8 +62,14 @@ const SEEDING_MARKER = ".git/work-seeding";
  * cache that was emptied, a temporary one a restart removed). Such a copy
  * cannot be read; its origin still holds everything it published.
  */
-async function borrowsFromMissing(repoPath: string): Promise<boolean> {
-  const objects = path.join(repoPath, ".git", "objects");
+async function borrowsFromMissing(
+  repoPath: string,
+  layout: "checkout" | "bare" = "checkout",
+): Promise<boolean> {
+  const objects =
+    layout === "bare"
+      ? path.join(repoPath, "objects")
+      : path.join(repoPath, ".git", "objects");
   const listed = await fs
     .readFile(path.join(objects, "info", "alternates"), "utf8")
     .catch(() => "");
@@ -308,8 +315,15 @@ export class ProjectManager {
           () => true,
           () => false,
         );
-      if (!unfinished && !(await borrowsFromMissing(repoPath))) return;
+      if (!unfinished) {
+        // Only a copy Work made and can make again: never a person's folder.
+        if (await this.localPath({ tenantId, projectId })) return;
+        if (!(await borrowsFromMissing(repoPath))) return;
+      }
       await this.storage.deleteCopy(tenantId, projectId, externalUserId);
+      // Storage that would not remove it holds it for someone: leave it.
+      if (await this.storage.exists(tenantId, projectId, externalUserId))
+        return;
     }
     const repoPath = await this.storage.initProject(tenantId, projectId, {
       externalUserId,
@@ -555,6 +569,33 @@ export class ProjectManager {
    */
   mirrorPath(args: { tenantId: string; projectId: string }): string | null {
     return this.storage.mirrorPath?.(args.tenantId, args.projectId) ?? null;
+  }
+
+  /**
+   * Let the host's mirror of the project's linked repository borrow what
+   * the project's origin already holds on this machine (ADR 0356). The
+   * history that arrived when the repository was attached is then not
+   * downloaded a second time: fetching a ref into the mirror brings only
+   * what the origin lacks. A mirror whose lender is gone is emptied; it is
+   * a cache, and the next fetch pins what a chat stands on again.
+   */
+  async lendToMirror(args: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<void> {
+    const mirrorPath = this.mirrorPath(args);
+    const remote = this.remote;
+    // A person's own folder never lends its objects.
+    if (!mirrorPath || !remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    if (await borrowsFromMissing(mirrorPath, "bare"))
+      await fs.rm(mirrorPath, { recursive: true, force: true });
+    await prepareMirror(mirrorPath);
+    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      const main = await origin.resolveRef("refs/heads/main");
+      if (main)
+        await origin.send({ repoPath: mirrorPath, commit: main, borrow: true });
+    });
   }
 
   /**

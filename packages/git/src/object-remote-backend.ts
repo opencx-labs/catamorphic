@@ -158,9 +158,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
     this.cacheRoot ??= this.cachePath
       ? Promise.resolve(this.cachePath)
       : fs.mkdtemp(path.join(tmpdir(), "work-origin-cache-"));
-    return this.cacheRoot.then((root) =>
-      path.join(root, tenantId, `${projectId}.git`),
-    );
+    return this.cacheRoot.then((root) => path.join(root, tenantId, projectId));
   }
 
   private cache(tenantId: string, projectId: string): ObjectOriginCache {

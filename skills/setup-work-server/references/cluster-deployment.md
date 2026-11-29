@@ -303,9 +303,8 @@ fresh one with an empty disk at any time.
    and need not persist: it holds only session checkouts, sandboxes, and this
    replica's cache of large histories (`projects/.origins`, ADR 0356), which
    Postgres refills. Size its disk for the largest attached repository's
-   history twice (the cache and the mirror of its remote) plus its chats'
-   files; a history is downloaded again the first time an empty replica
-   needs it. Delete `projects` as a whole or not at all: chats' copies borrow
+   history plus its chats' files; a history is downloaded again, from
+   Postgres, the first time an empty replica needs it. Delete `projects` as a whole or not at all: chats' copies borrow
    from the cache beside them. Never
    share one data directory between two running replicas: a replica removes
    the sandboxes it finds there when it starts.

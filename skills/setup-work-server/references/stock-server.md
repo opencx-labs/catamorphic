@@ -17,10 +17,10 @@ host's filesystem and network (ADR 0047). It needs the Git program, 2.30 or
 newer, on its machine and stops at startup with a plain reason without it
 (ADR 0356): every repository it keeps is read and written with Git, in packs,
 so a repository's size is bounded by the disk, not by memory. An attached
-repository's history is on that disk once in the project's origin
-(`remotes/`, or `projects/.origins` on network Postgres) and once more in the
-server's mirror of the repository (`projects/.mirrors`); each chat's copy
-adds only its files. It serves the API at `/api`, sign-in
+repository's history is on that disk in the project's origin (`remotes/`, or
+`projects/.origins` on network Postgres) and once more in the project's own
+copy made at attach; the server's mirror of the repository and each chat's
+copy borrow it and add only what is new and their files. It serves the API at `/api`, sign-in
 at `/login`, the mobile PWA at `/`, `/readyz` (503 while the machine's
 lease is not renewing, or the machine is disabled), and `/healthz` (503 only
 once a replica's lease is lost for good, when the process also exits; run it
