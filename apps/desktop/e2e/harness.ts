@@ -52,6 +52,15 @@ async function freeCdpPort(): Promise<number> {
 class PageException extends Error {}
 
 /**
+ * What a test is told once the window's renderer process is gone. On a
+ * host short of memory the OS kills a renderer first (the Docker desktop
+ * with more containers than its memory holds): that is the host's failure,
+ * not the test's, and the error says so.
+ */
+export const RENDERER_GONE =
+  "The app window's renderer process is gone: it crashed, or the OS killed it (a host out of memory kills renderers first). Nothing the test waited for can happen now.";
+
+/**
  * DevTools' answer to a check sent as its page navigates or reloads: the
  * document it ran in went, and the next one is not there yet.
  */
@@ -501,6 +510,8 @@ async function createClient(
   } = {},
 ) {
   let nextId = 1;
+  /** Set once this target's renderer process has crashed or been killed. */
+  let gone: Error | undefined;
   const rendererErrors: string[] = [];
   const listeners = new Map<string, Set<(params: unknown) => void>>();
   const pending = new Map<
@@ -545,6 +556,14 @@ async function createClient(
           .join("\n"),
       );
     }
+    if (message.method === "Inspector.targetCrashed") {
+      // Nothing the test waits for can happen in a renderer that is gone,
+      // and its DevTools calls are never answered: each would run to its
+      // own minute-long timeout, so a killed renderer read as a hung test.
+      gone = new Error(RENDERER_GONE);
+      for (const waiter of pending.values()) waiter.reject(gone);
+      pending.clear();
+    }
     if (message.method)
       for (const listener of listeners.get(message.method) ?? [])
         listener(message.params);
@@ -561,6 +580,7 @@ async function createClient(
     params?: unknown,
     timeoutMs = 60_000,
   ): Promise<unknown> => {
+    if (gone) return Promise.reject(gone);
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -600,6 +620,8 @@ async function createClient(
   // Frame targets only need Runtime; Page powers the window screenshot.
   if (opts.page !== false) {
     await send("Page.enable", undefined, opts.attachTimeoutMs);
+    // Reports the renderer's crash (Inspector.targetCrashed, above).
+    await send("Inspector.enable", undefined, opts.attachTimeoutMs);
   }
 
   const evaluate = async <T>(expression: string): Promise<T> => {
