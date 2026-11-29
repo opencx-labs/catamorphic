@@ -4,6 +4,8 @@
 
 > Setting up a chat's own worktree (`.worktreeinclude`, Environment setup) is refined by [ADR 0215](0215-a-chats-own-worktree.md).
 
+> The write path no longer uses a JavaScript Git library: every repository on disk is read and written with the Git program ([ADR 0356](0356-server-side-git-is-the-git-program.md)).
+
 
 - **Status:** Accepted (amended by [0277](0277-agents-reach-trusted-hosts-code-runs-confined-commands-run-as-approved.md): project hooks and settings that run commands run only as the person approved them)
 - **Date:** 2026-08-13
