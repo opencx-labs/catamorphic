@@ -17,6 +17,7 @@ export {
 export {
   quietSummary,
   type SimulatedCall,
+  type SimulatedStart,
   SimulatedWork,
   type SimulatedWorkOptions,
 } from "./machines/simulation.js";

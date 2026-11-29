@@ -150,12 +150,15 @@ volumes](cluster-deployment.md#setup-and-volumes)); nor can a machine
 running privileged runc containers. The container backend mounts the
 `review` Environment's pnpm cache read only into the command container
 (`caches`, ADR 0334), filled from `main` by the pack's `fillReviewCache`:
-each machine keeps its own copy. Keep warm machines in the plan when
-you want the cache ready before a review arrives.
+each machine keeps its own copy. Keep [warm spares](cluster-deployment.md#warm-spares)
+in the plan when you want the image built and the cache ready before a
+review arrives, and add a [shared cache store](cluster-deployment.md#a-shared-cache-store)
+so a new machine restores the cache instead of filling it.
 
 For dedicated machines, use `onePerChatKey` from `machines-policies` with
 one checkout per open pull request, label the workers `pool=review`, and
-scope them to the project's review chat keys. A shared pool can use
+scope them to the project's review chat keys. Its `spares` option with
+`prepareSpares` keeps prepared machines for pull requests not opened yet. A shared pool can use
 `onDemand` with a maximum and the project's principal. Choose an idle policy
 that stops the machines to preserve their disk, or destroys them after
 draining. Use `machines-ec2` or `machines-hetzner` for the platform verbs

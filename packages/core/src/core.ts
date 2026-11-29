@@ -43,6 +43,10 @@ import { BatchExecutionHandler } from "./services/batch-execution-handler.js";
 import { BoundaryExecutionHandler } from "./services/boundary-execution-handler.js";
 import { CacheFillsService } from "./services/cache-fills.js";
 import {
+  CacheArchivesService,
+  type CacheStore,
+} from "./services/cache-store.js";
+import {
   type CapabilityProviderRuntime,
   CapabilityRegistry,
 } from "./services/capability-providers.js";
@@ -86,7 +90,10 @@ import {
 } from "./services/documents-service.js";
 import { environmentsCapability } from "./services/environments-capability.js";
 import { eventsCapability } from "./services/events-capability.js";
-import { ExecutionAllocationsService } from "./services/execution-allocations-service.js";
+import {
+  type AllocationPlacedHook,
+  ExecutionAllocationsService,
+} from "./services/execution-allocations-service.js";
 import { ExecutionEnvironmentsService } from "./services/execution-environments-service.js";
 import { ExecutionJobsService } from "./services/execution-jobs-service.js";
 import { ExecutionWorkerService } from "./services/execution-worker-service.js";
@@ -97,6 +104,7 @@ import {
   dbHttpGatewayStore,
   HttpGatewayService,
 } from "./services/http-gateway.js";
+import { MachinePreparationsService } from "./services/machine-preparations.js";
 import { MembershipsService } from "./services/memberships-service.js";
 import {
   dbModelGatewayStore,
@@ -198,7 +206,27 @@ export interface CatamorphicCoreConfig {
    * `retentionDays` (30 by default, as `WORK_VOLUME_RETENTION_DAYS`) is
    * evicted and never mounted again.
    */
-  caches?: { retentionDays?: number };
+  caches?: {
+    retentionDays?: number;
+    /**
+     * The host's cache store (ADR 0360): what a trusted fill wrote is saved
+     * there, and a machine that lacks a cache restores it from there before
+     * it fills from nothing. With none, every machine fills its own.
+     */
+    store?: CacheStore;
+    /**
+     * Where a machine streams one archive to or from: a URL of this host
+     * that serves `cacheArchives.receive` (PUT) and `cacheArchives.send`
+     * (GET). Required with `store`.
+     */
+    transferUrl?: (args: { transferId: string }) => string;
+  };
+  /**
+   * Host code run as an Allocation is placed on a machine, under the
+   * machine's row lock (ADR 0360): a host hands a spare machine to the
+   * first chat key placed on it here.
+   */
+  allocationPlaced?: AllocationPlacedHook;
   /**
    * How long this process's pollers (workflow and agent workers, event
    * delivery, live session streams) wait after a poll while no work was
@@ -501,6 +529,10 @@ export class CatamorphicCore {
   readonly executionAllocations: ExecutionAllocationsService;
   /** Environment caches and their trusted fills (ADR 0334). */
   readonly cacheFills: CacheFillsService;
+  /** The host's cache store and its transfers (ADR 0360); absent with no store. */
+  readonly cacheArchives: CacheArchivesService | undefined;
+  /** Machines prepared for an Environment before a chat needs them (ADR 0360). */
+  readonly machinePreparations: MachinePreparationsService;
   /** Work waiting for a machine (ADR 0258), the demand machine rules read. */
   readonly placementWaits: PlacementWaitsService;
   /** Moves the work of lost disposable machines (ADR 0190). */
@@ -862,6 +894,7 @@ export class CatamorphicCore {
       environmentsCapability({
         // Constructed further down; resolved per call.
         cacheFills: () => this.cacheFills,
+        machinePreparations: () => this.machinePreparations,
         authorize: (context) => this.authorizeWorkflowHostCall(context),
       }),
       eventsCapability({
@@ -926,7 +959,9 @@ export class CatamorphicCore {
       this.db,
       this.projectManager,
     );
-    this.executionAllocations = new ExecutionAllocationsService(this.db);
+    this.executionAllocations = new ExecutionAllocationsService(this.db, {
+      ...(config.allocationPlaced ? { placed: config.allocationPlaced } : {}),
+    });
     this.placementWaits = new PlacementWaitsService(this.db, this.wakeups);
     this.sessionWaits = new SessionWaitsService(this.db);
     this.clientRunners = config.clientExecution
@@ -953,7 +988,22 @@ export class CatamorphicCore {
     this.workspaceCheckouts = new WorkspaceCheckoutsService(this.db, {
       projectManager: this.projectManager,
     });
+    const cacheStore = config.caches?.store;
+    const transferUrl = config.caches?.transferUrl;
+    if (cacheStore && !transferUrl)
+      throw new Error(
+        "A cache store needs caches.transferUrl: where machines stream archives to and from this host",
+      );
+    this.cacheArchives =
+      cacheStore && transferUrl
+        ? new CacheArchivesService({
+            db: this.db,
+            store: cacheStore,
+            transferUrl,
+          })
+        : undefined;
     this.cacheFills = new CacheFillsService({
+      ...(this.cacheArchives ? { archives: this.cacheArchives } : {}),
       db: this.db,
       projectManager: this.projectManager,
       projectEnvironments: this.projectEnvironments,
@@ -963,6 +1013,12 @@ export class CatamorphicCore {
       secrets: () => this.secrets,
       retentionDays: config.caches?.retentionDays ?? 30,
       wakeups: this.wakeups,
+    });
+    this.machinePreparations = new MachinePreparationsService({
+      db: this.db,
+      cacheFills: this.cacheFills,
+      executionEnvironments: this.executionEnvironments,
+      executionAllocations: this.executionAllocations,
     });
     this.agentCapabilities = new AgentCapabilitiesService({
       db: this.db,
@@ -1733,10 +1789,21 @@ export class CatamorphicCore {
       console.warn("[catamorphic] Cache fills did not dispatch", error);
       return 0;
     });
+    // Machines are prepared for their Environments the same way (ADR 0360).
+    const preparing = await this.machinePreparations
+      .dispatch()
+      .catch((error: unknown) => {
+        console.warn(
+          "[catamorphic] Machine preparations did not dispatch",
+          error,
+        );
+        return 0;
+      });
     return (
       advanced +
       cleaned +
       filling +
+      preparing +
       (await new ProjectEventDispatcher(
         this.db,
         this.triggers,

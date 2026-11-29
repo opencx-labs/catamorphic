@@ -6,6 +6,7 @@ import {
   SANDBOX_UNKNOWN_ERROR,
 } from "@catamorphic/core";
 import {
+  parseCacheVolumeKey,
   redactUrlCredentials,
   refuseCacheVolumes,
   SANDBOX_CAPABILITIES,
@@ -458,6 +459,19 @@ async function executeClientOperation({
       await provider.narrowEgress(args);
       return null;
     }
+    case "volume.save": {
+      const save = archiveOf(provider, operation.key).saveVolume;
+      if (!save) throw new Error(NO_ARCHIVES_ERROR);
+      return save.call(provider, { key: operation.key, to: operation.to });
+    }
+    case "volume.restore": {
+      const restore = archiveOf(provider, operation.key).restoreVolume;
+      if (!restore) throw new Error(NO_ARCHIVES_ERROR);
+      return restore.call(provider, {
+        key: operation.key,
+        from: operation.from,
+      });
+    }
     case "process.start": {
       const { kind: _, ...args } = operation;
       return processesOf(provider).startProcess(args);
@@ -503,6 +517,24 @@ function receiptError(message: string): string {
   return redacted.length > RECEIPT_ERROR_MAX
     ? `${redacted.slice(0, RECEIPT_ERROR_MAX - 1)}…`
     : redacted;
+}
+
+const NO_ARCHIVES_ERROR =
+  "This machine's sandbox provider cannot stream a cache's archive";
+
+/**
+ * The provider, for streaming one cache generation's archive (ADR 0360):
+ * only where it offers `caches.archive`, and only a cache generation, never
+ * another volume of the machine.
+ */
+function archiveOf(provider: SandboxProvider, key: string): SandboxProvider {
+  if (!provider.capabilities?.includes(SANDBOX_CAPABILITIES.cacheArchives))
+    throw new Error(NO_ARCHIVES_ERROR);
+  if (!parseCacheVolumeKey(key))
+    throw new Error(
+      "Only a cache generation is archived; this is another volume",
+    );
+  return provider;
 }
 
 function processesOf(provider: SandboxProvider) {

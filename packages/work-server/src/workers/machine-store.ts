@@ -19,6 +19,7 @@ import { z } from "zod";
 import {
   DEFAULT_LOST_AFTER_MINUTES,
   type MachineFacts,
+  type MachinePreparation,
   type MachinePrincipal,
   type MachineState,
   type MachineVerb,
@@ -64,6 +65,7 @@ const VERBS: readonly MachineVerb[] = [
   "stop",
   "start",
   "describe",
+  "onConnected",
 ];
 
 const OptionsSchema = z.record(z.string(), z.unknown());
@@ -166,6 +168,7 @@ export class MachineStore {
           idempotency_key: key,
           labels: JSON.stringify(machine.labels),
           serves: machine.for === null ? null : JSON.stringify(machine.for),
+          spare: machine.spare,
           trusted: machine.trusted,
           options: JSON.stringify(machine.options),
           lost_after_minutes: machine.lostAfterMinutes,
@@ -319,13 +322,71 @@ export class MachineStore {
     trusted: boolean;
     reason: string | null;
     lostAfterMinutes: number | null;
+    /** Left out: it stays what it is. */
+    spare?: boolean;
   }): Promise<void> {
     await this.updatePlacement(args.name, {
       labels: JSON.stringify(args.labels),
       trusted: args.trusted,
       reason: args.reason,
       lost_after_minutes: args.lostAfterMinutes,
+      ...(args.spare !== undefined ? { spare: args.spare } : {}),
     });
+  }
+
+  /**
+   * Hand a spare to the chat key being placed on it (ADR 0360), in the
+   * transaction that reserves the chat's capacity, which holds the worker
+   * node's row lock: whom the machine is for narrows to that key, and its
+   * admission revision changes, so a second key admitted against the spare
+   * at the same moment is refused when its own Allocation is made and is
+   * placed again elsewhere. Nothing is reset: the key could already place
+   * work there. Work with no key (a cache fill, a preparation) leaves a
+   * spare as it is.
+   */
+  async claimSpare(args: {
+    transaction: Transaction<DB>;
+    nodeId: string;
+    projectId: string;
+    chatKey: string | undefined;
+  }): Promise<boolean> {
+    if (!args.chatKey || !args.nodeId.startsWith(WORKER_NODE_PREFIX))
+      return false;
+    const name = args.nodeId.slice(WORKER_NODE_PREFIX.length);
+    const claimed = await args.transaction
+      .updateTable("work_machines")
+      .set({
+        serves: JSON.stringify([
+          { project: args.projectId, key: args.chatKey },
+        ]),
+        spare: false,
+        updated_at: sql`now()`,
+      })
+      .where("tenant_id", "=", this.deps.tenantId)
+      .where("name", "=", name)
+      .where("spare", "=", true)
+      // Only its own project's spare, whatever admission let through.
+      .where(
+        "serves",
+        "=",
+        sql<string>`${JSON.stringify([{ project: args.projectId }])}::jsonb`,
+      )
+      .returning("name")
+      .executeTakeFirst();
+    if (!claimed) return false;
+    await args.transaction
+      .updateTable("worker_nodes")
+      .set({ admission_revision: randomUUID() })
+      .where("id", "=", args.nodeId)
+      .where("tenant_id", "=", this.deps.tenantId)
+      .where("admission_revision", "is not", null)
+      .execute();
+    return true;
+  }
+
+  /** The host's `onConnected` heard this connection. */
+  async heardConnected(args: { name: string }): Promise<void> {
+    await this.update(args.name, { connect_pending: false });
   }
 
   /** Whom a machine is for from now on; ends a reset no longer wanted. */
@@ -391,7 +452,13 @@ export class MachineStore {
             }
           : {}),
         ...(args.lost ? { lost_at: sql<Date>`coalesce(lost_at, now())` } : {}),
-        ...(args.phase === "running" ? { lost_at: null } : {}),
+        // Its worker connected: the host's `onConnected` is owed a call.
+        ...(args.phase === "running"
+          ? {
+              lost_at: null,
+              connect_pending: sql<boolean>`CASE WHEN phase IN ('starting', 'resuming') THEN true ELSE connect_pending END`,
+            }
+          : {}),
       })
       .where("tenant_id", "=", this.deps.tenantId)
       .where("name", "=", args.name)
@@ -430,6 +497,11 @@ export class MachineStore {
       .where("tenant_id", "=", this.deps.tenantId)
       .where("name", "=", args.name)
       .where("used_at", "is", null)
+      .execute(); // Nothing prepared there is of use to anyone now (ADR 0360).
+    await db
+      .deleteFrom("machine_preparations")
+      .where("tenant_id", "=", this.deps.tenantId)
+      .where("worker_node_id", "=", `${WORKER_NODE_PREFIX}${args.name}`)
       .execute();
   }
 
@@ -577,15 +649,32 @@ export class MachineStore {
         "machine.phase",
         "machine.dropped_at",
         "machine.reset_pending",
+        "machine.spare",
         "node.admission_revision",
       ])
       .where("machine.tenant_id", "=", this.deps.tenantId)
+      .execute();
+    const prepared = await this.deps.db
+      .selectFrom("machine_preparations")
+      .select(["worker_node_id", "project_id", "environment_name"])
+      .where("tenant_id", "=", this.deps.tenantId)
+      .where("status", "=", "succeeded")
       .execute();
     return new Map(
       rows.map((row) => [
         `${WORKER_NODE_PREFIX}${row.name}`,
         {
           ...storedPlacement(row),
+          spare: row.spare,
+          prepared: prepared
+            .filter(
+              (entry) =>
+                entry.worker_node_id === `${WORKER_NODE_PREFIX}${row.name}`,
+            )
+            .map((entry) => ({
+              project: entry.project_id,
+              environment: entry.environment_name,
+            })),
           admissionRevision: row.admission_revision,
           accepting:
             row.phase === "running" &&
@@ -604,51 +693,68 @@ export class MachineStore {
    */
   async records(): Promise<MachineRecord[]> {
     const { db, tenantId } = this.deps;
-    const [rows, workers, nodes, holdings, loads, clock] = await Promise.all([
-      db
-        .selectFrom("work_machines")
-        .selectAll()
-        .where("tenant_id", "=", tenantId)
-        .orderBy("name")
-        .execute(),
-      db
-        .selectFrom("work_workers")
-        .select(["name", "enrolled_at", "last_seen_at", "revoked_at"])
-        .where("tenant_id", "=", tenantId)
-        .execute(),
-      this.deps.nodes.list({ tenantId, authorityId: this.deps.authorityId }),
-      db
-        .selectFrom("execution_allocations as allocation")
-        .leftJoin("agent_sessions as session", (join) =>
-          join
-            .onRef("session.id", "=", "allocation.root_workload_id")
-            .on("allocation.workload_kind", "=", "agent"),
-        )
-        .select([
-          "allocation.worker_node_id",
-          "allocation.project_id",
-          "session.external_user_id",
-          "session.chat_key",
-        ])
-        .where("allocation.tenant_id", "=", tenantId)
-        .where("allocation.status", "=", "active")
-        .where("allocation.worker_node_id", "like", `${WORKER_NODE_PREFIX}%`)
-        .execute(),
-      db
-        .selectFrom("execution_allocations")
-        .select([
-          "worker_node_id",
-          sql<string>`count(*) FILTER (WHERE capacity_released_at IS NULL)`.as(
-            "holding",
-          ),
-          sql<Date | null>`max(capacity_released_at)`.as("last_released"),
-        ])
-        .where("tenant_id", "=", tenantId)
-        .where("worker_node_id", "like", `${WORKER_NODE_PREFIX}%`)
-        .groupBy("worker_node_id")
-        .execute(),
-      sql<{ now: Date }>`SELECT now() AS now`.execute(db),
-    ]);
+    const [rows, workers, nodes, holdings, loads, clock, preparations] =
+      await Promise.all([
+        db
+          .selectFrom("work_machines")
+          .selectAll()
+          .where("tenant_id", "=", tenantId)
+          .orderBy("name")
+          .execute(),
+        db
+          .selectFrom("work_workers")
+          .select(["name", "enrolled_at", "last_seen_at", "revoked_at"])
+          .where("tenant_id", "=", tenantId)
+          .execute(),
+        this.deps.nodes.list({ tenantId, authorityId: this.deps.authorityId }),
+        db
+          .selectFrom("execution_allocations as allocation")
+          .leftJoin("agent_sessions as session", (join) =>
+            join
+              .onRef("session.id", "=", "allocation.root_workload_id")
+              .on("allocation.workload_kind", "=", "agent"),
+          )
+          .select([
+            "allocation.worker_node_id",
+            "allocation.project_id",
+            "session.external_user_id",
+            "session.chat_key",
+          ])
+          .where("allocation.tenant_id", "=", tenantId)
+          .where("allocation.status", "=", "active")
+          .where("allocation.worker_node_id", "like", `${WORKER_NODE_PREFIX}%`)
+          .execute(),
+        db
+          .selectFrom("execution_allocations")
+          .select([
+            "worker_node_id",
+            sql<string>`count(*) FILTER (WHERE capacity_released_at IS NULL)`.as(
+              "holding",
+            ),
+            sql<Date | null>`max(capacity_released_at)`.as("last_released"),
+          ])
+          .where("tenant_id", "=", tenantId)
+          .where("worker_node_id", "like", `${WORKER_NODE_PREFIX}%`)
+          .groupBy("worker_node_id")
+          .execute(),
+        sql<{ now: Date }>`SELECT now() AS now`.execute(db),
+        db
+          .selectFrom("machine_preparations")
+          .select([
+            "worker_node_id",
+            "project_id",
+            "environment_name",
+            "status",
+            "commit_sha",
+            "error",
+            "queued_at",
+            "finished_at",
+          ])
+          .where("tenant_id", "=", tenantId)
+          .orderBy("project_id")
+          .orderBy("environment_name")
+          .execute(),
+      ]);
     const now = clock.rows[0]?.now ?? new Date();
     const workerOf = new Map(workers.map((worker) => [worker.name, worker]));
     const nodeOf = new Map(nodes.map((node) => [node.id, node]));
@@ -687,6 +793,24 @@ export class MachineStore {
         since: sinceOf({ row, state, seen }).toISOString(),
         labels: placement.labels,
         for: placement.for,
+        spare: row.spare,
+        preparations: preparations
+          .filter((entry) => entry.worker_node_id === nodeId)
+          .map(
+            (entry): MachinePreparation => ({
+              project: entry.project_id,
+              environment: entry.environment_name,
+              status:
+                entry.status === "succeeded"
+                  ? "prepared"
+                  : entry.status === "failed"
+                    ? "failed"
+                    : "preparing",
+              commit: entry.commit_sha,
+              error: entry.error,
+              since: (entry.finished_at ?? entry.queued_at).toISOString(),
+            }),
+          ),
         trusted: placement.trusted,
         options: OptionsSchema.parse(row.options),
         reason: row.reason,
@@ -747,6 +871,7 @@ export class MachineStore {
         destroyRequestedAt: row.destroy_requested_at?.toISOString() ?? null,
         lostAfterMinutes: row.lost_after_minutes,
         revoked: Boolean(worker?.revoked_at),
+        connectedPending: row.connect_pending,
       };
     });
   }
@@ -851,12 +976,22 @@ export class MachineStore {
         eb
           .selectFrom("work_machines")
           .select(
-            sql<string>`coalesce(string_agg(name || ':' || phase || ':' || (dropped_at IS NOT NULL)::text || ':' || (disabled_at IS NOT NULL)::text, ',' ORDER BY name), '')`.as(
+            sql<string>`coalesce(string_agg(name || ':' || phase || ':' || (dropped_at IS NOT NULL)::text || ':' || (disabled_at IS NOT NULL)::text || ':' || spare::text || ':' || connect_pending::text, ',' ORDER BY name), '')`.as(
               "machines",
             ),
           )
           .where("tenant_id", "=", this.deps.tenantId)
           .as("machines"),
+        // A machine became prepared, or its preparation failed (ADR 0360).
+        eb
+          .selectFrom("machine_preparations")
+          .select(
+            sql<string>`coalesce(string_agg(id::text || ':' || status, ',' ORDER BY id), '')`.as(
+              "preparations",
+            ),
+          )
+          .where("tenant_id", "=", this.deps.tenantId)
+          .as("preparations"),
         eb
           .selectFrom("work_accounts")
           .select(
@@ -882,6 +1017,7 @@ export class MachineStore {
       row?.waits ?? "",
       row?.work ?? "",
       row?.machines ?? "",
+      row?.preparations ?? "",
       row?.accounts ?? "",
       row?.roles ?? "",
       reach,

@@ -264,7 +264,7 @@ export async function queueMachineFill(args: {
   cache: string;
   node: string | null;
   commit: string | null;
-  reason: "requested" | "first-use";
+  reason: "requested" | "first-use" | "prepare";
   onlyWhenIdle?: boolean;
 }): Promise<string | undefined> {
   if (args.node && args.onlyWhenIdle) {

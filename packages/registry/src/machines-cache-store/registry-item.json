@@ -1,0 +1,21 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "machines-cache-store",
+  "type": "registry:item",
+  "title": "A shared cache store for Work machines",
+  "description": "Keep Environment caches in a shared directory, so a new machine restores what a trusted fill made instead of filling from nothing.",
+  "files": [
+    {
+      "path": "machines-cache-store.ts",
+      "type": "registry:file",
+      "target": "machines/machines-cache-store.ts"
+    },
+    {
+      "path": "SKILL.md",
+      "type": "registry:file",
+      "target": "machines/machines-cache-store.md"
+    }
+  ],
+  "dependencies": ["@catamorphic/work-server"],
+  "docs": "Copy the files into your Work server host. Add the dependencies to its package manifest and follow the included guide."
+}

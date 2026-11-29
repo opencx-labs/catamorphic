@@ -19,6 +19,8 @@ import type {
   SandboxStatus,
   SandboxVolumeProvider,
   SupervisorProcessHandle,
+  VolumeArchive,
+  VolumeTransfer,
 } from "@catamorphic/sandbox";
 import {
   assertSandboxResources,
@@ -100,6 +102,10 @@ const EGRESS_LABEL = "work.sandbox.egress";
 const CONTAINERS_LABEL = "work.sandbox.containers";
 /** Marks Work's own sandbox: no network, no setup (ADR 0334). */
 const INTERNAL_LABEL = "work.sandbox.internal";
+/** A container that only holds a cache generation while its archive streams. */
+const ARCHIVE_LABEL = "work.sandbox.archive";
+/** Where that container mounts the generation. */
+const ARCHIVE_MOUNT = "/work-cache";
 /** The persistent volumes it mounts, comma-separated keys. */
 const VOLUMES_LABEL = "work.sandbox.volumes";
 /** Names a Docker volume as one of this machine's sandbox volumes. */
@@ -380,6 +386,11 @@ export interface ContainerProviderConfig {
   separateCommandOutputBytes?: number;
   /** Machine log lines: refused egress, for example. */
   log?: (line: string) => void;
+  /**
+   * How the machine reaches the control plane to stream a cache archive
+   * (ADR 0360); the runtime's own `fetch` by default.
+   */
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
 }
 
 /** What the provider knows about one sandbox, rebuilt from its labels. */
@@ -554,7 +565,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
       // none, and createSandbox refuses them in such a sandbox anyway.
       ...(runtime.kind === "runc" && config.privilegedContainers
         ? []
-        : [SANDBOX_CAPABILITIES.caches]),
+        : [SANDBOX_CAPABILITIES.caches, SANDBOX_CAPABILITIES.cacheArchives]),
     ];
     this.deploymentRuntime = new StdioDeploymentRuntimeProvider({
       uploadFiles: (sandboxId, files, basePath) =>
@@ -587,6 +598,152 @@ export class ContainerSandboxProvider implements SandboxProvider {
       this.creations.end(id);
       this.config.log?.(`Removed sandbox ${id}, left half made`);
     }
+    // A holder an earlier process left while it streamed an archive (ADR
+    // 0360) keeps its cache generation from being retired.
+    for (const container of await this.docker.listContainers({
+      label: [`${ARCHIVE_LABEL}=1`, `${OWNER_LABEL}=${this.owner}`],
+    }))
+      if (typeof container.Id === "string")
+        await this.docker.removeContainer(container.Id).catch(() => {});
+  }
+
+  /**
+   * Stream a cache generation out as a tar archive (ADR 0360), PUT to `to`
+   * as Docker reads it. A container that never starts holds the generation
+   * read only while it streams, so nothing retires or prunes it meanwhile;
+   * the cache's lock is held only while that holder is made.
+   */
+  async saveVolume(args: {
+    key: string;
+    to: VolumeTransfer;
+  }): Promise<VolumeArchive> {
+    return this.withArchiveHolder(
+      { key: args.key, write: false },
+      async (id) => {
+        const counted = countingArchive(
+          await this.docker.getArchive({
+            container: id,
+            path: `${ARCHIVE_MOUNT}/.`,
+          }),
+        );
+        const response = await this.fetch(args.to.url, {
+          method: "PUT",
+          headers: { ...args.to.headers, "content-type": "application/x-tar" },
+          body: streamOf(counted.stream),
+          duplex: "half",
+        });
+        const said = await response.text().catch(() => "");
+        if (!response.ok)
+          throw new Error(
+            `The control plane answered ${response.status} to a cache archive: ${said.slice(0, 500)}`,
+          );
+        return counted.result();
+      },
+    );
+  }
+
+  /**
+   * Fill a new cache generation from a tar archive (ADR 0360), extracted
+   * as it arrives from `from`. The generation is made here when the
+   * machine does not have it, as a fill's sandbox would make it, and must
+   * hold nothing: what a restore writes is checked by its caller, which
+   * empties it when the bytes are not the ones it expected.
+   */
+  async restoreVolume(args: {
+    key: string;
+    from: VolumeTransfer;
+  }): Promise<VolumeArchive> {
+    return this.withArchiveHolder(
+      { key: args.key, write: true },
+      async (id) => {
+        const response = await this.fetch(args.from.url, {
+          headers: { ...args.from.headers },
+        });
+        if (!response.ok || !response.body) {
+          const said = await response.text().catch(() => "");
+          throw new Error(
+            response.status === 404
+              ? "The store has no archive of this cache"
+              : `The control plane answered ${response.status} for a cache archive: ${said.slice(0, 500)}`,
+          );
+        }
+        const counted = countingArchive(chunksOf(response.body));
+        await this.docker.putArchive({
+          container: id,
+          path: ARCHIVE_MOUNT,
+          archive: counted.stream,
+        });
+        return counted.result();
+      },
+    );
+  }
+
+  /**
+   * A container that never starts, mounting one cache generation at
+   * {@link ARCHIVE_MOUNT} for Docker to archive or extract: no network, no
+   * command of anyone's. Made under the cache's lock and removed when
+   * `run` ends.
+   */
+  private async withArchiveHolder<T>(
+    args: { key: string; write: boolean },
+    run: (container: string) => Promise<T>,
+  ): Promise<T> {
+    const family = parseCacheVolumeKey(args.key)?.family;
+    if (!family)
+      throw new Error(
+        "Only a cache generation is archived; this is another volume",
+      );
+    await this.reclaimed;
+    const image = await this.imageFor({});
+    const name = `${VOLUME_PREFIX}${args.key}`;
+    const labels = [
+      `${VOLUME_LABEL}=${args.key}`,
+      `${OWNER_LABEL}=${this.owner}`,
+    ];
+    const release = await this.lockCaches([family]);
+    let container: string;
+    try {
+      const existing = await this.docker.listVolumes({ label: labels });
+      if (!args.write && existing.length === 0)
+        throw new Error("This machine no longer has that cache generation");
+      if (args.write)
+        await this.docker.createVolume({
+          name,
+          labels: { [VOLUME_LABEL]: args.key, [OWNER_LABEL]: this.owner },
+        });
+      this.usage.touch([args.key]);
+      container = await this.docker.createContainer({
+        name: `${this.config.namePrefix ?? "work"}-archive-${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+        body: {
+          Image: image,
+          Cmd: ["true"],
+          NetworkDisabled: true,
+          Labels: { [ARCHIVE_LABEL]: "1", [OWNER_LABEL]: this.owner },
+          HostConfig: {
+            NetworkMode: "none",
+            Mounts: [
+              {
+                Type: "volume",
+                Source: name,
+                Target: ARCHIVE_MOUNT,
+                ReadOnly: !args.write,
+              },
+            ],
+          },
+        },
+      });
+    } finally {
+      release();
+    }
+    try {
+      return await run(container);
+    } finally {
+      await this.docker.removeContainer(container).catch(() => {});
+    }
+  }
+
+  private fetch(input: string, init: RequestInit): Promise<Response> {
+    return (this.config.fetch ?? fetch)(input, init);
   }
 
   async createSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
@@ -2840,4 +2997,62 @@ async function* stdoutOf(
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/** A stream that counts and hashes what passes through it (ADR 0360). */
+function countingArchive(source: AsyncIterable<Uint8Array>): {
+  stream: AsyncIterable<Uint8Array>;
+  result: () => VolumeArchive;
+} {
+  const hash = createHash("sha256");
+  let sizeBytes = 0;
+  let digest: string | undefined;
+  return {
+    stream: (async function* () {
+      for await (const chunk of source) {
+        hash.update(chunk);
+        sizeBytes += chunk.byteLength;
+        yield chunk;
+      }
+      digest = hash.digest("hex");
+    })(),
+    result: () => {
+      if (digest === undefined)
+        throw new Error("The archive's stream ended before its last byte");
+      return { digest, sizeBytes };
+    },
+  };
+}
+
+/** An async iterable as a web stream, pulled one chunk at a time. */
+function streamOf(
+  source: AsyncIterable<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  const iterator = source[Symbol.asyncIterator]();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await iterator.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    async cancel() {
+      await iterator.return?.();
+    },
+  });
+}
+
+/** A web stream's chunks, read one at a time. */
+async function* chunksOf(
+  body: ReadableStream<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }

@@ -1105,6 +1105,16 @@ comes online. Work server hosts can provide `hooks.machines`: the
 plan reads waiting work, people and machine facts and declares the desired
 set; Work sequences the host's infrastructure verbs under a fenced claim.
 See [the machine plan](skills/setup-work-server/references/cluster-deployment.md#a-machine-plan).
+A host keeps machines ready with the hook's `onConnected`, its `prepare`,
+and plan entries marked `spare` (ADR 0360). Core's part is host-injectable:
+`core.machinePreparations.request({ identity, projectId, environment,
+machine })` prepares a machine for an Environment, `allocationPlaced` runs
+host code in the transaction that reserves an Allocation's capacity, under
+its machine's row lock, and an `EnvironmentProvider` is told the
+Environment's name so it can prefer a prepared machine. `caches.store` with
+`caches.transferUrl` gives core a cache store: the host serves
+`core.cacheArchives.receive` (PUT) and `send` (GET) at that URL, as the Work
+server does at `/api/cache-archives/:id`, and archives stream through it.
 `sendMessage` on a
 waiting chat throws `AgentTurnUnsettledError` with state `waiting` at once.
 

@@ -11,7 +11,12 @@ import type { DB } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import type { Kysely } from "kysely";
 import type { WorkWorkerRegistry } from "../workers/worker-registry.js";
-import type { MachineEvent, MachinesHook, PersonFacts } from "./contract.js";
+import type {
+  MachineEvent,
+  MachinePreparation,
+  MachinesHook,
+  PersonFacts,
+} from "./contract.js";
 import {
   emptySummary,
   MachinePassFencedError,
@@ -41,6 +46,13 @@ export function workMachineWorld(deps: {
   controlPlaneUrl: string;
   people: () => Promise<PersonFacts[]>;
   event: (event: MachineEvent) => Promise<void>;
+  /** Prepare a machine for an Environment of a project (ADR 0360). */
+  prepare: (args: {
+    name: string;
+    project: string;
+    environment: string;
+    commit?: string;
+  }) => Promise<MachinePreparation>;
   resetWaitMs?: number;
 }): MachineWorld {
   const { workers } = deps;
@@ -58,6 +70,8 @@ export function workMachineWorld(deps: {
     created: (args) => machines.created(args),
     refused: (args) => machines.refused(args),
     configure: (args) => machines.configure(args),
+    prepare: (args) => deps.prepare(args),
+    heardConnected: (args) => machines.heardConnected(args),
     setFor: (args) => machines.setFor(args),
     beginReset: (args) => machines.beginReset(args),
     reset: ({ name }) =>

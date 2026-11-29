@@ -236,6 +236,29 @@ export function instrumentSandboxProvider(
         () => narrowEgress(args),
       );
 
+  const saveVolume = provider.saveVolume?.bind(provider);
+  if (saveVolume)
+    instrumented.saveVolume = (args) =>
+      withSpan(
+        {
+          tracer,
+          name: "sandbox.save_volume",
+          attributes: { ...base, "catamorphic.sandbox.volume": args.key },
+        },
+        () => saveVolume(args),
+      );
+  const restoreVolume = provider.restoreVolume?.bind(provider);
+  if (restoreVolume)
+    instrumented.restoreVolume = (args) =>
+      withSpan(
+        {
+          tracer,
+          name: "sandbox.restore_volume",
+          attributes: { ...base, "catamorphic.sandbox.volume": args.key },
+        },
+        () => restoreVolume(args),
+      );
+
   if (hasHydrateWorkspace(provider)) {
     instrumented.hydrateWorkspace = (
       sandboxId: string,

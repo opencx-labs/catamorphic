@@ -3,6 +3,7 @@ import { packFiles } from "../pack-files.js";
 
 describe("machine recipes (ADR 0349)", () => {
   const recipes = [
+    "machines-cache-store",
     "machines-ec2",
     "machines-hetzner",
     "machines-install",

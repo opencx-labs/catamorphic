@@ -76,6 +76,9 @@ and `where`, `session-workflows` keyed chats and workspaces.
 In `review`, `pool` places the chats on machines
 labeled `pool=review`. A host can plan one machine per review chat with
 `onePerChatKey` from `machines-policies`, or a shared pool for the project.
+Its `spares` option keeps machines prepared for pull requests not opened
+yet (image built, cache filled), and a host cache store lets a new machine
+restore the cache instead of filling it.
 The `machines-ec2` and `machines-hetzner` packs supply cloud operations. The image brings Git, Node, Bun, pnpm,
 and Docker; `containers` lets the agent run the change's services with
 Docker Compose inside its own sandbox. The agent's sandbox reaches only the

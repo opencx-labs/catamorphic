@@ -16,7 +16,8 @@ Once installed, the code belongs to the project and can be adapted.
 | `slack-threads` | A project chat per Slack thread that answers mentions, with reading and citing guidance (`.work/` files and a project skill) |
 | `machines-ec2`, `machines-hetzner` | The machines hook's create, stop, start and destroy on Amazon EC2 or Hetzner Cloud (copied into the Work server host, not a project) |
 | `machines-workflows` | The same machine operations run through consented project workflows (Work server host) |
-| `machines-policies` | Machine plans for people, projects, waiting work and chat keys (Work server host) |
+| `machines-policies` | Machine plans for people, projects, waiting work and chat keys, with warm spares (Work server host) |
+| `machines-cache-store` | A cache store in a shared directory, so a new machine restores an Environment's caches instead of filling them (Work server host) |
 | `machines-install` | Worker installation scripts and cloud-init for a stock or baked Linux image (Work server host) |
 | The rest | Components the host interfaces are built from: chat, runs, file explorer, editors |
 

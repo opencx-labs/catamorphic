@@ -200,6 +200,13 @@ export {
   cacheNote,
 } from "./services/cache-mounts.js";
 export {
+  type CacheArchiveKey,
+  CacheArchivesService,
+  type CacheStore,
+  CacheTransferRefusedError,
+  type SavedCacheArchive,
+} from "./services/cache-store.js";
+export {
   type CapabilityContext,
   type CapabilityProviderRuntime,
   CapabilityRegistry,
@@ -389,6 +396,7 @@ export {
   RecordedEventRefusedError,
 } from "./services/events-capability.js";
 export {
+  type AllocationPlacedHook,
   type AllocationReleaseReason,
   type EnvironmentAllocationPolicy,
   type EnvironmentSandbox,
@@ -460,6 +468,12 @@ export {
   httpUpstreamTarget,
   type LiveHttpGrant,
 } from "./services/http-gateway.js";
+export {
+  MACHINE_PREPARATION_ATTEMPTS,
+  MACHINE_PREPARATION_REFRESH_HOURS,
+  type MachinePreparationState,
+  MachinePreparationsService,
+} from "./services/machine-preparations.js";
 export {
   type GrantMembershipInput,
   type Membership,

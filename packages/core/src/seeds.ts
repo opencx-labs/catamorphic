@@ -624,7 +624,10 @@ provide it take the work:
   \`host["catamorphic.environments"].fillCache({ environment, cache,
   idempotencyKey })\`, on a schedule; it never names the command, and fills
   only from a revision of main that went live. Each machine keeps its own copy; one without a copy
-  mounts none and fills one. Install from it offline and fall back to the
+  mounts none and fills one, or restores it where the host shares caches
+  through a store. \`machine\` fills one machine, and \`prepareMachine({
+  environment, machine })\` readies one before a chat needs it: its image,
+  then each cache. Install from it offline and fall back to the
   network: \`pnpm install --frozen-lockfile --offline --store-dir
   ~/.cache/work/pnpm-store || pnpm install --frozen-lockfile\`.
 - \`commands\`: \`{ "separate": true, "connections": ["github"] }\` runs the

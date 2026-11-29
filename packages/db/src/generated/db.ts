@@ -572,6 +572,21 @@ export interface DeploymentRuntimes {
   status: Generated<string>;
 }
 
+export interface EnvironmentCacheArchives {
+  cache_name: string;
+  commit_sha: string;
+  created_at: Generated<Timestamp>;
+  digest: string | null;
+  environment_name: string;
+  fill_id: string | null;
+  id: Generated<string>;
+  project_id: string;
+  saved_at: Timestamp | null;
+  size_bytes: Int8 | null;
+  status: Generated<string>;
+  tenant_id: string;
+}
+
 export interface EnvironmentCacheFills {
   abandoned_generations: Generated<Json>;
   allocation_id: string | null;
@@ -590,6 +605,7 @@ export interface EnvironmentCacheFills {
   project_id: string;
   queued_at: Generated<Timestamp>;
   reason: string;
+  restored_from: string | null;
   retry_at: Timestamp | null;
   size_bytes: Int8 | null;
   started_at: Timestamp | null;
@@ -606,6 +622,19 @@ export interface EnvironmentCacheRequests {
   fill_ids: Json;
   idempotency_key: string;
   project_id: string;
+}
+
+export interface EnvironmentCacheTransfers {
+  archive_id: string;
+  completed_at: Timestamp | null;
+  created_at: Generated<Timestamp>;
+  digest: string | null;
+  direction: string;
+  error: string | null;
+  expires_at: Timestamp;
+  id: Generated<string>;
+  size_bytes: Int8 | null;
+  token_hash: string;
 }
 
 export interface ExecutionAllocations {
@@ -665,6 +694,27 @@ export interface ExecutorKeys {
   executor: string;
   public_key: string;
   registered_at: Generated<Timestamp>;
+}
+
+export interface MachinePreparations {
+  allocation_id: string | null;
+  attempts: Generated<number>;
+  caches: Generated<Json>;
+  claimed_until: Timestamp | null;
+  commit_sha: string | null;
+  created_at: Generated<Timestamp>;
+  environment_name: string;
+  error: string | null;
+  finished_at: Timestamp | null;
+  id: Generated<string>;
+  image_at: Timestamp | null;
+  project_id: string;
+  queued_at: Generated<Timestamp>;
+  retry_at: Timestamp | null;
+  started_at: Timestamp | null;
+  status: Generated<string>;
+  tenant_id: string;
+  worker_node_id: string;
 }
 
 export interface MemberConnectionAttachments {
@@ -1549,6 +1599,7 @@ export interface WorkMachinePlans {
 }
 
 export interface WorkMachines {
+  connect_pending: Generated<boolean>;
   created_at: Generated<Timestamp>;
   destroy_requested_at: Timestamp | null;
   disabled_at: Timestamp | null;
@@ -1574,6 +1625,7 @@ export interface WorkMachines {
   reset_pending: Generated<boolean>;
   reset_serves: Json | null;
   serves: Json | null;
+  spare: Generated<boolean>;
   tenant_id: string;
   trusted: Generated<boolean>;
   updated_at: Generated<Timestamp>;
@@ -1727,11 +1779,14 @@ export interface DB {
   connections: Connections;
   deployment_artifacts: DeploymentArtifacts;
   deployment_runtimes: DeploymentRuntimes;
+  environment_cache_archives: EnvironmentCacheArchives;
   environment_cache_fills: EnvironmentCacheFills;
   environment_cache_requests: EnvironmentCacheRequests;
+  environment_cache_transfers: EnvironmentCacheTransfers;
   execution_allocations: ExecutionAllocations;
   execution_jobs: ExecutionJobs;
   executor_keys: ExecutorKeys;
+  machine_preparations: MachinePreparations;
   member_connection_attachments: MemberConnectionAttachments;
   memberships: Memberships;
   model_usage: ModelUsage;

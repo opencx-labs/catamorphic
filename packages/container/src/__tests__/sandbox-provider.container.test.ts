@@ -655,6 +655,125 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
     10 * MINUTES,
   );
 
+  it(
+    "streams a cache generation out as an archive and into another machine's new generation, byte for byte (ADR 0360)",
+    async () => {
+      const key = (generation: number) =>
+        cacheVolumeKey({
+          projectId: `archive-${path.basename(root)}`,
+          environment: "review",
+          name: "pnpm",
+          generation,
+        });
+      // The control plane's side of a transfer: it keeps what a machine
+      // sends and hands it back.
+      let archive = Buffer.alloc(0);
+      const machinesUsed: ContainerSandboxProvider[] = [];
+      const transfers = http.createServer((request, response) => {
+        if (request.headers.authorization !== "Bearer transfer-token") {
+          response.statusCode = 404;
+          response.end("no");
+          return;
+        }
+        if (request.method === "PUT") {
+          const parts: Buffer[] = [];
+          request.on("data", (part: Buffer) => parts.push(part));
+          request.on("end", () => {
+            archive = Buffer.concat(parts);
+            response.end("{}");
+          });
+          return;
+        }
+        response.end(archive);
+      });
+      await new Promise<void>((resolve) =>
+        transfers.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const transfer = {
+        url: `http://127.0.0.1:${portOf(transfers)}/api/cache-archives/one`,
+        headers: { authorization: "Bearer transfer-token" },
+      };
+      try {
+        // Machine A: a fill writes a generation, with files of several
+        // owners and modes, a link and something bigger than a buffer.
+        const a = provider({ setupCommand: "" });
+        machinesUsed.push(a);
+        const fill = await created(a, {
+          volumes: [{ key: key(1), path: "/cache" }],
+        });
+        const wrote = await a.executeCommand(
+          fill,
+          [
+            "mkdir -p /cache/store/v3",
+            "echo one > /cache/store/v3/package",
+            "head -c 5000000 /dev/urandom > /cache/store/blob",
+            "chmod 600 /cache/store/blob",
+            "chown 1000:1000 /cache/store/v3/package",
+            "ln -s v3/package /cache/store/latest",
+            "echo ok",
+          ].join(" && "),
+        );
+        expect(wrote.result.trim(), wrote.result).toBe("ok");
+        const listing =
+          "cd /cache && find . | sort | xargs stat -c '%n %u:%g %a %s %F' && sha256sum store/blob store/v3/package && readlink store/latest";
+        const before = await a.executeCommand(fill, listing);
+        await a.destroySandbox(fill);
+        const sent = await a.saveVolume({ key: key(1), to: transfer });
+        expect(sent.sizeBytes).toBe(archive.byteLength);
+        expect(sent.sizeBytes).toBeGreaterThan(5_000_000);
+        // A wrong token streams nothing.
+        await expect(
+          a.saveVolume({
+            key: key(1),
+            to: { ...transfer, headers: { authorization: "Bearer other" } },
+          }),
+        ).rejects.toThrow("answered 404");
+        // Only a cache generation is archived.
+        await expect(
+          a.saveVolume({ key: "not-a-cache", to: transfer }),
+        ).rejects.toThrow("Only a cache generation");
+
+        // Machine B: another worker's state on the same daemon. It has no
+        // such generation until it restores one.
+        const b = provider({
+          setupCommand: "",
+          stateDirectory: path.join(root, "state-b"),
+        });
+        machinesUsed.push(b);
+        const received = await b.restoreVolume({ key: key(7), from: transfer });
+        expect(received).toEqual(sent);
+        const reader = await created(b, {
+          volumes: [{ key: key(7), path: "/cache", readOnly: true }],
+        });
+        const after = await b.executeCommand(reader, listing);
+        expect(after.result).toBe(before.result);
+        // Nothing is left holding either generation.
+        const holders = await docker.listContainers({
+          label: ["work.sandbox.archive=1"],
+        });
+        expect(
+          holders.filter((holder) =>
+            JSON.stringify(holder.Mounts ?? []).includes(
+              `archive-${path.basename(root)}`,
+            ),
+          ),
+        ).toEqual([]);
+        // A machine that never had the generation says so.
+        await expect(
+          b.saveVolume({ key: key(1), to: transfer }),
+        ).rejects.toThrow("no longer has that cache generation");
+      } finally {
+        await new Promise((resolve) => transfers.close(resolve));
+        // The generations this test made go with it.
+        for (const used of machinesUsed)
+          await used.volumes
+            .removeAll({ destroySandboxes: true })
+            .catch(() => {});
+      }
+    },
+    10 * MINUTES,
+  );
+
   it.skipIf(process.env.WORK_TEST_CONTAINER_RUNTIME === "runc")(
     "keeps a cache read only in a review sandbox under gVisor: root with every capability and its own Docker cannot write it, even after remounting it read-write (ADR 0334)",
     async () => {

@@ -4,12 +4,14 @@ import path from "node:path";
 import { ACTIVE_TURN_STATUSES } from "@catamorphic/agent-protocol";
 import type { AgentCapabilityOptions } from "@catamorphic/core";
 import {
+  type CacheStore,
   type ConnectionActionGuard,
   type ConnectionProvider,
   FULL_TOKEN_SCOPE,
   hasTokenScope,
   type Identity,
   type ModelRequestRewrite,
+  projectPrincipalIdentity,
   startEventDispatcher,
   tokenScopesOf,
   WorkerNodesService,
@@ -127,13 +129,20 @@ import {
 import { registerShareRoutes } from "./shares/share-routes.js";
 import { shareTools } from "./shares/share-tools.js";
 import { WorkSharesService } from "./shares/shares-service.js";
+import {
+  cacheArchiveUrl,
+  registerCacheArchiveRoutes,
+} from "./workers/cache-archive-routes.js";
 import { RUNNING_TIME_FILE, startDiskCare } from "./workers/disk-care.js";
 import { HarnessSignIns } from "./workers/harness-sign-ins.js";
 import { registerMemberMachineRoutes } from "./workers/member-machine-routes.js";
 import { MemberMachines } from "./workers/member-machines.js";
 import { signInCapabilities } from "./workers/sign-ins.js";
 import { startVolumePruning } from "./workers/volume-pruning.js";
-import { WorkWorkerRegistry } from "./workers/worker-registry.js";
+import {
+  WORKER_NODE_PREFIX,
+  WorkWorkerRegistry,
+} from "./workers/worker-registry.js";
 import { registerWorkerRoutes } from "./workers/worker-routes.js";
 
 /**
@@ -212,6 +221,16 @@ export interface WorkServerHooks {
    * registry packs. With no hook, machines are enrolled by hand.
    */
   machines?: MachinesHook;
+  /**
+   * The host's cache store (ADR 0360): where every machine's copy of an
+   * Environment cache can come from. After a trusted fill publishes a cache
+   * on one machine Work saves it there, and a machine that lacks the cache
+   * restores it from there before it fills from nothing. Two verbs, `save`
+   * and `restore`, over streams; the registry ships one for a shared
+   * directory. Archives pass through this server on their way, a cache's
+   * size at a time. With no store, every machine fills its own.
+   */
+  cacheStore?: CacheStore;
   /** Mount additional host routes on the public application. */
   routes?: (args: {
     app: FastifyInstance;
@@ -637,6 +656,29 @@ async function createWorkServerInner(
       retentionDays: Math.round(
         execution.volumeRetentionMs / (24 * 60 * 60 * 1000),
       ),
+      // Machines stream archives to and from this server (ADR 0360).
+      ...(hooks.cacheStore
+        ? {
+            store: hooks.cacheStore,
+            transferUrl: ({ transferId }) =>
+              cacheArchiveUrl({ base: publicBase, transferId }),
+          }
+        : {}),
+    },
+    // A spare is handed to the first chat key placed on it, under its
+    // machine's lock (ADR 0360).
+    allocationPlaced: async ({
+      transaction,
+      workerNodeId,
+      projectId,
+      policy,
+    }) => {
+      await workers.machines.claimSpare({
+        transaction,
+        nodeId: workerNodeId,
+        projectId,
+        chatKey: policy.chatKey,
+      });
     },
     clientExecution: true,
     database: databaseConfig,
@@ -968,6 +1010,32 @@ async function createWorkServerInner(
           workers,
           controlPlaneUrl: publicBase,
           people,
+          prepare: async ({ name, project, environment, commit }) => {
+            const preparation = await core.machinePreparations.request({
+              identity: projectPrincipalIdentity({
+                tenantId: SERVER_TENANT_ID,
+                projectId: project,
+                environment,
+              }),
+              projectId: project,
+              environment,
+              machine: `${WORKER_NODE_PREFIX}${name}`,
+              ...(commit !== undefined ? { commit } : {}),
+            });
+            return {
+              project,
+              environment,
+              status:
+                preparation.status === "succeeded"
+                  ? "prepared"
+                  : preparation.status === "failed"
+                    ? "failed"
+                    : "preparing",
+              commit: preparation.commit,
+              error: preparation.error,
+              since: preparation.finishedAt ?? preparation.createdAt,
+            };
+          },
           event: async (event) => {
             await machineEvent(event).catch((error: unknown) =>
               log(
@@ -1252,6 +1320,7 @@ async function createWorkServerInner(
     done(null, payload);
   });
   registerWorkerRoutes(app, workers);
+  if (core.cacheArchives) registerCacheArchiveRoutes(app, core.cacheArchives);
   // Machines: the operator on the loopback listener, and organization
   // administrators through the API (ADR 0205).
   const machineManagement = {
