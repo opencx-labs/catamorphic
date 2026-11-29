@@ -5,6 +5,13 @@ import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { JsonObject } from "@catamorphic/agent-protocol";
+import {
+  type AttemptStart,
+  encodeLine,
+  RUNNER_PROTOCOL_VERSION,
+  type RunnerCommandFrame,
+} from "@catamorphic/agent-protocol/runner";
 import {
   commandShellFiles,
   followProcess,
@@ -723,11 +730,14 @@ describe.skipIf(!enabled)("commands apart from the agent (ADR 0332)", () => {
         "/workspace/.work-session",
         { side: "agent" },
       );
+      // The protocol's own start, typed and numbered by its package: a
+      // field or a version it gains fails here at typecheck, never as a
+      // runner that refuses its start in a container.
       const attempt = (
         harnessId: string,
-        options: Record<string, unknown>,
-      ) => ({
-        protocol: 3,
+        options: JsonObject,
+      ): AttemptStart => ({
+        protocol: RUNNER_PROTOCOL_VERSION,
         sessionId: "session",
         projectId: "project",
         turnId: `turn-${harnessId}`,
@@ -759,7 +769,7 @@ describe.skipIf(!enabled)("commands apart from the agent (ADR 0332)", () => {
           harness: { ...SEPARATE_HARNESS },
         },
       });
-      for (const [harnessId, options] of [
+      const harnesses: Array<[string, JsonObject]> = [
         [
           "acp",
           {
@@ -769,11 +779,13 @@ describe.skipIf(!enabled)("commands apart from the agent (ADR 0332)", () => {
           },
         ],
         ["claude-code", { command: "/usr/local/bin/work-probe-claude" }],
-      ] as const) {
-        const frame = `\u001e${JSON.stringify({
+      ];
+      for (const [harnessId, options] of harnesses) {
+        const start: RunnerCommandFrame = {
           id: `start-${harnessId}`,
           command: { kind: "start", attempt: attempt(harnessId, options) },
-        })}\n`;
+        };
+        const frame = encodeLine(start);
         // As Work starts it: root, in its state folder, on Bun first.
         const ran = await docker.exec({
           container: `${id}-agent`,
