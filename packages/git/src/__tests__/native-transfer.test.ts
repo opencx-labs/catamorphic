@@ -10,13 +10,20 @@ import {
   assertNativeGit,
   NativeGitUnavailableError,
   nativeGit,
+  nativeGitBytes,
+  nativeGitStream,
 } from "../native-git.js";
+import { NativeProjectRepo } from "../native-project-repo.js";
 import { cloneFromRemote, fetchFromRemote, pushToRemote } from "../network.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import { ProjectManager } from "../project-manager.js";
 import { RefMovedError } from "../ref-moved-error.js";
 import type { RemoteBackend } from "../types.js";
-import { fetchIntoMirror } from "../workspace-mirror.js";
+import {
+  fetchIntoMirror,
+  moveCheckoutBase,
+  rebaseInProgress,
+} from "../workspace-mirror.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -507,6 +514,88 @@ describe.each([
       }
     });
 
+    it("never saves a tree a base move left part way, and calls a stopped move by its name", async () => {
+      const base = await deliver();
+      const args = { tenantId: TENANT, projectId: PROJECT, sessionId: SESSION };
+      const copy = await manager.openSession(args);
+      const copyPath = copy.repoPath;
+      await copy.dispose();
+      const checkpoint = await git(copyPath, ["rev-parse", "refs/heads/main"]);
+      // Two commits that change the same line: replaying one onto the
+      // other stops on a conflict. The move's process dies there, with the
+      // rebase in progress and HEAD off the session's branch.
+      const printed = (bytes: Uint8Array) =>
+        new TextDecoder().decode(bytes).trim();
+      const commitOf = async (text: string) => {
+        const blob = printed(
+          await nativeGitBytes(
+            copyPath,
+            ["hash-object", "-w", "--stdin"],
+            new TextEncoder().encode(text),
+          ),
+        );
+        const tree = printed(
+          await nativeGitBytes(
+            copyPath,
+            ["mktree"],
+            new TextEncoder().encode(`100644 blob ${blob}\tCHANGES.md\n`),
+          ),
+        );
+        return git(copyPath, [
+          ...person,
+          "commit-tree",
+          tree,
+          "-p",
+          base,
+          "-m",
+          text,
+        ]);
+      };
+      const ours = await commitOf("ours\n");
+      const theirs = await commitOf("theirs\n");
+      await git(copyPath, ["update-ref", "--no-deref", "HEAD", ours]);
+      await git(copyPath, ["reset", "--hard", "--quiet"]);
+      await expect(
+        git(copyPath, [...person, "rebase", "--quiet", "--onto", theirs, base]),
+      ).rejects.toThrow();
+      expect(await rebaseInProgress(copyPath)).toBe(true);
+      expect(
+        await fs.readFile(path.join(copyPath, "CHANGES.md"), "utf8"),
+      ).toMatch(/<<<<<<<|theirs/);
+      // The next save does not take those files for the chat's work.
+      const saved = await manager.checkpointSession({
+        ...args,
+        message: "Save the workspace",
+        author: AUTHOR,
+        base,
+      });
+      expect(saved).toBe(checkpoint);
+      expect(await rebaseInProgress(copyPath)).toBe(false);
+      expect(await git(copyPath, ["symbolic-ref", "HEAD"])).toBe(
+        "refs/heads/main",
+      );
+      expect(await git(copyPath, ["status", "--porcelain"])).toBe("");
+      expect(
+        await fs.readFile(path.join(copyPath, "src/feature.ts"), "utf8"),
+      ).toBe("export {};\n");
+      // A move stopped for running too long is an error, not a conflict.
+      const mirrorPath =
+        manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT }) ?? "";
+      await git(copyPath, ["update-ref", "--no-deref", "HEAD", ours]);
+      await git(copyPath, ["reset", "--hard", "--quiet"]);
+      await expect(
+        moveCheckoutBase({
+          repoPath: copyPath,
+          mirrorPath,
+          pin: `refs/sessions/${SESSION}`,
+          from: base,
+          to: base,
+          update: "rebase",
+          timeoutMs: 1,
+        }),
+      ).rejects.toThrow(/took too long and was stopped/);
+    });
+
     it("saves a chat's work and brings it back on another machine", async () => {
       const base = await deliver();
       const copy = await manager.openSession({
@@ -954,3 +1043,210 @@ describe("Git in a repository Work manages runs with Work's environment, not the
     );
   });
 });
+
+describe("a tree too wide for one buffer", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-wide-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("lists more than 32 MiB of paths at a commit", async () => {
+    const work = path.join(directory, "repo");
+    await fs.mkdir(work);
+    await git(work, ["init", "--quiet", "--initial-branch=main"]);
+    // 150,000 paths of 240 characters: about 44 MiB as `ls-tree` prints
+    // them, past what one buffered command may return.
+    const count = 150_000;
+    const long = "x".repeat(200);
+    async function* stream(): AsyncGenerator<Uint8Array> {
+      const encode = (text: string) => new TextEncoder().encode(text);
+      yield encode("blob\nmark :1\ndata 5\nsame\n\n");
+      yield encode(
+        "commit refs/heads/main\ncommitter Person <person@example.test> 1700000000 +0000\ndata 5\nwide\n",
+      );
+      for (let start = 0; start < count; start += 5_000) {
+        const lines: string[] = [];
+        for (let index = start; index < Math.min(count, start + 5_000); index++)
+          lines.push(
+            `M 100644 :1 dir-${String(index % 300).padStart(3, "0")}/${long}-${String(index).padStart(8, "0")}.txt\n`,
+          );
+        yield encode(lines.join(""));
+      }
+      yield encode("\n");
+    }
+    await nativeGitStream({
+      cwd: work,
+      args: ["fast-import", "--quiet"],
+      input: stream(),
+    });
+    const repo = new NativeProjectRepo("wide", work, async () => {});
+    const blobs = await repo.listBlobsAtRef("refs/heads/main");
+    expect(blobs).toHaveLength(count);
+    expect(
+      blobs.reduce((bytes, blob) => bytes + blob.path.length + 54, 0),
+    ).toBeGreaterThan(32 * 1024 * 1024);
+    expect(
+      await repo.listFilesAtRef("refs/heads/main", { prefix: "dir-007/" }),
+    ).toHaveLength(count / 300);
+  }, 120_000);
+});
+
+/**
+ * Opt-in, with the large-history test (`WORK_TEST_LARGE_HISTORY=1`): a
+ * working tree of 40,000 files through the commands whose cost follows the
+ * tree, which a 60-second budget used to stop part way on a large
+ * repository.
+ */
+describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
+  "a working tree of tens of thousands of files",
+  () => {
+    let directory: string;
+
+    beforeEach(async () => {
+      directory = await fs.realpath(
+        await fs.mkdtemp(
+          path.join(
+            process.env.WORK_TEST_LARGE_HISTORY_DIR ?? os.tmpdir(),
+            "catamorphic-wide-tree-",
+          ),
+        ),
+      );
+    });
+
+    afterEach(async () => {
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+
+    it(
+      "is checked out, listed, saved and moved to a new base",
+      async () => {
+        const files = 40_000;
+        const upstream = path.join(directory, "upstream.git");
+        await fs.mkdir(upstream);
+        await git(upstream, [
+          "init",
+          "--quiet",
+          "--bare",
+          "--initial-branch=main",
+        ]);
+        const encode = (text: string) => new TextEncoder().encode(text);
+        const who = "committer Person <person@example.test> 1700000000 +0000\n";
+        async function* history(): AsyncGenerator<Uint8Array> {
+          yield encode(`commit refs/heads/main\nmark :1\n${who}data 5\nwide\n`);
+          for (let start = 0; start < files; start += 2_000) {
+            const lines: string[] = [];
+            for (let index = start; index < start + 2_000; index++) {
+              const body = `export const value${index} = ${index};\n`.repeat(
+                20,
+              );
+              lines.push(
+                `M 100644 inline src/pkg-${index % 400}/file-${index}.ts\ndata ${body.length}\n${body}\n`,
+              );
+            }
+            yield encode(lines.join(""));
+          }
+          yield encode("\n");
+          // The repository moves on: what the chat is later rebased onto.
+          yield encode(
+            `commit refs/heads/main\nmark :2\n${who}data 6\nlater\nfrom :1\nM 100644 inline LATER.md\ndata 6\nlater\n\n`,
+          );
+          yield encode(
+            `commit refs/heads/feature\n${who}data 8\nfeature\nfrom :1\nM 100644 inline FEATURE.md\ndata 8\nfeature\n\n`,
+          );
+        }
+        await nativeGitStream({
+          cwd: upstream,
+          args: ["fast-import", "--quiet"],
+          input: history(),
+        });
+        const first = await git(upstream, ["rev-parse", "main~1"]);
+        const later = await git(upstream, ["rev-parse", "main"]);
+        await git(upstream, ["update-ref", "refs/heads/main", first]);
+
+        const manager = new ProjectManager(
+          new FsBackend(path.join(directory, "projects")),
+          new FsRemoteBackend(path.join(directory, "origins")),
+        );
+        const timed = async <T>(name: string, work: () => Promise<T>) => {
+          const started = performance.now();
+          const result = await work();
+          timings[name] = Math.round(performance.now() - started);
+          return result;
+        };
+        const timings: Record<string, number> = {};
+        const args = {
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: SESSION,
+        };
+        await timed("attach", async () =>
+          (
+            await manager.create(TENANT, PROJECT, {
+              name: "wide",
+              cloneFrom: { url: upstream },
+            })
+          ).dispose(),
+        );
+        const mirrorPath = manager.mirrorPath(args) ?? "";
+        const pin = `refs/sessions/${SESSION}`;
+        const { commit: base } = await fetchIntoMirror({
+          mirrorPath,
+          url: upstream,
+          ref: "feature",
+          pin,
+        });
+        await timed("deliver", () =>
+          manager.setSessionBase({ ...args, pin, commit: base }),
+        );
+        const copy = await manager.openSession(args);
+        expect((await timed("list", () => copy.listFiles())).length).toBe(
+          files + 1,
+        );
+        expect((await timed("status", () => copy.status())).dirty).toBe(false);
+        await copy.writeFile("src/pkg-7/new.ts", "export {};\n");
+        await copy.dispose();
+        await timed("save", () =>
+          manager.checkpointSession({
+            ...args,
+            message: "Save the workspace",
+            author: AUTHOR,
+            base,
+          }),
+        );
+        // The repository's main moved; the chat's work is replayed onto it.
+        await git(upstream, ["update-ref", "refs/heads/main", later]);
+        const { commit: to } = await fetchIntoMirror({
+          mirrorPath,
+          url: upstream,
+          ref: "main",
+          pin: `refs/sessions/${SESSION}-move`,
+        });
+        const moved = await timed("move", () =>
+          manager.moveSessionBase({
+            ...args,
+            pin: `refs/sessions/${SESSION}-move`,
+            from: base,
+            to,
+            update: "rebase",
+            author: AUTHOR,
+          }),
+        );
+        expect(moved.status).toBe("moved");
+        const after = await manager.openSession(args);
+        expect(await after.readFile("LATER.md")).toBe("later\n");
+        // The old base's own commit is not the chat's work: it stayed behind.
+        await expect(after.readFile("FEATURE.md")).rejects.toThrow();
+        expect(await after.readFile("src/pkg-7/new.ts")).toBe("export {};\n");
+        expect((await after.status()).dirty).toBe(false);
+        await after.dispose();
+        console.log(`wide-tree ${JSON.stringify({ files, ms: timings })}`);
+      },
+      30 * 60_000,
+    );
+  },
+);

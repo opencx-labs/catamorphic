@@ -9,6 +9,7 @@ import {
   nativeGit,
   nativeGitEnvironment,
   TRANSFER_TIMEOUT_MS,
+  wasStopped,
 } from "./native-git.js";
 import type { GitCredentials } from "./types.js";
 
@@ -284,15 +285,20 @@ export async function copyFromMirror(opts: {
   assertPinRef(opts.pin);
   assertPinRef(opts.into);
   await withMirrorLock(opts.mirrorPath, () =>
-    nativeGit(opts.repoPath, [
-      "fetch",
-      "--quiet",
-      "--no-tags",
-      "--no-write-fetch-head",
-      "--end-of-options",
-      opts.mirrorPath,
-      `+${opts.pin}:${opts.into}`,
-    ]),
+    nativeGit(
+      opts.repoPath,
+      [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--end-of-options",
+        opts.mirrorPath,
+        `+${opts.pin}:${opts.into}`,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    ),
   );
 }
 
@@ -314,7 +320,10 @@ const MOVE_AUTHOR = [
  * mirror. `reset` discards the checkout's own commits and changes; `rebase`
  * replays its commits since `from` onto `to` (keeping uncommitted changes)
  * and, when that conflicts, puts everything back as it was so the caller
- * can tell the agent instead of losing work.
+ * can tell the agent instead of losing work. A move that was stopped for
+ * running too long, or that could not be undone, is an error and never a
+ * conflict: the checkout may then stand part way, and its caller puts it
+ * back before anything reads its files as work.
  */
 export async function moveCheckoutBase(opts: {
   repoPath: string;
@@ -323,6 +332,8 @@ export async function moveCheckoutBase(opts: {
   from: string;
   to: string;
   update: "reset" | "rebase";
+  /** How long the move's own Git command may run; minutes when left out. */
+  timeoutMs?: number;
 }): Promise<BaseMoveOutcome> {
   await copyFromMirror({
     mirrorPath: opts.mirrorPath,
@@ -346,29 +357,34 @@ export async function moveCheckoutBase(opts: {
   });
   const head = async () =>
     (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim();
+  const budget = opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined;
   if (opts.update === "reset") {
-    await nativeGit(opts.repoPath, [
-      "reset",
-      "--quiet",
-      "--hard",
-      "--end-of-options",
-      opts.to,
-    ]);
+    await nativeGit(
+      opts.repoPath,
+      ["reset", "--quiet", "--hard", "--end-of-options", opts.to],
+      undefined,
+      budget,
+    );
     await nativeGit(opts.repoPath, ["clean", "-fdq"]);
     return { status: "moved", head: await head() };
   }
   try {
-    await nativeGit(opts.repoPath, [
-      ...MOVE_AUTHOR,
-      "rebase",
-      "--quiet",
-      "--autostash",
-      "--onto",
-      opts.to,
-      opts.from,
-    ]);
+    await nativeGit(
+      opts.repoPath,
+      [
+        ...MOVE_AUTHOR,
+        "rebase",
+        "--quiet",
+        "--autostash",
+        "--onto",
+        opts.to,
+        opts.from,
+      ],
+      undefined,
+      budget,
+    );
     return { status: "moved", head: await head() };
-  } catch {
+  } catch (error) {
     const files = (
       await nativeGit(opts.repoPath, [
         "diff",
@@ -378,9 +394,35 @@ export async function moveCheckoutBase(opts: {
     )
       .split("\n")
       .filter(Boolean);
-    await nativeGit(opts.repoPath, ["rebase", "--abort"]).catch(() => "");
+    const undone = await nativeGit(opts.repoPath, ["rebase", "--abort"]).then(
+      () => true,
+      () => false,
+    );
+    // Stopped for taking too long is not a conflict: nothing says the
+    // commits clash, and telling the agent so would be false.
+    if (wasStopped(error))
+      throw new Error(
+        "Moving the workspace onto its new base took too long and was stopped",
+      );
+    if (!undone && (await rebaseInProgress(opts.repoPath)))
+      throw new Error(
+        `The workspace could not be put back after its move onto a new base failed: ${gitErrorText(error)}`,
+      );
     return { status: "conflict", head: await head(), files };
   }
+}
+
+/** Whether a rebase stands part way in the checkout at `repoPath`. */
+export async function rebaseInProgress(repoPath: string): Promise<boolean> {
+  for (const state of ["rebase-merge", "rebase-apply"])
+    if (
+      await fs.access(path.join(repoPath, ".git", state)).then(
+        () => true,
+        () => false,
+      )
+    )
+      return true;
+  return false;
 }
 
 /**

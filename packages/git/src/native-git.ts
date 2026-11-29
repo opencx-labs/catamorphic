@@ -18,6 +18,64 @@ const MINIMUM_GIT = [2, 32] as const;
 /** How long a command that moves a whole history may run. */
 export const TRANSFER_TIMEOUT_MS = 2 * 60 * 60_000;
 
+/**
+ * How long a command that writes or reads a whole working tree may run: a
+ * large repository's files take minutes to write out, and a command killed
+ * part way leaves the tree half written.
+ */
+export const CHECKOUT_TIMEOUT_MS = 30 * 60_000;
+
+/** The commands whose cost follows the size of the working tree. */
+const WORKING_TREE_COMMANDS: ReadonlySet<string> = new Set([
+  "add",
+  "checkout",
+  "clean",
+  "commit",
+  "diff",
+  "grep",
+  "ls-files",
+  "merge",
+  "read-tree",
+  "rebase",
+  "reset",
+  "restore",
+  "stash",
+  "status",
+]);
+
+const NETWORK_COMMANDS: ReadonlySet<string> = new Set([
+  "fetch",
+  "push",
+  "clone",
+  "ls-remote",
+]);
+
+/** The Git command an argument list runs: the first that is not an option. */
+function commandOf(args: readonly string[]): string {
+  return args.find((arg) => !arg.startsWith("-") && !arg.includes("=")) ?? "";
+}
+
+/** How long a command may run when its caller names no budget. */
+function budgetFor(args: readonly string[]): number {
+  const command = commandOf(args);
+  return NETWORK_COMMANDS.has(command)
+    ? 15 * 60_000
+    : WORKING_TREE_COMMANDS.has(command)
+      ? CHECKOUT_TIMEOUT_MS
+      : 60_000;
+}
+
+/** Whether Git was stopped for running past its budget, not by its own error. */
+export function wasStopped(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === "object" &&
+    (("killed" in error && error.killed === true) ||
+      ("signal" in error &&
+        (error.signal === "SIGTERM" || error.signal === "SIGKILL")))
+  );
+}
+
 /** The Git program is missing on this machine, or too old for Work. */
 export class NativeGitUnavailableError extends Error {
   constructor(message: string) {
@@ -256,14 +314,12 @@ export async function nativeGit(
   auth?: NativeGitAuth,
   options?: NativeGitOptions,
 ): Promise<string> {
-  // Large repository transfers need a different budget from local reads.
-  const networkOperation = ["fetch", "push", "clone", "ls-remote"].includes(
-    args.find((arg) => !arg.startsWith("-") && !arg.includes("=")) ?? "",
-  );
+  // A transfer, and a command over a whole working tree, need a different
+  // budget from a local read.
   return (
     await execute("git", ["-C", cwd, ...args], {
       env: await nativeGitEnvironment({ cwd, auth, ...options }),
-      timeout: options?.timeoutMs ?? (networkOperation ? 15 * 60_000 : 60_000),
+      timeout: options?.timeoutMs ?? budgetFor(args),
       maxBuffer: 32 * 1024 * 1024,
     }).catch((error: unknown) => {
       throw isMissingProgram(error) ? missingGit() : error;
@@ -385,6 +441,26 @@ export async function nativeGitStream(opts: {
   }
 }
 
+/**
+ * Everything Git prints as records ended by NUL (`-z`), however many there
+ * are: a listing of a large tree is read as it comes and never held as one
+ * buffer with a cap on its size.
+ */
+export async function nativeGitRecords(
+  cwd: string,
+  args: readonly string[],
+): Promise<string[]> {
+  const records: string[] = [];
+  for await (const record of nativeGitLines({
+    cwd,
+    args,
+    separator: "\0",
+    timeoutMs: CHECKOUT_TIMEOUT_MS,
+  }))
+    records.push(record);
+  return records;
+}
+
 /** The lines Git prints, one at a time, however many there are. */
 export async function* nativeGitLines(opts: {
   cwd: string;
@@ -392,6 +468,8 @@ export async function* nativeGitLines(opts: {
   input?: string;
   timeoutMs?: number;
   managed?: boolean;
+  /** What ends a record; a line break when left out. */
+  separator?: string;
 }): AsyncGenerator<string> {
   const child = spawn("git", ["-C", opts.cwd, ...opts.args], {
     env: await nativeGitEnvironment({ cwd: opts.cwd, managed: opts.managed }),
@@ -423,7 +501,7 @@ export async function* nativeGitLines(opts: {
     for await (const chunk of child.stdout) {
       if (!(chunk instanceof Uint8Array)) continue;
       const lines = (rest + decoder.decode(chunk, { stream: true })).split(
-        "\n",
+        opts.separator ?? "\n",
       );
       rest = lines.pop() ?? "";
       for (const line of lines) yield line;

@@ -40,6 +40,7 @@ import {
   copyFromMirror,
   moveCheckoutBase,
   prepareMirror,
+  rebaseInProgress,
 } from "./workspace-mirror.js";
 
 /**
@@ -132,6 +133,8 @@ export class ProjectManager {
   private draftCheck: Promise<DraftSupport> | undefined;
   /** First-time copy preparations in flight, by tenant, project, and copy. */
   private readonly preparing = new Map<string, Promise<void>>();
+  /** Copies whose base this process is moving right now. */
+  private readonly moving = new Set<string>();
 
   constructor(
     private readonly storage: StorageBackend,
@@ -408,6 +411,9 @@ export class ProjectManager {
     );
     const repo = await this.openCopy(args.tenantId, args.projectId, userId);
     try {
+      // Whoever is about to change the copy first finds it whole: a base
+      // move that stopped part way is put back on its checkpoint.
+      if (args.refresh) await this.settleInterruptedMove(repo);
       if (this.remote && (!existed || args.refresh)) {
         const fetched = await fetchRemote({
           dev: repo,
@@ -482,6 +488,46 @@ export class ProjectManager {
     }
   }
 
+  /**
+   * Put a copy back on its last checkpoint when a base move left it part
+   * way: a rebase still in progress, or HEAD off the session's branch (the
+   * process stopped mid-move, or the move's undo failed). Everything the
+   * copy held was checkpointed before the move began, so nothing is lost;
+   * left as it is, the half-moved files would be saved as the chat's work.
+   */
+  private async settleInterruptedMove(repo: ProjectRepo): Promise<void> {
+    if (!(repo instanceof NativeProjectRepo) || !repo.managed) return;
+    if (this.moving.has(repo.repoPath))
+      throw new Error(
+        "This workspace's base is being moved. Try again when that has finished.",
+      );
+    const gitdir = path.join(repo.repoPath, ".git");
+    const head = (
+      await fs.readFile(path.join(gitdir, "HEAD"), "utf8").catch(() => "")
+    ).trim();
+    if (
+      head === "ref: refs/heads/main" &&
+      !(await rebaseInProgress(repo.repoPath))
+    )
+      return;
+    const checkpoint = (
+      await nativeGit(repo.repoPath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "refs/heads/main^{commit}",
+      ]).catch(() => "")
+    ).trim();
+    // A copy with no checkpoint yet has nothing a move could have left.
+    if (!checkpoint) return;
+    await nativeGit(repo.repoPath, ["rebase", "--abort"]).catch(() => "");
+    for (const state of ["rebase-merge", "rebase-apply"])
+      await fs.rm(path.join(gitdir, state), { recursive: true, force: true });
+    await nativeGit(repo.repoPath, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    await resetSessionCheckout(repo.repoPath, checkpoint);
+    await repo.resetWorkingTree();
+  }
+
   private async checkpointCopy(args: {
     repo: ProjectRepo;
     sessionId: string;
@@ -494,6 +540,8 @@ export class ProjectManager {
     publish?: (head: string, previous: string) => Promise<void>;
   }): Promise<string> {
     const { repo } = args;
+    // Never a tree a base move left part way.
+    await this.settleInterruptedMove(repo);
     const recorded = await currentSessionWork({
       repoPath: repo.repoPath,
       sessionId: args.sessionId,
@@ -773,6 +821,8 @@ export class ProjectManager {
       refresh: true,
     });
     try {
+      // Never a tree a base move left part way.
+      await this.settleInterruptedMove(repo);
       await this.bringBase({ ...args, repo });
       const previous = await repo.resolveRef("HEAD");
       const snapshot = (await repo.status()).dirty
@@ -863,10 +913,11 @@ export class ProjectManager {
         await git(["update-ref", "--no-deref", "HEAD", commit]);
         await git(["reset", "--quiet"]);
       };
-      await stand(start);
+      this.moving.add(repo.repoPath);
       let outcome: BaseMoveOutcome;
       let moved: { tip: string; head: string } | undefined;
       try {
+        await stand(start);
         outcome = await moveCheckoutBase({
           repoPath: repo.repoPath,
           mirrorPath,
@@ -887,10 +938,18 @@ export class ProjectManager {
             head: carried ? await git(["rev-parse", `${tip}^`]) : tip,
           };
         }
+      } catch (error) {
+        // The move stopped part way (it ran too long, or could not be
+        // undone): the copy goes back to its checkpoint, which holds
+        // everything it had, before anyone reads its files as work.
+        this.moving.delete(repo.repoPath);
+        await this.settleInterruptedMove(repo).catch(() => {});
+        throw error;
       } finally {
-        // Back on the session's checkpoints, whatever happened.
-        await git(["symbolic-ref", "HEAD", "refs/heads/main"]);
+        this.moving.delete(repo.repoPath);
       }
+      // Back on the session's checkpoints.
+      await git(["symbolic-ref", "HEAD", "refs/heads/main"]);
       if (!moved) {
         await git(["reset", "--quiet"]);
         return { ...outcome, head: work.head };

@@ -8,7 +8,12 @@ import {
 } from "@catamorphic/workflow/project-layout";
 import ignore, { type Ignore } from "ignore";
 import { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
-import { hasLocalGit, nativeGit, nativeGitBytes } from "./native-git.js";
+import {
+  hasLocalGit,
+  nativeGit,
+  nativeGitBytes,
+  nativeGitRecords,
+} from "./native-git.js";
 import {
   ensurePersonalFilesExcluded,
   isPersonalFile,
@@ -337,8 +342,9 @@ export class NativeProjectRepo implements ProjectRepo {
       return files.filter((file) => file.startsWith(prefix)).sort();
     }
     const pathspec = opts?.prefix ? ["--", opts.prefix] : [];
-    const [output, removed] = await Promise.all([
-      nativeGit(this.repoPath, [
+    // Streamed: a large tree's listing has no cap on its size.
+    const [listed, removed] = await Promise.all([
+      nativeGitRecords(this.repoPath, [
         "ls-files",
         "--stage",
         "--others",
@@ -346,11 +352,16 @@ export class NativeProjectRepo implements ProjectRepo {
         "-z",
         ...pathspec,
       ]),
-      nativeGit(this.repoPath, ["ls-files", "--deleted", "-z", ...pathspec]),
+      nativeGitRecords(this.repoPath, [
+        "ls-files",
+        "--deleted",
+        "-z",
+        ...pathspec,
+      ]),
     ]);
-    const deleted = new Set(removed.split("\0"));
+    const deleted = new Set(removed);
     const files = new Set<string>();
-    for (const record of output.split("\0").filter(Boolean)) {
+    for (const record of listed.filter(Boolean)) {
       const tracked = /^(\d{6}) [a-f0-9]+ [0-3]\t(.*)$/s.exec(record);
       if (tracked?.[1] === "160000") continue;
       const file = tracked?.[2] ?? record;
@@ -386,7 +397,7 @@ export class NativeProjectRepo implements ProjectRepo {
     }
     const ref = input.ref ? await this.resolveRef(input.ref) : undefined;
     try {
-      const output = await nativeGit(this.repoPath, [
+      const found = await nativeGitRecords(this.repoPath, [
         "grep",
         "-l",
         "-I",
@@ -399,8 +410,7 @@ export class NativeProjectRepo implements ProjectRepo {
         "--",
         ...input.globs,
       ]);
-      return output
-        .split("\0")
+      return found
         .filter(Boolean)
         .map((file) => (ref ? file.slice(ref.length + 1) : file))
         .filter((file) => !isPersonalFile(file));
@@ -446,13 +456,12 @@ export class NativeProjectRepo implements ProjectRepo {
         behind: 0,
       };
     }
-    const output = await nativeGit(this.repoPath, [
+    const records = await nativeGitRecords(this.repoPath, [
       "status",
       "--porcelain=v1",
       "-z",
       "--untracked-files=all",
     ]);
-    const records = output.split("\0");
     const modifiedFiles: string[] = [];
     for (let i = 0; i < records.length; i++) {
       const record = records[i];
@@ -501,9 +510,10 @@ export class NativeProjectRepo implements ProjectRepo {
     if (paths?.length === 0) return this.resolveRef();
     if (!(await hasLocalGit({ path: this.repoPath })))
       await nativeGit(this.repoPath, ["init", "--initial-branch=main"]);
-    const allIndexed = (
-      await nativeGit(this.repoPath, ["ls-files", "-z"])
-    ).split("\0");
+    const allIndexed = await nativeGitRecords(this.repoPath, [
+      "ls-files",
+      "-z",
+    ]);
     if (allIndexed.some(isPersonalFile))
       throw new Error(
         "Personal files are tracked. Remove them from the git index before checkpointing or sharing this project.",
@@ -694,23 +704,20 @@ export class NativeProjectRepo implements ProjectRepo {
     opts?: { prefix?: string },
   ): Promise<Array<{ path: string; oid: string }>> {
     const sha = await this.resolveRef(ref);
-    const output = await nativeGit(this.repoPath, [
+    const listed = await nativeGitRecords(this.repoPath, [
       "ls-tree",
       "-r",
       "-z",
       sha,
       ...(opts?.prefix ? ["--", opts.prefix] : []),
     ]);
-    return output
-      .split("\0")
-      .filter(Boolean)
-      .flatMap((entry) => {
-        const tab = entry.indexOf("\t");
-        const [, type, oid] = entry.slice(0, tab).split(" ");
-        return type === "blob" && oid && !isPersonalFile(entry.slice(tab + 1))
-          ? [{ path: entry.slice(tab + 1), oid }]
-          : [];
-      });
+    return listed.filter(Boolean).flatMap((entry) => {
+      const tab = entry.indexOf("\t");
+      const [, type, oid] = entry.slice(0, tab).split(" ");
+      return type === "blob" && oid && !isPersonalFile(entry.slice(tab + 1))
+        ? [{ path: entry.slice(tab + 1), oid }]
+        : [];
+    });
   }
   async readBlobAtRef(
     ref: string,
