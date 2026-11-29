@@ -4,7 +4,9 @@ import {
   launchApp,
   NEW_TAB_INPUT,
   openProjectSwitcher,
+  pageHoldsKeys,
   setReactValueJs,
+  type WaitOptions,
   workspaceDomHelpersJs,
 } from "./harness.js";
 import { addSidebarSections, CHATS_SECTION } from "./sidebar-config.js";
@@ -14,8 +16,15 @@ let folderId: string;
 const helpers = `${setReactValueJs} ${workspaceDomHelpersJs} const button = text => $$('button').find(b => !b.closest('[inert]') && b.textContent.trim() === text);`;
 const run = <T>(body: string) =>
   app.eval<T>(`(() => { ${helpers} ${body} })()`);
-const wait = (body: string) =>
-  app.waitFor(`(() => { ${helpers} return (${body}); })()`);
+const wait = (body: string, opts?: WaitOptions) =>
+  app.waitFor(`(() => { ${helpers} return (${body}); })()`, opts);
+/** Who has the keys, for a wait on focus that timed out. */
+const focusState = `(() => { const active = document.activeElement; return JSON.stringify({
+  windowHasFocus: document.hasFocus(),
+  active: active && [active.tagName, active.getAttribute('aria-label'), active.getAttribute('data-composer-input') !== null ? 'composer: ' + active.textContent : null],
+  composers: [...document.querySelectorAll('[data-composer-input]')].map((el) => el.textContent),
+  pages: [...document.querySelectorAll('webview')].map((view) => view.getAttribute('src')),
+}); })()`;
 /**
  * Drives the shared tree drag model the way a pointer would: dragstart on
  * the source, then dragover and drop on the target at a point inside it.
@@ -80,6 +89,14 @@ describe("drag tabs and chats into bookmarks", () => {
     );
     await app.press("Enter");
     await wait("!!$('aside [data-point-key^=\"browser:\"]')");
+    // A page opened from the address bar takes the keys once it is ready,
+    // however long its load takes (browser-screen's focusPage), and yields
+    // only to a person's key or press. The next test opens a chat and
+    // focuses its composer from script, which is neither: a page still on
+    // its way took the keys from that composer afterwards, and the wait
+    // before the test's Enter never came true (macOS CI; 9 of 30 runs in a
+    // loaded Linux desktop). The page has them before anything else runs.
+    await pageHoldsKeys(app, { explain: focusState });
     await drop(
       'aside [data-point-key^="browser:"]',
       `[data-tree-id="${folderId}"]`,
@@ -106,6 +123,7 @@ describe("drag tabs and chats into bookmarks", () => {
     // The native Enter goes to the focused element: the composer with the text.
     await wait(
       "document.hasFocus() && document.activeElement?.matches('[data-composer-input]') && document.activeElement.textContent.includes('remember this pinned conversation')",
+      { label: "the composer with the text has the keys", explain: focusState },
     );
     await app.press("Enter");
     await wait("!!$('aside [data-session-id]')");
