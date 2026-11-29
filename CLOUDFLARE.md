@@ -176,7 +176,7 @@ not retain an older certificate bundle or runtime.
 
 `ArtifactsClient` provisions repositories and mints short-lived Git tokens.
 `ArtifactsRemoteBackend` exposes the generic `RemoteBackend` contract and syncs
-its mirror with the Git program (ADR 0356), so the host needs Git 2.30 or
+its mirror with the Git program (ADR 0356), so the host needs Git 2.32 or
 newer. Hosts can choose it without changing the sandbox provider.
 
 Artifacts access depends on the account's current product entitlement. Provision

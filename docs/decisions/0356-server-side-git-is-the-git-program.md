@@ -25,7 +25,7 @@ class, `NativeProjectRepo`, is a person's folder or a copy Work manages
 (`managed`: never follows a link, resolves only plain ref names, always
 records the commit it is asked for). `ProjectRepoImpl`, `pull`, and the
 `native` switches are removed; no package depends on the library. A missing
-Git is a plain error at first use, and the stock server checks for Git 2.30 or
+Git is a plain error at first use, and the stock server checks for Git 2.32 or
 newer at startup.
 
 **An origin takes and gives whole histories as packs.** `OriginRepo` gains

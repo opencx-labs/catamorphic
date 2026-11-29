@@ -13,7 +13,7 @@ For more than one machine, read [Machines: control plane, replicas, and workers]
 One process, zero external services by default: PGlite, bare Git origins,
 and local-process execution under one data directory (`/data` in the image).
 It is **single-tenant only**: local-process execution gives processes the
-host's filesystem and network (ADR 0047). It needs the Git program, 2.30 or
+host's filesystem and network (ADR 0047). It needs the Git program, 2.32 or
 newer, on its machine and stops at startup with a plain reason without it
 (ADR 0356): every repository it keeps is read and written with Git, in packs,
 so a repository's size is bounded by the disk, not by memory. An attached
