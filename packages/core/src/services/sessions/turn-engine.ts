@@ -37,7 +37,7 @@ import {
   withSpan,
   withTelemetryContext,
 } from "@catamorphic/otel";
-import type { Span } from "@opentelemetry/api";
+import { type Span, trace } from "@opentelemetry/api";
 import {
   type Kysely,
   type RawBuilder,
@@ -421,6 +421,20 @@ const STEER_RESTART_CONTINUE =
  */
 export function steeredTurnId(turnId: string, itemId: string): string {
   return derivedId(turnId, `steer:${itemId}`);
+}
+
+/** How a turn settled, on its `agent.turn` span (ADR 0357). */
+function recordEnding(input: {
+  turn: Pick<Turn, "status" | "ending">;
+  continued: boolean;
+}): void {
+  trace.getActiveSpan()?.setAttributes({
+    "catamorphic.agent.turn.status": input.turn.status,
+    ...(input.turn.ending
+      ? { "catamorphic.agent.turn.ending": input.turn.ending.cause }
+      : {}),
+    "catamorphic.agent.turn.continued": input.continued,
+  });
 }
 
 /** How many of an attempt's answers time the trip back (ADR 0357). */
@@ -4168,6 +4182,7 @@ export class TurnEngine {
         .executeTakeFirst();
       reply = replyRow ? itemFromRow(replyRow) : null;
     });
+    recordEnding({ turn: settled, continued });
     await this.deps.host
       .settled({
         identity: input.identity,
@@ -4408,6 +4423,10 @@ export class TurnEngine {
       await queue.release(trx, { turnId: turn.id });
     });
     if (local.channel) await local.channel.kill().catch(() => {});
+    recordEnding({
+      turn: { status: "interrupted", ending },
+      continued,
+    });
     await this.deps.host
       .settled({
         identity: ctx.identity,
