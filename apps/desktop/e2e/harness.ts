@@ -806,6 +806,34 @@ export const setReactValueJs = `const setReactValue = (el, value) => {
   };`;
 
 /**
+ * Page-side helper source for suite `helpers` strings: whether a chat's
+ * turn has ended, so a message sent now starts a turn of its own instead
+ * of reaching the one still finishing (ADR 0240). `section` is the chat
+ * (its `section[aria-label]`).
+ *
+ * The stop button alone does not say so. It is also away while a question
+ * waits, and an answer just sent leaves the question waiting until the
+ * server has taken it: a message sent in that moment was steered into the
+ * turn still running, and the turn it should have started never came.
+ * The chat's own status says whether its turn works or waits, and the
+ * activity line stays from the moment a message is on its way until the
+ * turn's last words are in.
+ */
+export const turnEndedJs = `const turnEnded = (section) => {
+    if (!section || section.querySelector('[data-testid="chat-stop"], [data-testid="chat-activity"]')) return false;
+    const status = section.querySelector('[data-testid="session-inspector-trigger"]')?.getAttribute('aria-label');
+    return !!status && !/, (Working|Waiting for your answer), /.test(status);
+  };`;
+
+/** What a chat says of its turn, for a wait on {@link turnEndedJs} that timed out. */
+export const turnStateJs = `const turnState = (section) => JSON.stringify({
+    status: section?.querySelector('[data-testid="session-inspector-trigger"]')?.getAttribute('aria-label') ?? null,
+    stop: !!section?.querySelector('[data-testid="chat-stop"]'),
+    activity: section?.querySelector('[data-testid="chat-activity"]')?.textContent ?? null,
+    log: (section?.querySelector('[role="log"]')?.textContent ?? '').slice(-200),
+  });`;
+
+/**
  * Makes the app's window the key window, as a person working in it has.
  * Electron's `sendInputEvent` reaches a page only while its window is
  * focused, and on macOS a test app can start out inactive.
