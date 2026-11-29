@@ -232,6 +232,7 @@ export interface AgentTurnAttempts {
   started_at: Timestamp | null;
   status: string;
   turn_id: string;
+  workspace_joined_at: Timestamp | null;
 }
 
 export interface AgentTurnCommands {
@@ -632,6 +633,7 @@ export interface ExecutionAllocations {
   waited_since: Timestamp | null;
   worker_node_id: string | null;
   workload_kind: string;
+  workspace_prepared: Json | null;
 }
 
 export interface ExecutionJobs {

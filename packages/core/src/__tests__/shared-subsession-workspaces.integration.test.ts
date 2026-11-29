@@ -163,6 +163,10 @@ describe("subagents of a server agent (ADR 0322)", () => {
   let pullRequestHead: string;
   let sessions: AgentSessionsService;
   let machine: LocalProcessSandboxProvider;
+  /** Milliseconds each call into a sandbox takes on top of its own. */
+  let sandboxCallMs = 0;
+  /** The calls made into sandboxes while they were slowed, by method. */
+  const sandboxCalls: string[] = [];
   const allocations = new ExecutionAllocationsService(db);
 
   const session = (id: string) =>
@@ -322,6 +326,26 @@ describe("subagents of a server agent (ADR 0322)", () => {
     machine = ownedSandboxes.track(
       new LocalProcessSandboxProvider({ root: path.join(tmpDir, "machine") }),
     );
+    // The same machine as a worker far away answers: every call into a
+    // sandbox takes `sandboxCallMs` longer. Zero unless a test sets it.
+    const slowed = <T extends object>(target: T): T =>
+      new Proxy(target, {
+        get(inner, property, receiver) {
+          const value: unknown = Reflect.get(inner, property, receiver);
+          if (property === "processes" && value && typeof value === "object")
+            return slowed(value);
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            const call = () => Reflect.apply(value, inner, args);
+            if (sandboxCallMs === 0 || typeof property !== "string")
+              return call();
+            sandboxCalls.push(property);
+            return new Promise((resolve) =>
+              setTimeout(resolve, sandboxCallMs),
+            ).then(call);
+          };
+        },
+      });
     const binding: EnvironmentRuntimeBinding = {
       descriptor: {
         id: "machine",
@@ -333,7 +357,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
         capabilities: [],
         resources: {},
       },
-      sandboxProvider: machine,
+      sandboxProvider: slowed(machine),
     };
     const projectEnvironments = new ProjectEnvironmentsService(
       db,
@@ -411,7 +435,20 @@ describe("subagents of a server agent (ADR 0322)", () => {
         ],
       },
     };
-    const agents = [agent, publisher, sealed, analyst, strict];
+    // A coordinator that starts a whole panel at once, as a pull request
+    // reviewer does.
+    const coordinator: RegisteredCodingAgent = {
+      ...agent,
+      id: "coordinator",
+      delegation: {
+        enabled: true,
+        maxConcurrentChildren: 30,
+        agents: [
+          { agent: "self", model: "any", effort: "any", delegate: false },
+        ],
+      },
+    };
+    const agents = [agent, publisher, sealed, analyst, strict, coordinator];
     sessions = new AgentSessionsService(db, {
       hostId: "shared-subsessions-host",
       // Short, so a claim another replica takes is noticed at once.
@@ -822,12 +859,19 @@ describe("subagents of a server agent (ADR 0322)", () => {
           .executeTakeFirst(),
       ),
     );
-    // The setup is due again, as after an edit to it, while the child works.
+    // The setup is due again, as after an edit to it, while the child
+    // works: the sandbox records none, and the workspace is no longer
+    // prepared with it (ADR 0358).
     await machine.executeCommand(
       await sandboxOf(parent.id),
       "rm -f .work-session/setup.done",
       { cwd: "/workspace" },
     );
+    await db
+      .updateTable("execution_allocations")
+      .set({ workspace_prepared: null })
+      .where("id", "=", (await session(parent.id)).allocation_id ?? "")
+      .execute();
     // Its grants stay: the parent's turn sets nothing up meanwhile.
     await sessions.sendMessage(identity, projectId, parent.id, "Next");
     expect(calls).toBe(1);
@@ -844,7 +888,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
   it("delivers nothing more to a sandbox once its workspace claim could be lost", async () => {
     const service = sessions as unknown as {
       prepareSandboxGit(input: unknown): Promise<unknown>;
-      prepareSandboxSecrets(input: unknown): Promise<unknown>;
+      applySandboxSecrets(input: unknown): Promise<unknown>;
     };
     const git = vi
       .spyOn(service, "prepareSandboxGit")
@@ -870,7 +914,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
           },
         ];
       });
-    const secrets = vi.spyOn(service, "prepareSandboxSecrets");
+    const secrets = vi.spyOn(service, "applySandboxSecrets");
     try {
       const parent = await sessions.create(identity, projectId, {
         workspace: { ref: "pr" },
@@ -1383,6 +1427,18 @@ describe("subagents of a server agent (ADR 0322)", () => {
       "[[wait 8000]] Working with the token",
     );
     await until("the secret is set", secretsSet);
+    // The workspace was prepared with it already (ADR 0358), so the turn
+    // works with it as soon as its harness runs.
+    await until("the owner's turn works", async () =>
+      Boolean(
+        await db
+          .selectFrom("agent_turns")
+          .select("id")
+          .where("session_id", "=", parent.id)
+          .where("status", "=", "running")
+          .executeTakeFirst(),
+      ),
+    );
     // Someone else writes to the child: a turn the owner did not write.
     const other: Identity = {
       tenantId: identity.tenantId,
@@ -1494,4 +1550,85 @@ describe("subagents of a server agent (ADR 0322)", () => {
     expect(last).toContain("Steered:");
     expect(last).toContain("Verdict: approve");
   }, 120_000);
+  it("starts a panel of subagents in one prepared workspace together, none waiting behind another", async () => {
+    const parent = await sessions.create(identity, projectId, {
+      agentId: "coordinator",
+      workspace: { ref: "pr" },
+    });
+    await sessions.sendMessage(identity, projectId, parent.id, "Look around");
+    const CALL_MS = 150;
+    /** Start `count` subagents at once; how long until all of them ran. */
+    const startPanel = async (count: number) => {
+      sandboxCalls.length = 0;
+      sandboxCallMs = CALL_MS;
+      const began = Date.now();
+      try {
+        const children = await Promise.all(
+          Array.from({ length: count }, (_, index) =>
+            sessions.createSubsession(identity, projectId, parent.id, {
+              task: `Review part ${index}`,
+            }),
+          ),
+        );
+        const ids = children.map((child) => child.session.id);
+        const attempts = () =>
+          db
+            .selectFrom("agent_turn_attempts")
+            .select(["session_id", "provider_started_at", "phases"])
+            .where("session_id", "in", ids)
+            .execute();
+        await until(
+          "every subagent's harness started",
+          async () =>
+            (await attempts()).filter((row) => row.provider_started_at)
+              .length === count,
+          120_000,
+        );
+        const started = await attempts();
+        const elapsed =
+          Math.max(
+            ...started.map((row) => row.provider_started_at?.getTime() ?? 0),
+          ) - began;
+        const calls = sandboxCalls.length;
+        const methods: Record<string, number> = {};
+        for (const method of sandboxCalls)
+          methods[method] = (methods[method] ?? 0) + 1;
+        sandboxCallMs = 0;
+        await until(
+          "the panel rests",
+          async () => {
+            for (const id of [parent.id, ...ids])
+              if (!(await idle(id))) return false;
+            return true;
+          },
+          120_000,
+        );
+        const waited = started.filter((row) =>
+          JSON.stringify(row.phases).includes("workspace.wait"),
+        ).length;
+        return { elapsed, waited, calls, methods };
+      } finally {
+        sandboxCallMs = 0;
+      }
+    };
+    const few = await startPanel(2);
+    const many = await startPanel(12);
+    console.info(
+      `[workspace-start] 2 subagents: ${few.elapsed} ms, ${few.calls} sandbox calls, ${few.waited} waited; 12 subagents: ${many.elapsed} ms, ${many.calls} sandbox calls, ${many.waited} waited`,
+    );
+    if (process.env.WORK_FANOUT_NUMBERS)
+      await fs.writeFile(
+        process.env.WORK_FANOUT_NUMBERS,
+        JSON.stringify({ few, many }),
+      );
+    // Nothing changed in the workspace, so nobody waited for it.
+    expect(few.waited).toBe(0);
+    expect(many.waited).toBe(0);
+    // Each start makes its own few calls into the sandbox beside the
+    // others': together they took less than half of what those calls take
+    // one after another, as they ran while every start held the claim.
+    expect(many.elapsed).toBeLessThan((many.calls * CALL_MS) / 2);
+    // And a start costs the same few calls however many start with it.
+    expect(many.calls / 12).toBeLessThanOrEqual(few.calls / 2 + 1);
+  }, 300_000);
 });

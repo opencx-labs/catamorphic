@@ -226,7 +226,10 @@ import {
   deliverPersonalEnvironment,
   removePersonalEnvironment,
 } from "./personal-environment-delivery.js";
-import type { PersonalEnvironmentService } from "./personal-environment-service.js";
+import type {
+  PersonalEnvironmentService,
+  UnsealedPersonalEnvironment,
+} from "./personal-environment-service.js";
 import {
   PLACEMENT_WAIT_FRESH_SECONDS,
   type PlacementWait,
@@ -280,7 +283,7 @@ import {
   saveSessionWorkspace,
 } from "./sandbox-sync.js";
 import { nextScheduledTime } from "./schedules-service.js";
-import type { SecretsService } from "./secrets-service.js";
+import type { SandboxSecrets, SecretsService } from "./secrets-service.js";
 import {
   SessionMailboxesService,
   type SessionMailboxItem,
@@ -408,6 +411,17 @@ import {
   type TurnProgress,
   turnState,
 } from "./sessions/turn-stalls.js";
+import {
+  clearPreparedWorkspace,
+  joinPreparedWorkspace,
+  PERSONAL_SETUP_UNKNOWN,
+  preparedFor,
+  readPreparedWorkspace,
+  recordPreparedWorkspace,
+  sameSetup,
+  stampDigest,
+  type WantedWorkspace,
+} from "./sessions/workspace-stamp.js";
 import { UserNotificationsService } from "./user-notifications-service.js";
 import { temporaryVolumes, temporaryVolumesNote } from "./volume-holds.js";
 import type {
@@ -440,6 +454,7 @@ import {
   type SetupSandbox,
   sessionDirectory,
   setupClaimWaitMs,
+  setupFingerprint,
   type WorkspaceSetupOutcome,
   workspaceSetupFailedNote,
   workspaceSetupNetworkRefusedNote,
@@ -7026,11 +7041,200 @@ export class AgentSessionsService {
     const nativeSetup = this.nativeAgentCheckout?.setup?.bind(
       this.nativeAgentCheckout,
     );
+    // How the turn's harness reaches its model: its owner's own sign-in
+    // (ADR 0199), or the gateway grant its sandbox was given (ADR 0180).
+    const useModels = (models: readonly SandboxModelGateway[]) => {
+      if (agent.signIn) {
+        // The owner's own sign-in, mounted from the machine's disk (ADR 0199).
+        if (!ownerAuthored)
+          throw new Error(
+            `This chat runs on its owner's own ${SIGN_IN_SPECS[agent.signIn].name} sign-in, so only they can send it messages.`,
+          );
+        if (!runtime.signInHome)
+          throw new Error(
+            `This machine has no ${SIGN_IN_SPECS[agent.signIn].name} sign-in for this chat's owner. Sign in on the machine (work worker sign-in ${agent.signIn}) or move the chat.`,
+          );
+        modelAccess = { kind: "sign_in", home: runtime.signInHome };
+        ownerOnly = true;
+        ownerOnlyBecause = "sign-in";
+      } else if (agent.harness.placement === "sandbox") {
+        const gateway = agent.modelConnection
+          ? models.find((model) => model.alias === agent.modelConnection)
+          : undefined;
+        if (!gateway)
+          throw new Error(
+            "This agent reaches its model through the gateway, and this chat has no model connection: bind one in the agent's Environment and name it in the agent's credentials.",
+          );
+        modelAccess = {
+          kind: "gateway",
+          api: gateway.api,
+          baseUrl: gateway.baseUrl,
+          grantDirectory: gateway.grantDirectory,
+        };
+      }
+    };
+    // What this turn would prepare its workspace with (ADR 0358), from
+    // what the control plane knows: undefined while the workspace has no
+    // sandbox in use, which only a turn holding its claim makes.
+    const wantedNow = async () => {
+      const current = await this.db
+        .selectFrom("agent_sessions")
+        .selectAll()
+        .where("id", "=", sessionId)
+        .executeTakeFirstOrThrow();
+      const standing = await this.standingWorkspace({
+        session: current,
+        runtime,
+      });
+      if (!standing) return undefined;
+      const deliveries = await this.decideWorkspaceDeliveries({
+        identity,
+        projectId,
+        session: current,
+        runtime,
+        allocationId: setupGate?.allocationId,
+        ownerAuthored,
+      });
+      const wanted: WantedWorkspace = {
+        build: standing.build,
+        base: standing.base,
+        environment: setupFingerprint(runtime.setup?.command),
+        deliveries: deliveries.fingerprint,
+        // A shared subsession never sets up a workspace whose setup has a
+        // network of its own (ADR 0322): it takes it as it was set up.
+        ...(deliveries.personal &&
+        !(current.workspace_session_id && setupNetwork.widens)
+          ? { personal: setupFingerprint(deliveries.personal.command) }
+          : {}),
+      };
+      return { current, standing, deliveries, wanted };
+    };
+    // A workspace prepared with what this turn would prepare it with is
+    // joined as it stands (ADR 0358): the turn waits behind nobody, reads
+    // nothing back from the sandbox and delivers only what is its own, its
+    // attempt's model grant. False when the workspace is not prepared with
+    // it: the turn then takes the workspace's claim and prepares it.
+    const joinPrepared = async (gate: {
+      allocationId: string;
+      seen: string | null;
+    }): Promise<boolean> => {
+      const provider = runtime.provider;
+      if (!provider) return false;
+      const now = await wantedNow();
+      if (!now) return false;
+      const { current, standing, deliveries, wanted } = now;
+      const stored = await readPreparedWorkspace({
+        db: this.db,
+        allocationId: gate.allocationId,
+      });
+      if (!stored || !preparedFor(stored, wanted)) return false;
+      // A sandbox that stopped is started under the claim, with the rest.
+      const status = await provider
+        .getSandboxStatus(wanted.build)
+        .catch(() => undefined);
+      if (status !== "started") return false;
+      const prepared = await joinPreparedWorkspace({
+        db: this.db,
+        allocationId: gate.allocationId,
+        attemptId: input.attempt.id,
+        wanted,
+      });
+      if (!prepared) return false;
+      if (current.sandbox_id !== standing.sandboxId)
+        await this.db
+          .updateTable("agent_sessions")
+          .set({ sandbox_id: standing.sandboxId })
+          .where("id", "=", sessionId)
+          .execute();
+      session = { ...current, sandbox_id: standing.sandboxId };
+      workspace = {
+        workingDirectory: this.projectDir(provider),
+        sandboxProviderId: wanted.build,
+      };
+      await this.keepConnectionGrants(sessionId);
+      const grants = {
+        identity,
+        projectId,
+        sessionId,
+        ...(session.workspace_session_id
+          ? { workspaceSessionId: session.workspace_session_id }
+          : {}),
+        allocationId: gate.allocationId,
+        modelTurn: {
+          turnId: turn.id,
+          attemptId: input.attempt.id,
+          leaseToken: input.leaseToken,
+        },
+        provider,
+        sandboxProviderId: wanted.build,
+        renewOnly: true,
+      };
+      // The turn's own: its attempt's model grant, published where only its
+      // harness reads it (ADR 0293), with the workspace's grants renewed.
+      // The Git configuration and variables are the workspace's, written
+      // when it was prepared.
+      useModels(
+        await this.configureSandboxGateway(grants).catch((error: unknown) => {
+          console.warn(
+            `[catamorphic] Could not configure the gateway for session ${sessionId}`,
+            error,
+          );
+          return [];
+        }),
+      );
+      // What a setup that ran while this turn started told its agent.
+      const reused = await this.reusableSetup({ ...gate, build: wanted.build });
+      if (reused?.note) notes.push(reused.note);
+      if (runtime.setup?.network && setupNetwork.refusal)
+        notes.push(
+          workspaceSetupNetworkRefusedNote({ reason: setupNetwork.refusal }),
+        );
+      const delivery = deliveries.secrets;
+      if (delivery.note) notes.push(delivery.note);
+      if (delivery.ownerOnly) {
+        ownerOnly = true;
+        ownerOnlyBecause ??= "credentials";
+      }
+      secrets = delivery.values;
+      // This chat works beside the values from here on: it masks them
+      // (ADR 0206), though another turn wrote them into the workspace.
+      if (Object.keys(delivery.values).length > 0)
+        await this.secrets?.rememberDelivery({
+          tenantId: identity.tenantId,
+          sessionId,
+          variables: delivery.values,
+        });
+      if (deliveries.files.fingerprint.state === "delivered") {
+        if (prepared.files.note) notes.push(prepared.files.note);
+        if (prepared.files.delivered) {
+          ownerOnly = true;
+          ownerOnlyBecause ??= "credentials";
+        }
+      }
+      if (
+        ownerAuthored &&
+        deliveries.besideOthers &&
+        runtime.personalCredentials
+      )
+        notes.push(PERSONAL_FILES_BESIDE_OTHERS_NOTE);
+      this.startGrantRenewal(grants);
+      return true;
+    };
     // Work under the setup claim stops once the claim could be lost.
     const prepareWorkspace = async (claim?: AbortSignal) => {
       const signal = claim
         ? AbortSignal.any([input.signal, claim])
         : input.signal;
+      // The workspace is being changed from here on (ADR 0358): no turn
+      // finds it prepared until this one has prepared it whole, and every
+      // turn that joined it before is seen working there by what follows.
+      const preparedBefore =
+        setupGate && claim
+          ? await clearPreparedWorkspace({
+              db: this.db,
+              allocationId: setupGate.allocationId,
+            })
+          : null;
       workspace = await this.ensureWorkspace(
         identity,
         projectId,
@@ -7214,59 +7418,30 @@ export class AgentSessionsService {
           ...(runtime.checkout ? { checkout: runtime.checkout } : {}),
           phases,
         });
-        if (agent.signIn) {
-          // The owner's own sign-in, mounted from the machine's disk (ADR 0199).
-          if (!ownerAuthored)
-            throw new Error(
-              `This chat runs on its owner's own ${SIGN_IN_SPECS[agent.signIn].name} sign-in, so only they can send it messages.`,
-            );
-          if (!runtime.signInHome)
-            throw new Error(
-              `This machine has no ${SIGN_IN_SPECS[agent.signIn].name} sign-in for this chat's owner. Sign in on the machine (work worker sign-in ${agent.signIn}) or move the chat.`,
-            );
-          modelAccess = { kind: "sign_in", home: runtime.signInHome };
-          ownerOnly = true;
-          ownerOnlyBecause = "sign-in";
-        } else if (agent.harness.placement === "sandbox") {
-          const gateway = agent.modelConnection
-            ? models.find((model) => model.alias === agent.modelConnection)
-            : undefined;
-          if (!gateway)
-            throw new Error(
-              "This agent reaches its model through the gateway, and this chat has no model connection: bind one in the agent's Environment and name it in the agent's credentials.",
-            );
-          modelAccess = {
-            kind: "gateway",
-            api: gateway.api,
-            baseUrl: gateway.baseUrl,
-            grantDirectory: gateway.grantDirectory,
-          };
-        }
+        useModels(models);
         // The owner's credentials sit in a workspace only while every turn
         // working in it is the owner's own (ADRs 0199, 0322): in a shared
-        // one, the other sessions' turns count too.
-        const others =
-          setupGate && placementOwner(session.external_user_id) !== null
-            ? await this.otherWorkspaceTurns({
-                allocationId: setupGate.allocationId,
-                sessionId,
-                projectId,
-                owner: session.external_user_id,
-              })
-            : [];
-        const besideOthers = others.some((other) => !other.ownerAuthored);
-        const credentialsAllowed = ownerAuthored && !besideOthers;
-        signal.throwIfAborted();
-        const delivery = await this.prepareSandboxSecrets({
+        // one, the other sessions' turns count too. Decided once, from
+        // what the control plane knows, then applied to the sandbox: what
+        // is decided is what the workspace is recorded as prepared with.
+        const deliveries = await this.decideWorkspaceDeliveries({
           identity,
           projectId,
           session,
-          environment: runtime.environmentName,
-          isolated: runtime.isolated === true,
+          runtime,
+          allocationId: setupGate?.allocationId,
+          ownerAuthored,
+        });
+        const { others, besideOthers, credentialsAllowed } = deliveries;
+        const delivery = deliveries.secrets;
+        signal.throwIfAborted();
+        await this.applySandboxSecrets({
+          identity,
+          projectId,
+          session,
           provider: runtime.provider,
           sandboxProviderId,
-          ownerAuthored: credentialsAllowed,
-          ...(ownerAuthored && besideOthers ? { besideOthers: true } : {}),
+          decided: delivery,
         });
         if (delivery.note) notes.push(delivery.note);
         if (delivery.ownerOnly) {
@@ -7275,14 +7450,13 @@ export class AgentSessionsService {
         }
         secrets = delivery.values;
         signal.throwIfAborted();
-        const files = await this.preparePersonalFiles({
+        const files = await this.applyPersonalFiles({
           identity,
           projectId,
           session,
-          allowed: runtime.personalCredentials === true,
           provider: runtime.provider,
           sandboxProviderId,
-          ownerAuthored: credentialsAllowed,
+          decided: deliveries.files,
         });
         if (files.note) notes.push(files.note);
         if (files.delivered) {
@@ -7364,6 +7538,9 @@ export class AgentSessionsService {
                 environment: runtime.setup,
                 personalAllowed:
                   runtime.personalCredentials === true && credentialsAllowed,
+                ...(deliveries.personal
+                  ? { personal: deliveries.personal }
+                  : {}),
                 ownerAuthored: credentialsAllowed,
                 moved,
                 phases,
@@ -7404,8 +7581,53 @@ export class AgentSessionsService {
             note: [widenedNote, earlyNote, setupNote]
               .filter(Boolean)
               .join("\n\n"),
+            settled:
+              (onNetwork?.settled ?? true) &&
+              (early?.settled ?? true) &&
+              (setup?.settled ?? true),
           });
         signal.throwIfAborted();
+        // What the workspace is prepared with now (ADR 0358), for the turns
+        // that start beside this one: recorded only once its setup settled
+        // (a failed or deferred one is asked again by the next turn, under
+        // the claim), and never from a claim that could be lost.
+        const settled = reused
+          ? reused.settled
+          : !othersRun &&
+            (onNetwork?.settled ?? true) &&
+            (early?.settled ?? true) &&
+            (setup ? setup.settled : !prepared.due);
+        const standsOn = parseWorkspaceBase(
+          (await this.workspaceSession(session)).workspace,
+        )?.commit;
+        if (setupGate && claim && settled && standsOn) {
+          const stamp = {
+            build: sandboxProviderId,
+            base: standsOn,
+            environment: setupFingerprint(runtime.setup?.command),
+            deliveries: deliveries.fingerprint,
+          };
+          await recordPreparedWorkspace({
+            db: this.db,
+            allocationId: setupGate.allocationId,
+            attemptId: input.attempt.id,
+            prepared: {
+              ...stamp,
+              // The owner's own setup ran here only where this turn might
+              // run it; otherwise it is as an earlier turn's setup left it.
+              personal:
+                setup && deliveries.personal
+                  ? setupFingerprint(deliveries.personal.command)
+                  : preparedBefore && sameSetup(preparedBefore, stamp)
+                    ? preparedBefore.personal
+                    : PERSONAL_SETUP_UNKNOWN,
+              files: {
+                delivered: files.delivered,
+                ...(files.note ? { note: files.note } : {}),
+              },
+            },
+          });
+        }
         if (session.allocation_id)
           this.startGrantRenewal({
             identity,
@@ -7445,24 +7667,47 @@ export class AgentSessionsService {
         if (setup.note) notes.push(setup.note);
       }
     };
-    if (setupGate)
-      await withReplicaClaim({
-        db: this.db,
-        name: `workspace-setup:${setupGate.allocationId}`,
-        ttlSeconds: this.workspaceClaimSeconds,
-        // As long as the parts the holder may run (ADR 0324).
-        waitMs: setupClaimWaitMs({
-          timeoutMinutes:
-            runtime.setup?.timeoutMinutes ?? DEFAULT_SETUP_TIMEOUT_MINUTES,
-          command: runtime.setup?.command,
-          hook: hookBound,
-          personalAllowed: runtime.personalCredentials === true,
-        }),
-        // Another chat's turn makes or sets up the workspace they share.
-        onWait: () => phases.start("workspace.wait"),
-        operation: ({ signal }) => prepareWorkspace(signal),
-      });
-    else await prepareWorkspace();
+    if (setupGate) {
+      const gate = setupGate;
+      // A turn that finds its workspace prepared starts beside the others
+      // (ADR 0358). Only one that changes it (makes its sandbox, sets it
+      // up, moves its base, changes what is delivered into it) takes the
+      // claim, one session at a time on any replica (ADR 0322); a turn that
+      // waited for such a change and finds it was the one it needed joins
+      // what that turn prepared, once the claim is free again.
+      for (let round = 0; ; round += 1) {
+        if (await joinPrepared(gate)) break;
+        const changed = await withReplicaClaim({
+          db: this.db,
+          name: `workspace-setup:${gate.allocationId}`,
+          ttlSeconds: this.workspaceClaimSeconds,
+          // As long as the parts the holder may run (ADR 0324).
+          waitMs: setupClaimWaitMs({
+            timeoutMinutes:
+              runtime.setup?.timeoutMinutes ?? DEFAULT_SETUP_TIMEOUT_MINUTES,
+            command: runtime.setup?.command,
+            hook: hookBound,
+            personalAllowed: runtime.personalCredentials === true,
+          }),
+          // Another chat's turn changes the workspace they share.
+          onWait: () => phases.start("workspace.wait"),
+          operation: async ({ signal }) => {
+            const now = round < 2 ? await wantedNow() : undefined;
+            const prepared = now
+              ? await readPreparedWorkspace({
+                  db: this.db,
+                  allocationId: gate.allocationId,
+                })
+              : null;
+            if (now && prepared && preparedFor(prepared, now.wanted))
+              return false;
+            await prepareWorkspace(signal);
+            return true;
+          },
+        });
+        if (changed) break;
+      }
+    } else await prepareWorkspace();
 
     const workingDirectory = workspace.workingDirectory;
     this.workingDirectories.set(turn.id, workingDirectory);
@@ -9309,99 +9554,63 @@ export class AgentSessionsService {
      * workspace is not the owner's (ADR 0322).
      */
     besideOthers?: boolean;
-  }): Promise<{
-    values: Record<string, string>;
-    ownerOnly: boolean;
-    /** The Environment lists secrets for this workspace. */
-    listed: boolean;
-    note?: string;
-  }> {
+  }): Promise<SecretsDelivery> {
+    const decided = await this.decideSandboxSecrets(input);
+    await this.applySandboxSecrets({ ...input, decided });
+    return decided;
+  }
+
+  /**
+   * What a turn's sandbox gets of the Environment's secrets (ADR 0206),
+   * decided from what the control plane knows: nothing is read from or
+   * written to the sandbox. `fingerprint` says it in a form two turns can
+   * compare (ADR 0358): the names and value fingerprints delivered, or
+   * that they are withheld.
+   */
+  private async decideSandboxSecrets(input: {
+    identity: Identity;
+    projectId: string;
+    session: SessionRow;
+    environment: string;
+    isolated: boolean;
+    ownerAuthored: boolean;
+    besideOthers?: boolean;
+  }): Promise<SecretsDelivery> {
     const { identity, projectId, session, environment } = input;
     const service = this.secrets;
-    const none = { values: {}, ownerOnly: false, listed: false };
+    const none: SecretsDelivery = {
+      values: {},
+      ownerOnly: false,
+      listed: false,
+      fingerprint: { state: "none" },
+    };
     if (!service) return none;
-    const target = {
-      provider: input.provider,
-      sandboxId: input.sandboxProviderId,
-      projectDir: this.projectDir(input.provider),
-    };
     const owner = placementOwner(session.external_user_id);
-    // Recorded before any delivery, whichever path made it (a turn, a
-    // person opening the workspace), so what one left is always taken out.
-    // In a shared workspace, whichever session's turn delivered them
-    // (ADR 0322): they are the workspace's.
-    const held =
-      (await this.db
-        .selectFrom("agent_sessions")
-        .select("id")
-        .where((eb) =>
-          eb.or([
-            eb("id", "=", session.id),
-            ...(session.allocation_id
-              ? [eb("allocation_id", "=", session.allocation_id)]
-              : []),
-          ]),
-        )
-        .where("secrets_held_at", "is not", null)
-        .executeTakeFirst()) !== undefined;
-    const withdraw = async () => {
-      if (held) await removeSandboxSecrets(target);
-    };
     const listed = await service.environmentSecrets({
       identity,
       projectId,
       environment,
     });
-    if (listed.length === 0) {
-      // Listed no longer (or never): take out what an earlier turn left.
-      await withdraw();
-      return none;
-    }
+    // Listed no longer (or never): what an earlier turn left is taken out.
+    if (listed.length === 0) return none;
     const names = listed.join(", ");
-    if (!input.isolated || (owner !== null && !input.ownerAuthored)) {
-      await withdraw();
+    if (!input.isolated || (owner !== null && !input.ownerAuthored))
       return {
         ...none,
         listed: true,
+        fingerprint: { state: "withheld" },
         note: !input.isolated
           ? `Environment '${environment}' lists secrets (${names}), but the machine this chat runs on also runs other people's work as plain processes, so Work did not set them in this workspace. Tell the user if the work needs them: a sandboxed machine, or one only ${owner ? "they use" : "this project uses"}, receives them.`
           : input.besideOthers
             ? `Environment '${environment}' lists secrets (${names}), but another chat working in this workspace now runs a turn its owner did not write, so Work set none of them and this turn runs without them. A later turn gets them once only the owner's turns work here.`
             : `Environment '${environment}' lists secrets (${names}), but Work sets them only for turns that answer the chat owner's own messages, so this turn runs without them.`,
       };
-    }
     const resolved = await service.resolveForSandbox({
       identity,
       projectId,
       environment,
       owner,
     });
-    if (Object.keys(resolved.variables).length === 0) await withdraw();
-    else {
-      // From here on every turn of this chat, and of its forks, masks
-      // what it could hold, whoever writes (ADR 0206).
-      await service.rememberDelivery({
-        tenantId: identity.tenantId,
-        sessionId: session.id,
-        variables: resolved.variables,
-      });
-      const { changed } = await deliverSandboxSecrets({
-        ...target,
-        variables: resolved.variables,
-      });
-      if (changed)
-        await service.auditDelivery({
-          identity,
-          projectId,
-          sessionId: session.id,
-          ...(session.allocation_id
-            ? { allocationId: session.allocation_id }
-            : {}),
-          delivered: resolved.delivered,
-          missing: resolved.missing,
-          unmasked: resolved.unmasked,
-        });
-    }
     const note = sandboxSecretsNote({
       environment,
       owner,
@@ -9414,8 +9623,80 @@ export class AgentSessionsService {
       // input may join the turn, as for personal files.
       ownerOnly: owner !== null && resolved.delivered.length > 0,
       listed: true,
+      fingerprint: {
+        state: "delivered",
+        values: Object.fromEntries(
+          resolved.delivered.map((entry) => [entry.name, entry.fingerprint]),
+        ),
+      },
+      resolved,
       ...(note ? { note } : {}),
     };
+  }
+
+  /** Put a decided delivery of secrets in a sandbox, or take them out. */
+  private async applySandboxSecrets(input: {
+    identity: Identity;
+    projectId: string;
+    session: SessionRow;
+    provider: SandboxProvider;
+    sandboxProviderId: string;
+    decided: SecretsDelivery;
+  }): Promise<void> {
+    const { identity, projectId, session } = input;
+    const service = this.secrets;
+    if (!service) return;
+    const target = {
+      provider: input.provider,
+      sandboxId: input.sandboxProviderId,
+      projectDir: this.projectDir(input.provider),
+    };
+    const resolved = input.decided.resolved;
+    if (!resolved || Object.keys(resolved.variables).length === 0) {
+      // Recorded before any delivery, whichever path made it (a turn, a
+      // person opening the workspace), so what one left is always taken out.
+      // In a shared workspace, whichever session's turn delivered them
+      // (ADR 0322): they are the workspace's.
+      const held =
+        (await this.db
+          .selectFrom("agent_sessions")
+          .select("id")
+          .where((eb) =>
+            eb.or([
+              eb("id", "=", session.id),
+              ...(session.allocation_id
+                ? [eb("allocation_id", "=", session.allocation_id)]
+                : []),
+            ]),
+          )
+          .where("secrets_held_at", "is not", null)
+          .executeTakeFirst()) !== undefined;
+      if (held) await removeSandboxSecrets(target);
+      return;
+    }
+    // From here on every turn of this chat, and of its forks, masks
+    // what it could hold, whoever writes (ADR 0206).
+    await service.rememberDelivery({
+      tenantId: identity.tenantId,
+      sessionId: session.id,
+      variables: resolved.variables,
+    });
+    const { changed } = await deliverSandboxSecrets({
+      ...target,
+      variables: resolved.variables,
+    });
+    if (changed)
+      await service.auditDelivery({
+        identity,
+        projectId,
+        sessionId: session.id,
+        ...(session.allocation_id
+          ? { allocationId: session.allocation_id }
+          : {}),
+        delivered: resolved.delivered,
+        missing: resolved.missing,
+        unmasked: resolved.unmasked,
+      });
   }
 
   /**
@@ -9434,26 +9715,67 @@ export class AgentSessionsService {
     /** The owner wrote everything the turn answers. */
     ownerAuthored: boolean;
   }): Promise<{ note?: string; delivered: boolean }> {
+    return this.applyPersonalFiles({
+      ...input,
+      decided: await this.decidePersonalFiles(input),
+    });
+  }
+
+  /**
+   * What a turn's sandbox gets of the owner's personal files (ADR 0184),
+   * decided from what the control plane knows alone, with a fingerprint
+   * two turns can compare (ADR 0358).
+   */
+  private async decidePersonalFiles(input: {
+    identity: Identity;
+    projectId: string;
+    session: SessionRow;
+    allowed: boolean;
+    ownerAuthored: boolean;
+  }): Promise<PersonalFilesDelivery> {
+    const service = this.personalEnvironments;
+    const owner = input.session.external_user_id;
+    if (!service || isProjectPrincipal(owner))
+      return { fingerprint: { state: "none" } };
+    if (!input.allowed || !input.ownerAuthored)
+      return { fingerprint: { state: "withheld" } };
+    const environment = await service.unseal({
+      tenantId: input.identity.tenantId,
+      projectId: input.projectId,
+      owner,
+    });
+    return {
+      environment,
+      fingerprint: {
+        state: "delivered",
+        values: Object.fromEntries(
+          environment.files.map((file) => [file.path, file.fingerprint]),
+        ),
+      },
+    };
+  }
+
+  /** Place decided personal files in a sandbox, or take them out. */
+  private async applyPersonalFiles(input: {
+    identity: Identity;
+    projectId: string;
+    session: SessionRow;
+    provider: SandboxProvider;
+    sandboxProviderId: string;
+    decided: PersonalFilesDelivery;
+  }): Promise<{ note?: string; delivered: boolean }> {
     const { session, identity, projectId } = input;
     const service = this.personalEnvironments;
-    const owner = session.external_user_id;
+    const { environment } = input.decided;
     const withdraw = () =>
       removePersonalEnvironment({
         provider: input.provider,
         sandboxId: input.sandboxProviderId,
         projectDir: this.projectDir(input.provider),
       });
-    if (!service || isProjectPrincipal(owner)) return { delivered: false };
-    if (!input.allowed || !input.ownerAuthored) {
-      await withdraw();
+    if (!service || input.decided.fingerprint.state === "none")
       return { delivered: false };
-    }
-    const environment = await service.unseal({
-      tenantId: identity.tenantId,
-      projectId,
-      owner,
-    });
-    if (environment.files.length === 0) {
+    if (!environment || environment.files.length === 0) {
       await withdraw();
       return { delivered: false };
     }
@@ -9555,6 +9877,11 @@ export class AgentSessionsService {
       | "under-way";
     /** The placement may hold the owner's credentials and the owner wrote the turn. */
     personalAllowed: boolean;
+    /**
+     * The owner's own setup command, when the caller read it already: what
+     * the workspace is then recorded as prepared with (ADR 0358).
+     */
+    personal?: { command: string | undefined };
     /** The owner wrote the turn (setup secrets may reach its event's runs). */
     ownerAuthored?: boolean;
     /** This preparation moved the workspace's base (ADR 0178). */
@@ -9571,13 +9898,15 @@ export class AgentSessionsService {
       !widening &&
       Boolean(this.personalEnvironments) &&
       !isProjectPrincipal(owner);
-    const personal = personalAllowed
-      ? await this.personalEnvironments?.setup({
-          tenantId: input.identity.tenantId,
-          projectId: input.projectId,
-          owner,
-        })
-      : undefined;
+    const personal = !personalAllowed
+      ? undefined
+      : input.personal
+        ? input.personal.command
+        : await this.personalEnvironments?.setup({
+            tenantId: input.identity.tenantId,
+            projectId: input.projectId,
+            owner,
+          });
     // A setup that needs its own network runs only where it can have it
     // (ADR 0257): a folder on a person's computer has none to switch.
     const refusal: SetupNetworkRefusal | undefined = input.environment?.network
@@ -10481,6 +10810,11 @@ export class AgentSessionsService {
     fresh: boolean;
     /** The sandbox stays for its setup's listeners to decide. */
     kept?: true;
+    /**
+     * Its Environment's setup is due on its own network and this turn may
+     * not make the sandbox again for it: a shared subsession's (ADR 0322).
+     */
+    due?: true;
     note?: string;
   }> {
     const { session, runtime, provider } = input;
@@ -10515,8 +10849,9 @@ export class AgentSessionsService {
     });
     // A shared subsession never rebuilds the workspace it shares (ADR
     // 0322): its workspace session's own turn does.
-    if (!due || !session.sandbox_id || session.workspace_session_id)
-      return used;
+    if (!due) return used;
+    if (!session.sandbox_id || session.workspace_session_id)
+      return { ...used, due: true };
     const hook = await this.setupHookOf({
       session,
       runtime,
@@ -10935,6 +11270,12 @@ export class AgentSessionsService {
             })
           : undefined);
       if (allocation?.status !== "active") return;
+      // Whatever is taken out below, the workspace is no longer prepared
+      // with it (ADR 0358).
+      await clearPreparedWorkspace({
+        db: this.db,
+        allocationId: allocation.id,
+      });
       const runtime = await this.executionEnvironments.getRuntimeBinding({
         identity: input.identity,
         bindingId: allocation.bindingId,
@@ -16500,6 +16841,128 @@ export class AgentSessionsService {
   }
 
   /**
+   * The sandbox a session's workspace stands in and the base it stands on
+   * (ADR 0358), as the control plane records them: the workspace session's
+   * (ADR 0322). Undefined when it has none in use: not made yet, or left
+   * half replaced by a preparation that stopped (ADR 0257).
+   */
+  private async standingWorkspace(input: {
+    session: SessionRow;
+    runtime: AgentExecutionRuntime;
+  }): Promise<{ sandboxId: string; build: string; base: string } | undefined> {
+    const { session } = input;
+    const owner = session.workspace_session_id
+      ? await this.db
+          .selectFrom("agent_sessions")
+          .selectAll()
+          .where("id", "=", session.workspace_session_id)
+          .where("allocation_id", "=", session.allocation_id)
+          .executeTakeFirst()
+      : session;
+    const base = parseWorkspaceBase(owner?.workspace ?? null)?.commit;
+    if (!owner?.sandbox_id || !base) return undefined;
+    const sandbox = await this.db
+      .selectFrom("project_sandboxes")
+      .select("provider_id")
+      .where("id", "=", owner.sandbox_id)
+      .executeTakeFirst();
+    if (
+      !sandbox ||
+      (await this.replacedSandbox({
+        session: owner,
+        sandboxId: owner.sandbox_id,
+        runtime: input.runtime,
+      }))
+    )
+      return undefined;
+    return { sandboxId: owner.sandbox_id, build: sandbox.provider_id, base };
+  }
+
+  /**
+   * What a turn's workspace is to hold of its owner's (ADR 0358), decided
+   * from what the control plane knows, nothing read from the sandbox: whose
+   * turns work beside it (ADRs 0199, 0322), the Environment's secrets, the
+   * owner's files and their own setup command. Two turns that decide the
+   * same have the same `fingerprint`.
+   */
+  private async decideWorkspaceDeliveries(input: {
+    identity: Identity;
+    projectId: string;
+    session: SessionRow;
+    runtime: AgentExecutionRuntime;
+    /** The workspace's Allocation, whose other sessions' turns count. */
+    allocationId: string | undefined;
+    /** The owner wrote everything this turn answers. */
+    ownerAuthored: boolean;
+  }): Promise<{
+    others: Array<{ sessionId: string; ownerAuthored: boolean }>;
+    /** Another session's turn in the workspace is not the owner's. */
+    besideOthers: boolean;
+    /** The owner's credentials may sit in the workspace for this turn. */
+    credentialsAllowed: boolean;
+    secrets: SecretsDelivery;
+    files: PersonalFilesDelivery;
+    /** The owner's own setup command, where this turn may run it. */
+    personal?: { command: string | undefined };
+    fingerprint: string;
+  }> {
+    const { identity, projectId, session, runtime } = input;
+    const owner = session.external_user_id;
+    const others =
+      input.allocationId && placementOwner(owner) !== null
+        ? await this.otherWorkspaceTurns({
+            allocationId: input.allocationId,
+            sessionId: session.id,
+            projectId,
+            owner,
+          })
+        : [];
+    const besideOthers = others.some((other) => !other.ownerAuthored);
+    const credentialsAllowed = input.ownerAuthored && !besideOthers;
+    const secrets = await this.decideSandboxSecrets({
+      identity,
+      projectId,
+      session,
+      environment: runtime.environmentName,
+      isolated: runtime.isolated === true,
+      ownerAuthored: credentialsAllowed,
+      ...(input.ownerAuthored && besideOthers ? { besideOthers: true } : {}),
+    });
+    const files = await this.decidePersonalFiles({
+      identity,
+      projectId,
+      session,
+      allowed: runtime.personalCredentials === true,
+      ownerAuthored: credentialsAllowed,
+    });
+    const personal =
+      runtime.personalCredentials === true &&
+      credentialsAllowed &&
+      this.personalEnvironments &&
+      !isProjectPrincipal(owner)
+        ? {
+            command: await this.personalEnvironments.setup({
+              tenantId: identity.tenantId,
+              projectId,
+              owner,
+            }),
+          }
+        : undefined;
+    return {
+      others,
+      besideOthers,
+      credentialsAllowed,
+      secrets,
+      files,
+      ...(personal ? { personal } : {}),
+      fingerprint: stampDigest({
+        secrets: secrets.fingerprint,
+        files: files.fingerprint,
+      }),
+    };
+  }
+
+  /**
    * The turns other sessions run in a workspace now (ADR 0322), and
    * whether its owner wrote each.
    */
@@ -16534,9 +16997,12 @@ export class AgentSessionsService {
   }
 
   /** The last setup outcome an Allocation's workspace recorded (ADR 0322). */
-  private async setupOutcomeOf(
-    allocationId: string,
-  ): Promise<{ run: string; build: string; note: string } | null> {
+  private async setupOutcomeOf(allocationId: string): Promise<{
+    run: string;
+    build: string;
+    note: string;
+    settled: boolean;
+  } | null> {
     const row = await this.db
       .selectFrom("execution_allocations")
       .select("setup_outcome")
@@ -16545,9 +17011,14 @@ export class AgentSessionsService {
     const value = row?.setup_outcome;
     if (!value || typeof value !== "object" || Array.isArray(value))
       return null;
-    const { run, build, note } = value as Record<string, unknown>;
+    const { run, build, note, settled } = value as Record<string, unknown>;
     return typeof run === "string" && typeof build === "string"
-      ? { run, build, note: typeof note === "string" ? note : "" }
+      ? {
+          run,
+          build,
+          note: typeof note === "string" ? note : "",
+          settled: settled === true,
+        }
       : null;
   }
 
@@ -16559,12 +17030,12 @@ export class AgentSessionsService {
     allocationId: string;
     seen: string | null;
     build: string;
-  }): Promise<{ note: string } | undefined> {
+  }): Promise<{ note: string; settled: boolean } | undefined> {
     const outcome = await this.setupOutcomeOf(input.allocationId);
     return outcome &&
       outcome.run !== input.seen &&
       outcome.build === input.build
-      ? { note: outcome.note }
+      ? { note: outcome.note, settled: outcome.settled }
       : undefined;
   }
 
@@ -16572,6 +17043,8 @@ export class AgentSessionsService {
     allocationId: string;
     build: string;
     note: string;
+    /** Every part that was due ran, or none was. */
+    settled: boolean;
   }): Promise<void> {
     await this.db
       .updateTable("execution_allocations")
@@ -16580,6 +17053,7 @@ export class AgentSessionsService {
           run: randomUUID(),
           build: input.build,
           note: input.note,
+          settled: input.settled,
         },
       })
       .where("id", "=", input.allocationId)
@@ -16587,8 +17061,10 @@ export class AgentSessionsService {
   }
 
   /**
-   * Whether another session's turn runs in this session's workspace now
-   * (ADR 0322): past its preparation, its runner using the sandbox's grants.
+   * Whether another session's turn works in this session's workspace now
+   * (ADR 0322): past its preparation, its runner using the sandbox's
+   * grants, or still preparing with its workspace found prepared (ADR
+   * 0358), so about to.
    */
   private async othersRunInWorkspace(
     session: Pick<SessionRow, "id" | "workspace_session_id">,
@@ -16605,7 +17081,21 @@ export class AgentSessionsService {
         ]),
       )
       .where("other.id", "<>", session.id)
-      .where("turn.status", "in", ["running", "waiting", "finalizing"])
+      .where((eb) =>
+        eb.or([
+          eb("turn.status", "in", ["running", "waiting", "finalizing"]),
+          eb.and([
+            eb("turn.status", "=", "preparing"),
+            eb.exists(
+              eb
+                .selectFrom("agent_turn_attempts as attempt")
+                .select("attempt.id")
+                .whereRef("attempt.id", "=", "turn.active_attempt_id")
+                .where("attempt.workspace_joined_at", "is not", null),
+            ),
+          ]),
+        ]),
+      )
       .where("turn.lease_expires_at", ">", sql<Date>`now()`)
       .limit(1)
       .executeTakeFirst();
@@ -17886,6 +18376,37 @@ const READ_ONLY_NOTE =
   "This chat runs read-only: read, search and report, but change nothing. Any subsession it starts reads only too.";
 
 /** What an owner's turn hears when another's turn holds its files back. */
+/**
+ * What was delivered into a workspace, in a form two turns can compare
+ * (ADR 0358): nothing to deliver, withheld from this turn, or delivered,
+ * each name with the fingerprint of its content.
+ */
+type DeliveryFingerprint =
+  | { state: "none" }
+  | { state: "withheld" }
+  | { state: "delivered"; values: Record<string, string> };
+
+/** What a turn's sandbox gets of its Environment's secrets (ADR 0206). */
+interface SecretsDelivery {
+  /** The values delivered: the turn's output masks them. */
+  values: Record<string, string>;
+  /** The turn must stay the owner's own. */
+  ownerOnly: boolean;
+  /** The Environment lists secrets for this workspace. */
+  listed: boolean;
+  fingerprint: DeliveryFingerprint;
+  /** What is written into the sandbox; absent when they are taken out. */
+  resolved?: SandboxSecrets;
+  note?: string;
+}
+
+/** What a turn's sandbox gets of its owner's personal files (ADR 0184). */
+interface PersonalFilesDelivery {
+  fingerprint: DeliveryFingerprint;
+  /** The files placed; absent when they are taken out or not the turn's. */
+  environment?: UnsealedPersonalEnvironment;
+}
+
 const PERSONAL_FILES_BESIDE_OTHERS_NOTE =
   "Work placed none of the user's personal files in this workspace for this turn: another chat working in it now runs a turn its owner did not write. A later turn gets them once only the owner's turns work here.";
 
