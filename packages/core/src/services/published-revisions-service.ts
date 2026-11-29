@@ -361,6 +361,8 @@ export class PublishedRevisionsService {
    * start (ADR 0355). Listeners are the project's own automations whose
    * workflow binds the event at this revision: bindings are read here, not
    * where each automation runs now, so a revision decides its own deploy.
+   * A project with no automation of its own has nobody who could listen:
+   * its revision's source is not read at all.
    */
   private async start(row: Row): Promise<boolean> {
     const deploy = parseProjectDeploy(
@@ -372,6 +374,23 @@ export class PublishedRevisionsService {
     );
     if (deploy.kind === "invalid") {
       await this.fail(row, deploy.error);
+      return true;
+    }
+    // Who could listen: the project's own automations. With none, the
+    // revision goes live without its bindings being read.
+    const candidates = await this.db
+      .selectFrom("workflow_enablements")
+      .select(["id", "workflow_name", "commit_sha"])
+      .where("project_id", "=", row.project_id)
+      .where("owner_kind", "=", "project")
+      .where("temporary", "=", false)
+      .where("status", "!=", "disabled")
+      .orderBy("created_at")
+      .orderBy("id")
+      .execute();
+    if (candidates.length === 0) {
+      if (!(await this.transition(row, "pending", "applying"))) return false;
+      await this.apply(row);
       return true;
     }
     const lastLive = await this.db
@@ -413,20 +432,9 @@ export class PublishedRevisionsService {
       );
       return true;
     }
-    const automations =
-      bound.length === 0
-        ? []
-        : await this.db
-            .selectFrom("workflow_enablements")
-            .select(["id", "workflow_name", "commit_sha"])
-            .where("project_id", "=", row.project_id)
-            .where("workflow_name", "in", bound)
-            .where("owner_kind", "=", "project")
-            .where("temporary", "=", false)
-            .where("status", "!=", "disabled")
-            .orderBy("created_at")
-            .orderBy("id")
-            .execute();
+    const automations = candidates.filter((entry) =>
+      bound.includes(entry.workflow_name),
+    );
     // Nobody listens: no deploy step.
     if (automations.length === 0) {
       if (!(await this.transition(row, "pending", "applying"))) return false;

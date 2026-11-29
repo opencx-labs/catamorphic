@@ -56,6 +56,8 @@ const manifests = new Map<string, string>();
 const deployBindings = new Map<string, string[]>();
 /** Reading what a commit binds fails with this while set. */
 let bindingsError: Error | null = null;
+/** The commits whose bindings were read, in order. */
+const bindingReads: string[] = [];
 const notifications: Array<{ kind: string; to: string; title: string }> = [];
 /** Deploy runs Work started, in order, with the event each was started by. */
 const deploys: Array<{
@@ -199,6 +201,7 @@ function revisionsService(): PublishedRevisionsService {
     db,
     enablements,
     boundWorkflows: async ({ commitSha, kind }) => {
+      bindingReads.push(commitSha);
       if (bindingsError) throw bindingsError;
       return kind === PROJECT_DEPLOY_EVENT
         ? (deployBindings.get(commitSha) ?? [])
@@ -1504,5 +1507,35 @@ describe("a deploy listener whose authority the revision changes (ADRs 0331, 035
     await settleRun(deploys.at(-1)?.runId ?? "", "completed");
     await revisions.advance();
     expect((await latest())?.status).toBe("applied");
+  });
+});
+
+describe("a project with no automation of its own (ADR 0355)", () => {
+  it("goes live at once, without its revision's bindings being read", async () => {
+    const other = crypto.randomUUID();
+    await db
+      .insertInto("projects")
+      .values({ id: other, tenant_id: tenantId, name: "Plain" })
+      .execute();
+    const commitSha = sha("6d");
+    // Even a commit whose bindings could not be read: nobody could listen.
+    deployBindings.set(commitSha, ["migrate"]);
+    bindingsError = new Error("connection reset");
+    const read = bindingReads.length;
+    mainHead = commitSha;
+    try {
+      await revisions.record({ projectId: other, commitSha });
+      await revisions.advance();
+    } finally {
+      bindingsError = null;
+    }
+    expect(
+      await db
+        .selectFrom("published_revisions")
+        .select(["status", "deploy_event_id", "error"])
+        .where("project_id", "=", other)
+        .execute(),
+    ).toEqual([{ status: "applied", deploy_event_id: null, error: null }]);
+    expect(bindingReads).toHaveLength(read);
   });
 });

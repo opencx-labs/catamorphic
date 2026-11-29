@@ -69,7 +69,8 @@ as before.
 **`project.deploy`.** A revision's deploy step (ADR 0331) is this event. Its
 listeners are read at the new revision: the project automations, neither
 temporary nor turned off, whose workflow binds the kind there. None means no
-deploy step. Otherwise Work records the event once per try of the revision,
+deploy step, and a project with no automation of its own has nobody who could
+listen, so its revision's source is not read for one. Otherwise Work records the event once per try of the revision,
 waited and marked with the commit it is delivered at
 (`project_events.at_commit`). The dispatcher leaves such an event alone, since
 it delivers at each enablement's own commit; the deploy step starts each
