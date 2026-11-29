@@ -1,3 +1,12 @@
+/**
+ * Names no one owns (RFC 6761 and RFC 2606): the hosts tests make up.
+ * Chromium answers them itself, at once, with "not found". Left to the
+ * machine's resolver, how long such a lookup takes to fail is the
+ * runner's network's to say (30 ms, 1.5 s, or longer than a test waits),
+ * and a page is not ready, and does not take the keys, until it has.
+ */
+export const MADE_UP_HOSTS = ["test", "example", "invalid"];
+
 export function electronLaunchArgs({
   cdpPort,
   ci,
@@ -21,6 +30,7 @@ export function electronLaunchArgs({
     // Pages get a synthetic camera and microphone; the permission prompt
     // stays real (the fake-UI switch would skip it).
     "--use-fake-device-for-media-stream",
+    `--host-resolver-rules=${MADE_UP_HOSTS.map((name) => `MAP *.${name} ~NOTFOUND`).join(", ")}`,
     ...(fakeAudioCapture
       ? [`--use-file-for-fake-audio-capture=${fakeAudioCapture}%noloop`]
       : []),

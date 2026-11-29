@@ -856,6 +856,17 @@ export const turnStateJs = `const turnState = (section) => JSON.stringify({
   });`;
 
 /**
+ * Each page's address and how far it has come, for a wait on a page that
+ * timed out: "not ready" until its document is there (a page does not take
+ * the keys before that), then whether it still loads.
+ */
+export const pagesStateJs = `[...document.querySelectorAll('webview')].map((view) => {
+    let state = 'not ready';
+    try { state = view.isLoading() ? 'loading' : 'loaded'; } catch {}
+    return [view.getAttribute('src'), state];
+  })`;
+
+/**
  * Waits until the page in front holds the keys.
  *
  * A page takes the keys once it is ready, however long its load takes
@@ -877,7 +888,7 @@ export async function pageHoldsKeys(
       label: "the page holds the keys",
       explain:
         opts.explain ??
-        "(() => { const active = document.activeElement; return { active: active && [active.tagName, active.getAttribute('aria-label')], windowHasFocus: document.hasFocus(), pages: [...document.querySelectorAll('webview')].map((view) => view.getAttribute('src')) }; })()",
+        `(() => { const active = document.activeElement; return { active: active && [active.tagName, active.getAttribute('aria-label')], windowHasFocus: document.hasFocus(), pages: ${pagesStateJs} }; })()`,
     },
   );
 }
