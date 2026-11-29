@@ -56,7 +56,13 @@ export async function cloneFromRemote(
       const auth = authFor(opts);
       const transfer = { timeoutMs: TRANSFER_TIMEOUT_MS };
       if (!opts.managed) {
-        await nativeGit(opts.repoPath, ["remote", "add", "origin", opts.url]);
+        await nativeGit(opts.repoPath, [
+          "remote",
+          "add",
+          "--end-of-options",
+          "origin",
+          opts.url,
+        ]);
         await nativeGit(
           opts.repoPath,
           ["fetch", "--tags", "origin"],
@@ -96,7 +102,7 @@ export async function cloneFromRemote(
         (
           await nativeGit(
             opts.repoPath,
-            ["ls-remote", "--symref", opts.url, "HEAD"],
+            ["ls-remote", "--symref", "--end-of-options", opts.url, "HEAD"],
             auth,
           ).catch((error: unknown) => {
             throw new Error(
@@ -115,6 +121,7 @@ export async function cloneFromRemote(
           "--no-write-fetch-head",
           // The copy is new and empty: its unborn `main` is what arrives.
           "--update-head-ok",
+          "--end-of-options",
           opts.url,
           `+refs/heads/${remoteBranch}:refs/heads/main`,
         ],
@@ -261,6 +268,7 @@ export async function pushToRemote(opts: {
       // No lease names what a plain force replaces: a remote given by its
       // address has no tracking ref to compare with.
       ...(opts.force ? ["--force"] : []),
+      "--end-of-options",
       opts.url,
       `${ref}:refs/heads/${remoteBranch}`,
     ],
@@ -283,6 +291,7 @@ function pushWithLease(input: {
       "--porcelain",
       "--no-follow-tags",
       `--force-with-lease=${input.target}:${input.expected}`,
+      "--end-of-options",
       input.url,
       `${input.ref}:${input.target}`,
     ],
@@ -338,7 +347,7 @@ export async function pushOwnBranch(opts: {
   const target = `refs/heads/${remoteBranch}`;
   const listed = await nativeGit(
     opts.repoPath,
-    ["ls-remote", "--symref", opts.url, "HEAD", target],
+    ["ls-remote", "--symref", "--end-of-options", opts.url, "HEAD", target],
     auth,
   );
   const refs = new Map<string, string>();
@@ -453,7 +462,7 @@ export async function fetchFromRemote(opts: {
   const listed = (
     await nativeGit(
       opts.repoPath,
-      ["ls-remote", opts.url, `refs/heads/${opts.branch}`],
+      ["ls-remote", "--end-of-options", opts.url, `refs/heads/${opts.branch}`],
       auth,
     )
   ).trim();
@@ -468,6 +477,7 @@ export async function fetchFromRemote(opts: {
       "--quiet",
       "--no-tags",
       "--no-write-fetch-head",
+      "--end-of-options",
       opts.url,
       `+refs/heads/${opts.branch}:refs/work/network/${opts.branch}`,
     ],

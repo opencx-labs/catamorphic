@@ -177,6 +177,7 @@ export async function fetchIntoMirror(opts: {
             // The commit alone where the remote can leave the rest out.
             "--depth=1",
             "--filter=tree:0",
+            "--end-of-options",
             opts.url,
             ref,
           ],
@@ -190,7 +191,12 @@ export async function fetchIntoMirror(opts: {
       }
     }
     if (known || readable) {
-      await nativeGit(opts.mirrorPath, ["update-ref", opts.pin, ref]);
+      await nativeGit(opts.mirrorPath, [
+        "update-ref",
+        "--end-of-options",
+        opts.pin,
+        ref,
+      ]);
     } else {
       await nativeGit(
         opts.mirrorPath,
@@ -199,6 +205,7 @@ export async function fetchIntoMirror(opts: {
           "--quiet",
           "--no-tags",
           "--no-write-fetch-head",
+          "--end-of-options",
           opts.url,
           `+${ref}:${opts.pin}`,
         ],
@@ -231,7 +238,12 @@ export async function unpinMirrorRef(opts: {
   );
   if (!exists) return;
   await withMirrorLock(opts.mirrorPath, () =>
-    nativeGit(opts.mirrorPath, ["update-ref", "-d", opts.pin]).catch(() => ""),
+    nativeGit(opts.mirrorPath, [
+      "update-ref",
+      "-d",
+      "--end-of-options",
+      opts.pin,
+    ]).catch(() => ""),
   );
 }
 
@@ -242,11 +254,15 @@ export async function mirrorChangedFiles(opts: {
   to: string;
   limit?: number;
 }): Promise<{ files: string[]; total: number }> {
+  // Commit ids only: never a path, a revision expression, or an option.
+  if (!COMMIT.test(opts.from) || !COMMIT.test(opts.to))
+    return { files: [], total: 0 };
   const output = await nativeGit(opts.mirrorPath, [
     "diff",
     "--name-only",
     "--no-renames",
     "-z",
+    "--end-of-options",
     opts.from,
     opts.to,
   ]).catch(() => "");
@@ -273,6 +289,7 @@ export async function copyFromMirror(opts: {
       "--quiet",
       "--no-tags",
       "--no-write-fetch-head",
+      "--end-of-options",
       opts.mirrorPath,
       `+${opts.pin}:${opts.into}`,
     ]),
@@ -313,6 +330,9 @@ export async function moveCheckoutBase(opts: {
     repoPath: opts.repoPath,
     into: "refs/work/base",
   });
+  for (const id of [opts.from, opts.to])
+    if (!COMMIT.test(id))
+      throw new Error("A workspace's base is named by a full commit id");
   // The new base is what was just fetched, not any commit the copy can read.
   await nativeGit(opts.repoPath, [
     "merge-base",
@@ -327,7 +347,13 @@ export async function moveCheckoutBase(opts: {
   const head = async () =>
     (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim();
   if (opts.update === "reset") {
-    await nativeGit(opts.repoPath, ["reset", "--quiet", "--hard", opts.to]);
+    await nativeGit(opts.repoPath, [
+      "reset",
+      "--quiet",
+      "--hard",
+      "--end-of-options",
+      opts.to,
+    ]);
     await nativeGit(opts.repoPath, ["clean", "-fdq"]);
     return { status: "moved", head: await head() };
   }

@@ -577,6 +577,7 @@ export class ObjectOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--end-of-options",
             await this.cache.directory(),
             input.commit,
           ],

@@ -90,7 +90,7 @@ export async function syncWithNetworkRemote(opts: {
     const remote = (
       await nativeGit(
         dir,
-        ["ls-remote", opts.url, `refs/heads/${target}`],
+        ["ls-remote", "--end-of-options", opts.url, `refs/heads/${target}`],
         auth,
       )
     ).trim();
@@ -110,7 +110,11 @@ export async function syncWithNetworkRemote(opts: {
     if (!remoteSha) return push();
     if (remoteSha === localSha)
       return { status: "up-to-date", localSha, remoteSha };
-    await nativeGit(dir, ["fetch", opts.url, `refs/heads/${target}`], auth);
+    await nativeGit(
+      dir,
+      ["fetch", "--end-of-options", opts.url, `refs/heads/${target}`],
+      auth,
+    );
     if (
       await nativeGit(dir, [
         "merge-base",

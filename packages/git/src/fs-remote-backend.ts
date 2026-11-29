@@ -18,7 +18,13 @@ import {
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
 import { RefMovedError } from "./ref-moved-error.js";
-import { assertResolvableRef, assertValidRefName } from "./ref-names.js";
+import {
+  assertNotOption,
+  assertObjectId,
+  assertResolvableRef,
+  assertValidRefName,
+  isObjectId,
+} from "./ref-names.js";
 import type { CommitInfo, OriginRepo, RemoteBackend } from "./types.js";
 
 const tracer = getTracer("@catamorphic/git");
@@ -136,6 +142,7 @@ export class FsOriginRepo implements OriginRepo {
     const output = await nativeGit(this.gitdir, [
       "for-each-ref",
       "--format=%(refname)%09%(objectname)",
+      "--end-of-options",
       normalized,
     ]);
     return output
@@ -153,9 +160,12 @@ export class FsOriginRepo implements OriginRepo {
     expected?: string | null;
   }): Promise<void> {
     assertValidRefName(opts.ref);
+    assertObjectId(opts.sha);
+    if (opts.expected) assertObjectId(opts.expected);
     await withRefLock(`${this.gitdir}\0${opts.ref}`, async () => {
       await nativeGit(this.gitdir, [
         "update-ref",
+        "--end-of-options",
         opts.ref,
         opts.sha,
         ...(opts.expected !== undefined ? [opts.expected ?? NO_COMMIT] : []),
@@ -179,10 +189,12 @@ export class FsOriginRepo implements OriginRepo {
 
   async deleteRef(input: { ref: string; expected?: string }): Promise<void> {
     assertValidRefName(input.ref);
+    if (input.expected !== undefined) assertObjectId(input.expected);
     await withRefLock(`${this.gitdir}\0${input.ref}`, async () => {
       await nativeGit(this.gitdir, [
         "update-ref",
         "-d",
+        "--end-of-options",
         input.ref,
         ...(input.expected !== undefined ? [input.expected] : []),
       ]).catch(async (error: unknown) => {
@@ -203,6 +215,8 @@ export class FsOriginRepo implements OriginRepo {
   }
 
   async hasObject(sha: string): Promise<boolean> {
+    // An id only: the reader would resolve a ref name or `rev:path` too.
+    if (!isObjectId(sha)) return false;
     return (await objectHeader({ gitdir: this.gitdir, name: sha })) !== null;
   }
 
@@ -210,6 +224,7 @@ export class FsOriginRepo implements OriginRepo {
     type: GitObjectType;
     data: Uint8Array;
   }> {
+    assertObjectId(sha);
     const object = await objectContent({ gitdir: this.gitdir, name: sha });
     if (!object) throw new Error(`Object not found: ${sha}`);
     return { type: object.type, data: object.data };
@@ -237,6 +252,8 @@ export class FsOriginRepo implements OriginRepo {
    * lacks travels, as one pack.
    */
   async receive(input: { repoPath: string; commit: string }): Promise<void> {
+    assertObjectId(input.commit);
+    assertNotOption(input.repoPath);
     await withSpan(
       {
         tracer,
@@ -257,6 +274,7 @@ export class FsOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--end-of-options",
             input.repoPath,
             input.commit,
           ],
@@ -281,6 +299,8 @@ export class FsOriginRepo implements OriginRepo {
     commit: string;
     borrow?: boolean;
   }): Promise<void> {
+    assertObjectId(input.commit);
+    assertNotOption(input.repoPath);
     await withSpan(
       {
         tracer,
@@ -307,6 +327,7 @@ export class FsOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--end-of-options",
             this.gitdir,
             input.commit,
           ],

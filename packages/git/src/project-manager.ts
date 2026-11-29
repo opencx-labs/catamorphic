@@ -20,6 +20,7 @@ import {
   publishFilesToOrigin,
 } from "./origin-draft.js";
 import { GitObjectCache } from "./origin-objects.js";
+import { assertObjectId } from "./ref-names.js";
 import {
   currentSessionWork,
   type SessionWork,
@@ -102,6 +103,7 @@ const SYSTEM_AUTHOR = {
  * may have been initialized with symlinks or executable bits disabled.
  */
 async function resetSessionCheckout(repoPath: string, commit: string) {
+  assertObjectId(commit);
   await nativeGit(
     repoPath,
     [
@@ -113,6 +115,7 @@ async function resetSessionCheckout(repoPath: string, commit: string) {
       "core.autocrlf=false",
       "reset",
       "--hard",
+      "--end-of-options",
       commit,
     ],
     undefined,

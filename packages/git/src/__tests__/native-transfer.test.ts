@@ -11,6 +11,7 @@ import {
   NativeGitUnavailableError,
   nativeGit,
 } from "../native-git.js";
+import { cloneFromRemote, fetchFromRemote, pushToRemote } from "../network.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import { ProjectManager } from "../project-manager.js";
 import { RefMovedError } from "../ref-moved-error.js";
@@ -120,6 +121,108 @@ describe("the Git program on this machine", () => {
       await fs.rm(old, { recursive: true, force: true });
     }
     expect((await assertNativeGit()).version).toMatch(/^\d+\.\d+/);
+  });
+});
+
+describe("values that reach Git are what they claim to be", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-args-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("refuses a ref name that reads as an option, and an id that is not one, in an origin on disk", async () => {
+    const remote = new FsRemoteBackend(path.join(directory, "origins"));
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "projects")),
+      remote,
+    );
+    const repo = await manager.create(TENANT, PROJECT, { name: "checked" });
+    const main = await repo.resolveRef("HEAD");
+    await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+      for (const ref of ["-d", "--stdin", "-refs/heads/x"]) {
+        await expect(origin.resolveRef(ref)).rejects.toThrow(/Invalid ref/);
+        await expect(origin.updateRef({ ref, sha: main })).rejects.toThrow(
+          /Invalid ref/,
+        );
+        await expect(origin.deleteRef({ ref })).rejects.toThrow(/Invalid ref/);
+        await expect(origin.listRefs(ref)).rejects.toThrow(/Invalid ref/);
+      }
+      for (const sha of ["--stdin", "HEAD", "refs/heads/main", `${main}:x`]) {
+        await expect(
+          origin.updateRef({ ref: "refs/heads/x", sha }),
+        ).rejects.toThrow(/Invalid object id/);
+        await expect(
+          origin.updateRef({ ref: "refs/heads/x", sha: main, expected: sha }),
+        ).rejects.toThrow(/Invalid object id/);
+        await expect(origin.readObject(sha)).rejects.toThrow(
+          /Invalid object id/,
+        );
+        expect(await origin.hasObject(sha)).toBe(false);
+        await expect(
+          origin.receive({ repoPath: repo.repoPath, commit: sha }),
+        ).rejects.toThrow(/Invalid object id/);
+        await expect(
+          origin.send({ repoPath: repo.repoPath, commit: sha }),
+        ).rejects.toThrow(/Invalid object id/);
+      }
+      await expect(
+        origin.receive({ repoPath: "--upload-pack=x", commit: main }),
+      ).rejects.toThrow(/cannot be passed to Git/);
+      expect(await origin.resolveRef("refs/heads/x")).toBeNull();
+      expect(await origin.resolveRef("refs/heads/main")).toBe(main);
+    });
+    // A copy's own branches too.
+    await expect(repo.createBranch("-x")).rejects.toThrow(/Invalid ref/);
+    await expect(repo.moveBranch("main", "HEAD")).rejects.toThrow(
+      /Invalid object id/,
+    );
+    await expect(repo.checkout("--orphan")).rejects.toThrow(
+      /cannot be passed to Git/,
+    );
+    await repo.dispose();
+  });
+
+  it("takes an address that starts with a dash as an address, never as an option", async () => {
+    const work = path.join(directory, "copy");
+    await fs.mkdir(work);
+    await git(work, ["init", "--quiet", "--initial-branch=main"]);
+    // `--upload-pack=touch <file>` would run a program were it an option.
+    const marker = path.join(directory, "ran");
+    const address = `--upload-pack=touch ${marker}`;
+    await expect(
+      fetchIntoMirror({
+        mirrorPath: path.join(directory, "mirror.git"),
+        url: address,
+        ref: "main",
+        pin: "refs/sessions/x",
+      }),
+    ).rejects.toThrow(/Could not fetch/);
+    await expect(
+      cloneFromRemote({ repoPath: work, managed: true, url: address }),
+    ).rejects.toThrow();
+    await expect(
+      fetchFromRemote({ repoPath: work, url: address, branch: "main" }),
+    ).rejects.toThrow();
+    await expect(
+      pushToRemote({
+        repoPath: work,
+        url: address,
+        ownership: "owned",
+        ref: "main",
+        remoteBranch: "main",
+      }),
+    ).rejects.toThrow();
+    expect(
+      await fs.access(marker).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(false);
   });
 });
 
