@@ -110,7 +110,11 @@ whichever lockfile the change has, and pulls the Compose file's images
 (one it cannot pull is left for the agent to report); replace it with the
 repository's own install, and add every host the install reaches (a
 private registry and the secret it needs in `setup.secrets`, a binary
-host such as `binaries.prisma.sh`, another image registry). A setup that
+host such as `binaries.prisma.sh`, another image registry). A secret named
+in `setup.secrets` and not in the Environment's own `secrets` reaches the
+setup alone, never the agent that reads the change; Work does not remove a
+file the setup writes with it, so have the command delete what it wrote
+(`trap 'rm -f .npmrc' EXIT`). A setup that
 fails runs again before every turn, each time in a new sandbox, so a host
 missing from the list costs every turn. With a setup network the
 Environment keeps no volumes: what the pull request's install scripts write
@@ -250,6 +254,15 @@ set, 100 at most. A spawn over the limit is refused, not queued: the
 reviewer is told to wait for one to finish or stop one, then start the
 next. Set it to the fan-out the doctrine asks for, such as
 `"delegation": { "maxConcurrentChildren": 6 }`.
+
+Subagents started together start together (ADR 0358). One that finds the
+workspace prepared (the same sandbox, base, setup and secrets its parent's
+turn left) waits behind nobody and makes a few calls into the sandbox for
+its own start. Read a turn's attempts to see where a slow start went: its
+`workspace.wait` phase is recorded only when a change to the workspace was
+under way (its setup, a moved base, a turn its owner did not write), and
+`setup.dispatch` and `setup.workflow` say how long the setup workflow's run
+took to start and to run.
 
 The sandbox's limits do not grow with the fan-out. Every subagent's
 commands run in the one command container, which `requirements.resources`

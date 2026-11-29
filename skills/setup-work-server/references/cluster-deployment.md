@@ -902,10 +902,31 @@ caches (ADR 0208):
   for turns they wrote.
 - `setup.network.allow` lists the only hosts the Environment's setup
   reaches while it runs (ADR 0257), for an Environment whose `network` is
-  `gateway` or `allowlist`; `setup.secrets` names the Environment's secrets
-  it runs with: `"setup": { "command": "pnpm install --frozen-lockfile",
+  `gateway` or `allowlist`; `setup.secrets` names the project secrets it
+  runs with: `"setup": { "command": "pnpm install --frozen-lockfile",
   "network": { "allow": ["registry.npmjs.org", "npm.pkg.github.com"] },
-  "secrets": ["NPM_TOKEN"] }`. It runs in a new sandbox holding the
+  "secrets": ["NPM_TOKEN"] }`. A name listed there and not in the
+  Environment's own `secrets` is the setup's alone (ADR 0358): it is in the
+  environment of the setup command and of the commands a setup run starts
+  `in: "setup"`, and never in a turn's sandbox, the agent's process, a
+  subagent, or a command `in: "session"`. Use that for a registry token an
+  install needs and the agent that then reads untrusted code must not
+  have. The same rule decides what may be named as for the Environment's
+  own list: a secret the project declares, not a webhook signing secret,
+  not a variable Work depends on. In a member's own chat it is given only
+  to the setup of a turn the owner wrote, and only where the machine
+  isolates its owner; a setup that ran without it tells the agent. Its
+  value is masked in the setup log and in what a run's commands print, and
+  each delivery is audited by name and fingerprint. What Work does not do:
+  it does not look at what the setup writes. A file the setup leaves with
+  the value in it (an `.npmrc`, a cached credential, a config an install
+  script wrote) stays in the sandbox for the agent to read unless the
+  setup removes it, and a process the setup leaves running keeps its
+  environment. Pass the token by environment and have the command delete
+  what it wrote, such as `trap 'rm -f .npmrc' EXIT`. `setup.secrets` needs
+  `setup.network`: only that setup runs in a sandbox holding its base
+  alone, where nothing an agent ran before could read the value from the
+  setup's process. It runs in a new sandbox holding the
   workspace's base commit alone, with no grant, gateway variable or other
   secret, widened to those hosts (not even the gateway), and narrowed again
   before the session's work, grants, secrets and files arrive; a setup that
@@ -971,8 +992,13 @@ caches (ADR 0208):
   for it and it may not run commands `in: "setup"`. A project automation
   hears a member's own chat only when it declares `sessions:write`; the
   project's own chats need nothing extra. Chats in folders on people's
-  computers record no setup event. The attempt's `setup.workflow` phase
-  (ADR 0354) is the time the turn waited for the event's runs.
+  computers record no setup event. The attempt records the wait in two
+  phases (ADRs 0354, 0358): `setup.dispatch`, from the event being recorded
+  until every run it starts had begun, and `setup.workflow`, the time those
+  runs then took. Each `exec` result says how long its command waited
+  before it started (`waitedMs`: the workspace or a new sandbox, the
+  program's copy, the network) and how long it ran (`durationMs`), so a
+  slow setup shows which of the three it was.
 - `sandbox` in that event says what Work did. `"new"`: the sandbox has not
   set up before (Work made it for this turn, or its earlier setup failed),
   and Work ran `setup.command` in it first. `"kept"`: the

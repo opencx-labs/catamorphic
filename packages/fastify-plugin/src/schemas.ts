@@ -2235,9 +2235,9 @@ export const TurnAttemptsSchema = z.object({
        * The phases of its preparation, oldest first: `machine.wait`,
        * `workspace.wait`, `sandbox.create`, `sandbox.start`,
        * `workspace.checkout`, `workspace.restore`, `setup.environment`,
-       * `setup.workflow`, `setup.personal`, `harness.start` and
-       * `harness.first-output`, each where it applied. `endedAt` is null
-       * while a phase runs.
+       * `setup.dispatch`, `setup.workflow`, `setup.personal`,
+       * `harness.start` and `harness.first-output`, each where it applied.
+       * `endedAt` is null while a phase runs.
        */
       phases: z.array(
         z.object({

@@ -260,7 +260,7 @@ export class CacheFillsService {
       executionEnvironments: ExecutionEnvironmentsService;
       executionAllocations: ExecutionAllocationsService;
       /** Read per call: constructed after this service. */
-      secrets?: () => Pick<SecretsService, "resolveForSandbox"> | undefined;
+      secrets?: () => Pick<SecretsService, "resolveForSetup"> | undefined;
       /** Copies no sandbox mounted for this long are evicted. */
       retentionDays: number;
       /** How often a running fill renews its claim; a quarter of it by default. */
@@ -1565,17 +1565,15 @@ export class CacheFillsService {
       : [];
     const service = this.deps.secrets?.();
     if (!service || names.length === 0 || !args.isolated) return {};
-    const resolved = await service.resolveForSandbox({
+    // The names the setup lists, whether or not the Environment's sessions
+    // get them too (ADR 0358).
+    const resolved = await service.resolveForSetup({
       identity: args.identity,
       projectId: args.fill.project_id,
       environment: args.fill.environment_name,
       owner: null,
     });
-    return Object.fromEntries(
-      Object.entries(resolved.variables).filter(([name]) =>
-        names.includes(name),
-      ),
-    );
+    return resolved.variables;
   }
 
   /** The cache's command, in the project folder, within its time. */

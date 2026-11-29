@@ -136,7 +136,15 @@ export interface SessionExecResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  /** How long the command itself ran. */
   durationMs: number;
+  /**
+   * How long the call waited before its command started (ADR 0358): for
+   * the chat's workspace or a new sandbox (ADR 0355), the program's copy
+   * and the workspace's network. With `durationMs`, where a step's time in
+   * a workspace went.
+   */
+  waitedMs: number;
   timedOut: boolean;
   /**
    * Why it failed when the disk is to blame (ADR 0336): its machine is
@@ -912,7 +920,7 @@ export class SessionExecService {
     action: ActionRow;
     args: SessionExecInput;
     progress: ExecProgress;
-    result: SessionExecResult;
+    result: Omit<SessionExecResult, "waitedMs">;
     /** The workspace it ran in, when it was reached. */
     handle?: SessionWorkspaceHandle;
   }): Promise<HostCallFollowOutcome> {
@@ -933,6 +941,12 @@ export class SessionExecService {
       : undefined;
     const result: SessionExecResult = {
       ...args.result,
+      // From the call to the command's start: what it waited for.
+      waitedMs: Math.max(
+        0,
+        Date.parse(args.progress.startedAt ?? args.progress.at) -
+          action.created_at.getTime(),
+      ),
       stdout: mask.text(args.result.stdout),
       stderr: mask.text(args.result.stderr),
       ...(outOfDisk ? { outOfDisk } : {}),
@@ -970,6 +984,7 @@ export class SessionExecService {
               exitCode: result.exitCode,
               timedOut: result.timedOut,
               durationMs: result.durationMs,
+              waitedMs: result.waitedMs,
             },
           },
           causation: actor.causation,

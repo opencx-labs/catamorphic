@@ -323,8 +323,9 @@ describeIf("Environment caches (ADR 0334)", () => {
       executionEnvironments: environments,
       executionAllocations: allocations(),
       secrets: () => ({
-        resolveForSandbox: async () => ({
-          variables: { NPM_TOKEN: TOKEN, OTHER: "other-secret-value" },
+        // What the Environment's setup names, and nothing else it lists.
+        resolveForSetup: async () => ({
+          variables: { NPM_TOKEN: TOKEN },
           delivered: [],
           missing: [],
           unmasked: [],

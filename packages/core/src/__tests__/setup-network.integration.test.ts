@@ -167,7 +167,9 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
             review: {
               workloads: ["agent"],
               network: { egress: "gateway" },
-              secrets: ["SETUP_TOKEN", "OTHER_SECRET"],
+              // The setup's token is the setup's alone (ADR 0358): the
+              // Environment's sessions get the other one and never it.
+              secrets: ["OTHER_SECRET"],
               setup: {
                 command: setup,
                 network: { allow: ["registry.npmjs.org"] },
@@ -408,11 +410,43 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
       { cwd: "/workspace/project" },
     );
     expect(gateway.result).toContain("WORK_HTTP_LOGS");
+    // The turn's sandbox holds the secret its Environment gives sessions,
+    // and nothing of the one its setup ran with.
+    const held = await machine.executeCommand(
+      first,
+      "cat ../.work-session/env/secrets.sh",
+      { cwd: "/workspace/project" },
+    );
+    expect(held.result).toContain("OTHER_SECRET");
+    expect(held.result).not.toContain("SETUP_TOKEN");
+    expect(held.result).not.toContain("setup-token-value");
+    // Its delivery to the setup is audited, by name and fingerprint.
+    const audited = JSON.stringify(
+      await db
+        .selectFrom("connection_audit_events")
+        .select("metadata")
+        .where("project_id", "=", projectId)
+        .where("event_type", "=", "project_secrets.deliver")
+        .execute(),
+    );
+    expect(audited).toContain('"name":"SETUP_TOKEN"');
+    expect(audited).not.toContain("setup-token-value");
 
-    // A later turn in the same sandbox: narrowed first, nothing widens.
+    // A later turn finds the workspace prepared (ADR 0358): its network is
+    // not switched at all, which would close its connections for nothing.
     await send(chat.id, "again");
-    expect((await ranLines()).slice(5)).toEqual(["narrow"]);
+    expect((await ranLines()).slice(5)).toEqual([]);
     expect(found.at(-1)).toBe("prod-rows logs");
+    // One that prepares it again (here: no longer recorded as prepared, as
+    // after a preparation that stopped midway) narrows it first: that
+    // preparation may have left it wide (ADR 0257).
+    await db
+      .updateTable("execution_allocations")
+      .set({ workspace_prepared: null })
+      .where("project_id", "=", projectId)
+      .execute();
+    await send(chat.id, "once more");
+    expect((await ranLines()).slice(5)).toEqual(["narrow"]);
   }, 60_000);
 
   it("keeps what the agent gathered from the next setup after idle release, and gives it back", async () => {
@@ -574,6 +608,21 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
       );
     } finally {
       await fs.rm(flag, { force: true });
+    }
+  }, 60_000);
+
+  it("masks a setup's own secret in what the agent hears of its log (ADR 0358)", async () => {
+    await writeManifest('echo "the registry refused $SETUP_TOKEN"\nexit 3');
+    try {
+      const chat = await sessions.create(identity, projectId, {
+        workspace: { ref: "main" },
+      });
+      const told = await send(chat.id, "review");
+      expect(told).toContain("failed with exit code 3");
+      expect(told).toContain("the registry refused [secret SETUP_TOKEN]");
+      expect(told).not.toContain("setup-token-value");
+    } finally {
+      await writeManifest(probe("v1"));
     }
   }, 60_000);
 
@@ -1317,6 +1366,48 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
         "setup h1: rows=no grants=0 env=0 http=0 token=setup-token-value other=none base=pr six, again",
         "narrow",
       ]);
+    }, 120_000);
+
+    it("gives a setup's own secret to its runs' commands in setup, and to none in the session (ADR 0358)", async () => {
+      await quiet();
+      await fs.rm(runs, { force: true });
+      heard.length = 0;
+      const said: string[] = [];
+      workflow = async ({ exec }) => {
+        for (const where of ["setup", "session"] as const) {
+          const ran = await exec({
+            in: where,
+            command: `echo "${where}: token=\${SETUP_TOKEN:-none} other=\${OTHER_SECRET:-none}" | tee -a '${runs}'`,
+          });
+          said.push(ran.stdout.trim());
+        }
+      };
+      try {
+        await push({ "README.md": "pr seven\n" });
+        const chat = await reviewChat("pr-acme/web-7");
+        await send(chat, "review");
+        // The value reached the command that ran as setup does, and no
+        // command that ran as the session's do. Neither had the chat's own
+        // secrets: they are out of the sandbox while it is set up.
+        const lines = await ranLines();
+        expect(lines).toContain("setup: token=setup-token-value other=none");
+        expect(lines).toContain("session: token=none other=none");
+        // What the run reads back of it is masked.
+        expect(said).toEqual([
+          "setup: token=[secret SETUP_TOKEN] other=none",
+          "session: token=none other=none",
+        ]);
+        // And the turn that followed works with its Environment's secret
+        // alone.
+        const held = await inSandbox(
+          chat,
+          "cat ../.work-session/env/secrets.sh",
+        );
+        expect(held).toContain("OTHER_SECRET");
+        expect(held).not.toContain("SETUP_TOKEN");
+      } finally {
+        workflow = prepareReview;
+      }
     }, 120_000);
   });
 });

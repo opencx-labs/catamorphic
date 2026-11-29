@@ -1508,6 +1508,7 @@ export class CatamorphicCore {
         });
       },
       wakeups: this.wakeups,
+      makeRunAvailable: (input) => executionJobs.makeRunAvailable(input),
     });
     const waitedEvents = this.waitedEvents;
     this.publishedRevisions = new PublishedRevisionsService({
@@ -1808,6 +1809,7 @@ export class CatamorphicCore {
         this.db,
         this.triggers,
         this.workflowEnablements,
+        this.wakeups,
       ).dispatch(input))
     );
   }

@@ -5,7 +5,7 @@ import type { ProjectManager } from "@catamorphic/git";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RunsService } from "../services/runs-service.js";
 import type { TriggerKindRuntime } from "../services/trigger-kinds.js";
 import {
@@ -486,6 +486,90 @@ describe("waited events (ADR 0355)", () => {
       ["copyProcedure", "completed"],
       ["install", "completed"],
     ]);
+  });
+
+  it("says once that every run has started: delivered to each listener, and begun on its machine (ADR 0358)", async () => {
+    const { event } = await project({
+      bindings: [{ workflow: "install" }, { workflow: "copyProcedure" }],
+    });
+    const listeners = await events.listeners({ event });
+    await events.record({ event });
+    const deadline = Date.now() + 10_000;
+    let startedTimes = 0;
+    const waiting = events.settle({
+      event,
+      listeners,
+      deadlineAt: () => deadline,
+      onStarted: async () => {
+        startedTimes += 1;
+      },
+    });
+    // One run begun, the other listener not delivered yet: still starting.
+    const first = await started({
+      event,
+      listener: named(listeners, "install"),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(startedTimes).toBe(0);
+    // Delivered, its run queued and not begun: still starting.
+    const second = await started({
+      event,
+      listener: named(listeners, "copyProcedure"),
+      status: "pending",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(startedTimes).toBe(0);
+    await db
+      .updateTable("workflow_runs")
+      .set({ status: "running", started_at: new Date() })
+      .where("id", "=", second)
+      .execute();
+    await vi.waitFor(() => expect(startedTimes).toBe(1), { timeout: 2_000 });
+    await ends(first, "completed");
+    await ends(second, "completed");
+    expect((await waiting).status).toBe("settled");
+    expect(startedTimes).toBe(1);
+  });
+
+  it("looks again at once when this process says a run moved, and hurries its parked jobs (ADR 0358)", async () => {
+    const hurried: string[] = [];
+    // A wait whose own poll is far away: only a hint ends it in time.
+    const patient = new WaitedEventsService({
+      db,
+      triggers,
+      cancelRun: async () => {},
+      wakeups,
+      makeRunAvailable: async ({ runId }) => {
+        hurried.push(runId);
+      },
+      pollMs: 30_000,
+    });
+    const { event } = await project({ bindings: [{}] });
+    const listeners = await patient.listeners({ event });
+    // Recording it hints the dispatcher and whoever must move it at once.
+    const urgent = wakeups.next("waited");
+    await patient.record({ event });
+    await urgent.woken;
+    const deadline = Date.now() + 20_000;
+    const began = Date.now();
+    const waiting = patient.settle({
+      event,
+      listeners,
+      deadlineAt: () => deadline,
+    });
+    const [listener] = listeners;
+    if (!listener) throw new Error("No listener");
+    const run = await started({ event, listener });
+    // What the run waited for arrived: its parked jobs are made claimable.
+    await patient.hurry({ event });
+    expect(hurried).toEqual([run]);
+    await ends(run, "completed");
+    wakeups.notify("runs");
+    expect((await waiting).status).toBe("settled");
+    expect(Date.now() - began).toBeLessThan(5_000);
+    // A run that ended is hurried no more.
+    await patient.hurry({ event });
+    expect(hurried).toEqual([run]);
   });
 
   it("reports a run that failed or was canceled once every run ended", async () => {

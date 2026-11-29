@@ -824,14 +824,32 @@ describe("a pull request reviewer on Work, end to end", () => {
       .execute();
     expect(fetched.map((row) => row.commit_sha)).toEqual([firstHead]);
     expect(fetched.every((row) => row.revoked_at !== null)).toBe(true);
+    // The wait for the workflow is recorded in two parts (ADR 0358): until
+    // its run had started, then the time the run took.
     expect(await phases()).toEqual(
       expect.arrayContaining([
         "sandbox.create",
         "workspace.checkout",
         "setup.environment",
+        "setup.dispatch",
         "setup.workflow",
       ]),
     );
+    // Each command the run started says how long it waited to start and
+    // how long it ran, where the run's own records are read.
+    const commands = await db()
+      .selectFrom("session_actions")
+      .select("result")
+      .where("session_id", "=", sessionId)
+      .where("operation", "=", "exec")
+      .execute();
+    expect(commands).toHaveLength(2);
+    for (const command of commands)
+      expect(command.result).toMatchObject({
+        exitCode: 0,
+        durationMs: expect.any(Number),
+        waitedMs: expect.any(Number),
+      });
     firstSandbox = await sandbox();
   }, 180_000);
 
@@ -871,7 +889,11 @@ describe("a pull request reviewer on Work, end to end", () => {
     // and the turn waited for the workflow alone.
     const timed = await phases();
     expect(timed).toEqual(
-      expect.arrayContaining(["workspace.checkout", "setup.workflow"]),
+      expect.arrayContaining([
+        "workspace.checkout",
+        "setup.dispatch",
+        "setup.workflow",
+      ]),
     );
     expect(timed).not.toContain("sandbox.create");
     expect(timed).not.toContain("setup.environment");
@@ -924,6 +946,7 @@ describe("a pull request reviewer on Work, end to end", () => {
         "sandbox.create",
         "workspace.checkout",
         "setup.environment",
+        "setup.dispatch",
         "setup.workflow",
       ]),
     );

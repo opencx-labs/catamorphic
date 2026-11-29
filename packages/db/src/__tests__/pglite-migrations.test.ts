@@ -173,6 +173,7 @@ describe("PGlite migrations", () => {
       "097_attempt_phases.sql",
       "098_waited_events.sql",
       "099_turn_endings.sql",
+      "100_workspace_prepared.sql",
       "101_result_checks.sql",
       "102_warm_spares_and_cache_store.sql",
     ]);
@@ -255,6 +256,7 @@ describe("PGlite migrations", () => {
         "097_attempt_phases.sql",
         "098_waited_events.sql",
         "099_turn_endings.sql",
+        "100_workspace_prepared.sql",
         "101_result_checks.sql",
         "102_warm_spares_and_cache_store.sql",
       ]);
