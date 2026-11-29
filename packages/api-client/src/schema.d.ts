@@ -11732,7 +11732,7 @@ export interface paths {
                         /** @enum {string} */
                         isolation?: "none" | "process" | "sandbox";
                         processes?: boolean;
-                        capabilities?: ("images" | "images.build" | "containers" | "network.policy" | "network.setup" | "volumes" | "caches" | "commands.separate")[];
+                        capabilities?: ("images" | "images.build" | "containers" | "network.policy" | "network.setup" | "volumes" | "caches" | "caches.archive" | "commands.separate")[];
                         publicKey?: string;
                     };
                 };

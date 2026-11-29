@@ -35007,6 +35007,7 @@
                         "network.setup",
                         "volumes",
                         "caches",
+                        "caches.archive",
                         "commands.separate"
                       ]
                     }
