@@ -126,6 +126,7 @@ export {
   type WorkspaceBase,
 } from "./workspace-mirror.js";
 export {
+  assertHeldCommit,
   assertSavedPath,
   assertSavedTree,
   parseSavedChanges,

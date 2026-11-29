@@ -282,6 +282,66 @@ describe.each([
       expect(await packsStored()).toBe(packsBefore);
     });
 
+    it("starts no chat on a commit that is another chat's, only on the repository's", async () => {
+      await deliver();
+      const mirrorPath = manager.mirrorPath({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      if (!mirrorPath) throw new Error("no mirror");
+      // Another chat's checkpoint is in the origin the mirror borrows
+      // from, so the mirror can read it. It is not the repository's.
+      const theirs = await remote.withOrigin(TENANT, PROJECT, (origin) =>
+        origin.resolveRef(`refs/heads/sessions/${SESSION}`),
+      );
+      expect(theirs).toMatch(/^[0-9a-f]{40}$/);
+      // On disk the mirror reads it outright; an object store's cache
+      // holds it only once this machine has fetched it.
+      if (!store)
+        await git(mirrorPath, ["cat-file", "-e", `${theirs}^{commit}`]);
+      await expect(
+        fetchIntoMirror({
+          mirrorPath,
+          url: upstream.url,
+          ref: theirs ?? "",
+          pin: "refs/sessions/other",
+        }),
+      ).rejects.toThrow(/Could not fetch/);
+      expect(
+        await git(mirrorPath, ["for-each-ref", "refs/sessions/other"]),
+      ).toBe("");
+      // A commit the mirror's own refs hold is known without asking.
+      expect(
+        await fetchIntoMirror({
+          mirrorPath,
+          url: path.join(directory, "gone.git"),
+          ref: upstream.feature,
+          pin: "refs/sessions/again",
+        }),
+      ).toEqual({ commit: upstream.feature });
+      // So is a commit of the project's own main, and one the remote
+      // vouches for though no ref of the mirror holds it yet.
+      const older = await git(upstream.url, ["rev-parse", "main~2"]);
+      expect(
+        await fetchIntoMirror({
+          mirrorPath,
+          url: path.join(directory, "gone.git"),
+          ref: older,
+          pin: "refs/sessions/older",
+        }),
+      ).toEqual({ commit: older });
+      // And a session is not put on a base that is not in what was fetched.
+      await expect(
+        manager.setSessionBase({
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: "0a1b2c3d-4e5f-6789-abcd-ef0123456790",
+          pin: "refs/sessions/again",
+          commit: theirs ?? "",
+        }),
+      ).rejects.toThrow(/is not in the project's history/);
+    });
+
     it("saves a chat's work and brings it back on another machine", async () => {
       const base = await deliver();
       const copy = await manager.openSession({

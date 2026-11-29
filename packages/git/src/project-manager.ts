@@ -5,6 +5,7 @@ import { getTracer, withSpan } from "@catamorphic/otel";
 import {
   PROJECT_GITIGNORE_PATH,
   PROJECT_MANIFEST_PATH,
+  publishedRef,
 } from "@catamorphic/workflow/project-layout";
 import { FsBackend } from "./fs-backend.js";
 import { fetchRemote, push } from "./git-sync.js";
@@ -593,8 +594,16 @@ export class ProjectManager {
     await prepareMirror(mirrorPath);
     await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
       const main = await origin.resolveRef("refs/heads/main");
-      if (main)
-        await origin.send({ repoPath: mirrorPath, commit: main, borrow: true });
+      if (!main) return;
+      await origin.send({ repoPath: mirrorPath, commit: main, borrow: true });
+      // A ref of the mirror's own at the project's main: the remote is
+      // told the mirror has that history, and a commit of it is known to
+      // be the project's. Nothing else the origin holds is.
+      await nativeGit(mirrorPath, [
+        "update-ref",
+        "refs/work/origin/main",
+        main,
+      ]);
     });
   }
 
@@ -672,11 +681,24 @@ export class ProjectManager {
         await main.dispose();
       }
     }
-    await nativeGit(repo.repoPath, [
-      "cat-file",
-      "-e",
-      `${args.commit}^{commit}`,
-    ]).catch(() => {
+    // The base must be in the history just brought, not merely somewhere
+    // in the copy: a copy Work manages borrows its origin's objects, where
+    // other chats' checkpoints and members' drafts are too (ADR 0356). A
+    // person's own folder borrows nothing, and stands where they put it.
+    const managed = repo instanceof NativeProjectRepo && repo.managed;
+    const within = args.pin
+      ? "refs/work/base"
+      : managed && this.remote
+        ? publishedRef("main")
+        : managed
+          ? "refs/work/base"
+          : undefined;
+    await nativeGit(
+      repo.repoPath,
+      within
+        ? ["merge-base", "--is-ancestor", args.commit, within]
+        : ["cat-file", "-e", `${args.commit}^{commit}`],
+    ).catch(() => {
       throw new Error(
         `The workspace's base ${args.commit.slice(0, 12)} is not in the project's history on this host`,
       );

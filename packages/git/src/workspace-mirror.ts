@@ -113,7 +113,36 @@ export async function fetchIntoMirror(opts: {
   assertPinRef(opts.pin);
   return withMirrorLock(opts.mirrorPath, async () => {
     await ensureMirror(opts.mirrorPath);
+    // A commit id is known only when one of the mirror's own refs holds
+    // it. That the object can be read is not enough: the mirror borrows
+    // the project's origin (ADR 0356), where other chats' checkpoints and
+    // members' drafts are too, and none of those is the repository's.
     const known =
+      isCommitId(ref) &&
+      (await nativeGit(opts.mirrorPath, [
+        "rev-list",
+        "--max-count=1",
+        ref,
+        "--not",
+        "--all",
+      ]).then(
+        (beyond) => beyond.trim() === "",
+        () => false,
+      ));
+    const auth = opts.credentials
+      ? { ...opts.credentials, url: opts.url }
+      : undefined;
+    const refused = (error: unknown) =>
+      new Error(
+        `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
+      );
+    // A commit id the mirror can read but none of its refs holds may have
+    // come from what it borrows. Fetching it here would ask the remote
+    // nothing: Git sends no request for an object it can already read. So
+    // the remote is asked from a repository that holds nothing, and only
+    // a commit it serves is pinned.
+    const readable =
+      !known &&
       isCommitId(ref) &&
       (await nativeGit(opts.mirrorPath, [
         "cat-file",
@@ -123,7 +152,40 @@ export async function fetchIntoMirror(opts: {
         () => true,
         () => false,
       ));
-    if (!known) {
+    if (readable) {
+      const probe = await fs.mkdtemp(path.join(tmpdir(), "work-probe-"));
+      try {
+        await nativeGit(probe, [
+          "init",
+          "--bare",
+          "--quiet",
+          ...(ref.length === 64 ? ["--object-format=sha256"] : []),
+        ]);
+        await nativeGit(
+          probe,
+          [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            // The commit alone where the remote can leave the rest out.
+            "--depth=1",
+            "--filter=tree:0",
+            opts.url,
+            ref,
+          ],
+          auth,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ).catch((error: unknown) => {
+          throw refused(error);
+        });
+      } finally {
+        await fs.rm(probe, { recursive: true, force: true });
+      }
+    }
+    if (known || readable) {
+      await nativeGit(opts.mirrorPath, ["update-ref", opts.pin, ref]);
+    } else {
       await nativeGit(
         opts.mirrorPath,
         [
@@ -134,15 +196,11 @@ export async function fetchIntoMirror(opts: {
           opts.url,
           `+${ref}:${opts.pin}`,
         ],
-        opts.credentials ? { ...opts.credentials, url: opts.url } : undefined,
+        auth,
         { timeoutMs: TRANSFER_TIMEOUT_MS },
       ).catch((error: unknown) => {
-        throw new Error(
-          `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
-        );
+        throw refused(error);
       });
-    } else {
-      await nativeGit(opts.mirrorPath, ["update-ref", opts.pin, ref]);
     }
     const commit = (
       await nativeGit(opts.mirrorPath, [
@@ -248,6 +306,17 @@ export async function moveCheckoutBase(opts: {
     pin: opts.pin,
     repoPath: opts.repoPath,
     into: "refs/work/base",
+  });
+  // The new base is what was just fetched, not any commit the copy can read.
+  await nativeGit(opts.repoPath, [
+    "merge-base",
+    "--is-ancestor",
+    opts.to,
+    "refs/work/base",
+  ]).catch(() => {
+    throw new Error(
+      `The workspace's new base ${opts.to.slice(0, 12)} is not in what was fetched from the project's remote`,
+    );
   });
   const head = async () =>
     (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim();

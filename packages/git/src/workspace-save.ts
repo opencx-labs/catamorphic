@@ -8,7 +8,12 @@ import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { nativeGit, nativeGitBytes } from "./native-git.js";
+import {
+  nativeGit,
+  nativeGitBytes,
+  nativeGitLines,
+  objectsDirectory,
+} from "./native-git.js";
 import type { DraftChange } from "./origin-draft.js";
 import { isPersonalFile } from "./personal-files.js";
 
@@ -209,6 +214,36 @@ export function assertSavedTree(input: {
   }
 }
 
+/**
+ * Refuse a commit a save names without bringing it, unless the session's
+ * own history already holds it: it must be `known` (the workspace's base,
+ * its last saved head) or an ancestor of one. That it exists in the
+ * session's copy is not enough: the copy borrows its origin's objects
+ * (ADR 0356), where other chats' checkpoints and members' drafts are too.
+ */
+export async function assertHeldCommit(input: {
+  repoPath: string;
+  commit: string;
+  known: readonly string[];
+}): Promise<void> {
+  const refused = () =>
+    new WorkspaceSaveError(
+      "the branch stands on a commit that did not arrive with the save",
+    );
+  for (const oid of [input.commit, ...input.known])
+    if (!OBJECT_ID.test(oid)) throw refused();
+  const beyond = await nativeGit(input.repoPath, [
+    "rev-list",
+    "--max-count=1",
+    input.commit,
+    "--not",
+    ...input.known,
+  ]).catch(() => {
+    throw refused();
+  });
+  if (beyond.trim()) throw refused();
+}
+
 /** Git with nothing inherited that could prompt or lock. */
 function gitEnvironment(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
@@ -227,6 +262,14 @@ export class ReceivedPack {
     private readonly directory: string,
     /** Bytes of an object id in the sandbox's repository. */
     private readonly idBytes: 20 | 32,
+    /**
+     * The ids of the objects the pack itself brought, listed before the
+     * repository borrowed anything. A save may name only these as new: an
+     * id that merely exists in what is borrowed (the session's copy, and
+     * through it everything its origin holds) proves nothing about whose
+     * it is.
+     */
+    private readonly own: ReadonlySet<string>,
   ) {}
 
   /** Index the pack arriving as `chunks`, in order. */
@@ -248,15 +291,19 @@ export class ReceivedPack {
         "--quiet",
         ...(input.objectFormat === "sha256" ? ["--object-format=sha256"] : []),
       ]);
+      // The pack is self-contained: it is indexed, and what it brought
+      // listed, before this repository can see any other object.
+      await indexPack({ directory, chunks: input.chunks });
+      const own = new Set<string>();
+      for await (const line of nativeGitLines({
+        cwd: directory,
+        args: ["cat-file", "--batch-check", "--batch-all-objects"],
+      })) {
+        const oid = line.slice(0, line.indexOf(" "));
+        if (OBJECT_ID.test(oid)) own.add(oid);
+      }
       if (input.borrow) {
-        const objects = (
-          await nativeGit(input.borrow, [
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
-          ])
-        ).trim();
+        const objects = await objectsDirectory(input.borrow);
         if (/[\n"]/.test(objects))
           throw new Error("The saved copy's path cannot be borrowed from");
         await fs.writeFile(
@@ -264,10 +311,10 @@ export class ReceivedPack {
           `${objects}\n`,
         );
       }
-      await indexPack({ directory, chunks: input.chunks });
       return new ReceivedPack(
         directory,
         input.objectFormat === "sha256" ? 32 : 20,
+        own,
       );
     } catch (error) {
       await fs.rm(directory, { recursive: true, force: true });
@@ -301,7 +348,13 @@ export class ReceivedPack {
     let total = 0;
     for (const [index, line] of lines.entries()) {
       const [oid, type, size] = line.split(" ");
-      if (oid !== oids[index] || type !== "blob" || !/^\d+$/.test(size ?? ""))
+      if (
+        oid !== oids[index] ||
+        type !== "blob" ||
+        !/^\d+$/.test(size ?? "") ||
+        // Named, and found only in what this repository borrows.
+        !this.own.has(oid ?? "")
+      )
         throw new WorkspaceSaveError(
           "the workspace's pack lacks a file it names",
         );
@@ -318,8 +371,11 @@ export class ReceivedPack {
    * of them is kept: `head` and everything it reaches that `known` (the
    * workspace's base and its last saved head) does not. Every commit must
    * be here whole, with history that ends at `known`; every tree may name
-   * only what a checkout may hold; and together they are bounded. Returns
-   * the new commits, newest first.
+   * only what a checkout may hold; and together they are bounded. Every
+   * one of those objects must have come in the pack itself: a commit, a
+   * folder or a file that this repository only borrows (another chat's
+   * checkpoint, a member's draft) is somebody else's, however well its id
+   * is known. Returns the new commits, newest first.
    */
   async assertHistory(input: {
     head: string;
@@ -374,9 +430,13 @@ export class ReceivedPack {
     let total = 0;
     for (const [index, line] of listed.entries()) {
       const [oid, type, size] = line.split(" ");
-      if (oid !== objects[index] || !/^\d+$/.test(size ?? ""))
+      if (
+        oid !== objects[index] ||
+        !/^\d+$/.test(size ?? "") ||
+        !this.own.has(oid ?? "")
+      )
         throw new WorkspaceSaveError(
-          "the branch's commits name an object that did not arrive",
+          "the branch's commits name an object that did not arrive with them",
         );
       total += Number(size);
       if (total > input.maxBytes)
@@ -594,6 +654,10 @@ export class ReceivedPack {
 
   /** The manifest blob, parsed and checked. */
   async changes(input: { manifest: string }): Promise<SavedChange[]> {
+    if (!this.own.has(input.manifest))
+      throw new WorkspaceSaveError(
+        "the workspace's list of changes is missing",
+      );
     return parseSavedChanges(
       await this.read({ oid: input.manifest, maxBytes: MAX_MANIFEST_BYTES }),
     );
