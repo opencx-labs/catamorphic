@@ -438,6 +438,10 @@ until someone stops it. For each stall it:
    `MAX_RESTARTS` (2) restarts of a turn it stops that turn instead
    (`interrupt` with its `turnId`), and `postReviews` marks the commit
    `action_required`: "The review turn was stopped before it finished."
+   When the turn's record says why it ended (`detail.ending` on
+   `session.turn-changed`), the line says it instead: who stopped it, or
+   what cut it short when nobody did (Work stopping, its process ending, a
+   lost machine), in which case Work continues it where it can.
    A stopped turn that had already submitted its review for the head
    publishes that review instead.
 

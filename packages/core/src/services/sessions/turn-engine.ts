@@ -437,6 +437,13 @@ function recordEnding(input: {
   });
 }
 
+/**
+ * How many times in a row a turn Work's own stopping cut short is
+ * continued by itself (ADR 0357): the stop after that settles the chat for
+ * its person's next message.
+ */
+export const MAX_HOST_STOP_CONTINUATIONS = 3;
+
 /** How many of an attempt's answers time the trip back (ADR 0357). */
 const ANSWER_TRIPS_KEPT = 8;
 
@@ -4203,10 +4210,12 @@ export class TurnEngine {
    * 0357): a notice and a queued turn, when its agent recovers by
    * continuing, its native thread can be resumed exactly, nothing newer
    * waits, and it was not continued already. Empty otherwise. A
-   * continuation whose own process ended, or that Work's stopping cut short
-   * in its turn, is not continued again: a turn that ends its own process
-   * or Work itself (an agent restarting the app it works on) would
-   * otherwise run again at every start, with no end. It settles with the
+   * continuation whose own process ended is not continued again, and one
+   * Work's stopping cut short is continued only while fewer than
+   * {@link MAX_HOST_STOP_CONTINUATIONS} continuations stand between it and
+   * the last turn that carried an input: a turn that ends Work itself (an
+   * agent restarting the app it works on) would otherwise run again at
+   * every start, with no end. A turn not continued settles with the
    * reason, and the next turn's input begins with the note.
    */
   private async continuation(
@@ -4228,10 +4237,18 @@ export class TurnEngine {
       input.requeued > 0 ||
       input.session.status !== "active" ||
       !input.providerThreadId ||
-      // One continuation for what the turn itself may have caused: its
-      // process ending, or Work stopping. A lost machine is not the turn's
-      // doing and continues as before (ADR 0348).
-      (input.ending.cause !== "machine_lost" && turn.continuationOf !== null)
+      // A harness that dies twice in a row is more likely broken than
+      // unlucky.
+      (input.ending.cause === "process_ended" && turn.continuationOf !== null)
+    )
+      return [];
+    // Work stopping is ordinary (two restarts for updates during one long
+    // task), so its chain continues, up to a cap that ends a loop: a turn
+    // that ends Work itself would otherwise run again at every start. A
+    // lost machine's chain has no cap (ADR 0348).
+    if (
+      input.ending.cause === "host_stopped" &&
+      (await this.continuationsBefore(trx, turn)) >= MAX_HOST_STOP_CONTINUATIONS
     )
       return [];
     const thread = await trx
@@ -4451,6 +4468,29 @@ export class TurnEngine {
       .catch((error) =>
         console.warn("[catamorphic] After-turn work failed", error),
       );
+  }
+
+  /**
+   * How many continuations lead up to and include this turn, since the
+   * last turn that carried an input of its own: 0 for a turn a person or
+   * a sender started. Counted no further than the cap that asks.
+   */
+  private async continuationsBefore(
+    trx: Transaction<DB>,
+    turn: Pick<Turn, "continuationOf">,
+  ): Promise<number> {
+    let count = 0;
+    let of = turn.continuationOf;
+    while (of !== null && count < MAX_HOST_STOP_CONTINUATIONS) {
+      count += 1;
+      const before = await trx
+        .selectFrom("agent_turns")
+        .select("continuation_of")
+        .where("id", "=", of)
+        .executeTakeFirst();
+      of = before?.continuation_of ?? null;
+    }
+    return of === null ? count : MAX_HOST_STOP_CONTINUATIONS;
   }
 
   /** Items steered into a turn after its input, in order. */

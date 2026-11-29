@@ -274,6 +274,8 @@ type Publication = {
   turnId: string;
   /** The turn did not finish: it failed, was stopped, or never ran. */
   unfinished: "failed" | "interrupted" | "cancelled" | null;
+  /** Why an interrupted turn ended: who stopped it, or what cut it short. */
+  interruption: string | null;
   /** From the chat's key, never from the report. */
   number: number;
   /** The reviewer's project chat in `review` that reviewPullRequests started. */
@@ -377,6 +379,35 @@ const RETRY = {
   backoff: { initial: "10s", maximum: "2m", multiplier: 3 },
 } as const;
 
+/** What an interrupted turn says when its event does not say why. */
+const STOPPED = "The review turn was stopped before it finished.";
+
+/**
+ * Why an interrupted turn ended, from the event's `ending`: who stopped
+ * it, or what cut it short when nobody did. A turn Work's stopping, its
+ * process ending or a lost machine cut short was not stopped by anyone,
+ * and Work continues it where it can.
+ */
+function interruptionOf(ending: unknown): string {
+  if (typeof ending !== "object" || ending === null) return STOPPED;
+  const cause = "cause" in ending ? ending.cause : undefined;
+  if (cause === "stopped")
+    return "by" in ending && typeof ending.by === "string"
+      ? `The review turn was stopped by ${ending.by} before it finished.`
+      : STOPPED;
+  const cutShortBy =
+    cause === "host_stopped"
+      ? "Work stopped while it ran"
+      : cause === "process_ended"
+        ? "the agent's process ended"
+        : cause === "machine_lost"
+          ? "its machine was lost"
+          : null;
+  return cutShortBy
+    ? `The review turn was cut short before it finished: ${cutShortBy}. Nobody stopped it, and Work continues it where it can.`
+    : STOPPED;
+}
+
 /** Statuses of a turn at work: the in progress check shows them. */
 const WORKING = ["queued", "preparing", "running"];
 
@@ -471,6 +502,10 @@ export const postReviews = defineWorkflow(({ defineBoundary }) => ({
             status === "interrupted" ||
             status === "cancelled"
               ? status
+              : null,
+          interruption:
+            status === "interrupted"
+              ? interruptionOf(event.detail.ending)
               : null,
           number,
           ours: false,
@@ -1254,7 +1289,7 @@ function checkedReview(
       ? "The review turn failed."
       : !submitted
         ? state.unfinished === "interrupted"
-          ? "The review turn was stopped before it finished."
+          ? (state.interruption ?? STOPPED)
           : "The turn submitted no review result."
         : checkWorkReview(submitted.value);
   // Two commits must both be the head being posted for: the one the agent

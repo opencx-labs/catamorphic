@@ -795,7 +795,10 @@ sandboxes need it.
   after its messages saying who stopped it, or what cut it short when nobody
   did (Work stopping, its process ending, its machine lost) and whether it
   continued by itself: never read an unfinished turn as a person's stop
-  without that line saying so.
+  without that line saying so. session.turn-changed carries the same in
+  detail.ending ({ cause: "stopped", by } for someone's stop;
+  "host_stopped", "process_ended" or "machine_lost" when nobody stopped it),
+  null for a turn that completed.
 - read with include: ["results"] reads the typed values an agent submitted
   with submit_result (ADR 0323), newest first: { sessionId | key, name?,
   family?, turnId?, afterInput?, limit?, order? } (order: "oldest" reads the first submitted

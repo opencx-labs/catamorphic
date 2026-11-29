@@ -44,8 +44,8 @@ told from a clock offset, so the host's estimate alone could not.
 **A turn's record says why it ended.** `Turn.ending` and `Attempt.ending`:
 `stopped` (by whom, and through their agent, a message sent to run at once, or
 closing the chat), `host_stopped`, `process_ended` (exit code or signal) or
-`machine_lost`. It is in the log, the API and the transcript the session tools
-read. Only `stopped` is somebody's stop, written when it is asked and read
+`machine_lost`. It is in the log, the API, the detail of
+`session.turn-changed` and the transcript the session tools read. Only `stopped` is somebody's stop, written when it is asked and read
 under the session's lock when the turn settles. A harness that ends its turn
 as interrupted is `host_stopped` only when Work, stopping, told it to;
 otherwise something outside Work ended it, recorded as `process_ended`.
@@ -57,13 +57,17 @@ it settles with the reason and the next turn's input begins with a note saying
 so. When Work stopped before its harness had begun it, the same turn runs
 again. A harness whose process ended before it began settles the turn as it
 said (one that cannot start still fails it), a failure the harness named (a
-lost sign-in, a provider's limit) stays that failure. A continuation that
-Work's stopping or its own process ending cuts short in its turn is not
-continued again: a turn that ends Work or its process (an agent restarting the
-app it works on) would otherwise run again at every start. It settles with the
-reason and the next turn hears it. A lost machine's chain is unchanged (ADR
-0348). A subsession tells its parent at once, and its delegation stays
-running.
+lost sign-in, a provider's limit) stays that failure. The chain of
+continuations is bounded by cause. A continuation whose own process ends is
+not continued again: a harness that dies twice in a row is more likely broken
+than unlucky. A turn Work's stopping cut short is continued while fewer than
+three continuations (`MAX_HOST_STOP_CONTINUATIONS`) stand between it and the
+last turn that carried an input: two restarts during one long task are
+ordinary (ADR 0246), and a turn that ends Work itself (an agent restarting the
+app it works on) would otherwise run again at every start. The stop after
+that settles with the reason and the next turn hears it. A lost machine's
+chain is unchanged (ADR 0348). A subsession tells its parent at once, and its
+delegation stays running.
 
 **A harness is told whether anyone asked** (`interrupt({ cause })`). When
 nobody did, Claude Code's CLI is aborted, Codex is closed and an ACP agent is
@@ -86,6 +90,5 @@ attempts gain `ending` (migration 099). A call in the first frames a holder
 reads is still timed from its reading.
 
 Quitting Work is not a recorded stop. A person who quits while an agent works
-gets that turn continued, once, at the next start; stopping the turn first is
-how they stop it. A second restart during that continuation (two updates in a
-row) leaves it settled with the reason, for the person's next message.
+gets that turn continued when Work reopens; stopping the turn first is how
+they stop it.

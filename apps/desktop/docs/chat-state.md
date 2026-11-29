@@ -356,12 +356,12 @@ records no user interrupt. A host shows the interrupted turn's `error.message`
 as the reason and never words such a turn as the person's stop.
 
 Quitting Work is not a recorded stop: it is `host_stopped`. A person who quits
-while an agent works gets that turn continued, once, at the next start;
-stopping the turn first (Stop) is how they stop it. A continuation that Work's
-stopping, or its own process ending, cuts short again is not continued a second
-time, so a turn that ends Work itself cannot run again at every start: it
-settles with the reason and the next message's turn is told. Only a lost
-machine's turn can continue more than once.
+while an agent works gets that turn continued when Work reopens; stopping the
+turn first (Stop) is how they stop it. Restarts in a row keep continuing it, up
+to three continuations since the last message: the stop after that settles with
+the reason and the next message's turn is told, so a turn that ends Work itself
+cannot run again at every start. A continuation whose own process ends is not
+continued again. A lost machine's chain has no such cap.
 
 ## Switching agents
 

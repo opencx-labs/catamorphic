@@ -171,6 +171,20 @@ describe("why a turn ended, for the chat's readers (ADR 0357)", () => {
       content: "This turn was stopped by builder before it finished.",
       turnId: turns[0]?.id,
     });
+    // A workflow that hears the turn was interrupted hears why.
+    const heard = await db
+      .selectFrom("project_events")
+      .select("payload")
+      .where("kind", "=", "session.turn-changed")
+      .where(sql<string>`payload->'detail'->>'turnId'`, "=", turns[0]?.id ?? "")
+      .where(sql<string>`payload->'detail'->>'status'`, "=", "interrupted")
+      .executeTakeFirstOrThrow();
+    expect(heard.payload).toMatchObject({
+      detail: {
+        status: "interrupted",
+        ending: { cause: "stopped", by: "builder" },
+      },
+    });
   }, 60_000);
 
   it("records a parent's agent stopping its subsession as that person's stop, through their agent", async () => {

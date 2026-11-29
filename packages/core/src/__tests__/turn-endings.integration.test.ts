@@ -38,6 +38,7 @@ import {
   cutShortNote,
 } from "../services/sessions/turn-endings.js";
 import {
+  MAX_HOST_STOP_CONTINUATIONS,
   TurnEngine,
   type TurnEngineHost,
 } from "../services/sessions/turn-engine.js";
@@ -603,107 +604,123 @@ describe("why a turn ended (ADR 0357)", () => {
     ]);
   }, 60_000);
 
-  it("continues a turn Work's stop cut short once: its continuation, cut short the same way, settles and tells the next turn", async () => {
+  it("continues a turn Work's stops cut short, up to the cap: the stop after that settles and tells the next turn", async () => {
     // A turn that ends Work itself (an agent restarting the app it works
-    // on) would otherwise run again at every start, with no end.
+    // on) would otherwise run again at every start, with no end. Two
+    // restarts during one long task are ordinary and still continue.
     const adapter = workingAdapter();
     const sessionId = await chat("restart the app and check it");
-    const first = engine({ name: "loop-1", adapter });
-    const running = first.runNext({ sessionId });
-    await latestBegan(sessionId, 1);
-    await first.stop({ timeoutMs: 10_000, handBack: () => false });
-    await running;
-    // The first time, it continues by itself.
-    let turns = await turnsOf(sessionId);
-    expect(turns.map((turn) => turn.status)).toEqual(["interrupted", "queued"]);
-    expect(turns[0]?.ending).toEqual({ cause: "host_stopped" });
-    expect(turns[1]?.continuationOf).toBe(turns[0]?.id);
-
-    // Work is back; the continuation works, and Work stops again.
-    const second = engine({ name: "loop-2", adapter });
-    const continuing = second.runNext({ sessionId });
-    await latestBegan(sessionId, 2);
-    expect(adapter.inputs.at(-1)).toBe(
-      continuationPrompt({ cause: "host_stopped" }),
-    );
-    await second.stop({ timeoutMs: 10_000, handBack: () => false });
-    await continuing;
-    // It is not continued again: it settles with the reason.
-    turns = await turnsOf(sessionId);
-    expect(turns).toHaveLength(2);
-    expect(turns[1]).toMatchObject({
-      status: "interrupted",
-      continuationOf: turns[0]?.id,
-      ending: { cause: "host_stopped" },
-      error: { message: cutShortMessage({ cause: "host_stopped" }) },
-    });
+    for (let stop = 1; stop <= MAX_HOST_STOP_CONTINUATIONS + 1; stop += 1) {
+      const made = engine({ name: `loop-${stop}`, adapter });
+      const running = made.runNext({ sessionId });
+      await latestBegan(sessionId, stop);
+      // Every turn after the first is a continuation, told what happened.
+      if (stop > 1)
+        expect(adapter.inputs.at(-1)).toBe(
+          continuationPrompt({ cause: "host_stopped" }),
+        );
+      await made.stop({ timeoutMs: 10_000, handBack: () => false });
+      await running;
+      const turns = await turnsOf(sessionId);
+      const last = turns.at(-1);
+      if (stop <= MAX_HOST_STOP_CONTINUATIONS) {
+        // Continued: a queued turn follows the one cut short.
+        expect(turns).toHaveLength(stop + 1);
+        expect(last).toMatchObject({
+          status: "queued",
+          continuationOf: turns.at(-2)?.id,
+        });
+      } else {
+        // The stop after the cap settles with the reason.
+        expect(turns).toHaveLength(MAX_HOST_STOP_CONTINUATIONS + 1);
+        expect(last).toMatchObject({
+          status: "interrupted",
+          ending: { cause: "host_stopped" },
+          error: { message: cutShortMessage({ cause: "host_stopped" }) },
+        });
+      }
+    }
+    // Three continuations, then none.
     expect(settledOf(sessionId).map((call) => call.continued)).toEqual([
+      true,
+      true,
       true,
       false,
     ]);
-    // One notice, for the one continuation.
-    expect(await notices(sessionId)).toHaveLength(1);
+    expect(await notices(sessionId)).toHaveLength(MAX_HOST_STOP_CONTINUATIONS);
 
     // Nothing runs by itself at the next start; the person's next message
     // begins with what happened.
-    const third = engine({ name: "loop-3", adapter });
-    expect(await third.runNext({ sessionId })).toBe(false);
+    const back = engine({ name: "loop-back", adapter });
+    expect(await back.runNext({ sessionId })).toBe(false);
     await fixture.queueTurn({
       sessionId,
       text: "where did it get to? [[done]]",
     });
-    expect(await third.runNext({ sessionId })).toBe(true);
+    expect(await back.runNext({ sessionId })).toBe(true);
     const heard = adapter.inputs.at(-1) ?? "";
     expect(heard.startsWith(cutShortNote({ cause: "host_stopped" }))).toBe(
       true,
     );
     expect(heard).toContain("Nobody asked you to stop");
     expect(heard).toContain("where did it get to?");
-    expect((await turnsOf(sessionId)).map((turn) => turn.status)).toEqual([
-      "interrupted",
-      "interrupted",
-      "completed",
-    ]);
+    expect((await turnsOf(sessionId)).at(-1)?.status).toBe("completed");
+
+    // A person's message starts the count again: its turn continues.
+    await fixture.queueTurn({ sessionId, text: "go on then" });
+    const again = engine({ name: "loop-again", adapter });
+    const running = again.runNext({ sessionId });
+    await latestBegan(sessionId, MAX_HOST_STOP_CONTINUATIONS + 3);
+    await again.stop({ timeoutMs: 10_000, handBack: () => false });
+    await running;
+    expect((await turnsOf(sessionId)).at(-1)).toMatchObject({
+      status: "queued",
+      continuationOf: expect.any(String),
+    });
   }, 60_000);
 
-  it("does the same when Work ended without settling: a continuation lost with it is not continued again", async () => {
+  it("caps the chain the same way when Work ended without settling its turns", async () => {
     const adapter = workingAdapter();
     const sessionId = await chat("restart the app and check it");
-    // Work goes without settling its turn (handed back, as a crash leaves
-    // it): its runner went with it.
-    const first = engine({ name: "crash-1", adapter });
-    const running = first.runNext({ sessionId });
-    await latestBegan(sessionId, 1);
-    await first.stop({ timeoutMs: 10_000, handBack: () => true });
-    await running;
-    // The next start finds the attempt lost, as Work's own stop, and
-    // continues it: the first time.
-    const second = engine({ name: "crash-2", adapter });
-    expect(await second.runNext({ sessionId })).toBe(true);
-    let turns = await turnsOf(sessionId);
-    expect(turns.map((turn) => turn.status)).toEqual(["interrupted", "queued"]);
-    expect(turns[0]?.ending).toEqual({ cause: "host_stopped" });
-    expect((await attemptsOf(sessionId))[0]).toMatchObject({
-      status: "lost",
-      ending: { cause: "host_stopped" },
-    });
-    // The continuation works, and Work goes the same way again.
-    const continuing = second.runNext({ sessionId });
-    await latestBegan(sessionId, 2);
-    await second.stop({ timeoutMs: 10_000, handBack: () => true });
-    await continuing;
-    const third = engine({ name: "crash-3", adapter });
-    expect(await third.runNext({ sessionId })).toBe(true);
-    // Lost again, and this time settled: no third turn, at this start or
-    // any later one.
-    turns = await turnsOf(sessionId);
-    expect(turns).toHaveLength(2);
-    expect(turns[1]).toMatchObject({
-      status: "interrupted",
-      ending: { cause: "host_stopped" },
-    });
-    expect(await third.runNext({ sessionId })).toBe(false);
+    // Each time, Work goes without settling its turn (handed back, as a
+    // crash leaves it) and its runner goes with it; the next start finds
+    // the attempt lost, as Work's own stop.
+    let previous: TurnEngine | undefined;
+    for (let stop = 1; stop <= MAX_HOST_STOP_CONTINUATIONS + 1; stop += 1) {
+      const made = engine({ name: `crash-${stop}`, adapter });
+      // Find the attempt before lost, and continue its turn.
+      if (previous) expect(await made.runNext({ sessionId })).toBe(true);
+      const running = made.runNext({ sessionId });
+      await latestBegan(sessionId, stop);
+      await made.stop({ timeoutMs: 10_000, handBack: () => true });
+      await running;
+      previous = made;
+    }
+    const last = engine({ name: "crash-back", adapter });
+    // The last continuation is found lost too, and this time settled.
+    expect(await last.runNext({ sessionId })).toBe(true);
+    const turns = await turnsOf(sessionId);
+    expect(turns).toHaveLength(MAX_HOST_STOP_CONTINUATIONS + 1);
+    expect(turns.map((turn) => turn.status)).toEqual([
+      "interrupted",
+      "interrupted",
+      "interrupted",
+      "interrupted",
+    ]);
+    expect(turns.every((turn) => turn.ending?.cause === "host_stopped")).toBe(
+      true,
+    );
+    expect((await attemptsOf(sessionId)).map((each) => each.status)).toEqual([
+      "lost",
+      "lost",
+      "lost",
+      "lost",
+    ]);
+    // No fifth turn, at this start or any later one.
+    expect(await last.runNext({ sessionId })).toBe(false);
     expect(settledOf(sessionId).map((call) => call.continued)).toEqual([
+      true,
+      true,
       true,
       false,
     ]);

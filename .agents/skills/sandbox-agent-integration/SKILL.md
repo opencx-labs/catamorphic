@@ -173,10 +173,10 @@ Rules that hold across harnesses:
   and the agent reads that when the thread resumes. Report `interrupted` either
   way. When the harness's process ends and nobody asked, report `failed` with
   `process: { exitCode?, signal? }` (`processExit`), never `interrupted`: core
-  records why the turn ended (`Turn.ending`), continues it once where the
-  agent's `recovery` is `continue` (a continuation cut short the same way is
-  not continued again; only a lost machine's is), and otherwise tells the next
-  turn. Quitting the host is `host_stopped`, never a recorded stop.
+  records why the turn ended (`Turn.ending`), continues it where the agent's
+  `recovery` is `continue` (a host's stops up to three continuations in a row,
+  a process that ended once, a lost machine's every time), and otherwise tells
+  the next turn. Quitting the host is `host_stopped`, never a recorded stop.
 - **Tool waits** (ADRs 0264, 0351, 0357): a tool that waits uses `waitUntil`
   with its `stopWaiting` signal. For an agent with `toolTimeoutMs`, core ends
   the wait before the client's limit, counted from when the agent made the call
