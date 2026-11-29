@@ -1,12 +1,13 @@
 # Review pull requests with Work
 
-Every pull request in a company repository gets a code and security review
-from an agent that checks out the change, verifies it by running it, reads
-production's shape from a read-only replica, and reports a review with inline
-comments and a check run. The check shows the review in progress from the
-moment it is queued, and each finding is posted as soon as the agent has
-verified it. It is ordinary project code (issue #118, ADRs 0181, 0259 and
-0337):
+Every pull request of a company repository that is not a draft gets a code
+and security review from an agent that checks out the change, verifies it by
+running it, reads production's shape from a read-only replica where one is
+connected, and reports a review with inline comments and a check run. The
+check shows the review in progress from the moment it is queued, and the
+findings the agent has verified are posted while it reviews: a turn's first
+30, on lines the diff shows, with the rest listed or counted in the review.
+It is ordinary project code (issue #118, ADRs 0181, 0259 and 0337):
 the `pull-request-reviews` pack holds every file. This guide is the
 server side: GitHub, the service connections, and the review machines.
 
@@ -210,7 +211,8 @@ adds:
   company's own server image
   ([Harnesses on the server](harnesses.md#pin-what-requests-carry-your-own-server-image)).
 - `.work/workflows/src/reviews.ts`: `reviewPullRequests`,
-  `answerReviewComments`, `closePullRequestChats`, and `postReviews`.
+  `answerReviewComments`, `closePullRequestChats`, `fillReviewCache`, and
+  `postReviews`.
 - `.work/workflows/src/stalled-reviews.ts`: the optional
   `restartStalledReviews`. The reviewer's `stall` (20 minutes) makes Work
   emit `session.turn-stalled` when a review turn stops making progress (a
@@ -257,9 +259,11 @@ Someone with `automations:write`, in a role whose `environments` list
 `default` and `github-poster` and whose `connections` include
 `{ "environment": "github-poster", "alias": "github" }`, enables the
 workflows for the project:
-`reviewPullRequests`, `answerReviewComments`, and `closePullRequestChats` in
-the `default` Environment, and `postReviews` in `github-poster`, with its
-`github` connection consented. Turn `restartStalledReviews` on for the
+`reviewPullRequests`, `answerReviewComments`, `closePullRequestChats` and
+`fillReviewCache` in the `default` Environment, and `postReviews` in
+`github-poster`, with its `github` connection consented. `fillReviewCache`
+declares `caches:write`, so whoever turns it on needs that permission too.
+Turn `restartStalledReviews` on for the
 project in `default` too to restart hung reviews. It declares
 `sessions:write` and writes `store/reviews/stalls/` (ADR 0335): the consent
 lists both, and the person needs that permission and a role whose

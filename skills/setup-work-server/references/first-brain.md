@@ -1,7 +1,7 @@
 # A first brain on one machine
 
 The shortest path from nothing to a Work brain an MCP client can connect
-to and run work on, last verified end to end on 2026-09-25. Use it when the person wants
+to and run work on. Use it when the person wants
 "a brain on this machine" and nothing exists yet. Adapt to what is present
 (read [Work server](stock-server.md) first). Never print the operator
 secret or a password.
@@ -139,11 +139,12 @@ is project code under `.work/`, changed through ordinary review.
 
 ## Gotchas
 
-- Build the image with the repository's Dockerfile as is: it installs with
-  `--ignore-scripts` and leaves out the repository's pinned Node, because the
-  image has only bun.
-- The image has no `curl`; send setup requests with `bun -e` inside the
-  container.
+- The repository ships no Dockerfile for the server: the image is your own,
+  built as [Your own image](../../../packages/work-server/README.md#your-own-image)
+  shows. Its minimal example installs Git and certificates beside Bun and
+  nothing else.
+- Send setup requests with `bun -e` inside the container, unless your image
+  adds another request tool.
 - The login and OAuth consent forms are browser pages and expect an `Origin`
   header. Scripts that drive them (tests, not people) must send one. The
   token endpoint accepts requests without it, as MCP clients send them.

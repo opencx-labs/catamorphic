@@ -3,9 +3,10 @@
 Use this when a project should answer people in Slack: a mention of the app
 starts (or continues) a project chat for that thread, the agent reads the
 thread through the gateway, and its answer is posted back to the thread
-(#117, ADR 0179). Everything Slack-specific is project code from the host
-skill `slack`; this page is the server side: the Slack app, the gateway
-entry, the service connection, and the secret.
+(#117, ADRs 0179, 0262). Everything Slack-specific is project code from the
+`slack-threads` pack ([step 4](#4-commit-the-project-side)); this page is the
+server side: the Slack app, the gateway entry, the service connection, and
+the secret.
 
 You need a Work server Slack can reach over HTTPS (`WORK_PUBLIC_URL`), an
 organization administrator, and someone who manages the project

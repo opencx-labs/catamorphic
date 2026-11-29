@@ -33,7 +33,7 @@ instance has reached its target state.
 ## IAM policy
 
 Give the credentials only this policy, with your region, account, subnet,
-security groups and class name. Launching is allowed only with the
+security groups and deployment tag. Launching is allowed only with the
 `work-server` tag on the request, tags only at launch, and termination
 only of instances carrying that tag. `DescribeInstances` cannot be limited
 by tag in IAM (EC2 evaluates it against every resource); it reads only.

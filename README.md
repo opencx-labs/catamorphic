@@ -718,15 +718,16 @@ project and adapts: a chat per Slack thread, replies posted back through a
 gateway connection whose named operations are its capabilities
 ([Connect Slack](skills/setup-work-server/references/connect-slack.md)).
 The `pull-request-reviews` pack is the larger one: a code and
-security review of every pull request, in a chat per pull request on a
-dedicated review pool, verified by running the change and reported to a
-workflow outside the sandbox. Its check shows the review in progress from
-the moment it is queued, and each finding posts as soon as it is verified.
+security review of every pull request that is not a draft, in a chat per
+pull request on a dedicated review pool, verified by running the change and
+reported to a workflow outside the sandbox. Its check shows the review in
+progress from the moment it is queued, and verified findings post while the
+review runs, a turn's first 30 on lines the diff shows.
 It queues per pull request, so overlapping turns, progress and findings
 publish commit-bound reviews, check runs and replies one at a time,
-records each commit's verdict on the review chat, stamps every write so a retry
-finds it, and leaves mutable PR descriptions, dismissals and thread
-resolution to people
+records each commit's verdict on the review chat, stamps every write that
+creates something so a retry finds it, and leaves mutable PR descriptions,
+dismissals and thread resolution to people
 ([Review pull requests](skills/setup-work-server/references/review-pull-requests.md)).
 A server no sender can reach polls instead: a workflow with `events:write`
 records events of the project's own kinds

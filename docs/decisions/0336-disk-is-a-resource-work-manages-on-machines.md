@@ -1,6 +1,6 @@
 # 0336: Disk is a resource Work manages on machines
 
-- **Status:** Accepted (amends 0100, 0204, 0208, 0324, 0327, 0333)
+- **Status:** Accepted (amends 0100, 0204, 0208, 0324, 0327, 0333); what it says of machine rules and classes is superseded by [0349](0349-machines-are-decided-and-made-by-host-code.md): the machines plan sees a machine short of disk (`disk.low`) and decides what replaces it, `machine.disk-low` reaches the projects the machine is for and the host's own listener, and nothing brakes a rule or records `machine.disk-too-small`
 - **Date:** 2026-11-18
 
 ## Context

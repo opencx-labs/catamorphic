@@ -598,12 +598,11 @@ critical floor by default: its chats share one disk with its database and its
 people's files, and holding them back would free nothing. A machine whose
 free space is under its floor takes no new workspace or cache fill: the work
 waits as it does for CPU or memory, and the refusal says what the machine has
-free and keeps, and that freeing space on it is what helps. On demand it still
-counts toward the rule's `max` and is destroyed once it holds no work, and
-Work makes another machine within `max`. A rule whose machines come up short
-within 30 minutes of enrolling makes no new machines for an hour (or until
-it is written again) and says the class's disk is too small; a workflow
-class's project hears `machine.disk-too-small`. Workflow runs start down to the lower critical
+free and keeps, and that freeing space on it is what helps. The machines plan
+sees each machine's latest report, with `disk.low` set while it is under its
+floor, and decides what replaces it: the `machines-policies` on-demand policy
+lets a machine short of disk go once it holds no work, and a machine with room
+takes its place. Workflow runs start down to the lower critical
 floor (by default 1%, at most 1 GiB), so a server whose chats stopped still
 runs the workflows that free or replace machines, and nothing starts into a
 truly full disk. A cache fill reserves its cache's size. A stock server's
@@ -631,19 +630,20 @@ run, `exec` or cache fill on a machine under its floor says so with the
 machine's numbers (the turn's error kind is `out_of_disk`, and its attempt's
 diagnostics keep the line); output that says `ENOSPC` gets the same
 explanation, but only the machine's own measurement starts an episode. The
-first report under the floor logs it and, for a machine of a `workflow`
-class, records `machine.disk-low` once per episode for its class's project,
-with the report and the class's options; the episode ends once free space is
-back above 1.1 times the floor. `GET /_work/operator/machines` shows each
+first report under the floor logs it and records `machine.disk-low` once per
+episode, with the report: every project the machine's `for` names hears it
+as a project event, and so does the host's `machines.onEvent` where the
+server has a machines hook. The episode ends once free space is back above
+1.1 times the floor. `GET /_work/operator/machines` shows each
 machine's `disk`, `diskLowSince` and `usage.storageMb`.
 
 ## Assign a development machine to one user
 
 Environments say what work needs; they never name a machine (ADR 0167). A
 machine for one person is a worker whose principals name only them: enroll it
-with `"access": { "people": ["dana@example.com"] }`, change an enrolled
-worker's access with `PATCH /_work/operator/workers/:name`, or let a machine
-rule give every member of a group one ([above](#a-machine-for-every-person-or-team)).
+with `"for": [{ "email": "dana@example.com" }]`, change an enrolled
+worker's principals with `PATCH /_work/operator/workers/:name`, or let the
+machines plan give each person one ([A machine plan](#a-machine-plan)).
 Their chats prefer it to shared machines, nobody else's work lands on it, and
 it may run their own Claude Code and Codex sign-ins and files (ADRs 0184, 0213, 0342). Access decides placement,
 not OS accounts or network access on the machine.
@@ -1047,7 +1047,10 @@ it delivered (`deliver({ key, audience: "project", approvers: { members: [...],
 roles: ["reviewer"] } })`). They get a notification, the chat appears for
 them, and they may answer its approval card without otherwise holding the chat.
 It waits `approvals.waitMinutes` (30 by default) and then is denied with a
-reason. A chat with no approvers refuses at once.
+reason. A chat with no approvers refuses at once, unless a project automation
+listens for its requests (`session.request-opened`, ADR 0352): the approval
+then waits for that automation's answer, `approvals.waitMinutes` where the
+Environment sets it, else two minutes.
 
 ## Terminals and previews
 
