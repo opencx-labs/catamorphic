@@ -56,8 +56,9 @@ a prompt saying what cut it short and that nobody asked it to stop; otherwise
 it settles with the reason and the next turn's input begins with a note saying
 so. When Work stopped before its harness had begun it, the same turn runs
 again. A harness whose process ended before it began settles the turn as it
-said (one that cannot start still fails it), and a continuation whose process
-ends too is not continued again. A subsession tells its parent
+said (one that cannot start still fails it), a failure the harness named (a
+lost sign-in, a provider's limit) stays that failure, and a continuation whose
+process ends too is not continued again. A subsession tells its parent
 at once, and its delegation stays running.
 
 **A harness is told whether anyone asked** (`interrupt({ cause })`). When

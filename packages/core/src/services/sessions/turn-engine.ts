@@ -2965,7 +2965,8 @@ export class TurnEngine {
           // Its harness's process ended unasked (ADR 0357): the record
           // says so from here, for whoever settles the turn.
           ...(ingested.completed.status === "failed" &&
-          ingested.completed.process
+          ingested.completed.process &&
+          ingested.completed.error?.kind === undefined
             ? {
                 ending: {
                   cause: "process_ended" as const,

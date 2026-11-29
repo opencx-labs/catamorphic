@@ -22,6 +22,7 @@ function storingHost(appends: JsonValue[][]): AttemptHost {
       subpaths: async () => [],
     },
     signal: new AbortController().signal,
+    now: () => Math.round(performance.now()),
   };
 }
 

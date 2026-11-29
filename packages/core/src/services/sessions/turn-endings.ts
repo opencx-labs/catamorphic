@@ -1,4 +1,4 @@
-import type { TurnEnding } from "@catamorphic/agent-protocol";
+import type { TurnEnding, TurnError } from "@catamorphic/agent-protocol";
 
 /*
  * Why a turn ended without completing (ADR 0357), in the words each
@@ -79,7 +79,8 @@ export function continuedNotice(ending: UnaskedEnding): string {
 
 /**
  * Why a turn whose attempt ended this way ends, when no one's stop
- * explains it (ADR 0357). Its harness's process ended; or it was told to
+ * explains it (ADR 0357). Its harness's process ended, with a failure its
+ * harness could not name; or it was told to
  * stop while Work itself was stopping; or its harness ended the turn as
  * interrupted with Work having asked nothing, which is something outside
  * Work ending it (a signal its CLI takes as an interrupt), recorded as its
@@ -88,6 +89,7 @@ export function continuedNotice(ending: UnaskedEnding): string {
 export function unaskedEnding(
   completion: {
     status: "completed" | "failed" | "interrupted";
+    error?: TurnError | null;
     process?: { exitCode?: number; signal?: string };
   },
   input: { hostStopping: boolean },
@@ -96,7 +98,14 @@ export function unaskedEnding(
     return input.hostStopping
       ? { cause: "host_stopped" }
       : { cause: "process_ended" };
-  if (completion.status === "failed" && completion.process)
+  // A failure its harness named (a lost sign-in, a provider's limit) is
+  // why the turn ended, whatever its process did after: it keeps its kind
+  // and the actions that come with it.
+  if (
+    completion.status === "failed" &&
+    completion.process &&
+    completion.error?.kind === undefined
+  )
     return { cause: "process_ended", ...completion.process };
   return undefined;
 }
