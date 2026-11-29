@@ -113,10 +113,11 @@ and workflows use. These are the ones it uses most:
 | `session_close` | Ends the chat and releases its workspace |
 | `session_list` | Lists the member's chats with their state |
 
-The endpoint serves every chat operation. Beside these: `session_fork`, `session_spawn`, `session_archive`, `session_unarchive`,
-`session_restart`, `session_complete`, `session_reopen`,
-`session_stop_watcher`, `session_set_metadata` and `session_changed_paths`.
-`tools/list` shows the ones the scopes granted to the client allow.
+The endpoint serves every chat operation. Beside these: `session_fork`,
+`session_spawn`, `session_archive`, `session_unarchive`, `session_restart`,
+`session_complete`, `session_reopen`, `session_stop_watcher`,
+`session_set_metadata` and `session_changed_paths`. `tools/list` shows the
+ones the scopes granted to the client allow.
 
 The loop is: `session_start`, keep working, `session_wait` with the returned
 `cursor`, then read or answer. Every changing call takes an
