@@ -165,7 +165,8 @@ export async function listProgramBlobs(
   const files = await listProgramFiles(repo, ref, prefix);
   const entries: Array<{ path: string; digest: string }> = [];
   for (const file of files) {
-    if (!(repo instanceof NativeProjectRepo)) {
+    // Only a person's own folder is cheap to describe by its files' stats.
+    if (!(repo instanceof NativeProjectRepo) || repo.managed) {
       const bytes = await repo.readFileBytes(file);
       if (bytes)
         entries.push({

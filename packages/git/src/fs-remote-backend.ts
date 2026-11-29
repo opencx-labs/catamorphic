@@ -73,6 +73,7 @@ export class FsRemoteBackend implements RemoteBackend {
       )
     )
       return;
+    closeObjectReaders(barePath);
     await initManagedRepository({ path: barePath, bare: true });
   }
 

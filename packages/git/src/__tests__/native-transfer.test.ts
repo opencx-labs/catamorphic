@@ -1,0 +1,543 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { FsBackend } from "../fs-backend.js";
+import { FsRemoteBackend } from "../fs-remote-backend.js";
+import { fetchRemote, push } from "../git-sync.js";
+import { InMemoryObjectStore } from "../in-memory-object-store.js";
+import {
+  assertNativeGit,
+  NativeGitUnavailableError,
+  nativeGit,
+} from "../native-git.js";
+import { ObjectRemoteBackend } from "../object-remote-backend.js";
+import { ProjectManager } from "../project-manager.js";
+import { RefMovedError } from "../ref-moved-error.js";
+import type { RemoteBackend } from "../types.js";
+import { fetchIntoMirror } from "../workspace-mirror.js";
+
+const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
+const SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+const AUTHOR = { name: "Work", email: "system@work.software" };
+const person = [
+  "-c",
+  "user.name=Person",
+  "-c",
+  "user.email=person@example.test",
+];
+
+/** Files in the repository a test attaches: more than a save stores singly. */
+const FILES = 700;
+
+const git = async (cwd: string, args: readonly string[]) =>
+  (await nativeGit(cwd, args)).trim();
+
+/** Objects a repository holds itself, not those it borrows. */
+async function ownObjects(repoPath: string): Promise<number> {
+  const counted = await git(repoPath, ["count-objects", "-v"]);
+  const field = (name: string) =>
+    Number(new RegExp(`^${name}: (\\d+)$`, "m").exec(counted)?.[1] ?? 0);
+  return field("count") + field("in-pack");
+}
+
+/**
+ * A repository standing in for one a company already has: a history of
+ * several commits on `main`, and a branch with a pull request's change.
+ */
+async function makeUpstream(directory: string): Promise<{
+  url: string;
+  main: string;
+  feature: string;
+}> {
+  const work = path.join(directory, "upstream-work");
+  const url = path.join(directory, "upstream.git");
+  await fs.mkdir(work, { recursive: true });
+  await git(work, ["init", "--quiet", "--initial-branch=main"]);
+  for (let index = 0; index < FILES; index++) {
+    const file = path.join(work, `src/group-${index % 20}/file-${index}.ts`);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, `export const value${index} = ${index};\n`);
+  }
+  await fs.writeFile(path.join(work, ".gitignore"), "node_modules/\n");
+  await git(work, ["add", "-A"]);
+  await git(work, [...person, "commit", "--quiet", "-m", "Start"]);
+  for (let round = 0; round < 5; round++) {
+    await fs.writeFile(path.join(work, "CHANGES.md"), `round ${round}\n`);
+    await git(work, ["add", "-A"]);
+    await git(work, [...person, "commit", "--quiet", "-m", `Round ${round}`]);
+  }
+  const main = await git(work, ["rev-parse", "HEAD"]);
+  await git(work, ["checkout", "--quiet", "-b", "feature"]);
+  await fs.writeFile(path.join(work, "src/feature.ts"), "export {};\n");
+  await git(work, ["add", "-A"]);
+  await git(work, [...person, "commit", "--quiet", "-m", "A pull request"]);
+  const feature = await git(work, ["rev-parse", "HEAD"]);
+  await git(work, ["checkout", "--quiet", "main"]);
+  await git(directory, ["clone", "--quiet", "--bare", work, url]);
+  return { url, main, feature };
+}
+
+describe("the Git program on this machine", () => {
+  it("is found and new enough", async () => {
+    expect((await assertNativeGit()).version).toMatch(/^\d+\.\d+/);
+  });
+
+  it("says plainly when it is missing", async () => {
+    const saved = process.env.PATH;
+    process.env.PATH = await fs.mkdtemp(path.join(os.tmpdir(), "no-git-"));
+    try {
+      await expect(assertNativeGit()).rejects.toBeInstanceOf(
+        NativeGitUnavailableError,
+      );
+      await expect(nativeGit(os.tmpdir(), ["--version"])).rejects.toThrow(
+        /Git program, and none was found/,
+      );
+    } finally {
+      await fs.rm(process.env.PATH, { recursive: true, force: true });
+      process.env.PATH = saved;
+    }
+  });
+});
+
+describe("nothing in the repository uses a second Git implementation", () => {
+  it("no package depends on the JavaScript Git library", async () => {
+    const root = path.resolve(import.meta.dirname, "../../../..");
+    const offenders: string[] = [];
+    for (const group of ["packages", "apps"]) {
+      for (const name of await fs.readdir(path.join(root, group))) {
+        const manifest = await fs
+          .readFile(path.join(root, group, name, "package.json"), "utf8")
+          .catch(() => null);
+        if (manifest?.includes('"isomorphic-git"'))
+          offenders.push(`${group}/${name}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("no module of the Git package imports it", async () => {
+    const source = path.resolve(import.meta.dirname, "..");
+    const offenders: string[] = [];
+    for (const name of await fs.readdir(source)) {
+      if (!name.endsWith(".ts")) continue;
+      const text = await fs.readFile(path.join(source, name), "utf8");
+      if (/from "isomorphic-git|import\("isomorphic-git/.test(text))
+        offenders.push(name);
+    }
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe.each([
+  [
+    "bare repositories on disk",
+    () => ({ shared: null as InMemoryObjectStore | null }),
+  ],
+  ["an object store", () => ({ shared: new InMemoryObjectStore() })],
+] as const)(
+  "a repository attached to a host that keeps origins in %s (ADR 0356)",
+  (_name, makeStore) => {
+    let directory: string;
+    let upstream: { url: string; main: string; feature: string };
+    let store: InMemoryObjectStore | null;
+    let manager: ProjectManager;
+    let remote: RemoteBackend;
+
+    /** One machine's storage: its copies, and its origin or its cache of it. */
+    function machine(name: string): {
+      manager: ProjectManager;
+      remote: RemoteBackend;
+    } {
+      const made: RemoteBackend = store
+        ? new ObjectRemoteBackend({
+            store,
+            keyPrefix: "origins/",
+            cachePath: path.join(directory, name, "origin-cache"),
+          })
+        : new FsRemoteBackend(path.join(directory, "origins"));
+      return {
+        remote: made,
+        manager: new ProjectManager(
+          new FsBackend(path.join(directory, name, "projects")),
+          made,
+        ),
+      };
+    }
+
+    const packsStored = async () =>
+      store
+        ? (await store.list("origins/")).filter((key) => /\/packs\//.test(key))
+            .length
+        : 0;
+
+    beforeEach(async () => {
+      directory = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-native-")),
+      );
+      upstream = await makeUpstream(directory);
+      store = makeStore().shared;
+      ({ manager, remote } = machine("one"));
+      const repo = await manager.create(TENANT, PROJECT, {
+        name: "attached",
+        cloneFrom: { url: upstream.url },
+      });
+      await repo.dispose();
+    });
+
+    afterEach(async () => {
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+
+    /** Start a chat's workspace on the pull request's branch. */
+    async function deliver(on: ProjectManager = manager) {
+      const mirrorPath = on.mirrorPath({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      if (!mirrorPath) throw new Error("no mirror");
+      const pin = `refs/sessions/${SESSION}`;
+      const { commit } = await fetchIntoMirror({
+        mirrorPath,
+        url: upstream.url,
+        ref: "feature",
+        pin,
+      });
+      await on.setSessionBase({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+        pin,
+        commit,
+      });
+      return commit;
+    }
+
+    it("publishes the cloned history to the origin, whole", async () => {
+      await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+        expect(await origin.resolveRef("refs/heads/main")).toBe(upstream.main);
+        expect(await origin.hasObject(upstream.main)).toBe(true);
+        expect((await origin.readObject(upstream.main)).type).toBe("commit");
+        expect(
+          (await origin.log("refs/heads/main", 3)).map((c) => c.sha),
+        ).toEqual(
+          (await git(upstream.url, ["rev-list", "-3", upstream.main])).split(
+            "\n",
+          ),
+        );
+      });
+      // A history is stored as a pack, never object by object.
+      if (store) {
+        expect(await packsStored()).toBe(1);
+        expect(
+          await store.has(
+            `origins/${TENANT}/${PROJECT}/objects/${upstream.main}`,
+          ),
+        ).toBe(false);
+      }
+    });
+
+    it("delivers a chat on a branch for the price of what the origin lacks", async () => {
+      const packsBefore = await packsStored();
+      const commit = await deliver();
+      expect(commit).toBe(upstream.feature);
+      const copy = await manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+      });
+      try {
+        // The copy stands on the branch with its files written out.
+        expect(await copy.readFile("src/feature.ts")).toBe("export {};\n");
+        expect((await copy.status()).dirty).toBe(false);
+        // It borrows the history instead of holding it: what it keeps
+        // itself is the pull request and its checkpoint, not 700 files.
+        expect(await ownObjects(copy.repoPath)).toBeLessThan(50);
+        expect(
+          Number(await git(copy.repoPath, ["rev-list", "--count", "HEAD"])),
+        ).toBeGreaterThan(6);
+        await git(copy.repoPath, ["fsck", "--connectivity-only"]);
+        const checkpoint = await copy.resolveRef("HEAD");
+        await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+          expect(
+            await origin.resolveRef(`refs/heads/sessions/${SESSION}`),
+          ).toBe(checkpoint);
+          expect(await origin.hasObject(upstream.feature)).toBe(true);
+        });
+      } finally {
+        await copy.dispose();
+      }
+      // The pull request reached the origin as a few objects, not a pack
+      // of the history again.
+      expect(await packsStored()).toBe(packsBefore);
+    });
+
+    it("saves a chat's work and brings it back on another machine", async () => {
+      const base = await deliver();
+      const copy = await manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+      });
+      await copy.writeFile("src/feature.ts", "export const done = true;\n");
+      await copy.writeFile("notes/today.md", "saved\n");
+      await copy.dispose();
+      const checkpoint = await manager.checkpointSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+        message: "Save the workspace",
+        author: AUTHOR,
+        base,
+      });
+      await remote.withOrigin(TENANT, PROJECT, async (origin) =>
+        expect(await origin.resolveRef(`refs/heads/sessions/${SESSION}`)).toBe(
+          checkpoint,
+        ),
+      );
+
+      // Another machine has none of this on disk: only the origin.
+      const other = machine("two");
+      const restored = await other.manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+        refresh: true,
+      });
+      try {
+        expect(await restored.resolveRef("HEAD")).toBe(checkpoint);
+        expect(await restored.readFile("src/feature.ts")).toBe(
+          "export const done = true;\n",
+        );
+        expect(await restored.readFile("notes/today.md")).toBe("saved\n");
+        expect(await restored.readFile("src/group-3/file-3.ts")).toBe(
+          "export const value3 = 3;\n",
+        );
+        await git(restored.repoPath, ["fsck", "--connectivity-only"]);
+        expect(
+          await other.manager.sessionWork({
+            tenantId: TENANT,
+            projectId: PROJECT,
+            sessionId: SESSION,
+            base,
+          }),
+        ).toMatchObject({ checkpoint, head: base });
+      } finally {
+        await restored.dispose();
+      }
+    });
+
+    it("follows the repository: a later main is fetched and published as its difference", async () => {
+      const packsBefore = await packsStored();
+      const dev = await manager.openEphemeral({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      try {
+        expect(await dev.resolveRef("HEAD")).toBe(upstream.main);
+        expect(await ownObjects(dev.repoPath)).toBe(0);
+        await dev.writeFile("CHANGES.md", "later\n");
+        const later = await dev.commit("Later", AUTHOR);
+        await push({ dev, remote, tenantId: TENANT, projectId: PROJECT });
+        const fresh = await manager.openEphemeral({
+          tenantId: TENANT,
+          projectId: PROJECT,
+        });
+        try {
+          expect(await fresh.resolveRef("HEAD")).toBe(later);
+          expect(await fresh.readFile("CHANGES.md")).toBe("later\n");
+          expect(
+            (
+              await fetchRemote({
+                dev: fresh,
+                remote,
+                tenantId: TENANT,
+                projectId: PROJECT,
+              })
+            ).alreadyUpToDate,
+          ).toBe(true);
+        } finally {
+          await fresh.dispose();
+        }
+      } finally {
+        await dev.dispose();
+      }
+      expect(await packsStored()).toBe(packsBefore);
+    });
+
+    it("moves a ref only from the value its writer saw", async () => {
+      await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+        const ref = "refs/heads/work/guarded";
+        await origin.updateRef({ ref, sha: upstream.main, expected: null });
+        await expect(
+          origin.updateRef({ ref, sha: upstream.main, expected: null }),
+        ).rejects.toBeInstanceOf(RefMovedError);
+        const parent = await git(upstream.url, [
+          "rev-parse",
+          `${upstream.main}~1`,
+        ]);
+        await expect(
+          origin.updateRef({ ref, sha: parent, expected: parent }),
+        ).rejects.toBeInstanceOf(RefMovedError);
+        await origin.updateRef({ ref, sha: parent, expected: upstream.main });
+        expect(await origin.resolveRef(ref)).toBe(parent);
+        expect(
+          (await origin.listRefs("refs/heads/work/")).map((entry) => entry.ref),
+        ).toEqual([ref]);
+        await expect(
+          origin.deleteRef({ ref, expected: upstream.main }),
+        ).rejects.toBeInstanceOf(RefMovedError);
+        await origin.deleteRef({ ref, expected: parent });
+        await origin.deleteRef({ ref });
+        expect(await origin.resolveRef(ref)).toBeNull();
+      });
+    });
+  },
+);
+
+describe("an origin in an object store (ADR 0356)", () => {
+  let directory: string;
+  let store: InMemoryObjectStore;
+  const backend = (name: string) =>
+    new ObjectRemoteBackend({
+      store,
+      cachePath: path.join(directory, name),
+    });
+
+  beforeEach(async () => {
+    directory = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-origin-")),
+    );
+    store = new InMemoryObjectStore();
+  });
+
+  afterEach(async () => {
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  /** A project whose first commits were stored singly, then one large one. */
+  async function mixedHistory() {
+    const remote = backend("writer");
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "projects")),
+      remote,
+    );
+    const repo = await manager.create(TENANT, PROJECT, { name: "mixed" });
+    await repo.writeFile("README.md", "small\n");
+    const small = await repo.commit("Small", AUTHOR);
+    await push({ dev: repo, remote, tenantId: TENANT, projectId: PROJECT });
+    const keys = await store.list(`${TENANT}/${PROJECT}/`);
+    expect(keys.some((key) => key.includes("/packs/"))).toBe(false);
+    for (let index = 0; index < FILES; index++)
+      await repo.writeFile(`data/${index % 25}/${index}.txt`, `row ${index}\n`);
+    const large = await repo.commit("Large", AUTHOR);
+    await push({ dev: repo, remote, tenantId: TENANT, projectId: PROJECT });
+    await repo.dispose();
+    return { small, large };
+  }
+
+  it("stores a small save as single objects and a large one as a pack on top of them", async () => {
+    const { small, large } = await mixedHistory();
+    const keys = await store.list(`${TENANT}/${PROJECT}/`);
+    expect(keys).toContain(`${TENANT}/${PROJECT}/objects/${small}`);
+    expect(keys).not.toContain(`${TENANT}/${PROJECT}/objects/${large}`);
+    expect(keys.filter((key) => key.includes("/packs/"))).toHaveLength(1);
+    expect(
+      keys.filter((key) => key.includes("/pack-parts/")).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("reads single and packed objects on a machine that has neither on disk", async () => {
+    const { small, large } = await mixedHistory();
+    await backend("reader").withOrigin(TENANT, PROJECT, async (origin) => {
+      expect(await origin.resolveRef("refs/heads/main")).toBe(large);
+      expect(await origin.hasObject(large)).toBe(true);
+      expect((await origin.readObject(large)).type).toBe("commit");
+      expect((await origin.readObject(small)).type).toBe("commit");
+      expect(await origin.hasObject("0".repeat(40))).toBe(false);
+      await expect(origin.readObject("0".repeat(40))).rejects.toThrow(
+        "Object not found",
+      );
+      expect(
+        (await origin.log("refs/heads/main", 5)).map((c) => c.message.trim()),
+      ).toEqual(["Large", "Small", "Initial commit"]);
+    });
+  });
+
+  it("sends a history made of both to a repository, whole, by copy or by lending", async () => {
+    const { large } = await mixedHistory();
+    for (const borrow of [false, true]) {
+      const target = path.join(directory, borrow ? "borrower" : "copier");
+      await fs.mkdir(target);
+      await git(target, ["init", "--quiet", "--initial-branch=main"]);
+      await backend(`sender-${borrow}`).withOrigin(TENANT, PROJECT, (origin) =>
+        origin.send({ repoPath: target, commit: large, borrow }),
+      );
+      await git(target, ["update-ref", "refs/heads/main", large]);
+      await git(target, ["fsck", "--connectivity-only"]);
+      expect(Number(await git(target, ["rev-list", "--count", "main"]))).toBe(
+        3,
+      );
+      expect(
+        (await git(target, ["ls-tree", "-r", "--name-only", "main"])).split(
+          "\n",
+        ).length,
+      ).toBeGreaterThan(FILES);
+      // A lent history is not copied.
+      if (borrow) expect(await ownObjects(target)).toBe(0);
+      else expect(await ownObjects(target)).toBeGreaterThan(FILES);
+    }
+  });
+
+  it("refills a cache that was emptied, and rebuilds the copies that borrowed from it", async () => {
+    const { large } = await mixedHistory();
+    const cachePath = path.join(directory, "reader-cache");
+    const manager = () =>
+      new ProjectManager(
+        new FsBackend(path.join(directory, "reader-projects")),
+        new ObjectRemoteBackend({ store, cachePath }),
+      );
+    const first = await manager().openSession({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: SESSION,
+    });
+    expect(await first.resolveRef("HEAD")).toBe(large);
+    await first.dispose();
+    await fs.rm(cachePath, { recursive: true, force: true });
+    const again = await manager().openSession({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: SESSION,
+    });
+    try {
+      expect(await again.resolveRef("HEAD")).toBe(large);
+      expect(await again.readFile("data/7/7.txt")).toBe("row 7\n");
+      await git(again.repoPath, ["fsck", "--connectivity-only"]);
+    } finally {
+      await again.dispose();
+    }
+  });
+
+  it("says which object is missing when the store has lost one", async () => {
+    const { small } = await mixedHistory();
+    const tree = (
+      await backend("writer").withOrigin(TENANT, PROJECT, (origin) =>
+        origin.readObject(small),
+      )
+    ).data;
+    const treeId = /^tree ([0-9a-f]{40})/.exec(
+      new TextDecoder().decode(tree),
+    )?.[1];
+    await store.delete(`${TENANT}/${PROJECT}/objects/${treeId}`);
+    const target = path.join(directory, "target");
+    await fs.mkdir(target);
+    await git(target, ["init", "--quiet"]);
+    await expect(
+      backend("fresh").withOrigin(TENANT, PROJECT, (origin) =>
+        origin.send({ repoPath: target, commit: small }),
+      ),
+    ).rejects.toThrow(`is missing object ${treeId}`);
+  });
+});

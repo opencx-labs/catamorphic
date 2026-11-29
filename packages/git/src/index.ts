@@ -8,8 +8,11 @@ export { migrateWorkflowToProject } from "./migrate-workflow.js";
 export {
   assertNativeGit,
   discoverLocalFolder,
+  gitErrorText,
   hasLocalGit,
+  initManagedRepository,
   type LocalFolder,
+  type NativeGitAuth,
   NativeGitUnavailableError,
   nativeGit,
 } from "./native-git.js";

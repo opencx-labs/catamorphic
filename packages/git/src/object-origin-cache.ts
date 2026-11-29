@@ -161,7 +161,7 @@ export class ObjectOriginCache {
   /** The folder copies borrow from; made when missing. */
   async objects(): Promise<string> {
     const directory = await this.ensure();
-    return path.join(directory, "objects");
+    return path.join(await fs.realpath(directory), "objects");
   }
 
   async directory(): Promise<string> {
@@ -179,8 +179,11 @@ export class ObjectOriginCache {
   private async ensure(): Promise<string> {
     const directory = await this.locate();
     if (await this.exists()) return directory;
+    // A reader left from a cache that was since emptied would answer from
+    // files that are gone.
+    closeObjectReaders(directory);
     await initManagedRepository({ path: directory, bare: true });
-    return fs.realpath(directory);
+    return directory;
   }
 
   /** An object held here, with its content, or null. Never asks the store. */

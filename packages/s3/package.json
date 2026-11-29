@@ -27,8 +27,7 @@
     "@catamorphic/git": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "isomorphic-git": "^1.44.12"
+    "@types/node": "^26.6.6"
   },
   "license": "Apache-2.0",
   "repository": {
