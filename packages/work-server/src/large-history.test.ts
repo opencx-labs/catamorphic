@@ -28,6 +28,7 @@ import {
  * Opt-in: it writes about 12 GB to disk and runs for minutes.
  *
  *   WORK_TEST_LARGE_HISTORY=1 [WORK_TEST_LARGE_HISTORY_DIR=<folder>] \
+ *     [WORK_TEST_LARGE_HISTORY_CEILING_GIB=12] \
  *     bun run --cwd packages/work-server test src/large-history.test.ts
  */
 const describeIf =
@@ -39,8 +40,12 @@ const GIB = 1024 ** 3;
 const BLOB_BYTES = 8 * 1024 * 1024;
 /** Commits in the history: together they pack to about 2.4 GiB. */
 const COMMITS = 300;
-/** Past this, the run stops: the server must not need it. */
-const MEMORY_CEILING_BYTES = 12 * GIB;
+/**
+ * Past this, the run stops at once (the whole test process exits): the
+ * server must not need it, and the machine it runs on is shared.
+ */
+const MEMORY_CEILING_BYTES =
+  Number(process.env.WORK_TEST_LARGE_HISTORY_CEILING_GIB ?? 12) * GIB;
 
 const git = async (cwd: string, args: readonly string[]) =>
   (
@@ -93,7 +98,7 @@ function packBytes(objects: string): { total: number; largest: number } {
 
 /**
  * Watch this process's memory, and that of the Git programs under it,
- * while `work` runs. Rejects, stopping the wait, past the ceiling.
+ * while `work` runs. Past the ceiling the whole process exits.
  */
 async function measured<T>(work: () => Promise<T>): Promise<{
   result: T;
@@ -103,10 +108,6 @@ async function measured<T>(work: () => Promise<T>): Promise<{
 }> {
   const started = performance.now();
   const peaks = { process: 0, git: 0 };
-  let exceeded: ((error: Error) => void) | undefined;
-  const ceiling = new Promise<never>((_resolve, reject) => {
-    exceeded = reject;
-  });
   let sampling = false;
   const sample = async () => {
     if (sampling) return;
@@ -143,12 +144,19 @@ async function measured<T>(work: () => Promise<T>): Promise<{
         .filter((row) => under.has(row.pid) && /(^|\/)git\b/.test(row.command))
         .reduce((sum, row) => sum + row.bytes, 0);
       peaks.git = Math.max(peaks.git, gitBytes);
-      if (own + gitBytes > MEMORY_CEILING_BYTES)
-        exceeded?.(
-          new Error(
-            `The server and its Git programs held ${((own + gitBytes) / GIB).toFixed(1)} GiB, past the ${MEMORY_CEILING_BYTES / GIB} GiB ceiling`,
-          ),
+      if (own + gitBytes > MEMORY_CEILING_BYTES) {
+        // Nothing here can be told to stop what holds the memory, so the
+        // process goes, with what it measured.
+        console.error(
+          `large-history stopped ${JSON.stringify({
+            seconds: Number(((performance.now() - started) / 1000).toFixed(1)),
+            serverProcessGiB: Number((own / GIB).toFixed(2)),
+            gitProgramsGiB: Number((gitBytes / GIB).toFixed(2)),
+            ceilingGiB: MEMORY_CEILING_BYTES / GIB,
+          })}`,
         );
+        process.exit(70);
+      }
     } catch {
       // A sample that could not be taken is skipped.
     } finally {
@@ -157,7 +165,7 @@ async function measured<T>(work: () => Promise<T>): Promise<{
   };
   const timer = setInterval(() => void sample(), 250);
   try {
-    const result = await Promise.race([work(), ceiling]);
+    const result = await work();
     await sample();
     return {
       result,
