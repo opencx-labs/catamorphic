@@ -365,11 +365,18 @@ describe.skipIf(!db)(
       );
       expect(over).toBe(413);
       expect(produced).toBeLessThan(40);
+      // The store still holds the two chunks sent above, not a byte of
+      // the save that was stopped.
       expect(
-        fs.existsSync(
+        fs.statSync(
           path.join(root, projectId, "review", "pnpm", `${OTHER}.tar`),
-        ),
-      ).toBe(false);
+        ).size,
+      ).toBe(2 * MIB);
+      expect(
+        fs
+          .readdirSync(path.join(root, projectId, "review", "pnpm"))
+          .filter((entry) => entry.startsWith(".saving-")),
+      ).toEqual([]);
       expect(
         await archives.saved({
           ...large,
