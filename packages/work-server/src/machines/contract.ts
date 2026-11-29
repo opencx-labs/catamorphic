@@ -69,9 +69,18 @@ export interface DesiredMachine {
   name: string;
   /**
    * Who may place work here: users, projects, chat keys. Omitted: anyone
-   * whose role and Environment allow it. An empty list: nobody (a spare).
+   * whose role and Environment allow it. An empty list: nobody.
    */
   for?: readonly MachinePrincipal[];
+  /**
+   * A spare for one project's chats (ADR 0360): `for` names that project
+   * alone. It takes the project's cache fills and preparations, and the
+   * first chat with a chat key placed on it takes the machine: as Work
+   * places that chat, under the machine's lock, it narrows `for` to that
+   * key, so no second key is placed there. Nothing is reset. Plan it for
+   * its key from then on (its facts say whose it is), or drop it.
+   */
+  spare?: boolean;
   /** Labels an Environment's `pool` selects on. */
   labels?: Readonly<Record<string, string>>;
   /** Default "running". "stopped" keeps the disk. */
@@ -92,6 +101,7 @@ export interface DesiredMachine {
 export const DesiredMachineSchema = z.strictObject({
   name: MachineNameSchema,
   for: z.array(MachinePrincipalSchema).max(500).optional(),
+  spare: z.boolean().optional(),
   labels: MachineLabelsSchema.optional(),
   state: z.enum(["running", "stopped"]).optional(),
   options: z.record(z.string(), z.json()).optional(),
@@ -114,6 +124,12 @@ export const MachinePlanSchema = z
   .superRefine((machines, context) => {
     const seen = new Set<string>();
     for (const [index, machine] of machines.entries()) {
+      if (machine.spare && !spareProject(machine.for))
+        context.addIssue({
+          code: "custom",
+          message: `'${machine.name}' is a spare, so it is for one project and nothing else: for: [{ project }]`,
+          path: [index, "for"],
+        });
       if (seen.has(machine.name))
         context.addIssue({
           code: "custom",
@@ -151,6 +167,23 @@ export type MachineState =
   | "disabled"
   | "destroying";
 
+/**
+ * A machine's preparation for one Environment of a project (ADR 0360).
+ * `prepared`: the Environment's image is on the machine and each cache it
+ * declares has a copy there, so a chat placed on it builds and fills
+ * nothing. `preparing`: on its way. `failed`: see `error`; ask again.
+ */
+export interface MachinePreparation {
+  project: string;
+  environment: string;
+  status: "preparing" | "prepared" | "failed";
+  /** The published revision it was prepared from; null until it starts. */
+  commit: string | null;
+  error: string | null;
+  /** Since when it is in `status` (ISO 8601). */
+  since: string;
+}
+
 /** One machine Work knows, as the plan reads it. */
 export interface MachineFacts {
   name: string;
@@ -164,6 +197,10 @@ export interface MachineFacts {
   labels: Readonly<Record<string, string>>;
   /** Who may place work here; null for anyone. */
   for: readonly MachinePrincipal[] | null;
+  /** A spare no chat key has taken yet (ADR 0360). */
+  spare: boolean;
+  /** What it was prepared for, so a plan tells a warm machine from a cold one. */
+  preparations: readonly MachinePreparation[];
   trusted: boolean;
   /** The options it was created with. */
   options: Readonly<Record<string, unknown>>;
@@ -204,7 +241,13 @@ export interface MachineFacts {
   lastError: { verb: MachineVerb; message: string; at: string } | null;
 }
 
-export type MachineVerb = "create" | "destroy" | "stop" | "start" | "describe";
+export type MachineVerb =
+  | "create"
+  | "destroy"
+  | "stop"
+  | "start"
+  | "describe"
+  | "onConnected";
 
 /** Work that has no machine yet. */
 export interface WaitingWork {
@@ -414,6 +457,76 @@ export interface MachinesHook {
    * also records each for the projects named in the machine's `for`.
    */
   onEvent?(event: MachineEvent): Promise<void> | void;
+  /**
+   * Run when a machine's worker connected and it serves (ADR 0360): made
+   * through this hook, resumed, or enrolled by hand. Plain host code: it
+   * may prepare the machine for the Environments it will run, start a
+   * workflow, or tell another system. Work calls it once per connection
+   * and again until it resolves, so make it safe to repeat. Nothing waits
+   * for it: the machine takes work meanwhile.
+   */
+  onConnected?(args: MachineConnected): Promise<void> | void;
+}
+
+/** What `onConnected` is given. */
+export interface MachineConnected {
+  /** The machine as the plan reads it. */
+  machine: MachineFacts;
+  /**
+   * Prepare this machine for an Environment of a project, before any chat
+   * needs it: its image is built or pulled there, and each cache it
+   * declares is filled there (restored from the host's cache store where it
+   * holds one). Answers at once; the machine's `preparations` say how it
+   * goes. Safe to call again: it joins the preparation under way and starts
+   * a failed one again.
+   */
+  prepare(args: {
+    project: string;
+    environment: string;
+    /** A revision of main that went live; the current one by default. */
+    commit?: string;
+  }): Promise<MachinePreparation>;
+}
+
+/** The project a spare is for: its one principal, a project with no key. */
+export function spareProject(
+  principals: readonly MachinePrincipal[] | null | undefined,
+): string | undefined {
+  const [only, ...rest] = principals ?? [];
+  return only && rest.length === 0 && "project" in only && !("key" in only)
+    ? only.project
+    : undefined;
+}
+
+/**
+ * The chat key a spare of `project` was handed to: its one principal now, a
+ * key of that project.
+ */
+export function handedOffKey(args: {
+  project: string;
+  for: readonly MachinePrincipal[] | null;
+}): string | undefined {
+  const [only, ...rest] = args.for ?? [];
+  return only &&
+    rest.length === 0 &&
+    "key" in only &&
+    only.project === args.project
+    ? only.key
+    : undefined;
+}
+
+/** Whether a machine is prepared for an Environment of a project. */
+export function preparedFor(args: {
+  machine: Pick<MachineFacts, "preparations">;
+  project: string;
+  environment: string;
+}): boolean {
+  return args.machine.preparations.some(
+    (entry) =>
+      entry.status === "prepared" &&
+      entry.project === args.project &&
+      entry.environment === args.environment,
+  );
 }
 
 /** Whether two principals name the same thing. */
@@ -507,13 +620,18 @@ export function servesNobody(
   return principals !== null && principals.length === 0;
 }
 
-/** Whether a machine for `principals` takes this waiting work. */
+/**
+ * Whether a machine for `principals` takes this waiting work. A spare takes
+ * only its project's chats that have a key, and its cache fills.
+ */
 export function principalsTake(args: {
   for: readonly MachinePrincipal[] | null;
-  work: Pick<WaitingWork, "project" | "user" | "key">;
+  spare?: boolean;
+  work: Pick<WaitingWork, "project" | "user" | "key" | "kind">;
 }): boolean {
   if (args.for === null) return true;
   const { work } = args;
+  if (args.spare && work.kind !== "fill" && work.key === null) return false;
   return args.for.some((principal) => {
     if ("user" in principal) return work.user === principal.user;
     if (work.user !== null || principal.project !== work.project) return false;

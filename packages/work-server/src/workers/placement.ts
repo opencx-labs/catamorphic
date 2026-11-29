@@ -59,6 +59,13 @@ export function workerPlacement(
 export type ScheduledPlacement = WorkerPlacement & {
   accepting: boolean;
   admissionRevision: string | null;
+  /**
+   * A spare no chat key has taken yet (ADR 0360): it takes its project's
+   * chats that have a key, and its cache fills.
+   */
+  spare?: boolean;
+  /** The Environments it is prepared for; such a machine is preferred. */
+  prepared?: readonly { project: string; environment: string }[];
 };
 
 export function nodeAccess(

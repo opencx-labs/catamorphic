@@ -1582,6 +1582,7 @@ export interface WorkMachinePlans {
 }
 
 export interface WorkMachines {
+  connect_pending: Generated<boolean>;
   created_at: Generated<Timestamp>;
   destroy_requested_at: Timestamp | null;
   disabled_at: Timestamp | null;

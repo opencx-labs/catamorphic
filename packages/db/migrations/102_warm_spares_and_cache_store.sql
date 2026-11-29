@@ -101,3 +101,8 @@ ALTER TABLE environment_cache_fills
     DROP CONSTRAINT environment_cache_fills_reason_check,
     ADD CONSTRAINT environment_cache_fills_reason_check
         CHECK (reason IN ('requested', 'first-use', 'prepare'));
+
+-- A machine's worker connected and the host's `onConnected` has not heard
+-- yet: the sequencer calls it, and again until it resolves.
+ALTER TABLE work_machines
+    ADD COLUMN connect_pending boolean DEFAULT false NOT NULL;

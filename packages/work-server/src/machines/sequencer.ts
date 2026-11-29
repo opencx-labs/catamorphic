@@ -1,7 +1,8 @@
-import type { z } from "zod";
+import { z } from "zod";
 import {
   DEFAULT_LOST_AFTER_MINUTES,
   type DesiredMachine,
+  handedOffKey,
   MachineCreateResultSchema,
   MachineDescribeResultSchema,
   MachineDestroyResultSchema,
@@ -9,6 +10,7 @@ import {
   type MachineEventKind,
   type MachineFacts,
   MachinePlanSchema,
+  type MachinePreparation,
   type MachinePrincipal,
   MachineStartResultSchema,
   type MachineState,
@@ -23,6 +25,7 @@ import {
   samePrincipals,
   servesNobody,
   servesOneOwner,
+  spareProject,
   type WaitingWork,
 } from "./contract.js";
 
@@ -72,12 +75,16 @@ export interface MachineRecord {
   lostAfterMinutes: number | null;
   /** An operator revoked its worker. */
   revoked: boolean;
+  /** Its worker connected, and the host's `onConnected` has not heard yet. */
+  connectedPending: boolean;
 }
 
 /** A desired machine with every default filled in. */
 export interface PlannedMachine {
   name: string;
   for: readonly MachinePrincipal[] | null;
+  /** A spare the first chat key placed on it takes (ADR 0360). */
+  spare: boolean;
   labels: Readonly<Record<string, string>>;
   state: "running" | "stopped";
   options: Readonly<Record<string, unknown>>;
@@ -119,7 +126,20 @@ export interface MachineWorld {
     trusted: boolean;
     reason: string | null;
     lostAfterMinutes: number | null;
+    spare: boolean;
   }): Promise<void>;
+  /**
+   * Prepare a machine for an Environment of a project (ADR 0360): join the
+   * preparation under way, start one, or start a failed one again.
+   */
+  prepare(args: {
+    name: string;
+    project: string;
+    environment: string;
+    commit?: string;
+  }): Promise<MachinePreparation>;
+  /** The host's `onConnected` heard this connection. */
+  heardConnected(args: { name: string }): Promise<void>;
   /** Whom it is for from now on; also ends a reset that is no longer wanted. */
   setFor(args: {
     name: string;
@@ -281,6 +301,7 @@ export function plannedMachine(desired: DesiredMachine): PlannedMachine {
   return {
     name: desired.name,
     for: desired.for === undefined ? null : normalizePrincipals(desired.for),
+    spare: desired.spare ?? false,
     labels: desired.labels ?? {},
     state: desired.state ?? "running",
     options: desired.options ?? {},
@@ -408,7 +429,7 @@ async function readPlan(args: {
     return {
       error: `plan returned something invalid${
         issue ? ` (${issue.path.join(".") || "result"}: ${issue.message})` : ""
-      }; return an array of { name, for?, labels?, state?, options?, trusted?, lostAfterMinutes?, reason? }`,
+      }; return an array of { name, for?, spare?, labels?, state?, options?, trusted?, lostAfterMinutes?, reason? }`,
     };
   }
   return { machines: parsed.data.map((machine) => plannedMachine(machine)) };
@@ -592,8 +613,41 @@ async function stepManaged(
       }
     }
   }
+  if (phase === "running") await connectedStep(context, record);
   await setNotice(context, record, notice ?? isolationNotice(record, wanted));
   return "kept";
+}
+
+/**
+ * Tell the host's `onConnected` that a machine's worker connected (ADR
+ * 0360), once it serves, and again on later passes until it resolves.
+ */
+async function connectedStep(
+  context: PassContext,
+  record: MachineRecord,
+): Promise<void> {
+  if (!record.connectedPending || record.facts.state !== "serving") return;
+  const { hook, world } = context;
+  const { name } = record.facts;
+  if (hook.onConnected) {
+    const heard = await callHook(context, {
+      name,
+      verb: "onConnected",
+      failedBefore: record.facts.lastError?.verb === "onConnected",
+      schema: z.literal(true),
+      expected: "nothing",
+      call: async () => {
+        await hook.onConnected?.({
+          machine: record.facts,
+          prepare: (args) => world.prepare({ name, ...args }),
+        });
+        return true;
+      },
+    });
+    if (!heard) return;
+  }
+  await context.fence();
+  await world.heardConnected({ name });
 }
 
 /**
@@ -605,6 +659,7 @@ async function stepEnrolledByHand(
   record: MachineRecord,
   wanted: PlannedMachine | undefined,
 ): Promise<"kept"> {
+  await connectedStep(context, record);
   if (!wanted) return "kept";
   let notice = await applySettings(context, record, wanted);
   if (wanted.state === "stopped")
@@ -618,16 +673,30 @@ async function stepEnrolledByHand(
 async function applySettings(
   context: PassContext,
   record: MachineRecord,
-  wanted: PlannedMachine,
+  planned: PlannedMachine,
 ): Promise<string | null> {
   const { world, summary } = context;
   const { facts } = record;
   const { name } = facts;
+  // A spare a chat key took since this plan read its facts (ADR 0360): it
+  // is that key's now, whatever the plan still says, and a plan that reads
+  // the new facts names it for its key. Never widened back: that would
+  // reset a machine a chat was just placed on.
+  const project = planned.spare ? spareProject(planned.for) : undefined;
+  const handedOff =
+    project !== undefined &&
+    !facts.spare &&
+    handedOffKey({ project, for: record.reset?.for ?? facts.for }) !==
+      undefined;
+  const wanted: PlannedMachine = handedOff
+    ? { ...planned, spare: false, for: record.reset?.for ?? facts.for }
+    : planned;
   let changed = false;
   if (
     canonical(facts.labels) !== canonical(wanted.labels) ||
     facts.trusted !== wanted.trusted ||
     facts.reason !== wanted.reason ||
+    facts.spare !== wanted.spare ||
     record.lostAfterMinutes !== wanted.lostAfterMinutes
   ) {
     await context.fence();
@@ -637,6 +706,7 @@ async function applySettings(
       trusted: wanted.trusted,
       reason: wanted.reason,
       lostAfterMinutes: wanted.lostAfterMinutes,
+      spare: wanted.spare,
     });
     changed = true;
   }
@@ -882,13 +952,17 @@ async function annotateWaits(args: {
  * work's owner.
  */
 export function machineTakes(
-  machine: Pick<MachineFacts, "labels" | "for">,
-  work: Pick<WaitingWork, "pool" | "project" | "user" | "key">,
+  machine: Pick<MachineFacts, "labels" | "for"> & { spare?: boolean },
+  work: Pick<WaitingWork, "pool" | "project" | "user" | "key" | "kind">,
 ): boolean {
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   return (
     Object.entries(work.pool).every(([key, value]) => labels[key] === value) &&
-    principalsTake({ for: machine.for, work })
+    principalsTake({
+      for: machine.for,
+      ...(machine.spare ? { spare: true } : {}),
+      work,
+    })
   );
 }
 

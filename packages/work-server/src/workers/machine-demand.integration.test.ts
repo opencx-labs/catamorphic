@@ -241,6 +241,9 @@ it.skipIf(!process.env.DATABASE_URL)(
           controlPlaneUrl: PUBLIC,
           people: async () => [],
           event: async () => {},
+          prepare: async () => {
+            throw new Error("This plan prepares no machine");
+          },
         }),
       });
       // A first pass, as at boot: nothing waits.

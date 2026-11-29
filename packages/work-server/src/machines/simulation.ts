@@ -3,11 +3,13 @@ import {
   DEFAULT_LOST_AFTER_MINUTES,
   type MachineEvent,
   type MachineFacts,
+  type MachinePreparation,
   type MachinePrincipal,
   type MachinesHook,
   type MachineVerb,
   normalizePrincipals,
   type PersonFacts,
+  preparedFor,
   type WaitingWork,
 } from "./contract.js";
 import {
@@ -28,7 +30,10 @@ import {
  * test moves. A machine the hook's `create` answered for boots and
  * connects by itself after `bootSeconds`; a test places work, ends it,
  * kills a machine, or enrolls one by hand, and reads what the hook was
- * asked to do. No server, database or cloud is involved.
+ * asked to do. A machine the hook prepares for an Environment is prepared
+ * after `prepareSeconds`, and a chat placed on a machine that is not pays
+ * for the image and the caches itself, which {@link SimulatedWork.startOf}
+ * tells. No server, database or cloud is involved.
  */
 
 /** One call the simulated Work made into the hook. */
@@ -45,6 +50,31 @@ export interface SimulatedCall {
   error?: string;
 }
 
+/** How a piece of work started on its machine. */
+export interface SimulatedStart {
+  machine: string;
+  /** ISO 8601, by the simulation's clock. */
+  at: string;
+  /**
+   * What its own preparation had to do there: build or pull the
+   * Environment's image, fill its caches. Both false on a machine prepared
+   * for its Environment.
+   */
+  imageBuilt: boolean;
+  cachesFilled: boolean;
+}
+
+interface SimulatedPreparation {
+  project: string;
+  environment: string;
+  status: MachinePreparation["status"];
+  commit: string | null;
+  error: string | null;
+  since: number;
+  /** When it is prepared, while it is preparing. */
+  readyAt: number | null;
+}
+
 interface SimulatedMachine {
   name: string;
   managed: boolean;
@@ -53,6 +83,10 @@ interface SimulatedMachine {
   generation: number;
   labels: Readonly<Record<string, string>>;
   for: readonly MachinePrincipal[] | null;
+  spare: boolean;
+  preparations: SimulatedPreparation[];
+  /** Its worker connected and `onConnected` has not heard yet. */
+  connectedPending: boolean;
   trusted: boolean;
   options: Readonly<Record<string, unknown>>;
   lostAfterMinutes: number | null;
@@ -85,6 +119,17 @@ export interface SimulatedWorkOptions {
   start?: string;
   /** Seconds a created or started machine takes to connect (default 60). */
   bootSeconds?: number;
+  /**
+   * Seconds a preparation takes: the image build and the cache fills
+   * (default 600).
+   */
+  prepareSeconds?: number;
+  /** A preparation that fails, with this error, instead of finishing. */
+  failPreparation?: (args: {
+    machine: string;
+    project: string;
+    environment: string;
+  }) => string | undefined;
   /** Workspaces one machine holds at once (default 4). */
   workspacesPerMachine?: number;
   /** How machines isolate agents (default "sandbox"). */
@@ -111,6 +156,8 @@ export class SimulatedWork {
     string,
     { name: string; state: "starting" | "resuming" }
   >();
+  // Replica memory (single process): how each piece of work started here.
+  private readonly starts = new Map<string, SimulatedStart>();
   private workCount = 0;
   private generations = 0;
   // Replica memory (single process): machines that a test keeps disconnected.
@@ -157,6 +204,14 @@ export class SimulatedWork {
     return undefined;
   }
 
+  /**
+   * How a piece of work started: on which machine, and whether its own
+   * preparation built the image or filled the caches there.
+   */
+  startOf(workId: string): SimulatedStart | undefined {
+    return this.starts.get(workId);
+  }
+
   /** Add work that needs a machine; it waits until one takes it. */
   addWork(
     work: Partial<Omit<WaitingWork, "id">> & { project: string },
@@ -199,6 +254,7 @@ export class SimulatedWork {
     const machine = this.blank({
       name: args.name,
       managed: false,
+      spare: false,
       for: args.for === undefined ? null : normalizePrincipals(args.for),
       labels: args.labels ?? {},
       trusted: args.trusted ?? false,
@@ -296,7 +352,10 @@ export class SimulatedWork {
         (machine.phase === "resuming" && machine.alive === false) ||
         (machine.phase === "starting" &&
           machine.connectsAt !== null &&
-          !this.neverConnect.has(machine.name)),
+          !this.neverConnect.has(machine.name)) ||
+        (machine.connectedPending && this.live(machine)) ||
+        (this.live(machine) &&
+          machine.preparations.some((entry) => entry.status === "preparing")),
     );
   }
 
@@ -314,6 +373,7 @@ export class SimulatedWork {
     name: string;
     managed: boolean;
     for: readonly MachinePrincipal[] | null;
+    spare: boolean;
     labels: Readonly<Record<string, string>>;
     trusted: boolean;
     options: Readonly<Record<string, unknown>>;
@@ -322,6 +382,8 @@ export class SimulatedWork {
   }): SimulatedMachine {
     return {
       ...args,
+      preparations: [],
+      connectedPending: false,
       ref: null,
       enrollment: null,
       generation: 0,
@@ -383,9 +445,28 @@ export class SimulatedWork {
         machine.startAskedAt = null;
         machine.alive = true;
         machine.connectsAt = null;
+        machine.connectedPending = true;
         this.emit(kind, machine);
       }
       if (this.live(machine)) machine.lastSeenAt = this.clock;
+      // A preparation ends once its image is built and its caches filled.
+      for (const preparation of machine.preparations)
+        if (
+          preparation.status === "preparing" &&
+          preparation.readyAt !== null &&
+          preparation.readyAt <= this.clock &&
+          this.live(machine)
+        ) {
+          const error = this.options.failPreparation?.({
+            machine: machine.name,
+            project: preparation.project,
+            environment: preparation.environment,
+          });
+          preparation.status = error === undefined ? "prepared" : "failed";
+          preparation.error = error ?? null;
+          preparation.since = this.clock;
+          preparation.readyAt = null;
+        }
     }
     this.place();
   }
@@ -407,18 +488,52 @@ export class SimulatedWork {
               (machine.for !== null && machine.for.length === 1)) &&
             machineTakes(machine, work),
         )
-        // Narrowest first: a machine for fewer principals before a shared one.
+        // Narrowest first: a machine for fewer principals before a shared
+        // one; among those, one prepared for the work's Environment.
         .sort(
           (left, right) =>
             (left.for?.length ?? Number.POSITIVE_INFINITY) -
-            (right.for?.length ?? Number.POSITIVE_INFINITY),
+              (right.for?.length ?? Number.POSITIVE_INFINITY) ||
+            Number(this.warm(right, work)) - Number(this.warm(left, work)),
         );
       const taker = takers[0];
       if (!taker) return true;
+      const warm = this.warm(taker, work);
       taker.holding.push(work);
+      // A spare is handed to the first chat key placed on it, in the step
+      // that places the chat (ADR 0360): no second key lands there.
+      if (taker.spare && work.key !== null && work.kind !== "fill") {
+        taker.for = [{ project: work.project, key: work.key }];
+        taker.spare = false;
+      }
+      this.starts.set(work.id, {
+        machine: taker.name,
+        at: this.now,
+        imageBuilt: !warm,
+        cachesFilled: !warm,
+      });
       this.waitingFor.delete(work.id);
       return false;
     });
+  }
+
+  private warm(machine: SimulatedMachine, work: WaitingWork): boolean {
+    return preparedFor({
+      machine: { preparations: this.preparationsOf(machine) },
+      project: work.project,
+      environment: work.environment,
+    });
+  }
+
+  private preparationsOf(machine: SimulatedMachine): MachinePreparation[] {
+    return machine.preparations.map((preparation) => ({
+      project: preparation.project,
+      environment: preparation.environment,
+      status: preparation.status,
+      commit: preparation.commit,
+      error: preparation.error,
+      since: iso(preparation.since),
+    }));
   }
 
   private emit(kind: MachineEvent["kind"], machine: SimulatedMachine): void {
@@ -479,6 +594,8 @@ export class SimulatedWork {
           since: iso(since),
           labels: machine.labels,
           for: machine.for,
+          spare: machine.spare,
+          preparations: this.preparationsOf(machine),
           trusted: machine.trusted,
           options: machine.options,
           reason: machine.reason,
@@ -539,6 +656,7 @@ export class SimulatedWork {
               : iso(machine.destroyRequestedAt),
           lostAfterMinutes: machine.lostAfterMinutes,
           revoked: machine.revoked,
+          connectedPending: machine.connectedPending,
         };
       });
   }
@@ -573,8 +691,25 @@ export class SimulatedWork {
     const stop = hook.stop?.bind(hook);
     const start = hook.start?.bind(hook);
     const describe = hook.describe?.bind(hook);
+    const onConnected = hook.onConnected?.bind(hook);
     return {
       plan: (facts) => hook.plan(facts),
+      ...(onConnected
+        ? {
+            onConnected: (args) =>
+              record(
+                {
+                  verb: "onConnected",
+                  name: args.machine.name,
+                  ref: args.machine.ref,
+                  idempotencyKey: null,
+                },
+                async () => {
+                  await onConnected(args);
+                },
+              ),
+          }
+        : {}),
       create: async (request) => {
         const entry: SimulatedCall = {
           verb: "create",
@@ -660,6 +795,7 @@ export class SimulatedWork {
           name: planned.name,
           managed: true,
           for: planned.for,
+          spare: planned.spare,
           labels: planned.labels,
           trusted: planned.trusted,
           options: planned.options,
@@ -707,6 +843,40 @@ export class SimulatedWork {
           machine.trusted = settings.trusted;
           machine.reason = settings.reason;
           machine.lostAfterMinutes = settings.lostAfterMinutes;
+          machine.spare = settings.spare;
+        }),
+      prepare: async ({ name, project, environment, commit }) => {
+        const machine = this.require(name);
+        const existing = machine.preparations.find(
+          (entry) =>
+            entry.project === project && entry.environment === environment,
+        );
+        // Joined as it is, unless it failed: then it starts again.
+        if (!existing || existing.status === "failed") {
+          const started: SimulatedPreparation = {
+            project,
+            environment,
+            status: "preparing",
+            commit: commit ?? null,
+            error: null,
+            since: this.clock,
+            readyAt: this.clock + (this.options.prepareSeconds ?? 600) * 1_000,
+          };
+          machine.preparations = [
+            ...machine.preparations.filter((entry) => entry !== existing),
+            started,
+          ];
+        }
+        const preparation = this.preparationsOf(machine).find(
+          (entry) =>
+            entry.project === project && entry.environment === environment,
+        );
+        if (!preparation) throw new Error("The preparation was not recorded");
+        return preparation;
+      },
+      heardConnected: async ({ name }) =>
+        set(name, (machine) => {
+          machine.connectedPending = false;
         }),
       setFor: async ({ name, for: principals }) =>
         set(name, (machine) => {
@@ -724,6 +894,8 @@ export class SimulatedWork {
         machine.for = machine.reset?.for ?? machine.for;
         machine.reset = null;
         machine.resets += 1;
+        // Nothing of a preparation is left on a reset machine.
+        machine.preparations = [];
         return "done";
       },
       drop: async ({ name }) =>

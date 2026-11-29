@@ -634,13 +634,15 @@ export class MachinePreparationsService {
    * Settle preparations whose image is on their machine: one succeeds once
    * every cache its revision declares has a copy there, fails when a cache's
    * fill failed, and otherwise queues the fills it still needs. A prepared
-   * machine that lost a copy is being prepared again.
+   * machine that lost a copy is being prepared again, and one that failed
+   * for a cache is prepared once a later fill (the project's schedule)
+   * gave it that copy.
    */
   private async settle(only?: { id: string }): Promise<void> {
     const rows = await this.deps.db
       .selectFrom("machine_preparations")
       .selectAll()
-      .where("status", "in", ["running", "succeeded"])
+      .where("status", "in", ["running", "succeeded", "failed"])
       .where("image_at", "is not", null)
       .where((eb) =>
         eb.or([
@@ -671,6 +673,23 @@ export class MachinePreparationsService {
           })
         : new Map<string, unknown>();
     const missing = caches.filter((name) => !copies.has(name));
+    const current = db
+      .updateTable("machine_preparations")
+      .where("id", "=", row.id)
+      .where("status", "=", row.status);
+    if (row.status === "failed") {
+      // It asks for nothing by itself; a fill someone else asked for may
+      // have given it what it lacked.
+      if (missing.length === 0)
+        await current
+          .set({
+            status: "succeeded",
+            finished_at: sql<Date>`now()`,
+            error: null,
+          })
+          .execute();
+      return;
+    }
     const failures: string[] = [];
     for (const cache of missing) {
       const latest = await db
@@ -711,10 +730,6 @@ export class MachinePreparationsService {
         onlyWhenIdle: true,
       });
     }
-    const current = db
-      .updateTable("machine_preparations")
-      .where("id", "=", row.id)
-      .where("status", "=", row.status);
     if (failures.length > 0) {
       await current
         .set({

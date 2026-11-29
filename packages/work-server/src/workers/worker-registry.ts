@@ -1642,6 +1642,11 @@ export class WorkWorkerRegistry {
       .set({ status: "evicted" })
       .where("worker_node_id", "=", nodeId)
       .where("status", "=", "succeeded")
+      .execute(); // Nothing of a preparation is left either (ADR 0360): whoever wants
+    // the machine prepared for its new owners asks again.
+    await this.deps.db
+      .deleteFrom("machine_preparations")
+      .where("worker_node_id", "=", nodeId)
       .execute();
   }
 
