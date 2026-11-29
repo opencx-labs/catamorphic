@@ -1,9 +1,7 @@
-import nodeFs from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { RefMovedError } from "@catamorphic/git";
-import git from "isomorphic-git";
+import { nativeGit, RefMovedError } from "@catamorphic/git";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ArtifactsClient } from "../artifacts-client.js";
 import { ArtifactsRemoteBackend } from "../artifacts-remote-backend.js";
@@ -12,21 +10,44 @@ const tenantId = "11111111-1111-4111-8111-111111111111";
 const projectId = "22222222-2222-4222-8222-222222222222";
 const mainRef = "refs/heads/main";
 const watcherRef = "refs/heads/work/watchers/fixture";
-const sha = "a".repeat(40);
-let cachePath: string;
+const AUTHOR = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+let directory: string;
+/** A bare repository on disk standing in for the Artifacts repository. */
+let remote: string;
 let backend: ArtifactsRemoteBackend;
-let remoteRefs: Map<string, string>;
+let sha: string;
+
+/** A new commit in the stand-in remote, on top of `parent` when given. */
+async function remoteCommit(message: string, parent?: string) {
+  return (
+    await nativeGit(remote, [
+      ...AUTHOR,
+      "commit-tree",
+      EMPTY_TREE,
+      ...(parent ? ["-p", parent] : []),
+      "-m",
+      message,
+    ])
+  ).trim();
+}
+
+const remoteRef = (ref: string) =>
+  nativeGit(remote, ["rev-parse", "--verify", "--quiet", ref]).then(
+    (output) => output.trim(),
+    () => null,
+  );
 
 beforeEach(async () => {
-  cachePath = await mkdtemp(path.join(tmpdir(), "artifacts-mirror-test-"));
-  const gitdir = path.join(cachePath, tenantId, `${projectId}.git`);
-  await git.init({ fs: nodeFs, gitdir, bare: true, defaultBranch: "main" });
+  directory = await mkdtemp(path.join(tmpdir(), "artifacts-mirror-test-"));
+  remote = path.join(directory, "remote.git");
+  await mkdir(remote);
+  await nativeGit(remote, ["init", "--bare", "--quiet", "-b", "main"]);
+  await nativeGit(remote, ["hash-object", "-w", "-t", "tree", "/dev/null"]);
+  sha = await remoteCommit("first");
   for (const ref of [mainRef, watcherRef])
-    await git.writeRef({ fs: nodeFs, gitdir, ref, value: sha });
-  remoteRefs = new Map([
-    [mainRef, sha],
-    [watcherRef, sha],
-  ]);
+    await nativeGit(remote, ["update-ref", ref, sha]);
   const client = new ArtifactsClient({
     accountId: "fixture",
     apiToken: "fixture",
@@ -36,7 +57,7 @@ beforeEach(async () => {
     id: "fixture",
     name: "fixture",
     defaultBranch: "main",
-    remote: "https://fixture.invalid/repo.git",
+    remote,
   });
   vi.spyOn(client, "createToken").mockResolvedValue({
     id: "fixture",
@@ -44,41 +65,36 @@ beforeEach(async () => {
     scope: "write",
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
   });
-  vi.spyOn(git, "listServerRefs").mockImplementation(async () =>
-    [...remoteRefs].map(([ref, oid]) => ({ ref, oid })),
-  );
-  vi.spyOn(git, "fetch").mockRejectedValue(
-    new Error("Unexpected network fetch"),
-  );
-  vi.spyOn(git, "push").mockImplementation(async (input) => {
-    if (input.delete && input.remoteRef) remoteRefs.delete(input.remoteRef);
-    return { ok: true, error: null, refs: {} };
+  backend = new ArtifactsRemoteBackend({
+    client,
+    cachePath: path.join(directory, "mirrors"),
   });
-  backend = new ArtifactsRemoteBackend({ client, cachePath });
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  await rm(cachePath, { recursive: true, force: true });
+  await rm(directory, { recursive: true, force: true });
 });
 
 it("does not resurrect a watcher ref deleted by another server", async () => {
-  remoteRefs.delete(watcherRef);
+  // This server has seen the ref; another then retires it.
+  await backend.withOrigin(tenantId, projectId, (origin) =>
+    origin.resolveRef(watcherRef),
+  );
+  await nativeGit(remote, ["update-ref", "-d", watcherRef]);
   expect(
     await backend.withOrigin(tenantId, projectId, (origin) =>
       origin.resolveRef(watcherRef),
     ),
   ).toBeNull();
-  expect(git.push).not.toHaveBeenCalled();
+  expect(await remoteRef(watcherRef)).toBeNull();
 });
 
 it("publishes watcher retirement once and preserves unrelated refs", async () => {
   await backend.withOrigin(tenantId, projectId, (origin) =>
     origin.deleteRef({ ref: watcherRef }),
   );
-  expect(git.push).toHaveBeenCalledWith(
-    expect.objectContaining({ delete: true, remoteRef: watcherRef }),
-  );
+  expect(await remoteRef(watcherRef)).toBeNull();
   expect(
     await backend.withOrigin(tenantId, projectId, (origin) =>
       origin.resolveRef(watcherRef),
@@ -89,7 +105,7 @@ it("publishes watcher retirement once and preserves unrelated refs", async () =>
       origin.resolveRef(mainRef),
     ),
   ).toBe(sha);
-  expect(git.push).toHaveBeenCalledTimes(1);
+  expect(await remoteRef(mainRef)).toBe(sha);
 });
 
 it("serializes mirror callbacks and discards unpublished refs after a failed callback", async () => {
@@ -119,53 +135,70 @@ it("serializes mirror callbacks and discards unpublished refs after a failed cal
     "rejected",
     "fulfilled",
   ]);
-  expect(git.push).not.toHaveBeenCalled();
+  expect(await remoteRef(unpublishedRef)).toBeNull();
 });
 
 it("reports a rejected remote deletion instead of acknowledging retirement", async () => {
-  vi.mocked(git.push).mockResolvedValueOnce({
-    ok: true,
-    error: null,
-    refs: { [watcherRef]: { ok: false, error: "Deletion refused" } },
-  });
+  await nativeGit(remote, ["config", "receive.denyDeletes", "true"]);
   await expect(
     backend.withOrigin(tenantId, projectId, (origin) =>
       origin.deleteRef({ ref: watcherRef }),
     ),
-  ).rejects.toThrow("Deletion refused");
-  expect(remoteRefs.has(watcherRef)).toBe(true);
+  ).rejects.toThrow(/refused to delete/);
+  expect(await remoteRef(watcherRef)).toBe(sha);
 });
 
 it("keeps members' drafts out of repositories sandboxes can clone (ADR 0191)", async () => {
   expect(await backend.draftSupport()).toMatchObject({ supported: false });
 });
 
-it("pushes a compare-and-swap without force and reports a lost race", async () => {
-  const next = "b".repeat(40);
-  await backend.withOrigin(tenantId, projectId, (origin) =>
-    origin.updateRef({ ref: mainRef, sha: next, expected: sha }),
-  );
-  expect(git.push).toHaveBeenCalledWith(
-    expect.objectContaining({ remoteRef: mainRef, force: false }),
-  );
-  remoteRefs.set(mainRef, next);
-  vi.mocked(git.push).mockRejectedValueOnce(
-    new git.Errors.PushRejectedError("not-fast-forward"),
-  );
+it("pushes a compare-and-swap that names what it replaces and reports a lost race", async () => {
+  const commit = (parent: string, message: string) =>
+    new TextEncoder().encode(
+      `tree ${EMPTY_TREE}\nparent ${parent}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\n${message}\n`,
+    );
+  const next = await backend.withOrigin(tenantId, projectId, async (origin) => {
+    const written = await origin.writeObject({
+      type: "commit",
+      data: commit(sha, "second"),
+    });
+    await origin.updateRef({ ref: mainRef, sha: written, expected: sha });
+    return written;
+  });
+  expect(await remoteRef(mainRef)).toBe(next);
+
+  // Another server moves the branch while this one prepares its update.
+  const theirs = await remoteCommit("theirs", next);
   await expect(
-    backend.withOrigin(tenantId, projectId, (origin) =>
-      origin.updateRef({ ref: mainRef, sha: "c".repeat(40), expected: next }),
-    ),
+    backend.withOrigin(tenantId, projectId, async (origin) => {
+      const written = await origin.writeObject({
+        type: "commit",
+        data: commit(next, "third"),
+      });
+      await nativeGit(remote, ["update-ref", mainRef, theirs]);
+      await origin.updateRef({ ref: mainRef, sha: written, expected: next });
+    }),
   ).rejects.toBeInstanceOf(RefMovedError);
+  expect(await remoteRef(mainRef)).toBe(theirs);
 });
 
 it("keeps forcing unconditional updates", async () => {
-  await backend.withOrigin(tenantId, projectId, (origin) =>
-    origin.updateRef({ ref: watcherRef, sha: "d".repeat(40) }),
+  // A commit that does not descend from what the branch holds.
+  const unrelated = await backend.withOrigin(
+    tenantId,
+    projectId,
+    async (origin) => {
+      const written = await origin.writeObject({
+        type: "commit",
+        data: new TextEncoder().encode(
+          `tree ${EMPTY_TREE}\nauthor Test <test@example.com> 1700000001 +0000\ncommitter Test <test@example.com> 1700000001 +0000\n\nunrelated\n`,
+        ),
+      });
+      await origin.updateRef({ ref: watcherRef, sha: written });
+      return written;
+    },
   );
-  expect(git.push).toHaveBeenCalledWith(
-    expect.objectContaining({ remoteRef: watcherRef, force: true }),
-  );
+  expect(await remoteRef(watcherRef)).toBe(unrelated);
 });
 
 function deferred() {

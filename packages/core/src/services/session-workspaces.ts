@@ -236,6 +236,21 @@ export class SessionWorkspaces {
               })
             : undefined;
         const credentials = viaBinding ?? origin.credentials;
+        // What the project's origin already holds is not downloaded again
+        // (ADR 0356). Lending is a saving, never a condition of the fetch.
+        await Promise.resolve()
+          .then(() =>
+            this.deps.projectManager.lendToMirror({
+              tenantId: input.identity.tenantId,
+              projectId: input.projectId,
+            }),
+          )
+          .catch((error: unknown) =>
+            console.warn(
+              `[catamorphic] The mirror of project ${input.projectId} could not borrow from its origin`,
+              error,
+            ),
+          );
         const { commit } = await fetchIntoMirror({
           mirrorPath: this.mirrorPath({
             tenantId: input.identity.tenantId,

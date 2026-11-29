@@ -1,32 +1,17 @@
-import nodeFs from "node:fs";
+import { getTracer, withSpan } from "@catamorphic/otel";
 import { publishedRef } from "@catamorphic/workflow/project-layout";
-import git from "isomorphic-git";
 import { nativeGit } from "./native-git.js";
-import { NativeProjectRepo } from "./native-project-repo.js";
-import { mapLimit } from "./origin-objects.js";
-import type {
-  ConflictEntry,
-  MergeResult,
-  OriginRepo,
-  ProjectRepo,
-  RemoteBackend,
-} from "./types.js";
+import type { ProjectRepo, RemoteBackend } from "./types.js";
+
+const tracer = getTracer("@catamorphic/git");
 
 /**
- * Server-orchestrated git transport between a dev `ProjectRepo` (working tree)
- * and an `OriginRepo` (bare repo). This module implements **object-level
- * transfer** — walking reachable commits/trees/blobs and copying them between
- * the two stores — so we never need a network git protocol between sandboxes.
- *
- * All operations assume the dev repo is an FS-backed `ProjectRepoImpl`. When
- * we later wire in Cloudflare dev sandboxes, this module will grow a thin
- * adapter, but the transfer algorithm stays the same.
+ * Server-orchestrated Git transport between a repository on this machine's
+ * disk (a checkout, a session's copy) and a project's origin (ADR 0356).
+ * Histories move as packs, built and read by the Git program: only what
+ * the receiving side lacks travels, and nothing here walks a history or
+ * holds its objects in memory.
  */
-
-const SYSTEM_AUTHOR = {
-  name: "Work",
-  email: "system@work.software",
-};
 
 export interface PushOpts {
   dev: ProjectRepo;
@@ -52,76 +37,85 @@ export interface FetchOpts {
   tenantId: string;
   projectId: string;
   remoteBranch?: string;
-}
-
-export interface PullOpts extends FetchOpts {
-  /** Author for the merge commit (if one is needed). */
-  author?: { name: string; email: string };
+  /**
+   * `dev` is a copy Work manages on this machine: an origin that keeps its
+   * objects here lends them to it instead of copying them.
+   */
+  borrow?: boolean;
 }
 
 /**
- * Copy reachable commits from dev → origin and fast-forward the remote branch.
+ * Publish a commit of the dev repository as a branch of the origin: the
+ * origin takes what it lacks, then the branch moves by compare-and-swap.
  * Throws if the push would not be a fast-forward (caller should pull first).
  */
 export async function push(opts: PushOpts): Promise<{ sha: string }> {
   const branch = opts.remoteBranch ?? "main";
   const localSha = opts.localSha ?? (await opts.dev.resolveRef("HEAD"));
 
-  return opts.remote.withOrigin(
-    opts.tenantId,
-    opts.projectId,
-    async (origin) => {
-      const ref = `refs/heads/${branch}`;
-      const currentRemote = await origin.resolveRef(ref);
-
-      if (currentRemote === localSha) {
-        return { sha: localSha };
-      }
-
-      if (opts.expected !== undefined && currentRemote !== opts.expected)
-        throw new Error(
-          "The workspace checkpoint changed before it could be published.",
-        );
-
-      if (currentRemote && !opts.force) {
-        const fastForward = await isAncestor({
-          dev: opts.dev,
-          ancestor: currentRemote,
-          descendant: localSha,
-        });
-        if (!fastForward) {
-          throw new PushNotFastForwardError({
-            localSha,
-            remoteSha: currentRemote,
-          });
-        }
-      }
-
-      await transferCommits({
-        source: devSource(opts.dev),
-        sink: originSink(origin),
-        sha: localSha,
-      });
-
-      await origin.updateRef({
-        ref,
-        sha: localSha,
-        expected: currentRemote,
-      });
-
-      await syncRemoteTrackingRef({
-        dev: opts.dev,
-        branch,
-        sha: localSha,
-      });
-
-      return { sha: localSha };
+  return withSpan(
+    {
+      tracer,
+      name: "git.publish",
+      attributes: {
+        "catamorphic.tenant.id": opts.tenantId,
+        "catamorphic.project.id": opts.projectId,
+        "catamorphic.git.branch": branch,
+      },
     },
+    () =>
+      opts.remote.withOrigin(opts.tenantId, opts.projectId, async (origin) => {
+        const ref = `refs/heads/${branch}`;
+        const currentRemote = await origin.resolveRef(ref);
+
+        if (currentRemote === localSha) {
+          return { sha: localSha };
+        }
+
+        if (opts.expected !== undefined && currentRemote !== opts.expected)
+          throw new Error(
+            "The workspace checkpoint changed before it could be published.",
+          );
+
+        if (currentRemote && !opts.force) {
+          const fastForward = await isAncestor({
+            repoPath: opts.dev.repoPath,
+            ancestor: currentRemote,
+            descendant: localSha,
+          });
+          if (!fastForward) {
+            throw new PushNotFastForwardError({
+              localSha,
+              remoteSha: currentRemote,
+            });
+          }
+        }
+
+        await origin.receive({
+          repoPath: opts.dev.repoPath,
+          commit: localSha,
+          ref,
+        });
+
+        await origin.updateRef({
+          ref,
+          sha: localSha,
+          expected: currentRemote,
+        });
+
+        await syncRemoteTrackingRef({
+          repoPath: opts.dev.repoPath,
+          branch,
+          sha: localSha,
+        });
+
+        return { sha: localSha };
+      }),
   );
 }
 
 /**
- * Copy the tip of the remote branch into the dev repo and update the
+ * Make the tip of the remote branch readable in the dev repo and update the
  * `refs/work/published/<branch>` tracking ref. Does not touch the working tree.
  */
 export async function fetchRemote(opts: FetchOpts): Promise<{
@@ -130,123 +124,43 @@ export async function fetchRemote(opts: FetchOpts): Promise<{
 }> {
   const branch = opts.remoteBranch ?? "main";
 
-  return opts.remote.withOrigin(
-    opts.tenantId,
-    opts.projectId,
-    async (origin) => {
-      const ref = `refs/heads/${branch}`;
-      const remoteSha = await origin.resolveRef(ref);
-      if (!remoteSha) return { sha: null, alreadyUpToDate: true };
+  return withSpan(
+    {
+      tracer,
+      name: "git.fetch",
+      attributes: {
+        "catamorphic.tenant.id": opts.tenantId,
+        "catamorphic.project.id": opts.projectId,
+        "catamorphic.git.branch": branch,
+      },
+    },
+    () =>
+      opts.remote.withOrigin(opts.tenantId, opts.projectId, async (origin) => {
+        const ref = `refs/heads/${branch}`;
+        const remoteSha = await origin.resolveRef(ref);
+        if (!remoteSha) return { sha: null, alreadyUpToDate: true };
 
-      const alreadyUpToDate = await devHasCommit({
-        dev: opts.dev,
-        sha: remoteSha,
-      });
-
-      if (!alreadyUpToDate) {
-        await transferCommits({
-          source: originSource(origin),
-          sink: devSink(opts.dev),
+        const alreadyUpToDate = await hasCommit({
+          repoPath: opts.dev.repoPath,
           sha: remoteSha,
         });
-      }
 
-      await syncRemoteTrackingRef({
-        dev: opts.dev,
-        branch,
-        sha: remoteSha,
-      });
+        if (!alreadyUpToDate)
+          await origin.send({
+            repoPath: opts.dev.repoPath,
+            commit: remoteSha,
+            ...(opts.borrow ? { borrow: true } : {}),
+          });
 
-      return { sha: remoteSha, alreadyUpToDate };
-    },
+        await syncRemoteTrackingRef({
+          repoPath: opts.dev.repoPath,
+          branch,
+          sha: remoteSha,
+        });
+
+        return { sha: remoteSha, alreadyUpToDate };
+      }),
   );
-}
-
-/**
- * Fetch the remote branch, then merge it into the current branch. Uses a
- * 3-way merge via isomorphic-git. Returns conflicts when the merge cannot be
- * resolved automatically; working tree is left with conflict markers in that
- * case so the caller can surface them or invoke the AI resolver.
- */
-export async function pull(opts: PullOpts): Promise<MergeResult> {
-  const branch = opts.remoteBranch ?? "main";
-  const author = opts.author ?? SYSTEM_AUTHOR;
-
-  const fetched = await fetchRemote(opts);
-  if (!fetched.sha) {
-    return {
-      status: "up-to-date",
-      mergeCommit: null,
-      conflicts: [],
-    };
-  }
-
-  const localSha = await opts.dev.resolveRef("HEAD");
-  if (localSha === fetched.sha) {
-    return {
-      status: "up-to-date",
-      mergeCommit: null,
-      conflicts: [],
-    };
-  }
-
-  const localIsAhead = await isAncestor({
-    dev: opts.dev,
-    ancestor: fetched.sha,
-    descendant: localSha,
-  });
-  if (localIsAhead) {
-    return {
-      status: "up-to-date",
-      mergeCommit: null,
-      conflicts: [],
-    };
-  }
-
-  const currentBranch = await opts.dev.currentBranch();
-
-  try {
-    const result = await git.merge({
-      fs: nodeFs,
-      dir: opts.dev.repoPath,
-      ours: currentBranch,
-      theirs: fetched.sha,
-      author,
-      committer: author,
-      fastForward: true,
-      abortOnConflict: false,
-      message: `Merge origin/${branch} into ${currentBranch}`,
-    });
-
-    await git.checkout({
-      fs: nodeFs,
-      dir: opts.dev.repoPath,
-      ref: currentBranch,
-      force: true,
-    });
-
-    return {
-      status: "clean",
-      mergeCommit: result.oid ?? null,
-      conflicts: [],
-    };
-  } catch (err: unknown) {
-    const maybeConflict = err as { code?: string; data?: unknown };
-    if (maybeConflict?.code === "MergeConflictError") {
-      const conflicts = await collectConflicts({
-        dev: opts.dev,
-        oursSha: localSha,
-        theirsSha: fetched.sha,
-        raw: maybeConflict.data,
-      });
-      return {
-        status: "conflict",
-        mergeCommit: null,
-        conflicts,
-      };
-    }
-    throw err;
-  }
 }
 
 export class PushNotFastForwardError extends Error {
@@ -262,285 +176,42 @@ export class PushNotFastForwardError extends Error {
   }
 }
 
-// --- Object transfer primitives ---
-
-interface ObjectSource {
-  hasObject(sha: string): Promise<boolean>;
-  readObject(sha: string): Promise<{
-    type: "blob" | "tree" | "commit" | "tag";
-    data: Uint8Array;
-  }>;
-}
-
-interface ObjectSink {
-  hasObject(sha: string): Promise<boolean>;
-  writeObject(opts: {
-    type: "blob" | "tree" | "commit" | "tag";
-    data: Uint8Array;
-  }): Promise<string>;
-}
-
-function devSource(dev: ProjectRepo): ObjectSource {
-  const cache = {};
-  return {
-    hasObject: (sha) =>
-      git
-        .readObject({ fs: nodeFs, dir: dev.repoPath, oid: sha, cache })
-        .then(() => true)
-        .catch(() => false),
-    readObject: async (sha) => {
-      const obj = await git.readObject({
-        fs: nodeFs,
-        dir: dev.repoPath,
-        oid: sha,
-        cache,
-        format: "content",
-      });
-      return {
-        type: obj.type as "blob" | "tree" | "commit" | "tag",
-        data: obj.object as Uint8Array,
-      };
-    },
-  };
-}
-
-function devSink(dev: ProjectRepo): ObjectSink {
-  const cache = {};
-  return {
-    hasObject: (sha) =>
-      git
-        .readObject({ fs: nodeFs, dir: dev.repoPath, oid: sha, cache })
-        .then(() => true)
-        .catch(() => false),
-    writeObject: (opts) =>
-      git.writeObject({
-        fs: nodeFs,
-        dir: dev.repoPath,
-        type: opts.type,
-        object: opts.data,
-        format: "content",
-      }),
-  };
-}
-
-function originSource(origin: OriginRepo): ObjectSource {
-  return {
-    hasObject: (sha) => origin.hasObject(sha),
-    readObject: (sha) => origin.readObject(sha),
-  };
-}
-
-function originSink(origin: OriginRepo): ObjectSink {
-  return {
-    hasObject: (sha) => origin.hasObject(sha),
-    writeObject: (opts) => origin.writeObject(opts),
-  };
-}
-
-async function transferCommits(opts: {
-  source: ObjectSource;
-  sink: ObjectSink;
-  sha: string;
-}): Promise<void> {
-  // Breadth first, a batch of objects at a time: seeding a checkout from a
-  // network origin is bound by round trips, not by the objects' size.
-  let frontier: string[] = [opts.sha];
-  const seen = new Set<string>();
-  while (frontier.length > 0) {
-    const batch = [...new Set(frontier)].filter((sha) => !seen.has(sha));
-    for (const sha of batch) seen.add(sha);
-    const next = await mapLimit(batch, TRANSFER_CONCURRENCY, async (sha) => {
-      if (await opts.sink.hasObject(sha)) return [];
-      const obj = await opts.source.readObject(sha);
-      await opts.sink.writeObject(obj);
-      if (obj.type === "commit") {
-        const commit = parseCommit(obj.data);
-        return [commit.tree, ...commit.parents];
-      }
-      if (obj.type === "tree")
-        return parseTree(obj.data)
-          .filter((entry) => entry.mode !== "160000")
-          .map((entry) => entry.oid);
-      return [];
-    });
-    frontier = next.flat();
-  }
-}
-
-const TRANSFER_CONCURRENCY = 16;
-
-interface ParsedCommit {
-  tree: string;
-  parents: string[];
-}
-
-function parseCommit(data: Uint8Array): ParsedCommit {
-  const text = new TextDecoder("utf-8").decode(data);
-  const headerEnd = text.indexOf("\n\n");
-  const header = headerEnd === -1 ? text : text.slice(0, headerEnd);
-  const parents: string[] = [];
-  let tree = "";
-  for (const line of header.split("\n")) {
-    if (line.startsWith("tree ")) tree = line.slice(5).trim();
-    else if (line.startsWith("parent ")) parents.push(line.slice(7).trim());
-  }
-  return { tree, parents };
-}
-
-interface TreeEntry {
-  mode: string;
-  name: string;
-  oid: string;
-}
-
-function parseTree(data: Uint8Array): TreeEntry[] {
-  const entries: TreeEntry[] = [];
-  let i = 0;
-  while (i < data.length) {
-    let spaceIdx = i;
-    while (spaceIdx < data.length && data[spaceIdx] !== 0x20) spaceIdx++;
-    const mode = new TextDecoder("utf-8").decode(data.slice(i, spaceIdx));
-
-    let nullIdx = spaceIdx + 1;
-    while (nullIdx < data.length && data[nullIdx] !== 0x00) nullIdx++;
-    const name = new TextDecoder("utf-8").decode(
-      data.slice(spaceIdx + 1, nullIdx),
-    );
-
-    const oidBytes = data.slice(nullIdx + 1, nullIdx + 21);
-    const oid = Array.from(oidBytes)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-
-    entries.push({ mode, name, oid });
-    i = nullIdx + 21;
-  }
-  return entries;
-}
-
-// --- Ancestor check ---
-
-async function isAncestor(opts: {
-  dev: ProjectRepo;
+function isAncestor(opts: {
+  repoPath: string;
   ancestor: string;
   descendant: string;
 }): Promise<boolean> {
-  if (opts.ancestor === opts.descendant) return true;
-  if (opts.dev instanceof NativeProjectRepo)
-    return nativeGit(opts.dev.repoPath, [
-      "merge-base",
-      "--is-ancestor",
-      opts.ancestor,
-      opts.descendant,
-    ]).then(
-      () => true,
-      () => false,
-    );
-  try {
-    const commits = await git.log({
-      fs: nodeFs,
-      dir: opts.dev.repoPath,
-      ref: opts.descendant,
-      depth: -1,
-    });
-    return commits.some((c) => c.oid === opts.ancestor);
-  } catch {
-    return false;
-  }
+  if (opts.ancestor === opts.descendant) return Promise.resolve(true);
+  return nativeGit(opts.repoPath, [
+    "merge-base",
+    "--is-ancestor",
+    opts.ancestor,
+    opts.descendant,
+  ]).then(
+    () => true,
+    () => false,
+  );
 }
 
-async function devHasCommit(opts: {
-  dev: ProjectRepo;
-  sha: string;
-}): Promise<boolean> {
-  if (opts.dev instanceof NativeProjectRepo)
-    return nativeGit(opts.dev.repoPath, ["cat-file", "-e", opts.sha]).then(
-      () => true,
-      () => false,
-    );
-  try {
-    await git.readObject({
-      fs: nodeFs,
-      dir: opts.dev.repoPath,
-      oid: opts.sha,
-    });
-    return true;
-  } catch {
-    return false;
-  }
+function hasCommit(opts: { repoPath: string; sha: string }): Promise<boolean> {
+  return nativeGit(opts.repoPath, [
+    "cat-file",
+    "-e",
+    `${opts.sha}^{commit}`,
+  ]).then(
+    () => true,
+    () => false,
+  );
 }
 
 async function syncRemoteTrackingRef(opts: {
-  dev: ProjectRepo;
+  repoPath: string;
   branch: string;
   sha: string;
 }): Promise<void> {
-  if (opts.dev instanceof NativeProjectRepo) {
-    await nativeGit(opts.dev.repoPath, [
-      "update-ref",
-      publishedRef(opts.branch),
-      opts.sha,
-    ]);
-    return;
-  }
-  await git.writeRef({
-    fs: nodeFs,
-    dir: opts.dev.repoPath,
-    ref: publishedRef(opts.branch),
-    value: opts.sha,
-    force: true,
-  });
-}
-
-async function collectConflicts(opts: {
-  dev: ProjectRepo;
-  oursSha: string;
-  theirsSha: string;
-  raw: unknown;
-}): Promise<ConflictEntry[]> {
-  const raw = opts.raw as { filepaths?: string[] } | undefined;
-  const paths = raw?.filepaths ?? [];
-  const result: ConflictEntry[] = [];
-
-  for (const filepath of paths) {
-    const ours = await readAtRef(opts.dev.repoPath, opts.oursSha, filepath);
-    const theirs = await readAtRef(opts.dev.repoPath, opts.theirsSha, filepath);
-    const baseSha = await git
-      .findMergeBase({
-        fs: nodeFs,
-        dir: opts.dev.repoPath,
-        oids: [opts.oursSha, opts.theirsSha],
-      })
-      .then((bases) => bases[0] ?? null)
-      .catch(() => null);
-    const base = baseSha
-      ? await readAtRef(opts.dev.repoPath, baseSha, filepath)
-      : null;
-
-    result.push({
-      path: filepath,
-      base,
-      ours,
-      theirs,
-    });
-  }
-  return result;
-}
-
-async function readAtRef(
-  dir: string,
-  oid: string,
-  filepath: string,
-): Promise<string | null> {
-  try {
-    const { blob } = await git.readBlob({
-      fs: nodeFs,
-      dir,
-      oid,
-      filepath,
-    });
-    return new TextDecoder("utf-8").decode(blob);
-  } catch {
-    return null;
-  }
+  await nativeGit(opts.repoPath, [
+    "update-ref",
+    publishedRef(opts.branch),
+    opts.sha,
+  ]);
 }

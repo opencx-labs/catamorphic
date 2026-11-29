@@ -1,7 +1,6 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import git from "isomorphic-git";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseCommit, wrapObject } from "../git-object-codec.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
@@ -11,9 +10,9 @@ import {
   ProjectManager,
   type ProjectRepo,
   PushNotFastForwardError,
-  pull,
   push,
 } from "../index.js";
+import { nativeGitBytes } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 
 const TENANT = "11111111-1111-1111-1111-111111111111";
@@ -23,10 +22,14 @@ const AUTHOR_A = { name: "Alice", email: "alice@test.dev" };
 const AUTHOR_B = { name: "Bob", email: "bob@test.dev" };
 
 describe("git object codec", () => {
-  it("computes the same oid as isomorphic-git for blobs", async () => {
+  it("computes the same oid as Git for blobs", async () => {
     const data = new TextEncoder().encode("export const v = 1;\n");
     const { sha } = wrapObject({ type: "blob", data });
-    const { oid } = await git.hashBlob({ object: data });
+    const oid = new TextDecoder()
+      .decode(
+        await nativeGitBytes(os.tmpdir(), ["hash-object", "--stdin"], data),
+      )
+      .trim();
     expect(sha).toBe(oid);
   });
 
@@ -260,39 +263,6 @@ describe("git-sync over ObjectRemoteBackend", () => {
       });
       expect(result.sha).toBe(bSha);
       expect(await repoA.resolveRef("refs/work/published/main")).toBe(bSha);
-    } finally {
-      await repoB.dispose();
-    }
-  });
-
-  it("pull detects conflicts when the same file diverges", async () => {
-    await repoA.writeFile("src/shared.ts", "base");
-    await repoA.commit("base", AUTHOR_A);
-    await push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT });
-
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    try {
-      await repoB.writeFile("src/shared.ts", "theirs version");
-      await repoB.commit("B: change shared", AUTHOR_B);
-      await push({ dev: repoB, remote, tenantId: TENANT, projectId: PROJECT });
-
-      await repoA.writeFile("src/shared.ts", "ours version");
-      await repoA.commit("A: change shared", AUTHOR_A);
-
-      const result = await pull({
-        dev: repoA,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      expect(result.status).toBe("conflict");
-      const conflict = result.conflicts.find((c) => c.path === "src/shared.ts");
-      expect(conflict?.ours).toBe("ours version");
-      expect(conflict?.theirs).toBe("theirs version");
-      expect(conflict?.base).toBe("base");
     } finally {
       await repoB.dispose();
     }

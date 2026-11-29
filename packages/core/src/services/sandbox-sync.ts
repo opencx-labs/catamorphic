@@ -133,7 +133,7 @@ export async function syncSandboxChanges(opts: {
             pack,
             // A person's own folder follows links; a copy Work manages
             // never does, so it keeps every link as it was.
-            containLinks: repo instanceof NativeProjectRepo,
+            containLinks: repo instanceof NativeProjectRepo && !repo.managed,
           });
         }
       } finally {

@@ -515,7 +515,7 @@ Supporting packages (consumed through the surface above, importable directly for
 | --- | --- |
 | `@catamorphic/core` | Framework-agnostic service layer: projects, workflows, runs, deployments, triggers, apps, app storage, plugins, secrets, agent sessions, agent definitions, remote sync, and the CodeHost seam. The kernel behind `server-sdk` and `fastify-plugin`. |
 | `@catamorphic/db` | Kysely + Postgres. Schema-scoped (default schema `catamorphic`), raw SQL migrations, programmatic `migrateToLatest`. |
-| `@catamorphic/git` | Git-backed project storage (`isomorphic-git`): members' drafts as refs in the project origin (ADR 0191), local folder checkouts, pluggable origin remotes (`RemoteBackend`), and the remote sync engine (`syncWithNetworkRemote`: fetch and fast-forward; merge, push, and rescue branches only for repositories Work created), with the one push guard every network push passes (`work/` branches only on attached repositories). |
+| `@catamorphic/git` | Git-backed project storage on the Git program (ADR 0356): members' drafts as refs in the project origin (ADR 0191), local folder checkouts, pluggable origin remotes (`RemoteBackend`), and the remote sync engine (`syncWithNetworkRemote`: fetch and fast-forward; merge, push, and rescue branches only for repositories Work created), with the one push guard every network push passes (`work/` branches only on attached repositories). |
 | `@catamorphic/github` | GitHub mechanics: OAuth + device-flow helpers, GitHub App auth (app JWTs, installation tokens, manifest registration), and the REST API client. The server SDK builds the `github` connection provider and code host on it. |
 | `@catamorphic/parser` | ts-morph AST → `WorkflowGraph` parser + dagre layout; also powers the seeded project `check` script. |
 | `@catamorphic/sandbox` | Vendor-neutral sandbox contracts (`SandboxProvider`, `SandboxManager`, `RunExecutor`), the stdio supervisor transport, OTel instrumentation, and plugin-doc staging and tool-policy helpers for harnesses. |
@@ -1002,7 +1002,7 @@ Linux. Windows development orchestration is not supported.
 - **React Flow**: workflow visualization; **Jotai** + **TanStack Query**: frontend state
 - **ts-morph**: TypeScript AST parsing
 - **Kysely**: type-safe SQL
-- **isomorphic-git**: portable git, no native CLI dependency (system git is a soft dependency for the desktop's read surfaces)
+- **Git**: every repository on disk is read and written with the Git program, 2.30 or newer, which the machine running Work must have (ADR 0356)
 - **OpenTelemetry**: `@opentelemetry/api` instrumentation throughout
 - **Turborepo**: build orchestration
 

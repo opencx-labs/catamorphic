@@ -1,6 +1,12 @@
+import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
-import { hasLocalGit, nativeGit, nativeGitBytes } from "./native-git.js";
-import { NativeProjectRepo } from "./native-project-repo.js";
+import {
+  hasLocalGit,
+  nativeGit,
+  nativeGitBytes,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
+import { nativeLog } from "./native-project-repo.js";
 import type {
   CommitInfo,
   OriginRepo,
@@ -37,17 +43,14 @@ export class CheckoutRemoteBackend implements RemoteBackend {
   ): Promise<T> {
     const root = await this.roots(tenantId, projectId);
     return root
-      ? fn(new CheckoutOrigin(root, projectId))
+      ? fn(new CheckoutOrigin(root))
       : this.shared.withOrigin(tenantId, projectId, fn);
   }
 }
 
 class CheckoutOrigin implements OriginRepo {
   readonly gitdir: string;
-  constructor(
-    private readonly root: string,
-    private readonly projectId: string,
-  ) {
+  constructor(private readonly root: string) {
     this.gitdir = root;
   }
   private publicationRef(ref: string): string {
@@ -144,11 +147,47 @@ class CheckoutOrigin implements OriginRepo {
   }
 
   async log(ref: string, maxCount?: number): Promise<CommitInfo[]> {
-    const repo = new NativeProjectRepo(
-      this.projectId,
-      this.root,
-      async () => {},
+    return nativeLog({
+      repoPath: this.root,
+      ref: this.publicationRef(ref),
+      maxCount: maxCount ?? 50,
+    });
+  }
+
+  /** The checkout is its own origin: another repository's commits are copied in. */
+  async receive(input: { repoPath: string; commit: string }): Promise<void> {
+    await this.copy({ from: input.repoPath, to: this.root, ...input });
+  }
+
+  /** A person's folder never lends its objects: what is asked for is copied. */
+  async send(input: { repoPath: string; commit: string }): Promise<void> {
+    await this.copy({ from: this.root, to: input.repoPath, ...input });
+  }
+
+  private async copy(input: {
+    from: string;
+    to: string;
+    commit: string;
+  }): Promise<void> {
+    const [from, to] = await Promise.all([
+      fs.realpath(input.from),
+      fs.realpath(input.to),
+    ]);
+    if (from === to) return;
+    await nativeGit(
+      to,
+      [
+        "-c",
+        "protocol.version=2",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        from,
+        input.commit,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
     );
-    return repo.log({ ref: this.publicationRef(ref), maxCount });
   }
 }

@@ -34,6 +34,7 @@ import { gatewayHostOf, MACHINE_CAPABILITIES } from "@catamorphic/sandbox";
 import {
   aiToolCall,
   aiToolKind,
+  assertNativeGit,
   builtinModelConnectionProviders,
   type Catamorphic,
   type CreateCatamorphicConfig,
@@ -300,6 +301,11 @@ async function createWorkServerInner(
   const log = options.log ?? (() => {});
   const data = config.dataDir;
   const publicBase = config.publicBases[0] ?? "http://127.0.0.1:4700";
+  // Every project is kept with the Git program (ADR 0356): a server
+  // without one, or with one too old, says so now instead of failing its
+  // first project.
+  const git = await assertNativeGit();
+  log(`Git ${git.version}`);
   // Config is data, validated by the schemas the image's files use; only
   // the image's environment layer reads files for it (ADR 0183).
   const workAuthConfig = parseWorkAuthConfig(config.auth ?? {});
@@ -689,6 +695,9 @@ async function createWorkServerInner(
             new ObjectRemoteBackend({
               store: objectStore,
               keyPrefix: "origins/",
+              // Large histories are stored as packs; this replica reads
+              // them here, beside the copies that borrow from them.
+              cachePath: path.join(data, "projects", ".origins"),
             }),
           ),
         }

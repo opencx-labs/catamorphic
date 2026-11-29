@@ -4,8 +4,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
+import { NativeProjectRepo } from "../native-project-repo.js";
 import { ProjectManager } from "../project-manager.js";
-import { ProjectRepoImpl } from "../project-repo.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -15,7 +15,9 @@ vi.mock("../network.js", () => ({
     // Simulate a clone by committing a file the way a real clone would
     // materialize history in the fresh repo.
     await fs.writeFile(path.join(opts.repoPath, "README.md"), "# hello\n");
-    const repo = new ProjectRepoImpl("x", opts.repoPath, async () => {});
+    const repo = new NativeProjectRepo("x", opts.repoPath, async () => {}, {
+      managed: true,
+    });
     const sha = await repo.commit("Imported from remote", {
       name: "octo",
       email: "octo@example.com",

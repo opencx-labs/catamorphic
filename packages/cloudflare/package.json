@@ -24,8 +24,7 @@
   },
   "dependencies": {
     "@catamorphic/git": "workspace:*",
-    "@catamorphic/sandbox": "workspace:*",
-    "isomorphic-git": "^1.44.12"
+    "@catamorphic/sandbox": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.6.6"

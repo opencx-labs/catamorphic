@@ -19,7 +19,7 @@ import {
   SYMLINK_MODE,
   type TreeChange,
 } from "./origin-objects.js";
-import { assertSafePath } from "./project-repo.js";
+import { assertSafePath } from "./project-paths.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { assertValidRefName } from "./ref-names.js";
 import type {

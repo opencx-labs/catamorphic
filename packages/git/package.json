@@ -23,10 +23,10 @@
     ]
   },
   "dependencies": {
+    "@catamorphic/otel": "workspace:*",
     "@catamorphic/workflow": "workspace:*",
     "diff3": "0.0.4",
-    "ignore": "^7.0.14",
-    "isomorphic-git": "^1.44.12"
+    "ignore": "^7.0.14"
   },
   "devDependencies": {
     "@types/node": "^26.6.6"

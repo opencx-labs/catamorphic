@@ -19,7 +19,7 @@ const decode = (material: Uint8Array) => new TextDecoder().decode(material);
 
 /**
  * Serve the bare repositories under `root` over Git smart HTTP with
- * `git http-backend`, for code paths that speak HTTP only (isomorphic-git).
+ * `git http-backend`, for code paths that reach a repository over HTTP.
  */
 export async function gitHttpServer(root: string): Promise<{
   url: string;

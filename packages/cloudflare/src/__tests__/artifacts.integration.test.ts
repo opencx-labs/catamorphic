@@ -149,23 +149,25 @@ describeIf("ArtifactsRemoteBackend (integration)", () => {
     expect(source.url).toMatch(/^https:\/\//);
     expect(source.password).toBeTruthy();
 
-    const git = (await import("isomorphic-git")).default;
-    const http = (await import("isomorphic-git/http/node")).default;
-    const nodeFs = (await import("node:fs")).default;
-
+    const { nativeGit } = await import("@catamorphic/git");
     const cloneDir = await tmp("artifacts-clone-");
-    await git.clone({
-      fs: nodeFs,
-      http,
-      dir: cloneDir,
-      url: source.url,
-      ref: "main",
-      singleBranch: true,
-      onAuth: () => ({
+    await nativeGit(
+      cloneDir,
+      [
+        "clone",
+        "--quiet",
+        "--branch",
+        "main",
+        "--single-branch",
+        source.url,
+        ".",
+      ],
+      {
+        url: source.url,
         username: source.username ?? "x",
-        password: source.password!,
-      }),
-    });
+        password: source.password ?? "",
+      },
+    );
 
     const content = await readFile(
       path.join(cloneDir, "src/index.ts"),

@@ -248,8 +248,9 @@ export type DraftSupport =
   | { supported: false; reason: string };
 
 /**
- * Thin git-object-level interface over a bare repo used by {@link git-sync}.
- * Only the primitives needed for server-orchestrated push/fetch are exposed.
+ * A project's origin: its refs, single objects for work that has no copy on
+ * disk (drafts, reads of the published program), and whole histories moved
+ * to and from a repository on this machine as packs (ADR 0356).
  */
 export interface OriginRepo {
   readonly gitdir: string;
@@ -286,4 +287,29 @@ export interface OriginRepo {
     data: Uint8Array;
   }): Promise<string>;
   log(ref: string, maxCount?: number): Promise<CommitInfo[]>;
+  /**
+   * Take `commit` and everything it reaches from the repository at
+   * `repoPath` on this machine. Only what the origin lacks travels, in
+   * packs, with memory that does not grow with the history. `ref` names
+   * the ref about to move to `commit`, which helps an origin tell what it
+   * already holds. The ref itself is moved by {@link updateRef}, after.
+   */
+  receive(input: {
+    repoPath: string;
+    commit: string;
+    ref?: string;
+  }): Promise<void>;
+  /**
+   * Make `commit` and everything it reaches readable in the repository at
+   * `repoPath` on this machine. With `borrow`, for a copy Work manages, an
+   * origin that keeps its objects on this machine lends them instead of
+   * copying them (Git alternates), so a copy of a large history costs only
+   * what the copy itself adds; otherwise what the repository lacks is
+   * copied, as a pack.
+   */
+  send(input: {
+    repoPath: string;
+    commit: string;
+    borrow?: boolean;
+  }): Promise<void>;
 }

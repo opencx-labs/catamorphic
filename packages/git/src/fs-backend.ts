@@ -1,7 +1,6 @@
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import git from "isomorphic-git";
+import { initManagedRepository, nativeGit } from "./native-git.js";
 import { ensurePersonalFilesExcluded } from "./personal-files.js";
 import type {
   InitProjectOptions,
@@ -85,6 +84,7 @@ export class FsBackend implements StorageBackend {
       throw new Error(`Project not found: ${projectId}`);
     }
     await ensurePersonalFilesExcluded({ repoPath: projectPath });
+    await this.excludeOwnStorage({ tenantId, projectId, projectPath });
     return {
       repoPath: projectPath,
       release: async () => {},
@@ -112,10 +112,55 @@ export class FsBackend implements StorageBackend {
       () => false,
     );
     if (!hasRepo) {
-      await git.init({ fs: nodeFs, dir: projectPath, defaultBranch: "main" });
+      // A folder a person chose keeps Git's own defaults; a copy Work
+      // manages is never repacked behind a borrower's back.
+      if (
+        opts?.rootPath ||
+        projectPath !==
+          this.resolveInternalPath(tenantId, projectId, opts?.externalUserId)
+      )
+        await nativeGit(projectPath, [
+          "init",
+          "--quiet",
+          "--initial-branch=main",
+        ]);
+      else await initManagedRepository({ path: projectPath });
     }
     await ensurePersonalFilesExcluded({ repoPath: projectPath });
+    await this.excludeOwnStorage({ tenantId, projectId, projectPath });
     return projectPath;
+  }
+
+  /**
+   * In the internal layout the project's own copy shares its folder with
+   * Work's storage for it: members' and chats' copies under `dev/`, caches
+   * under `cache/`. Git must never read those as the project's files (a
+   * copy being made is a repository with no commit yet, which stops every
+   * `git add`), so the project's copy excludes them.
+   */
+  private async excludeOwnStorage(input: {
+    tenantId: string;
+    projectId: string;
+    projectPath: string;
+  }): Promise<void> {
+    if (
+      input.projectPath !==
+      this.resolveInternalPath(input.tenantId, input.projectId)
+    )
+      return;
+    const excludePath = path.join(input.projectPath, ".git", "info", "exclude");
+    const current = await fs.readFile(excludePath, "utf8").catch(() => null);
+    // No Git here yet: nothing reads the folder as a repository.
+    if (current === null) return;
+    const lines = current.split(/\r?\n/);
+    const missing = ["/dev/", "/cache/"].filter(
+      (rule) => !lines.includes(rule),
+    );
+    if (missing.length === 0) return;
+    await fs.appendFile(
+      excludePath,
+      `${current && !current.endsWith("\n") ? "\n" : ""}${missing.join("\n")}\n`,
+    );
   }
 
   mirrorPath(tenantId: string, projectId: string): string {
