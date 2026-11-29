@@ -10416,7 +10416,7 @@ export class AgentSessionsService {
       provider,
       sandboxId: input.sandboxProviderId,
     });
-    const env = await this.setupSecretValues({
+    const { env, note: withheld } = await this.setupSecretValues({
       identity,
       projectId,
       session,
@@ -10447,7 +10447,7 @@ export class AgentSessionsService {
       .where("id", "=", widened)
       .execute();
     try {
-      return await this.prepareWorkspaceSetup({
+      const ran = await this.prepareWorkspaceSetup({
         identity,
         projectId,
         session,
@@ -10475,6 +10475,9 @@ export class AgentSessionsService {
         phases: input.phases,
         signal: input.signal,
       });
+      // What the setup ran without, said before how it went.
+      const note = [withheld, ran.note].filter(Boolean).join("\n\n");
+      return { settled: ran.settled, ...(note ? { note } : {}) };
     } catch (error) {
       // A sandbox that may still be wide fails the attempt (ADR 0257).
       if (error instanceof SetupNetworkError)
@@ -10556,7 +10559,7 @@ export class AgentSessionsService {
       sandboxId: input.sandboxProviderId,
       projectDir,
     });
-    const env = await this.setupSecretValues({
+    const { env } = await this.setupSecretValues({
       identity,
       projectId,
       session,
@@ -10715,8 +10718,13 @@ export class AgentSessionsService {
   /**
    * The secrets a setup on its own network names (ADR 0257), resolved as
    * the turn's own are (ADR 0206) but never written into the sandbox: they
-   * reach the setup's process alone. Remembered, so its log is masked, and
-   * audited as delivered. None where the turn would get none.
+   * reach the setup's process alone. They are the names `setup.secrets`
+   * lists, whether or not the Environment's sessions get them too: one
+   * they do not get is the setup's alone (ADR 0358). Remembered, so its
+   * log and the output of its event's runs' commands are masked, and
+   * audited as delivered. None where the turn would get none (a placement
+   * that does not isolate its owner, a turn its owner did not write);
+   * `note` then tells the agent, and names those that have no value.
    */
   private async setupSecretValues(input: {
     identity: Identity;
@@ -10725,48 +10733,50 @@ export class AgentSessionsService {
     runtime: AgentExecutionRuntime;
     names: readonly string[];
     ownerAuthored: boolean;
-  }): Promise<Record<string, string>> {
+  }): Promise<{ env: Record<string, string>; note?: string }> {
     const { identity, projectId, session } = input;
     const service = this.secrets;
     const owner = placementOwner(session.external_user_id);
-    if (
-      !service ||
-      input.names.length === 0 ||
-      input.runtime.isolated !== true ||
-      (owner !== null && !input.ownerAuthored)
-    )
-      return {};
-    const resolved = await service.resolveForSandbox({
+    if (!service || input.names.length === 0) return { env: {} };
+    const names = input.names.join(", ");
+    if (input.runtime.isolated !== true)
+      return {
+        env: {},
+        note: `[Workspace] The Environment's setup names secrets (${names}), but the machine this chat runs on also runs other people's work as plain processes, so its setup ran without them. What they install may be missing.`,
+      };
+    if (owner !== null && !input.ownerAuthored)
+      return {
+        env: {},
+        note: `[Workspace] The Environment's setup names secrets (${names}), but Work gives them only to the setup of a turn that answers the chat owner's own messages, so this setup ran without them. What they install may be missing.`,
+      };
+    const resolved = await service.resolveForSetup({
       identity,
       projectId,
       environment: input.runtime.environmentName,
       owner,
     });
-    const variables = Object.fromEntries(
-      Object.entries(resolved.variables).filter(([name]) =>
-        input.names.includes(name),
-      ),
-    );
-    if (Object.keys(variables).length === 0) return {};
+    const unset = resolved.missing.map((entry) => entry.name);
+    const note =
+      unset.length > 0
+        ? `[Workspace] The Environment's setup names ${unset.length === 1 ? "a secret that has" : "secrets that have"} no value it could be given (${unset.join(", ")}), so its setup ran without ${unset.length === 1 ? "it" : "them"}. Tell the user: a value is set in the project's secrets.`
+        : undefined;
+    if (Object.keys(resolved.variables).length === 0)
+      return { env: {}, ...(note ? { note } : {}) };
     await service.rememberDelivery({
       tenantId: identity.tenantId,
       sessionId: session.id,
-      variables,
+      variables: resolved.variables,
     });
     await service.auditDelivery({
       identity,
       projectId,
       sessionId: session.id,
       ...(session.allocation_id ? { allocationId: session.allocation_id } : {}),
-      delivered: resolved.delivered.filter((entry) =>
-        input.names.includes(entry.name),
-      ),
-      missing: resolved.missing.filter((entry) =>
-        input.names.includes(entry.name),
-      ),
-      unmasked: resolved.unmasked.filter((name) => input.names.includes(name)),
+      delivered: resolved.delivered,
+      missing: resolved.missing,
+      unmasked: resolved.unmasked,
     });
-    return variables;
+    return { env: resolved.variables, ...(note ? { note } : {}) };
   }
 
   /**
@@ -14231,7 +14241,7 @@ export class AgentSessionsService {
       session,
       agent,
     );
-    const env = await this.setupSecretValues({
+    const { env } = await this.setupSecretValues({
       identity: owner,
       projectId: input.projectId,
       session,

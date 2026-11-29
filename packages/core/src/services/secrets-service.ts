@@ -49,7 +49,10 @@ export interface SecretStatus {
   required: boolean;
   /** Where the declaration came from, for UI grouping. */
   source: "project" | "plugin";
-  /** Environments whose sandboxes receive it. */
+  /**
+   * Environments that use it: their sandboxes receive it, or their setup
+   * alone does (`setup.secrets`, ADR 0358).
+   */
   environments: string[];
   /** A shared value is set. */
   shared: boolean;
@@ -519,14 +522,23 @@ export class SecretsService {
       Record<string, { label?: string; description?: string }>
     >;
     environments: Readonly<Record<string, readonly string[]>>;
+    /** The names each Environment's setup runs with (`setup.secrets`). */
+    setups: Readonly<Record<string, readonly string[]>>;
   }> {
     const policy = await this.deps.environments?.list(args);
+    const definitions = Object.entries(policy?.environments ?? {});
     return {
       declarations: policy?.secrets ?? {},
       environments: Object.fromEntries(
-        Object.entries(policy?.environments ?? {}).map(([name, definition]) => [
+        definitions.map(([name, definition]) => [
           name,
           definition.secrets ?? [],
+        ]),
+      ),
+      setups: Object.fromEntries(
+        definitions.map(([name, definition]) => [
+          name,
+          definition.setup?.secrets ?? [],
         ]),
       ),
     };
@@ -593,7 +605,11 @@ export class SecretsService {
         required: entry.required,
         source: entry.source,
         environments: Object.entries(manifest.environments)
-          .filter(([, names]) => names.includes(name))
+          .filter(
+            ([environment, names]) =>
+              names.includes(name) ||
+              (manifest.setups[environment] ?? []).includes(name),
+          )
           .map(([environment]) => environment)
           .sort(),
         shared: shared !== undefined,
@@ -969,10 +985,42 @@ export class SecretsService {
     environment: string;
     owner: string | null;
   }): Promise<SandboxSecrets> {
+    return this.resolveListed({ ...opts, list: "environments" });
+  }
+
+  /**
+   * The secrets an Environment's setup runs with (ADRs 0257, 0358): the
+   * names its `setup.secrets` lists, resolved for `owner` as a sandbox's
+   * are. A name the Environment's own `secrets` does not list reaches setup
+   * alone. The same rule decides which names may be listed at all: a
+   * declared project secret that is no webhook signing secret and no
+   * variable Work depends on; any other is reported missing, never set.
+   * Host-only: callers decide whether the setup may hold them.
+   */
+  async resolveForSetup(opts: {
+    identity: Identity;
+    projectId: string;
+    environment: string;
+    owner: string | null;
+  }): Promise<SandboxSecrets> {
+    return this.resolveListed({ ...opts, list: "setups" });
+  }
+
+  private async resolveListed(opts: {
+    identity: Identity;
+    projectId: string;
+    environment: string;
+    owner: string | null;
+    /** The Environment's own `secrets`, or its `setup.secrets`. */
+    list: "environments" | "setups";
+  }): Promise<SandboxSecrets> {
     return withSpan(
       {
         tracer,
-        name: "secrets.resolve_for_sandbox",
+        name:
+          opts.list === "setups"
+            ? "secrets.resolve_for_setup"
+            : "secrets.resolve_for_sandbox",
         attributes: {
           "catamorphic.tenant.id": opts.identity.tenantId,
           "catamorphic.project.id": opts.projectId,
@@ -990,7 +1038,7 @@ export class SecretsService {
         if (!mayUseProject(identity, projectId)) throw new AccessDeniedError();
         await requireTenantProject(this.db, identity.tenantId, projectId);
         const manifest = await this.manifest({ identity, projectId });
-        const names = manifest.environments[opts.environment] ?? [];
+        const names = manifest[opts.list][opts.environment] ?? [];
         if (names.length === 0) return result;
         const declared = await this.declaredSecrets({
           identity,

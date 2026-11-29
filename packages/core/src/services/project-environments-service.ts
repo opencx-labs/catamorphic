@@ -134,6 +134,21 @@ const CheckoutSchema = z.strictObject({
 });
 
 /**
+ * A secret name an Environment may list or `project.json` may declare (ADR
+ * 0206): an environment variable name, outside the prefixes Work sets.
+ */
+export const ENVIRONMENT_SECRET_NAME =
+  /^(?!CATAMORPHIC_|WORK_)[A-Z][A-Z0-9_]*$/;
+
+const SecretNameSchema = z
+  .string()
+  .max(128)
+  .regex(
+    ENVIRONMENT_SECRET_NAME,
+    "Secret names are SCREAMING_SNAKE_CASE and do not start with CATAMORPHIC_ or WORK_",
+  );
+
+/**
  * What a manifest that still names a setup workflow is told (ADR 0355): a
  * workflow is never named in configuration.
  */
@@ -156,10 +171,13 @@ const SetupSchema = z
     /** The only hosts the setup reaches, while it runs (ADR 0257). */
     network: z.strictObject({ allow: EgressAllowSchema }).optional(),
     /**
-     * The Environment's secrets a setup with its own network runs with (ADR
-     * 0257); it runs with no others.
+     * The project secrets a setup with its own network runs with (ADR
+     * 0257); it runs with no others. One the Environment does not also list
+     * in its own `secrets` reaches setup alone (ADR 0358): the setup
+     * command and the commands of its event's runs `in: "setup"`, never a
+     * turn's sandbox.
      */
-    secrets: z.array(z.string()).max(200).optional(),
+    secrets: z.array(SecretNameSchema).max(200).optional(),
   })
   .refine(
     (setup) =>
@@ -170,21 +188,6 @@ const SetupSchema = z
       message:
         "setup names a command, a network of its own, or how long it may take",
     },
-  );
-
-/**
- * A secret name an Environment may list or `project.json` may declare (ADR
- * 0206): an environment variable name, outside the prefixes Work sets.
- */
-export const ENVIRONMENT_SECRET_NAME =
-  /^(?!CATAMORPHIC_|WORK_)[A-Z][A-Z0-9_]*$/;
-
-const SecretNameSchema = z
-  .string()
-  .max(128)
-  .regex(
-    ENVIRONMENT_SECRET_NAME,
-    "Secret names are SCREAMING_SNAKE_CASE and do not start with CATAMORPHIC_ or WORK_",
   );
 
 /** Where a volume mounts: absolute, or `~/...` under the sandbox user's home. */
@@ -473,14 +476,10 @@ const ProjectEnvironmentDefinitionSchema = z
   )
   .refine(
     (definition) =>
-      !definition.setup?.secrets ||
-      (definition.setup.network !== undefined &&
-        definition.setup.secrets.every((name) =>
-          definition.secrets?.includes(name),
-        )),
+      !definition.setup?.secrets || definition.setup.network !== undefined,
     {
       message:
-        "setup.secrets names secrets of the Environment's own secrets for a setup with its own network, which runs with no others",
+        "setup.secrets names project secrets for a setup with its own network (setup.network): only that setup runs in a sandbox holding its base alone, where nothing an agent ran could read them",
       path: ["setup", "secrets"],
     },
   );
@@ -583,13 +582,15 @@ export interface EnvironmentCheckout {
  * the workspace's setup event (project workflows bound to
  * `session.workspace-setup`, ADR 0355) have the same time. With `network`
  * (ADR 0257) it reaches only those hosts while it runs, in a sandbox
- * holding the base checkout alone, with only the `secrets` it names.
+ * holding the base checkout alone, with only the `secrets` it names: any
+ * of the project's declared secrets, whether or not the Environment's
+ * sessions get them too (ADR 0358).
  */
 export interface EnvironmentSetup {
   command?: string;
   timeoutMinutes?: number;
   network?: { allow: readonly string[] };
-  /** The Environment's secrets a setup with its own network runs with. */
+  /** The project secrets a setup with its own network runs with. */
   secrets?: readonly string[];
 }
 
