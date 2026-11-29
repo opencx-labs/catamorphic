@@ -256,13 +256,45 @@ it("adds tasks with presets and repeated custom reminders through native control
   expect(dueAt).toBeLessThanOrEqual(Date.now() + 30000);
 });
 it("composes openings once and provides readable, copyable rich hover details", async () => {
+  const task = `[...document.querySelectorAll(${json(`${section} [data-tree-primary]`)})].find(e=>e.textContent==='Plan launch')`;
+  const cardOpen = `!!document.querySelector('[data-resource-inspector][data-open=true]')`;
+  // What a hover that opened nothing, or a card that stayed, was looking
+  // at: where the app last saw the pointer and what is there, whether the
+  // task's row has it, what holds the keys, and what else is open.
+  await app.eval(`(()=>{
+    window.__hoverSeen=[];
+    const since=performance.now();
+    const name=(el)=>!(el instanceof Element)?String(el):el.tagName.toLowerCase()+(el.getAttribute('aria-label')?'['+el.getAttribute('aria-label')+']':'')+' '+JSON.stringify((el.textContent??'').trim().slice(0,24));
+    addEventListener('pointermove',(event)=>{window.__hoverPointer={x:Math.round(event.clientX),y:Math.round(event.clientY),ms:Math.round(performance.now()-since)};},true);
+    for(const type of ['pointerover','pointerout'])
+      addEventListener(type,(event)=>{if(event.target instanceof Element&&event.target.closest('[data-sidebar-section]'))window.__hoverSeen.push(Math.round(performance.now()-since)+'ms '+type+' '+name(event.target));},true);
+    for(const type of ['blur','focus'])
+      addEventListener(type,(event)=>{if(event.target===window)window.__hoverSeen.push(Math.round(performance.now()-since)+'ms '+type+' window');},true);
+    return true;
+  })()`);
+  const hoverState = `(()=>{
+    const name=(el)=>!el?null:el.tagName.toLowerCase()+(el.getAttribute('aria-label')?'['+el.getAttribute('aria-label')+']':'')+' '+JSON.stringify((el.textContent??'').trim().slice(0,24));
+    const row=${task},at=window.__hoverPointer,box=row?.getBoundingClientRect();
+    return {
+      pointer:at??null,
+      underPointer:at?name(document.elementFromPoint(at.x,at.y)):null,
+      row:row?{hovered:row.matches(':hover'),box:[box.x,box.y,box.width,box.height].map(Math.round).join(' '),interacting:row.closest('[data-sidebar-item-id]')?.dataset.interacting??null}:null,
+      active:name(document.activeElement),
+      windowHasFocus:document.hasFocus(),
+      cards:[...document.querySelectorAll('[data-resource-inspector]')].map(card=>(card.getAttribute('aria-label')??'card')+' open='+card.dataset.open),
+      menus:document.querySelectorAll('[role="menu"]').length,
+      dialogs:document.querySelectorAll('[role="dialog"][aria-modal="true"]:not([inert] *)').length,
+      seen:(window.__hoverSeen??[]).slice(-12),
+    };
+  })()`;
   const target = await app.eval<{ x: number; y: number }>(
     `(()=>{const b=[...document.querySelectorAll(${json(`${section} [data-tree-primary]`)})].find(e=>e.textContent==='Plan launch');const r=b.getBoundingClientRect();return{x:r.x+40,y:r.y+r.height/2}})()`,
   );
   await app.movePointer(target);
-  await app.waitFor(
-    `!!document.querySelector('[data-resource-inspector][data-open=true]')`,
-  );
+  await app.waitFor(cardOpen, {
+    label: "the Plan launch card open",
+    explain: hoverState,
+  });
   await app.waitFor(
     `document.querySelector('[data-resource-inspector]')?.textContent.includes('(Asia/Amman)')`,
   );
@@ -294,7 +326,10 @@ it("composes openings once and provides readable, copyable rich hover details", 
     clickCount: 1,
     ...target,
   });
-  await app.waitFor(`!!document.querySelector('[role="menu"]')`);
+  await app.waitFor(`!!document.querySelector('[role="menu"]')`, {
+    label: "the Plan launch menu open",
+    explain: hoverState,
+  });
   const labels = await app.eval<string[]>(
     `[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map(e=>e.textContent.trim())`,
   );
@@ -305,6 +340,7 @@ it("composes openings once and provides readable, copyable rich hover details", 
   await app.movePointer({ x: 800, y: 700 });
   await app.waitFor(
     `!document.querySelector('[role="menu"]')&&!document.querySelector('[data-resource-inspector][data-open=true]')`,
+    { label: "no menu and no card", explain: hoverState },
   );
   await app.eval(
     `window.catamorphicDesktop.devWindow('setSize',900,900);window.catamorphicDesktop.setTheme({selection:'dark',overrides:{}})`,
@@ -313,9 +349,10 @@ it("composes openings once and provides readable, copyable rich hover details", 
     `document.documentElement.dataset.theme==='dark'||document.querySelector('[data-theme=dark]')`,
   );
   await app.movePointer(target);
-  await app.waitFor(
-    `!!document.querySelector('[data-resource-inspector][data-open=true]')`,
-  );
+  await app.waitFor(cardOpen, {
+    label: "the Plan launch card open in the narrow dark window",
+    explain: hoverState,
+  });
   await capture("inspector-dark-narrow");
   await app.movePointer({ x: 800, y: 700 });
   await app.press("Escape");
