@@ -429,8 +429,12 @@ export function AgentQuestionPanel({
           focus landing in a question mid-slide scrolled it, leaving the
           next panel (invisible) in view or the question cut off at the top.
           A long question scrolls inside its own panel instead, between the
-          header and the footer, which stay where they are. */}
+          header and the footer, which stay where they are. Its height
+          glides to the shown question's: a host that sizes the question
+          (--cat-question-max-height) measures around this box, never
+          through it, or the two chase each other. */}
       <div
+        data-question-panels
         className="overflow-clip transition-[height] duration-250 ease-[cubic-bezier(0.2,0,0,1)]"
         style={panelHeight === undefined ? undefined : { height: panelHeight }}
       >
