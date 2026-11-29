@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { electronLaunchArgs } from "./harness-args.js";
 
+const MADE_UP_HOSTS_FAIL_HERE =
+  "--host-resolver-rules=MAP *.test ~NOTFOUND, MAP *.example ~NOTFOUND, MAP *.invalid ~NOTFOUND";
+
 describe("electronLaunchArgs", () => {
+  it("answers the hosts tests make up on the machine, not through its resolver", () => {
+    expect(
+      electronLaunchArgs({ cdpPort: 9342, ci: "true", platform: "darwin" }),
+    ).toContain(MADE_UP_HOSTS_FAIL_HERE);
+  });
   it("isolates fake credentials from the macOS Keychain", () => {
     expect(
       electronLaunchArgs({
@@ -32,6 +40,7 @@ describe("electronLaunchArgs", () => {
       ".",
       "--remote-debugging-port=9342",
       "--use-fake-device-for-media-stream",
+      MADE_UP_HOSTS_FAIL_HERE,
       "--use-file-for-fake-audio-capture=/tmp/request.wav%noloop",
     ]);
   });
@@ -43,6 +52,7 @@ describe("electronLaunchArgs", () => {
       ".",
       "--remote-debugging-port=9342",
       "--use-fake-device-for-media-stream",
+      MADE_UP_HOSTS_FAIL_HERE,
       "--no-sandbox",
     ]);
   });
@@ -59,6 +69,7 @@ describe("electronLaunchArgs", () => {
       ".",
       "--remote-debugging-port=9342",
       "--use-fake-device-for-media-stream",
+      MADE_UP_HOSTS_FAIL_HERE,
       "--no-sandbox",
       "--enable-sandbox",
     ]);
@@ -71,6 +82,7 @@ describe("electronLaunchArgs", () => {
       ".",
       "--remote-debugging-port=9342",
       "--use-fake-device-for-media-stream",
+      MADE_UP_HOSTS_FAIL_HERE,
     ]);
     expect(
       electronLaunchArgs({ cdpPort: 9342, ci: "true", platform: "darwin" }),
@@ -78,6 +90,7 @@ describe("electronLaunchArgs", () => {
       ".",
       "--remote-debugging-port=9342",
       "--use-fake-device-for-media-stream",
+      MADE_UP_HOSTS_FAIL_HERE,
     ]);
   });
 });

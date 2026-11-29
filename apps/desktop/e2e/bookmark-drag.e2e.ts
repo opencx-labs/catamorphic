@@ -5,6 +5,7 @@ import {
   NEW_TAB_INPUT,
   openProjectSwitcher,
   pageHoldsKeys,
+  pagesStateJs,
   setReactValueJs,
   type WaitOptions,
   workspaceDomHelpersJs,
@@ -23,7 +24,7 @@ const focusState = `(() => { const active = document.activeElement; return JSON.
   windowHasFocus: document.hasFocus(),
   active: active && [active.tagName, active.getAttribute('aria-label'), active.getAttribute('data-composer-input') !== null ? 'composer: ' + active.textContent : null],
   composers: [...document.querySelectorAll('[data-composer-input]')].map((el) => el.textContent),
-  pages: [...document.querySelectorAll('webview')].map((view) => view.getAttribute('src')),
+  pages: ${pagesStateJs},
 }); })()`;
 /**
  * Drives the shared tree drag model the way a pointer would: dragstart on
@@ -96,6 +97,9 @@ describe("drag tabs and chats into bookmarks", () => {
     // its way took the keys from that composer afterwards, and the wait
     // before the test's Enter never came true (macOS CI; 9 of 30 runs in a
     // loaded Linux desktop). The page has them before anything else runs.
+    // Its address is a made-up host, which is ready once its lookup has
+    // failed: the harness has Chromium answer that itself (MADE_UP_HOSTS),
+    // so the wait is not the runner's resolver's to keep.
     await pageHoldsKeys(app, { explain: focusState });
     await drop(
       'aside [data-point-key^="browser:"]',
