@@ -64,14 +64,22 @@ function navigating(error: unknown): boolean {
   );
 }
 
+export interface WaitOptions {
+  timeoutMs?: number;
+  /** What is waited for, in the error of a wait that timed out. */
+  label?: string;
+  /**
+   * An expression evaluated once the wait has timed out. Its value joins
+   * the error: what has focus, what is still moving, what the page shows.
+   */
+  explain?: string;
+}
+
 export interface FrameHandle {
   getRendererErrors: () => string[];
   /** Evaluate JS inside the frame; resolves the JSON-serialized result. */
   eval: <T = unknown>(expression: string) => Promise<T>;
-  waitFor: <T = unknown>(
-    expression: string,
-    opts?: { timeoutMs?: number; label?: string },
-  ) => Promise<T>;
+  waitFor: <T = unknown>(expression: string, opts?: WaitOptions) => Promise<T>;
   close: () => void;
 }
 
@@ -89,11 +97,13 @@ export interface AppHandle {
   reload: () => Promise<void>;
   /** Evaluate JS in the app window; resolves the JSON-serialized result. */
   eval: <T = unknown>(expression: string) => Promise<T>;
-  /** Wait until `expression` evaluates truthy (500ms poll, throws on timeout). */
-  waitFor: <T = unknown>(
-    expression: string,
-    opts?: { timeoutMs?: number; label?: string },
-  ) => Promise<T>;
+  /**
+   * Wait until `expression` evaluates truthy (200ms poll, throws on timeout).
+   * `explain` is an expression evaluated once the wait has timed out: its
+   * value joins the error, so a failure says what the page was doing
+   * instead of only that the condition stayed false.
+   */
+  waitFor: <T = unknown>(expression: string, opts?: WaitOptions) => Promise<T>;
   screenshot: (filePath: string) => Promise<void>;
   /** Simulate failed requests inside this isolated renderer only. */
   blockRequests: (patterns: string[]) => Promise<void>;
@@ -612,7 +622,7 @@ async function createClient(
 
   const waitFor = async <T>(
     expression: string,
-    opts?: { timeoutMs?: number; label?: string },
+    opts?: WaitOptions,
   ): Promise<T> => {
     const timeoutMs = opts?.timeoutMs ?? 15_000;
     const deadline = performance.now() + timeoutMs;
@@ -635,8 +645,18 @@ async function createClient(
       if (last) return last as T;
       await sleep(200);
     }
+    // What the page was doing, when the caller knows how to ask. A page
+    // that cannot answer leaves the timeout as the error.
+    const state = opts?.explain
+      ? await evaluate<unknown>(opts.explain).then(
+          (value) =>
+            `; state: ${typeof value === "string" ? value : JSON.stringify(value)}`,
+          (error: unknown) =>
+            `; state unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      : "";
     throw new Error(
-      `Timed out (${timeoutMs}ms) waiting for ${opts?.label ?? expression}; last value: ${JSON.stringify(last)}${thrown ? `; last error: ${thrown}` : ""}`,
+      `Timed out (${timeoutMs}ms) waiting for ${opts?.label ?? expression}; last value: ${JSON.stringify(last)}${thrown ? `; last error: ${thrown}` : ""}${state}`,
     );
   };
 
