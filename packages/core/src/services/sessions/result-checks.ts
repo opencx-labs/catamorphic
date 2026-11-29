@@ -333,7 +333,30 @@ export class ResultChecksService {
         };
       }
     })();
-    const outcome = await this.close({ ...input, waited });
+    const outcome = await this.close({ ...input, waited }).catch(
+      async (error: unknown) => {
+        // The check could not be ended with its result (the database, or
+        // the recording itself): end it plainly, so no run goes on refusing
+        // a check nobody waits for, and let the call fail as it would have.
+        await this.deps.db
+          .updateTable("result_checks")
+          .set({
+            status: "unchecked",
+            reason: "Work could not end the check",
+            settled_at: new Date(),
+          })
+          .where("event_id", "=", event.id)
+          .where("status", "=", "waiting")
+          .execute()
+          .catch(() => undefined);
+        await events.cancel({
+          tenantId: input.tenantId,
+          event,
+          reason: "The check of a result could not be ended",
+        });
+        throw error;
+      },
+    );
     // Whatever still runs is no longer waited for, and decides nothing.
     if ("error" in waited || waited.status !== "settled")
       await events.cancel({

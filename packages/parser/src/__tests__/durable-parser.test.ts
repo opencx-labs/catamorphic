@@ -456,6 +456,41 @@ export const triage = defineWorkflow(({ defineBoundary }) => ({
     expect(labels).toEqual(["Gmail: search threads", "Message a chat"]);
   });
 
+  it("reads a result's check: the event it binds and the refusal it calls (ADR 0359)", () => {
+    const graph = parseWorkflow(`
+import { type BoundaryContext, defineWorkflow, trigger } from "@catamorphic/workflow";
+
+export const checkVotes = defineWorkflow(({ defineBoundary }) => ({
+  triggers: [
+    trigger("session.result-check", {
+      names: ["vote"],
+      where: { payload: { session: { key: { $prefix: "pr-" } } } },
+    }),
+  ],
+  steps: [
+    defineBoundary({
+      run: ({ input, host }: BoundaryContext<{ payload: { detail: { commit: string | null } } }>) =>
+        host["catamorphic.sessions"].refuseResult({
+          reason: "A vote names " + input.payload.detail.commit,
+        }),
+    }),
+  ],
+}));
+`);
+    expect(graph.triggers).toEqual([
+      expect.objectContaining({
+        kind: "session.result-check",
+        config: { names: ["vote"] },
+        where: { payload: { session: { key: { $prefix: "pr-" } } } },
+      }),
+    ]);
+    expect(
+      graph.nodes
+        .filter((node) => node.type === "step")
+        .map((node) => node.label),
+    ).toEqual(["Refuse a result"]);
+  });
+
   it("names calls that carry state the same way (ADR 0260)", () => {
     const graph = parseWorkflow(`
 export const triage = defineWorkflow(({ defineBoundary }) => ({

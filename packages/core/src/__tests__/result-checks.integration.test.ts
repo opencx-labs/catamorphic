@@ -990,11 +990,33 @@ describe("a project's check of a submitted result (ADR 0359)", () => {
       expect(await runs(projectId)).toHaveLength(1);
       expect(await recorded(projectId, sessionId)).toEqual(["same"]);
 
+      // A recording that fails ends the check without a result: the call
+      // fails as it would have, and the check takes no refusal afterwards.
+      await expect(
+        checks.check({
+          projectId,
+          sessionId,
+          ...working,
+          name: "finding",
+          value: { title: "broken" },
+          stopWaiting: new AbortController().signal,
+          record: async () => {
+            throw new Error("The log is full");
+          },
+        }),
+      ).rejects.toThrow("The log is full");
+      expect((await checkRows(sessionId)).at(-1)).toMatchObject({
+        status: "unchecked",
+        reason: "Work could not end the check",
+        result_item_id: null,
+      });
+      expect(await recorded(projectId, sessionId)).toEqual(["same"]);
+
       // The call's own wait ending ends the check: unchecked, run canceled.
       const stopWaiting = new AbortController();
       const waited = call("never", stopWaiting.signal);
       await vi.waitFor(
-        async () => expect(await runs(projectId)).toHaveLength(2),
+        async () => expect(await runs(projectId)).toHaveLength(3),
         { timeout: 5_000, interval: 10 },
       );
       stopWaiting.abort();
@@ -1003,12 +1025,12 @@ describe("a project's check of a submitted result (ADR 0359)", () => {
         reason:
           "Work stopped waiting before checkFindings ended, so it was canceled",
       });
-      expect((await runs(projectId))[1]?.status).toBe("canceled");
+      expect((await runs(projectId))[2]?.status).toBe("canceled");
       expect(await recorded(projectId, sessionId)).toEqual(["same"]);
       // A value refused or left unchecked is checked afresh when sent again.
       const retried = call("never", AbortSignal.abort());
       expect((await retried).status).toBe("unchecked");
-      expect(await checked(projectId)).toHaveLength(3);
+      expect(await checked(projectId)).toHaveLength(4);
     } finally {
       await stop();
       await sessions.interrupt(identity, projectId, sessionId);
