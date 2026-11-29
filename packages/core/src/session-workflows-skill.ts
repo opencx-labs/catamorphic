@@ -698,7 +698,11 @@ sandboxes need it.
   state carries the chat's key, and through: "<messageId>" ends the
   transcript at that message, so a workflow on session.turn-changed reads
   exactly the reply the event's detail.resultMessageId names, even after
-  later turns.
+  later turns. A turn that ended without completing leaves a system line
+  after its messages saying who stopped it, or what cut it short when nobody
+  did (Work stopping, its process ending, its machine lost) and whether it
+  continued by itself: never read an unfinished turn as a person's stop
+  without that line saying so.
 - read with include: ["results"] reads the typed values an agent submitted
   with submit_result (ADR 0323), newest first: { sessionId | key, name?,
   family?, turnId?, afterInput?, limit?, order? } (order: "oldest" reads the first submitted

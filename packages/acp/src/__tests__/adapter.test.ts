@@ -732,7 +732,6 @@ describe("ACP adapter", () => {
       status: "failed",
       process: { signal: "SIGKILL" },
     });
-    expect(turn.completed()?.error?.message).toContain("exited (SIGKILL)");
   });
 
   it("kills an interrupted agent that ignores the cancel and the stop alike", async () => {

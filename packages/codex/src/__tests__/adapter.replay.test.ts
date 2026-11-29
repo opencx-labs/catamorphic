@@ -827,6 +827,7 @@ describe("Codex adapter, replayed from the pinned app-server", () => {
         entries: [
           ...recorded.entries.slice(0, cut + 1),
           { client_close: true },
+          { runtime_exit: { code: 0, signal: null } },
         ],
       },
       scripts: {

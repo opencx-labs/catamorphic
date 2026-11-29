@@ -774,6 +774,70 @@
           "cancellationRequested": {
             "type": "boolean"
           },
+          "ending": {
+            "nullable": true,
+            "description": "Why the turn ended without completing, or who asked a running turn to stop: stopped (by someone), host_stopped, process_ended or machine_lost. Only stopped is somebody's stop.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["stopped"]
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "through": {
+                    "type": "string",
+                    "enum": ["agent", "message", "closing"]
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause", "by"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["host_stopped"]
+                  }
+                },
+                "required": ["cause"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["process_ended"]
+                  },
+                  "exitCode": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "signal": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["machine_lost"]
+                  }
+                },
+                "required": ["cause"]
+              }
+            ]
+          },
           "error": {
             "nullable": true,
             "type": "object",
@@ -922,6 +986,7 @@
           "providerThreadId",
           "retryAt",
           "cancellationRequested",
+          "ending",
           "error",
           "outcome",
           "checkpoint",
@@ -1008,6 +1073,69 @@
             },
             "required": ["message"]
           },
+          "ending": {
+            "nullable": true,
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["stopped"]
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "through": {
+                    "type": "string",
+                    "enum": ["agent", "message", "closing"]
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause", "by"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["host_stopped"]
+                  }
+                },
+                "required": ["cause"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["process_ended"]
+                  },
+                  "exitCode": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "signal": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["machine_lost"]
+                  }
+                },
+                "required": ["cause"]
+              }
+            ]
+          },
           "createdAt": {
             "type": "string"
           },
@@ -1030,6 +1158,7 @@
           "providerThreadId",
           "nativeTurnRef",
           "error",
+          "ending",
           "createdAt",
           "startedAt",
           "completedAt"
@@ -4346,6 +4475,74 @@
           "cancellationRequested": {
             "type": "boolean"
           },
+          "ending": {
+            "nullable": true,
+            "description": "Why the turn ended without completing, or who asked a running turn to stop: stopped (by someone), host_stopped, process_ended or machine_lost. Only stopped is somebody's stop.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["stopped"]
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "through": {
+                    "type": "string",
+                    "enum": ["agent", "message", "closing"]
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause", "by"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["host_stopped"]
+                  }
+                },
+                "required": ["cause"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["process_ended"]
+                  },
+                  "exitCode": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "signal": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["machine_lost"]
+                  }
+                },
+                "required": ["cause"],
+                "additionalProperties": false
+              }
+            ]
+          },
           "error": {
             "nullable": true,
             "type": "object",
@@ -4501,6 +4698,7 @@
           "providerThreadId",
           "retryAt",
           "cancellationRequested",
+          "ending",
           "error",
           "outcome",
           "checkpoint",
@@ -4590,6 +4788,73 @@
             "required": ["message"],
             "additionalProperties": false
           },
+          "ending": {
+            "nullable": true,
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["stopped"]
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "through": {
+                    "type": "string",
+                    "enum": ["agent", "message", "closing"]
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause", "by"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["host_stopped"]
+                  }
+                },
+                "required": ["cause"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["process_ended"]
+                  },
+                  "exitCode": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "signal": {
+                    "type": "string"
+                  }
+                },
+                "required": ["cause"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cause": {
+                    "type": "string",
+                    "enum": ["machine_lost"]
+                  }
+                },
+                "required": ["cause"],
+                "additionalProperties": false
+              }
+            ]
+          },
           "createdAt": {
             "type": "string"
           },
@@ -4612,6 +4877,7 @@
           "providerThreadId",
           "nativeTurnRef",
           "error",
+          "ending",
           "createdAt",
           "startedAt",
           "completedAt"
@@ -7387,7 +7653,7 @@
                         },
                         "runner": {
                           "type": "number",
-                          "enum": [3]
+                          "enum": [4]
                         }
                       },
                       "required": ["session", "runner"],

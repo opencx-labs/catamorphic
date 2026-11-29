@@ -73,15 +73,33 @@ function definitionEnv(value: unknown): Record<string, string> {
   );
 }
 
-/** The agent's process ended during the turn: how, where known. */
-class AgentExitedError extends Error {
-  constructor(
-    message: string,
-    readonly exit: { exitCode?: number; signal?: string },
-  ) {
-    super(message);
-    this.name = "AgentExitedError";
-  }
+/**
+ * How long a failed turn waits to see whether its agent's process is gone:
+ * a broken connection is noticed a moment before the exit that broke it.
+ */
+const EXIT_NOTICE_MS = 250;
+
+/**
+ * How the agent's process ended, when it has, or does within
+ * {@link EXIT_NOTICE_MS}; undefined while it still runs.
+ */
+async function exitOf(
+  child: ChildProcess,
+): Promise<{ exitCode?: number; signal?: string } | undefined> {
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  if (!ended())
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, EXIT_NOTICE_MS);
+      function done() {
+        clearTimeout(timer);
+        child.off("exit", done);
+        resolve();
+      }
+      child.once("exit", done);
+    });
+  return ended()
+    ? processExit({ code: child.exitCode, signal: child.signalCode })
+    : undefined;
 }
 
 /** How long an agent gets to exit after its turn before it is killed. */
@@ -279,9 +297,8 @@ function startAttempt(
       );
       spawned.once("exit", (code, signal) =>
         reject(
-          new AgentExitedError(
+          new Error(
             `${path.basename(executable)} exited (${signal ?? `code ${code}`}) during the turn.${stderr.length ? `\n${stderr.slice(-5).join("\n")}` : ""}`,
-            processExit({ code, signal }),
           ),
         ),
       );
@@ -626,6 +643,10 @@ function startAttempt(
       }),
     )
     .then(async ({ outcome, error }) => {
+      // Its process ended by itself or was ended from outside, with nobody
+      // having asked (ADR 0357): seen before Work stops it below.
+      const gone =
+        outcome === "failed" && child ? await exitOf(child) : undefined;
       items.live = false;
       items.closeAll(outcome);
       tools?.close();
@@ -647,10 +668,7 @@ function startAttempt(
               error: {
                 message: error instanceof Error ? error.message : String(error),
               },
-              // Its process ended with nobody having asked (ADR 0357).
-              ...(error instanceof AgentExitedError
-                ? { process: error.exit }
-                : {}),
+              ...(gone ? { process: gone } : {}),
             }
           : {}),
       });
