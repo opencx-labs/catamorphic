@@ -290,7 +290,7 @@ const apiClient = createApiClient({
 | `@catamorphic/server-sdk` | `createCatamorphic`, `Catamorphic`, `ScopedClient`, `defineStaticEnvironments`, `defineTriggerKind`, `webhook`, `schedule`, `definePlugin`, `defineCapability`, `startClientRunner`, typed errors, re-exported db/git/plugin building blocks |
 | `@catamorphic/core` | `CatamorphicCore`, `createCatamorphicCore`, `CodingAgentRegistry`, `RegisteredCodingAgent`, `singleAgentRegistry`, `resolveRoles`, `startEventDispatcher` |
 | `@catamorphic/db` | `createDatabase`, `migrateToLatest`, `DB` types, `catamorphic-db` CLI |
-| `@catamorphic/git` | `ProjectManager`, `FsBackend`, `FsRemoteBackend`, `ObjectRemoteBackend` |
+| `@catamorphic/git` | `ProjectManager`, `FsBackend`, `FsRemoteBackend`, `ObjectRemoteBackend`, `assertNativeGit` (the host needs Git 2.30 or newer, ADR 0356) |
 | `@catamorphic/s3` | `S3ObjectStore` (use with `ObjectRemoteBackend`) |
 | `@catamorphic/cloudflare` | `CloudflareSandboxProvider`, `ArtifactsClient`, `ArtifactsRemoteBackend` |
 | `@catamorphic/microsandbox` | `MicrosandboxSandboxProvider` |

@@ -69,9 +69,7 @@
   seam: inline comments, approvals, merge-from-app; a human-facing worktree
   cleanup surface (agents can create and adopt worktrees, but Catamorphic
   intentionally never removes an external worktree automatically); diff-tab
-  niceties (stage/discard hunks, open-file jump);
-  an isomorphic-git fallback for the read surfaces so "Changes" works
-  without system git; right-click beyond the sidebar (tabs, chat rows,
+  niceties (stage/discard hunks, open-file jump); right-click beyond the sidebar (tabs, chat rows,
   editor). Also consider surfacing which sidebar layer is active
   ("project config (broken)" case is already reported by the resolver).
 - **Collaboration on the git backend (next slice after ADR 0044).**

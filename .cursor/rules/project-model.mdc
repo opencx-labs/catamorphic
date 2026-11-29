@@ -28,7 +28,7 @@ alwaysApply: false
 
 - **Opening an existing folder is inert** (ADR 0141): no Git init, manifest writes, seeds, installs, or copied history. Initialize Git only for an operation that needs history.
 - New managed projects start with `.work/project.json`, scoped ignore rules, and host-selected seeds, with no root package manifest. GitHub import clones once and keeps history and the real default branch. New repositories default to `main`.
-- Adopted local checkouts use native Git; portable managed working copies use isomorphic-git.
+- Every repository on disk is read and written with the Git program (ADR 0356): a person's folder, and the copies Work manages (`NativeProjectRepo` with `managed`). Histories move between a copy and its origin as packs (`OriginRepo.receive` / `send`), and a managed copy borrows its origin's objects instead of copying them. No JavaScript Git implementation: do not add one.
 - Imported local work is committed and shared explicitly (ADR 0104). A settled agent turn alone never authorizes publishing imported work.
 - Every Run executes an immutable deployment artifact or session artifact; `workflow_runs` records which. There is no run mode.
 
@@ -37,7 +37,7 @@ alwaysApply: false
 Two contracts in `packages/git/src/types.ts`:
 
 - **`StorageBackend`** (working copies): `FsBackend` (a host-resolved project root folder, or `<basePath>/<tenantId>/<projectId>/dev/<externalUserId>/`).
-- **`RemoteBackend`** (bare origins): `FsRemoteBackend`, `ObjectRemoteBackend` over any object store (`S3ObjectStore` from `@catamorphic/s3`, ADR 0012), `ArtifactsRemoteBackend` (`@catamorphic/cloudflare`), and `CheckoutRemoteBackend` for attached local checkouts. Remote sync (`syncWithNetworkRemote`, ADR 0044) fetches, merges, pushes, and keeps rescue branches.
+- **`RemoteBackend`** (bare origins): `FsRemoteBackend`, `ObjectRemoteBackend` over any object store (`S3ObjectStore` from `@catamorphic/s3`, ADR 0012; single objects for drafts and small saves, packs for large histories, read from its `cachePath` on each machine, ADR 0356), `ArtifactsRemoteBackend` (`@catamorphic/cloudflare`), and `CheckoutRemoteBackend` for attached local checkouts. Remote sync (`syncWithNetworkRemote`, ADR 0044) fetches, merges, pushes, and keeps rescue branches.
 
 Working-copy file APIs reject absolute paths, `..`, and `.git` access. Remote backends isolate by tenant and project key and update refs with compare-and-swap.
 

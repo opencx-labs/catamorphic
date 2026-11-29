@@ -541,3 +541,40 @@ describe("an origin in an object store (ADR 0356)", () => {
     ).rejects.toThrow(`is missing object ${treeId}`);
   });
 });
+
+describe("a host that keeps projects without an origin", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-nested-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("keeps members' copies and caches out of the project's own copy", async () => {
+    const manager = new ProjectManager(new FsBackend(directory));
+    const repo = await manager.create(TENANT, PROJECT, { name: "shared" });
+    // A member's copy and a cache live under the project's folder.
+    const draft = await manager.openDraft({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      externalUserId: "alice",
+    });
+    await draft.dispose();
+    const cache = await manager.draftStoreFolder({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      externalUserId: "alice",
+    });
+    await fs.writeFile(path.join(cache ?? directory, "note.md"), "cached\n");
+    await repo.writeFile("src/index.ts", "export {};\n");
+    const sha = await repo.commit("Add a file", AUTHOR);
+    const files = await repo.listFilesAtRef(sha);
+    expect(files).toContain("src/index.ts");
+    expect(files.filter((file) => /^(dev|cache)\//.test(file))).toEqual([]);
+    expect((await repo.status()).dirty).toBe(false);
+    await repo.dispose();
+  });
+});

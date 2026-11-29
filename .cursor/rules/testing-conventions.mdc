@@ -30,6 +30,8 @@ const describeIf =
 
 - `*.container.test.ts`: real container sandboxes under gVisor. They gate on `WORK_TEST_CONTAINER=1` (and `DATABASE_URL` where they start a Work server) and run in CI's `container` job, whose default sandbox image is the pinned `oven/bun` Alpine image. Locally, `packages/container/scripts/test-in-docker.sh` runs them on a Linux test machine with gVisor; `--suite review` runs the review recipe end to end (`packages/work-server/src/review.container.test.ts`) and `--keep` / `--machine NAME` keep one machine and its images between runs. Shared stand-ins for such tests (GitHub, a scripted reviewer model, an HTTPS front) live in `packages/work-server/src/testing/`.
 
+- `packages/work-server/src/large-history.test.ts` attaches a repository whose history packs to more than 2 GB and delivers a chat on it (ADR 0356). It gates on `WORK_TEST_LARGE_HISTORY=1`, writes about 12 GB under `WORK_TEST_LARGE_HISTORY_DIR` (the system's temporary directory by default) and runs for minutes, so no lane runs it; run it by hand when the Git transfer path changes.
+
 ## Isolation
 
 Tests run in parallel: Turbo runs up to two packages at once and Vitest runs up to two files per package (`pool: "threads"`; the stock server uses `--pool=forks` because PGlite's WebAssembly crashed under worker threads). So:

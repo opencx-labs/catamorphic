@@ -33,7 +33,7 @@ and local sandboxes, no server, no network Postgres, by design.
 | --- | --- | --- |
 | Database | Network Postgres (`{ pool }` / `{ connectionString }`) | **Embedded pglite**: build a Kysely instance on `PGliteDialect` and pass `database: { db }`. Migrations run statement-by-statement specifically so single-connection dialects work. |
 | Execution | Cloud sandboxes (`@catamorphic/cloudflare`) | **Local sandboxes** (`@catamorphic/microsandbox`, or `@catamorphic/container` under gVisor), **plain local processes** (`@catamorphic/local-process`, trusted single-tenant hosts only — ADR 0047), or omit `sandboxProvider` entirely for read-only embeds |
-| Code storage | S3-compatible bucket (`@catamorphic/s3`: R2, S3, MinIO) or Cloudflare Artifacts | Two writable directories (`projectsPath`, `remotesPath`) |
+| Code storage | S3-compatible bucket (`@catamorphic/s3`: R2, S3, MinIO) or Cloudflare Artifacts, with a `cachePath` on each machine for large histories | Two writable directories (`projectsPath`, `remotesPath`) |
 | Identity | Host org/user per request (`forTenant({ tenantId }).forUser({ externalUserId })`) | A single fixed tenant/user for single-user apps |
 | Surface | HTTP API + React UI | In-process SDK calls only, or migrations-only (`@catamorphic/db`) |
 
@@ -146,6 +146,10 @@ const run = await scoped.runs.triggerProduction({
 ```
 
 Advanced hosts can inject their own wiring instead: `database: { db }` with a pre-built Kysely instance, `storage: { projectManager }` with custom git backends, or a custom `sandboxProvider`. Every injected sandbox provider is automatically wrapped with OpenTelemetry instrumentation.
+
+**Git is a requirement of the host** (ADR 0356). Every repository Catamorphic keeps on disk (a person's folder, a chat's copy, a bare origin, a mirror) is read and written with the Git program, 2.30 or newer, on the machine that runs the host: histories move as packs, and memory does not grow with a repository. Call `assertNativeGit()` (exported from `@catamorphic/server-sdk`) at boot to stop with a plain reason when Git is missing or too old; otherwise the first project operation fails with that reason. A copy Catamorphic manages borrows its origin's objects (Git alternates) instead of copying them, so `projectsPath` and the origin's folder must stay on the same machine and be deleted together or not at all.
+
+An origin in an object store (`ObjectRemoteBackend`) keeps single objects for drafts and small saves, and packs for anything larger (a save of more than 512 objects or 16 MiB, such as an attached repository's history). Pass `cachePath`: a folder on each machine where Git reads those packs and copies borrow from them. It is a cache the store refills; when left out a folder under the system's temporary directory is used, which a restart may empty and which is then downloaded again. A store whose values are limited in size is fine: a pack is written in 8 MiB parts.
 
 ### Identity mapping
 
