@@ -586,17 +586,45 @@ describe.each([
         manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT }) ?? "";
       await git(copyPath, ["update-ref", "--no-deref", "HEAD", ours]);
       await git(copyPath, ["reset", "--hard", "--quiet"]);
-      await expect(
-        moveCheckoutBase({
-          repoPath: copyPath,
-          mirrorPath,
-          pin: `refs/sessions/${SESSION}`,
-          from: base,
-          to: base,
-          update: "rebase",
-          timeoutMs: 1,
-        }),
-      ).rejects.toThrow(/took too long and was stopped/);
+      // The move's own command never ends here, however fast the machine:
+      // a Git standing in front of the real one holds a rebase onto a base
+      // until it is stopped, and hands every other command on.
+      const machinePath = process.env.PATH ?? "";
+      const holding = await fs.mkdtemp(path.join(os.tmpdir(), "held-git-"));
+      await fs.writeFile(
+        path.join(holding, "git"),
+        [
+          "#!/bin/sh",
+          `PATH='${machinePath.replaceAll("'", "'\\''")}'`,
+          "export PATH",
+          'for word in "$@"; do',
+          '  if [ "$word" = "--onto" ]; then exec sleep 600; fi',
+          "done",
+          'exec git "$@"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${holding}${path.delimiter}${machinePath}`;
+      try {
+        await expect(
+          moveCheckoutBase({
+            repoPath: copyPath,
+            mirrorPath,
+            pin: `refs/sessions/${SESSION}`,
+            from: base,
+            to: base,
+            update: "rebase",
+            timeoutMs: 250,
+          }),
+        ).rejects.toThrow(/took too long and was stopped/);
+      } finally {
+        process.env.PATH = machinePath;
+        await fs.rm(holding, { recursive: true, force: true });
+      }
+      // The stopped move left nothing part way, and the real Git is back.
+      expect(await rebaseInProgress(copyPath)).toBe(false);
+      expect(await git(copyPath, ["rev-parse", "HEAD"])).toBe(ours);
     });
 
     it("saves a chat's work and brings it back on another machine", async () => {
