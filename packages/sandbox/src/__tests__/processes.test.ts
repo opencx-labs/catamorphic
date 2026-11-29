@@ -398,6 +398,73 @@ describe("stdio processes in a sandbox (ADR 0180)", () => {
     expect(followed.output).toBe("lines 20000\n");
   }, 90_000);
 
+  it("takes a write that arrives before the process made its pipes, and makes them all the same", async () => {
+    // A sandbox whose processes start slowly: each has its session and
+    // group at once, and runs its first line a second later, so a write
+    // reaches its folder first. On a busy machine that order happens by
+    // itself.
+    const bin = path.join(root, `late-bin-${randomUUID()}`);
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "setsid"),
+      [
+        "#!/bin/bash",
+        'exec perl -MPOSIX -e \'POSIX::setsid() or die "setsid: $!"; exec "/bin/bash", "-c", q(sleep 1; exec "$@"), "--", @ARGV or die "exec: $!"\' -- "$@"',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const state = path.join(root, `late-state-${randomUUID()}`);
+    const late = shellSandboxProcesses({
+      executeCommand: (id, command, opts) =>
+        hostExecute(id, `export PATH=${bin}:"$PATH"; ${command}`, opts),
+      workspaceRoot: root,
+      stateDirectory: state,
+    });
+    const started = await late.startProcess({
+      sandboxId,
+      command: 'while read -r line; do echo "got $line"; done; echo eof',
+      stdin: true,
+    });
+    const folder = path.join(state, started.processId);
+    // The process has not made its pipes yet.
+    expect(fs.existsSync(path.join(folder, "stdin.wake"))).toBe(false);
+    await late.writeProcessInput({
+      sandboxId,
+      processId: started.processId,
+      data: "early\n",
+    });
+    // The write left nothing where the wake pipe goes: a plain file there
+    // would make the process fail to create it.
+    expect(fs.existsSync(path.join(folder, "stdin.wake"))).toBe(false);
+    const first = await followProcess({
+      processes: late,
+      sandboxId,
+      processId: started.processId,
+      cursor: 0,
+      timeoutMs: 15_000,
+      until: /got early/,
+    });
+    expect(first.output).toBe("got early\n");
+    expect(fs.statSync(path.join(folder, "stdin.wake")).isFIFO()).toBe(true);
+    expect(fs.statSync(path.join(folder, "stdin.pipe")).isFIFO()).toBe(true);
+    // And the pipe wakes the relay from then on.
+    await late.writeProcessInput({
+      sandboxId,
+      processId: started.processId,
+      data: "late\n",
+      end: true,
+    });
+    const rest = await followProcess({
+      processes: late,
+      sandboxId,
+      processId: started.processId,
+      cursor: first.cursor,
+      timeoutMs: 15_000,
+    });
+    expect(rest).toMatchObject({ status: "exited", exitCode: 0 });
+    expect(rest.output).toBe("got late\neof\n");
+  }, 60_000);
+
   it("writes input to a process started with stdin, and ends it", async () => {
     const started = await processes.startProcess({
       sandboxId,
