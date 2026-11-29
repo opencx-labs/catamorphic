@@ -547,10 +547,48 @@ export interface SandboxProvider {
   readonly volumes?: SandboxVolumeProvider;
 
   /**
+   * Stream a volume's content out as one tar archive (ADR 0360), where the
+   * provider lists `caches.archive`: a PUT of the archive to `to`, made by
+   * the machine itself with bounded memory. The volume must exist and is
+   * read only while it streams. Answers the digest and size of the bytes it
+   * sent, so the receiver's count can be checked against the machine's.
+   */
+  saveVolume?(args: {
+    key: string;
+    to: VolumeTransfer;
+  }): Promise<VolumeArchive>;
+  /**
+   * Fill a volume from a tar archive (ADR 0360): a GET of `from`, extracted
+   * into the volume as it arrives. The volume must exist and be empty: a
+   * fill's own new generation, which nothing mounts yet. Answers the digest
+   * and size of the bytes it received; the caller empties the volume when
+   * they are not the ones it expected.
+   */
+  restoreVolume?(args: {
+    key: string;
+    from: VolumeTransfer;
+  }): Promise<VolumeArchive>;
+
+  /**
    * The disk the provider writes to and what it leaves there (ADR 0336);
    * present when it has either.
    */
   readonly disk?: SandboxDiskProvider;
+}
+
+/**
+ * Where a machine streams a volume's archive to or from (ADR 0360): one
+ * HTTP request the control plane handed it, which it makes itself.
+ */
+export interface VolumeTransfer {
+  url: string;
+  headers?: Readonly<Record<string, string>>;
+}
+
+/** The archive a machine streamed: the sha256 of its bytes, in hex, and how many. */
+export interface VolumeArchive {
+  digest: string;
+  sizeBytes: number;
 }
 
 /** What a provider tells its machine about disk (ADR 0336). */

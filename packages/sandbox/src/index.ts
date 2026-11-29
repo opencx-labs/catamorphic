@@ -310,6 +310,8 @@ export type {
   SandboxVolumeProvider,
   SeparateAgentResources,
   StepEntry,
+  VolumeArchive,
+  VolumeTransfer,
 } from "./types.js";
 export {
   assertSandboxResources,

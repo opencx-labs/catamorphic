@@ -97,6 +97,7 @@ const AllocationPolicySchema = z.object({
     )
     .optional(),
   workflowEnablementId: z.string().uuid().optional(),
+  chatKey: z.string().min(1).max(255).optional(),
   sandbox: z
     .object({
       image: z
@@ -222,7 +223,30 @@ export interface EnvironmentAllocationPolicy {
   sandbox?: EnvironmentSandbox;
   /** How long unattended escalations wait for a person (ADR 0176). */
   approvals?: { waitMinutes: number };
+  /**
+   * The chat key the work was admitted with (ADR 0349): what a spare
+   * machine is handed to when this Allocation is placed on it (ADR 0360).
+   */
+  chatKey?: string;
 }
+
+/**
+ * Host code run as an Allocation is placed on a machine (ADR 0360), inside
+ * the transaction that reserves its capacity and under the machine's row
+ * lock: what lets a host hand a spare machine to the first chat key placed
+ * on it, so no second key is placed there. Throwing
+ * {@link EnvironmentCapacityError} refuses the placement; the work is placed
+ * again.
+ */
+export type AllocationPlacedHook = (args: {
+  transaction: Transaction<DB>;
+  tenantId: string;
+  projectId: string;
+  workerNodeId: string;
+  workloadKind: WorkloadKind;
+  rootWorkloadId: string;
+  policy: EnvironmentAllocationPolicy;
+}) => Promise<void>;
 
 export interface ExecutionAllocation {
   id: string;
@@ -299,7 +323,10 @@ export function reservedOf(policy: EnvironmentAllocationPolicy): {
 }
 
 export class ExecutionAllocationsService {
-  constructor(private readonly db: Kysely<DB>) {}
+  constructor(
+    private readonly db: Kysely<DB>,
+    private readonly options: { placed?: AllocationPlacedHook } = {},
+  ) {}
 
   /**
    * Whether work of this policy would be admitted on a machine now, as
@@ -488,6 +515,17 @@ export class ExecutionAllocationsService {
         })
         .returningAll()
         .executeTakeFirstOrThrow();
+      // The machine's row is locked: a host hands a spare over here.
+      if (args.workerNodeId && this.options.placed)
+        await this.options.placed({
+          transaction: executor,
+          tenantId: args.identity.tenantId,
+          projectId: args.projectId,
+          workerNodeId: args.workerNodeId,
+          workloadKind: args.workloadKind,
+          rootWorkloadId: args.rootWorkloadId,
+          policy,
+        });
       // Placed: the workload no longer waits for a machine (ADR 0258).
       // Since when it waited stays with its Allocation, for the attempt
       // that runs first (ADR 0354); a wait nobody tried for a while was no

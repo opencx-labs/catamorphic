@@ -255,6 +255,7 @@ export function admissionPolicy(input: {
     connections: input.connections,
     sandbox: admission.sandbox,
     ...(admission.approvals ? { approvals: admission.approvals } : {}),
+    ...(admission.wait.key ? { chatKey: admission.wait.key } : {}),
     ...(input.workflowEnablementId
       ? { workflowEnablementId: input.workflowEnablementId }
       : {}),
@@ -872,6 +873,7 @@ export class ExecutionEnvironmentsService {
       allocationBindingId: args.allocationBindingId,
       workerNodeId: args.workerNodeId,
       ...(args.fill ? { fill: args.fill } : {}),
+      environment: args.name,
     });
     if (!runtime) return { bindingUnavailable: true, reasons: [] };
     const compatibility = environmentSatisfies(
