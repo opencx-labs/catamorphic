@@ -532,6 +532,59 @@ defineWorkflow(({ defineBoundary }) => ({
   ],
 }));
 
+// A check of a submitted result reads what its files may be, then refuses
+// with a reason or lets the result through by ending (ADR 0359).
+type Finding = { sessionId: string; file: string; from: string; to: string };
+
+defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      run: ({ input, host }: BoundaryContext<Finding>) =>
+        host["catamorphic.sessions"].changedPaths(
+          { sessionId: input.sessionId, from: input.from, to: input.to },
+          { state: input },
+        ),
+    }),
+    defineBoundary({
+      run: ({
+        input,
+        host,
+      }: BoundaryContext<Carried<SessionChangedPaths, Finding>>) =>
+        input.result.complete && !input.result.paths.includes(input.state.file)
+          ? host["catamorphic.sessions"].refuseResult({
+              reason: `${input.state.file} is not in the diff.`,
+            })
+          : { refused: false as const },
+    }),
+    defineBoundary({
+      run: ({ input }: BoundaryContext<{ refused: boolean }>) => input.refused,
+    }),
+  ],
+}));
+
+defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      run: ({ host }: BoundaryContext<Finding>) =>
+        // @ts-expect-error A refusal says why.
+        host["catamorphic.sessions"].refuseResult({}),
+    }),
+  ],
+}));
+
+defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      run: ({ input, host }: BoundaryContext<Finding>) =>
+        host["catamorphic.sessions"].refuseResult({
+          reason: "no",
+          // @ts-expect-error The run refuses its own event's result: it names no chat.
+          sessionId: input.sessionId,
+        }),
+    }),
+  ],
+}));
+
 defineWorkflow(({ defineBoundary }) =>
   // @ts-expect-error The next step must accept the state the call carried.
   ({

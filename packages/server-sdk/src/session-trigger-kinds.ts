@@ -37,7 +37,10 @@ const config = z.strictObject({
   agentId: z.string().optional(),
   statuses: z.array(z.string()).min(1).optional(),
   workStatus: z.enum(["open", "completed"]).optional(),
-  /** session.result-recorded: only results of these names (ADR 0323). */
+  /**
+   * session.result-recorded and session.result-check: only results of
+   * these names (ADRs 0323, 0359).
+   */
   names: z.array(z.string()).min(1).optional(),
 });
 /**
@@ -77,6 +80,63 @@ const WORKSPACE_SETUP_KIND = defineTriggerKind({
   matches: ({ config, payload: event }) =>
     selectsSession({ config, payload: event }) &&
     (!config.statuses || config.statuses.includes(event.payload.detail.reason)),
+});
+
+/**
+ * What `session.result-check` says of a submitted result (ADR 0359), typed
+ * so a workflow reads who submitted it without checking what it is. The
+ * value is whatever its agent's schema accepted: the workflow narrows it.
+ */
+const resultCheckPayload = sessionEventPayload.extend({
+  payload: sessionEventPayload.shape.payload.extend({
+    detail: z.object({
+      /** The result's name, as its agent's definition declares it. */
+      name: z.string(),
+      /** The submitted value, accepted by that name's JSON Schema. */
+      value: z.unknown(),
+      /** The chat that submitted it, its turn and that turn's attempt. */
+      sessionId: z.string(),
+      turnId: z.string(),
+      attemptId: z.string(),
+      /** The submitting chat's agent. */
+      agentId: z.string().nullable(),
+      /** The chat that started it, when it is a subsession; else null. */
+      parentSessionId: z.string().nullable(),
+      /** The newest input the chat had taken in, as the result will name it. */
+      input: z
+        .object({
+          itemId: z.string(),
+          position: z.number(),
+          kind: z.enum([
+            "user_message",
+            "inbound_message",
+            "task_notification",
+          ]),
+        })
+        .nullable(),
+      /** The workspace commit the submitting turn began on, when there is one. */
+      commit: z.string().nullable(),
+    }),
+  }),
+});
+
+/**
+ * An agent submitted a typed result that passed its schema, and Work asks
+ * the project before recording it (ADR 0359): the second session event a
+ * call waits for. `names` in config selects results.
+ */
+const RESULT_CHECK_KIND = defineTriggerKind({
+  name: "session.result-check",
+  modes: ["async"],
+  display: { label: "result check", icon: "messages-square" },
+  description:
+    "An agent submitted a typed result that passed its JSON Schema, and it is not recorded yet: the agent's submit_result call waits, at most a minute, for every run this event starts for a project automation. input.payload.detail has name, value (as the schema accepted it), sessionId, turnId, attemptId, agentId, parentSessionId (the chat that started the submitting one when it is a subsession, else null), input (the newest input the chat had taken in) and commit (the workspace commit the turn began on); a subsession's result is its own event, about that subsession. Decide by calling an operation, not by what the workflow returns: catamorphic.sessions.refuseResult({ reason }) refuses the result with a reason the agent reads, and a run that ends without it lets the result through. Check what a schema cannot say: catamorphic.sessions.changedPaths for the files a finding may cite, catamorphic.sessions.read with include: [\"results\"] and family: true for the votes a verdict needs, detail.commit for the commit a vote must name. Several workflows all run, and one refusal refuses. A refused result is not recorded and the agent may submit a corrected one. A run that fails, is canceled, never starts or is still running when the wait ends leaves the result unrecorded too, and the agent is told the check did not finish: a broken check stops results, so keep it short and turn its automation off to let results through unchecked. Select results with names in config, an agent with agentId, or keyed chats with where on payload.session.key. Only a project automation decides; a member's own automation hears the event and cannot refuse.",
+  payload: resultCheckPayload,
+  config,
+  deliveryKey: (event) => event.id,
+  matches: ({ config, payload: event }) =>
+    selectsSession({ config, payload: event }) &&
+    (!config.names || config.names.includes(event.payload.detail.name)),
 });
 
 /** What every session kind's config selects: a chat, its agent, its work. */
@@ -154,4 +214,5 @@ const SESSION_EVENT_KINDS = [
 export const SESSION_TRIGGER_KINDS = [
   ...SESSION_EVENT_KINDS,
   WORKSPACE_SETUP_KIND,
+  RESULT_CHECK_KIND,
 ];

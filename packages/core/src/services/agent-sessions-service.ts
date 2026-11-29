@@ -337,6 +337,10 @@ import {
   isUnattended,
 } from "./sessions/request-policy.js";
 import {
+  type ResultChecksService,
+  resultCheckRefusal,
+} from "./sessions/result-checks.js";
+import {
   hostRunnerStateDirectory,
   type RunnerChannel,
   type RunnerLocation,
@@ -2291,6 +2295,12 @@ export class AgentSessionsService {
   /** Late-bound: triggers and runs are sibling services (ADR 0355). */
   setSetupHooks(hooks: SetupHooks): void {
     this.setupHooks = hooks;
+  }
+
+  private resultChecks?: Pick<ResultChecksService, "check">;
+  /** Late-bound like setup's: a project's check of a result (ADR 0359). */
+  setResultChecks(checks: Pick<ResultChecksService, "check">): void {
+    this.resultChecks = checks;
   }
 
   private sessionActionHandler?: (
@@ -6473,7 +6483,9 @@ export class AgentSessionsService {
   /**
    * The agent submits a result its definition declares (ADR 0323). Only a
    * value its schema accepts is recorded; a rejected one comes back with
-   * each failing field, so the agent corrects it within the turn.
+   * each failing field, so the agent corrects it within the turn. Where
+   * the project's own automations listen for it, they check the value
+   * before it is recorded and may refuse it with a reason (ADR 0359).
    */
   private submitResultTool(
     sessionId: string,
@@ -6531,7 +6543,7 @@ export class AgentSessionsService {
           );
         try {
           const began = await this.turnBeganOn({ sessionId, turnId });
-          const item = await this.db.transaction().execute((trx) =>
+          const record = (trx: Transaction<DB>) =>
             recordResult(trx, this.log, {
               sessionId,
               turnId,
@@ -6539,8 +6551,25 @@ export class AgentSessionsService {
               name,
               value: checked.value,
               ...(began ? { began } : {}),
-            }),
-          );
+            });
+          // The project's own check first, where it has one (ADR 0359):
+          // it records the result itself when its workflows let it through.
+          const outcome = await this.resultChecks?.check({
+            projectId: context.projectId,
+            sessionId,
+            turnId,
+            attemptId,
+            name,
+            value: checked.value,
+            ...(began ? { began } : {}),
+            stopWaiting: context.stopWaiting,
+            record,
+          });
+          if (outcome?.status === "recorded")
+            return `Recorded the ${name} result (${outcome.itemId}).`;
+          if (outcome && outcome.status !== "unlistened")
+            return refuse(resultCheckRefusal({ name, outcome }));
+          const item = await this.db.transaction().execute(record);
           return `Recorded the ${name} result (${item.id}).`;
         } catch (error) {
           if (error instanceof SessionResultAttemptError)

@@ -158,6 +158,7 @@ import { SessionTerminalsService } from "./services/session-terminals-service.js
 import { SessionWaitsService } from "./services/session-waits-service.js";
 import { SessionWorkspaces } from "./services/session-workspaces.js";
 import { REQUEST_OPENED_EVENT } from "./services/sessions/request-events.js";
+import { ResultChecksService } from "./services/sessions/result-checks.js";
 import { SkillsService } from "./services/skills-service.js";
 import { TenantPoliciesService } from "./services/tenant-policies-service.js";
 import type {
@@ -563,6 +564,8 @@ export class CatamorphicCore {
   readonly sessionTerminals?: SessionTerminalsService;
   /** Workflows' commands in chats' workspaces (ADR 0324). */
   readonly sessionExec?: SessionExecService;
+  /** A project's checks of typed results before they are recorded (ADR 0359). */
+  readonly resultChecks?: ResultChecksService;
   /** Previews of servers running in a chat's workspace (ADR 0209). */
   readonly sessionPreviews?: SessionPreviewsService;
   readonly apps?: AppsService;
@@ -711,6 +714,18 @@ export class CatamorphicCore {
             causation: origin.causation,
             signal: context.signal,
             deadlineAt: context.deadlineAt,
+            args,
+          });
+        },
+        // A run refuses the result its event asks about (ADR 0359): only
+        // one that event started, while the submission waits for it.
+        refuseResult: async (context, args) => {
+          if (!this.resultChecks)
+            throw new Error("Coding agents are not configured");
+          requireAttemptTime(context);
+          return this.resultChecks.refuse({
+            projectId: context.projectId,
+            runId: context.runId,
             args,
           });
         },
@@ -1665,6 +1680,14 @@ export class CatamorphicCore {
         events: this.waitedEvents,
         end: (input) => sessionExec.endSetup(input),
       });
+      // A result an agent submits is an event project workflows bind
+      // too (ADR 0359): the call waits for the runs it starts.
+      this.resultChecks = new ResultChecksService({
+        db: this.db,
+        events: this.waitedEvents,
+        log: this.agentSessions.log,
+      });
+      this.agentSessions.setResultChecks(this.resultChecks);
       this.sessionPreviews = new SessionPreviewsService({
         db: this.db,
         sessions: this.agentSessions,

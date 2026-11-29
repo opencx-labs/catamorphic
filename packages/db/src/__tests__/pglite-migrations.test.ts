@@ -172,6 +172,7 @@ describe("PGlite migrations", () => {
       "096_workspace_checkouts.sql",
       "097_attempt_phases.sql",
       "098_waited_events.sql",
+      "101_result_checks.sql",
     ]);
 
     const rerun = await migrateToLatest({ db });
@@ -197,7 +198,7 @@ describe("PGlite migrations", () => {
       WHERE table_schema = ${DEFAULT_SCHEMA}
         AND table_type = 'BASE TABLE'
     `.execute(db);
-    expect(tables.rows[0]?.count).toBe(110);
+    expect(tables.rows[0]?.count).toBe(111);
   });
 
   // Development profiles applied them under earlier numbers: 090 and 091
@@ -251,6 +252,7 @@ describe("PGlite migrations", () => {
         "096_workspace_checkouts.sql",
         "097_attempt_phases.sql",
         "098_waited_events.sql",
+        "101_result_checks.sql",
       ]);
       const columns = await sql<{ count: number }>`
         SELECT COUNT(*)::int AS count
