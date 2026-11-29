@@ -8,6 +8,7 @@ import {
   focusWindow,
   launchApp,
   setReactValueJs,
+  type WaitOptions,
   workspaceDomHelpersJs,
 } from "./harness.js";
 
@@ -34,10 +35,26 @@ const logs = () => $$('[role="log"]').map((el) => el.textContent).join('\\n');`;
 
 const run = <T = unknown>(body: string) =>
   app.eval<T>(`(() => { ${helpers}\n${body} })()`);
-const wait = <T = unknown>(
-  body: string,
-  opts?: { timeoutMs?: number; label?: string },
-) => app.waitFor<T>(`(() => { ${helpers}\n${body} })()`, opts);
+const wait = <T = unknown>(body: string, opts?: WaitOptions) =>
+  app.waitFor<T>(`(() => { ${helpers}\n${body} })()`, opts);
+/**
+ * What a wait that timed out says about the chat: how it is shown, what
+ * holds the keys, and what is open over it.
+ */
+const chatState = `(() => { ${helpers}
+  const name = (el) => !el ? null : el.tagName.toLowerCase() + (el.getAttribute('aria-label') ? '[' + el.getAttribute('aria-label') + ']' : '');
+  const section = dock();
+  return {
+    chat: !section ? null : section.hasAttribute('data-chat-tab') ? 'tab' : section.hasAttribute('data-floating-chat') ? 'floating' : 'other',
+    active: name(document.activeElement),
+    windowHasFocus: document.hasFocus(),
+    working: !!section?.querySelector('[aria-label="Stop the agent"]'),
+    group: !!document.querySelector('[data-testid="chip-group-members"]:not([inert])'),
+    palette: !!document.querySelector('[aria-hidden="false"] [data-palette="overlay"]'),
+    menu: !!document.querySelector('[data-menu-shield]'),
+    pages: document.querySelectorAll('webview').length,
+  };
+})()`;
 
 /** A workspace tool the fake agent calls for real, and what it returned. */
 async function tool(
@@ -831,12 +848,23 @@ it("anchors each group to its own chip through switching and wrapped reflow", as
     await app.press("Enter");
     await wait(
       `return !!document.querySelector('webview')&&!dock().querySelector('[aria-label="Stop the agent"]');`,
+      { label: "the page opened and the turn ended", explain: chatState },
+    );
+    // The page the agent opened takes the keys once it is ready, and that
+    // focus finishes later, in the page's own process. The composer is
+    // pressed only once it has landed: a press does not stop a focus
+    // already on its way, which then took the keys from the composer and
+    // sent the next message to the page.
+    await app.waitFor(
+      "document.activeElement?.tagName === 'WEBVIEW' && !document.hasFocus()",
+      { label: "the opened page holds the keys", explain: chatState },
     );
     await clickComposer();
     await app.insertText("perf turn steps=0 quiet=60 stream=0");
     await app.press("Enter");
     await wait(
       `return !!dock().querySelector('[aria-label="Stop the agent"]');`,
+      { label: "the perf turn working", explain: chatState },
     );
     await app.movePointer({ x: 1, y: 100 });
     await run(
@@ -876,9 +904,23 @@ it("anchors each group to its own chip through switching and wrapped reflow", as
       `!document.querySelector('[data-chat-tab]')&&!document.querySelector('[data-testid="chip-group-members"]')`,
     );
     await app.press("w", await primary());
-    await wait(`return dock()?.hasAttribute('data-chat-tab');`);
+    // The chat tab is in front again once its composer holds the keys. As
+    // the tab comes forward they go back to the chip its group opened
+    // from, and the composer takes them a frame later; on that chip Escape
+    // only leaves the chips, so one pressed in that frame left the chat a
+    // tab (macOS CI).
+    await wait(
+      `return dock()?.hasAttribute('data-chat-tab')&&document.activeElement===composer();`,
+      {
+        label: "the chat tab in front again, its composer focused",
+        explain: chatState,
+      },
+    );
     await app.press("Escape");
-    await wait(`return dock()?.hasAttribute('data-floating-chat');`);
+    await wait(`return dock()?.hasAttribute('data-floating-chat');`, {
+      label: "Escape floats the chat tab",
+      explain: chatState,
+    });
   } catch (error) {
     throw new Error(
       JSON.stringify(
