@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomFillSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -103,10 +103,13 @@ function packBytes(objects: string): { total: number; largest: number } {
 async function measured<T>(work: () => Promise<T>): Promise<{
   result: T;
   seconds: number;
+  /** What this process held before the work began. */
+  startProcessBytes: number;
   peakProcessBytes: number;
   peakGitBytes: number;
 }> {
   const started = performance.now();
+  const startProcessBytes = process.memoryUsage().rss;
   const peaks = { process: 0, git: 0 };
   let sampling = false;
   const sample = async () => {
@@ -170,6 +173,7 @@ async function measured<T>(work: () => Promise<T>): Promise<{
     return {
       result,
       seconds: (performance.now() - started) / 1000,
+      startProcessBytes,
       peakProcessBytes: peaks.process,
       peakGitBytes: peaks.git,
     };
@@ -221,10 +225,13 @@ describeIf(
         `${JSON.stringify(MEMBER_ROLE, null, 2)}\n`,
       );
       fs.writeFileSync(path.join(author, "README.md"), "A large repository\n");
+      // One buffer, refilled: the test\'s own memory must not pass for the
+      // server\'s.
+      const bytes = Buffer.alloc(BLOB_BYTES);
       for (let commit = 0; commit < COMMITS; commit++) {
         fs.writeFileSync(
           path.join(author, "data", `blob-${commit % 4}.bin`),
-          randomBytes(BLOB_BYTES),
+          randomFillSync(bytes),
         );
         await git(author, ["add", "-A"]);
         await git(author, ["commit", "-q", "-m", `Commit ${commit}`]);
@@ -350,12 +357,15 @@ describeIf(
         console.log(
           `large-history attach ${JSON.stringify({
             seconds: Number(attach.seconds.toFixed(1)),
+            serverProcessBeforeGiB: gib(attach.startProcessBytes),
             peakServerProcessGiB: gib(attach.peakProcessBytes),
             peakGitProgramsGiB: gib(attach.peakGitBytes),
           })}`,
         );
         // The server's own memory does not follow the repository's size.
-        expect(attach.peakProcessBytes).toBeLessThan(4 * GIB);
+        expect(attach.peakProcessBytes - attach.startProcessBytes).toBeLessThan(
+          GIB,
+        );
       },
       60 * 60_000,
     );
@@ -400,11 +410,14 @@ describeIf(
         console.log(
           `large-history deliver ${JSON.stringify({
             seconds: Number(deliver.seconds.toFixed(1)),
+            serverProcessBeforeGiB: gib(deliver.startProcessBytes),
             peakServerProcessGiB: gib(deliver.peakProcessBytes),
             peakGitProgramsGiB: gib(deliver.peakGitBytes),
           })}`,
         );
-        expect(deliver.peakProcessBytes).toBeLessThan(4 * GIB);
+        expect(
+          deliver.peakProcessBytes - deliver.startProcessBytes,
+        ).toBeLessThan(GIB);
       },
       60 * 60_000,
     );

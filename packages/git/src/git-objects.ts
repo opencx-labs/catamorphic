@@ -180,9 +180,9 @@ class ObjectReader {
     }
     // The content, then the newline Git ends every answer with.
     if (this.buffered < this.header.size + 1) return false;
-    const data = new Uint8Array(this.take(this.header.size + 1)).slice(
-      0,
-      this.header.size,
+    // One copy, off the stream's buffers.
+    const data = new Uint8Array(
+      this.take(this.header.size + 1).subarray(0, this.header.size),
     );
     const answer = { ...this.header, data };
     this.header = null;
