@@ -9689,7 +9689,10 @@
                                 },
                                 "reason": {
                                   "type": "string",
-                                  "enum": ["requested", "first-use"]
+                                  "enum": ["requested", "first-use", "prepare"]
+                                },
+                                "restored": {
+                                  "type": "boolean"
                                 },
                                 "commit": {
                                   "nullable": true,
@@ -9729,6 +9732,7 @@
                                 "machine",
                                 "status",
                                 "reason",
+                                "restored",
                                 "commit",
                                 "generation",
                                 "attempts",

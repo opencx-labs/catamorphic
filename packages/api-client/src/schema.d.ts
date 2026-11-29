@@ -1477,7 +1477,8 @@ export interface paths {
                                     /** @enum {string} */
                                     status: "queued" | "running" | "succeeded" | "failed" | "evicted";
                                     /** @enum {string} */
-                                    reason: "requested" | "first-use";
+                                    reason: "requested" | "first-use" | "prepare";
+                                    restored: boolean;
                                     commit: string | null;
                                     generation: number | null;
                                     attempts: number;

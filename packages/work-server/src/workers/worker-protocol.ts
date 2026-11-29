@@ -18,9 +18,13 @@ export const WORKER_PROTOCOL_HEADER = "work-protocol";
  * 4: `machine.harnessSignIn` replaces `machine.codexSignIn`, names its
  * harness and hands a login the code it waits for (ADR 0342); a worker of
  * protocol 3 could parse none of it.
+ * 5: the `volume.save` and `volume.restore` operations stream a cache
+ * generation's archive to and from the control plane (ADR 0360), asked
+ * only of a worker that offers `caches.archive`; a worker of protocol 4
+ * offers none and is driven as before.
  */
 export const WORKER_PROTOCOL = {
-  server: 4,
+  server: 5,
   minimum: 4,
 } as const;
 
