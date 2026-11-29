@@ -211,7 +211,7 @@ We built Work because we believe one well-built piece of software can replace mo
 
 ### Code, models and sign-ins on the server
 
-- Work reads and writes every repository on disk with the Git program, 2.30 or newer, which the machine running Work must have. Histories move as packs, so a repository's size is bounded by disk, not memory, and a history that packs to several gigabytes can be attached.
+- Work reads and writes every repository on disk with the Git program, 2.32 or newer, which the machine running Work must have. Repositories Work manages run Git with an environment Work builds: the machine's own Git configuration, hooks, filters and credential helpers do not apply to them, so a proxy or private certificate authority is given through the environment. Histories move as packs, so a repository's size is bounded by disk, not memory, and a history that packs to several gigabytes can be attached.
 - A chat's copy of an attached repository borrows the history the server already holds: starting a chat on a branch costs the branch's own commits and its files.
 - A server that keeps project origins in Postgres or an S3-compatible bucket stores a large history as packs in parts, and each replica reads them from a local cache it can refill.
 - Agents use Git in their sandboxes the ordinary way: fetches and pushes go through the gateway with a short-lived session grant, never the remote's credential. Pushes are limited to the project's work branches, and Work never updates the default branch of a repository it did not create.
