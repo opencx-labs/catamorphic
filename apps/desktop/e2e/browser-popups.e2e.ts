@@ -70,6 +70,39 @@ describe("browser popups", () => {
     await app.waitFor(`document.querySelectorAll('webview').length === 2`);
   });
 
+  // A page that closes itself can still deliver the events it had under
+  // way after its guest has gone, and a guest that is gone throws when it
+  // is read ("Invalid guestInstanceId"). The tab read it for each such
+  // event: an error in the window whenever the close and an event raced.
+  it("takes the last events of a page whose guest has gone", async () => {
+    const two = `[...document.querySelectorAll('webview')].find(view => view.getAttribute('src')?.endsWith('/two'))`;
+    await app.waitFor(
+      `${two}?.getTitle?.() !== undefined && !${two}.isLoading()`,
+    );
+    const before = app.getRendererErrors().length;
+    await app.eval(`(() => {
+      const view = ${two};
+      const url = view.getURL();
+      const title = view.getTitle();
+      // What every read of a guest that has gone does.
+      const reads = ['getURL', 'getTitle', 'canGoToOffset'];
+      for (const read of reads)
+        view[read] = () => { throw new Error('Invalid guestInstanceId: 0'); };
+      try {
+        const deliver = (type, detail) =>
+          view.dispatchEvent(Object.assign(new Event(type), detail));
+        deliver('page-title-updated', { title });
+        deliver('page-favicon-updated', { favicons: [] });
+        deliver('did-navigate-in-page', { url, isMainFrame: true });
+      } finally {
+        for (const read of reads) delete view[read];
+      }
+      return true;
+    })()`);
+    // A listener's error is reported while its event is delivered.
+    expect(app.getRendererErrors().slice(before)).toEqual([]);
+  });
+
   // A self-closed page used to leave a dead, blank guest that kept focus
   // and swallowed Cmd+W.
   it("closes the tab when its page closes itself", async () => {

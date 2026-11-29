@@ -4,6 +4,7 @@ import {
   launchApp,
   openProjectSwitcher,
   setReactValueJs,
+  type WaitOptions,
   waitForProjectWorkspace,
   workspaceDomHelpersJs,
 } from "./harness.js";
@@ -28,8 +29,38 @@ const helpers = `
 `;
 const run = (body: string) =>
   app.eval(`(async () => { ${helpers} ${body} })()`);
-const wait = (body: string) =>
-  app.waitFor(`(async () => { ${helpers} ${body} })()`);
+const wait = (body: string, opts?: WaitOptions) =>
+  app.waitFor(`(async () => { ${helpers} ${body} })()`, opts);
+/** The dock, its strip and what still moves, for a wait that timed out. */
+const stripState = `(() => { ${helpers}
+  const moving = document.getAnimations()
+    .filter((a) => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)
+    .map((a) => (a.animationName ?? a.transitionProperty ?? 'animation') + ' on ' +
+      (a.effect?.target?.getAttribute?.('data-testid') ?? a.effect?.target?.tagName ?? '?'));
+  return JSON.stringify({
+    ready: !!$('[data-workspace-ready]'),
+    floatingChat: dock()?.dataset.floatingChat ?? null,
+    chats: $$('section[data-chat-local-id]').map((el) => el.dataset.floatingChat === 'true' ? 'floating' : 'tab'),
+    collapsed: $('[data-dock-rail]')?.dataset.dockCollapsed ?? null,
+    placement: $('[data-dock-host]')?.dataset.dockPlacement ?? null,
+    tabs: $$('[data-tab-orientation] [data-point-key]').map((tab) => tab.dataset.pointKey.split(':')[0]),
+    moving,
+  });
+})()`;
+/**
+ * Reloads the window and waits until its workspace is restored and takes
+ * shortcuts. The strip shows from main's record at once, before the
+ * window has its saved tabs and chats back: a key or a click sent then
+ * acts on an empty workspace (a new chat opens as its only tab, never
+ * floating) and the saved one is not restored over it.
+ */
+const reloaded = async () => {
+  await app.reload();
+  await wait(`return !!$('[data-workspace-ready]');`, {
+    label: "the reloaded workspace is restored and takes shortcuts",
+    explain: stripState,
+  });
+};
 const inspector = async () => {
   await wait(
     `return !document.getAnimations().some(animation => animation.playState === "running" && animation.effect?.getTiming().iterations !== Infinity);`,
@@ -154,7 +185,7 @@ describe("session runtime controls", () => {
         `return JSON.stringify(await window.catamorphicDesktop.agentsList()) === JSON.stringify(window.__runtimeTest.agents);`,
       ),
     ).toBe(true);
-    await app.reload();
+    await reloaded();
     await wait(
       `const chat = $$('button').find(el => el.textContent.trim() === 'Quick chat'); if (!chat) return false; chat.dispatchEvent(new MouseEvent('click', {bubbles:true,cancelable:true,altKey:true})); return true;`,
     );
@@ -474,7 +505,7 @@ it("centers expanded chats on request and drags the collapsed bubble between bot
   await run(`$('[aria-label="Expand chat bubbles"]').focus();`);
   await app.press("ArrowLeft");
   await wait(`return $('[data-dock-host]')?.dataset.dockSide==='left';`);
-  await app.reload();
+  await reloaded();
   // The side, the placement and the person's fold all outlast a reload.
   await wait(
     `return $('[data-dock-host]')?.dataset.dockSide==='left' && $('[data-dock-host]')?.dataset.dockPlacement==='right' && $('[data-dock-rail]')?.dataset.dockCollapsed==='true';`,
@@ -546,6 +577,10 @@ it("keeps the person's fold of the strip through a chat tab, beside an open chat
   const collapsed = (value: boolean) =>
     wait(
       `return $('[data-dock-rail]')?.dataset.dockCollapsed === '${value}' && !document.getAnimations().some(a=>a.playState==='running' && a.effect?.getTiming().iterations!==Infinity);`,
+      {
+        label: `the strip is ${value ? "folded" : "open"}, at rest`,
+        explain: stripState,
+      },
     );
   const showTab = (key: string) =>
     run(
@@ -591,6 +626,7 @@ it("keeps the person's fold of the strip through a chat tab, beside an open chat
   );
   await wait(
     `return dock()?.dataset.floatingChat === 'true' && $('[data-dock-rail]')?.dataset.dockCollapsed === 'false';`,
+    { label: "a floating chat beside the open strip", explain: stripState },
   );
   // A chat with a message minimizes (an empty one would close).
   await run(`const composer = dock().querySelector('[data-composer-input]');
@@ -605,7 +641,7 @@ it("keeps the person's fold of the strip through a chat tab, beside an open chat
   await wait(`return !$('section[data-floating-chat="true"]');`);
   await collapsed(true);
   // Saved: a reload, or any other window of the profile, shows it folded.
-  await app.reload();
+  await reloaded();
   await collapsed(true);
   // Dragging the arrows of the strip shown open beside a chat is using it
   // open: it lands where it was dropped and stays open, not folded mid-drag.
@@ -613,7 +649,16 @@ it("keeps the person's fold of the strip through a chat tab, beside an open chat
     `window.dispatchEvent(new KeyboardEvent('keydown', {key:'n',metaKey:/Mac/.test(navigator.platform),ctrlKey:!/Mac/.test(navigator.platform),bubbles:true}));`,
   );
   await wait(
-    `return dock()?.dataset.floatingChat === 'true' && $('[data-dock-rail]')?.dataset.dockCollapsed === 'false' && !document.getAnimations().some(a=>a.playState==='running' && a.effect?.getTiming().iterations!==Infinity);`,
+    `return dock()?.dataset.floatingChat === 'true' && $('[data-dock-rail]')?.dataset.dockCollapsed === 'false';`,
+    { label: "a floating chat beside the open strip", explain: stripState },
+  );
+  // The arrows have come to rest under the point the pointer presses.
+  await wait(
+    `const arrows = document.querySelector('[data-dock-arrows]');
+     if (!arrows || document.getAnimations().some(a=>a.playState==='running' && a.effect?.getTiming().iterations!==Infinity)) return false;
+     const box = arrows.getBoundingClientRect();
+     return !!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest('[data-dock-arrows]');`,
+    { label: "the strip's arrows at rest, to press", explain: stripState },
   );
   const from = await app.eval<{ x: number; y: number; placement: string }>(
     `(() => { const b = document.querySelector('[data-dock-arrows]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2, placement: document.querySelector('[data-dock-host]').dataset.dockPlacement }; })()`,
@@ -644,7 +689,7 @@ it("keeps the person's fold of the strip through a chat tab, beside an open chat
     `return !$('[data-dock-dragging]') && $('[data-dock-host]')?.dataset.dockPlacement !== ${JSON.stringify(from.placement)};`,
   );
   await collapsed(false);
-  await app.reload();
+  await reloaded();
   await collapsed(false);
 });
 

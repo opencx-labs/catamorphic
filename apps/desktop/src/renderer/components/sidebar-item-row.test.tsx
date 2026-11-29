@@ -163,6 +163,77 @@ describe("SidebarItemRow hover preview", () => {
     expect(preview?.getAttribute("data-open")).toBe("true");
   });
 
+  const leave = (row: HTMLElement) =>
+    act(() => {
+      row.dispatchEvent(
+        new MouseEvent("mouseout", {
+          bubbles: true,
+          relatedTarget: document.body,
+        }),
+      );
+      vi.advanceTimersByTime(200);
+    });
+
+  it("closes a preview the pointer opened once it leaves a row holding focus a menu handed back", () => {
+    vi.useFakeTimers();
+    const container = mountRow();
+    const row = container.firstElementChild as HTMLElement;
+    const button = container.querySelector("button");
+
+    // Escape closed the row's menu: focus is back on the row, and the
+    // pointer that opened the menu still rests there.
+    act(() => moveFocusAsApp(() => button?.focus()));
+    act(() =>
+      row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })),
+    );
+    act(() => vi.advanceTimersByTime(SIDEBAR_PREVIEW_DELAY_MS));
+    const preview = document.querySelector("[data-resource-inspector]");
+    expect(preview?.getAttribute("data-open")).toBe("true");
+
+    leave(row);
+    expect(preview?.getAttribute("data-open")).not.toBe("true");
+  });
+
+  it("closes a preview the pointer opened once it leaves a row a press focused", () => {
+    vi.useFakeTimers();
+    const container = mountRow();
+    const row = container.firstElementChild as HTMLElement;
+    const button = container.querySelector("button");
+    document.documentElement.dataset.focusModality = "pointer";
+    try {
+      act(() => button?.focus());
+      act(() =>
+        row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })),
+      );
+      act(() => vi.advanceTimersByTime(SIDEBAR_PREVIEW_DELAY_MS));
+      const preview = document.querySelector("[data-resource-inspector]");
+      expect(preview?.getAttribute("data-open")).toBe("true");
+
+      leave(row);
+      expect(preview?.getAttribute("data-open")).not.toBe("true");
+    } finally {
+      delete document.documentElement.dataset.focusModality;
+    }
+  });
+
+  it("keeps a preview keyboard focus opened while the pointer crosses the row", () => {
+    vi.useFakeTimers();
+    const container = mountRow();
+    const row = container.firstElementChild as HTMLElement;
+    const button = container.querySelector("button");
+
+    act(() => button?.focus());
+    act(() => vi.advanceTimersByTime(SIDEBAR_PREVIEW_DELAY_MS));
+    const preview = document.querySelector("[data-resource-inspector]");
+    expect(preview?.getAttribute("data-open")).toBe("true");
+
+    act(() =>
+      row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })),
+    );
+    leave(row);
+    expect(preview?.getAttribute("data-open")).toBe("true");
+  });
+
   it("dismisses a focused preview when Escape is pressed", () => {
     vi.useFakeTimers();
     const container = mountRow();

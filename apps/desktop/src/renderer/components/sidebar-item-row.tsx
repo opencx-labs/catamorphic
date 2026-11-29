@@ -400,16 +400,17 @@ export function SidebarItemRow({
         deferPreviewClose();
       }}
       onFocusCapture={() => {
-        rowFocusedRef.current = true;
-        // Keyboard focus previews the row. Focus a click or a dismissed menu
-        // hands back does not: the pointer's own hover already does that.
+        // Keyboard focus previews the row, and holds its card open. Focus a
+        // click or a dismissed menu hands back does neither: the pointer's
+        // own hover already previews, and a card it opened goes when the
+        // pointer leaves (held by that focus, it stayed until focus moved).
         // Nor does focus the app moves (an opening sidebar's, onto what is
         // already in front).
-        if (
+        const keyboardLeads =
           document.documentElement.dataset.focusModality !== "pointer" &&
-          !appIsMovingFocus()
-        )
-          armPreview();
+          !appIsMovingFocus();
+        rowFocusedRef.current = keyboardLeads;
+        if (keyboardLeads) armPreview();
       }}
       onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {

@@ -4,6 +4,9 @@ import {
   launchApp,
   openProjectSwitcher,
   setReactValueJs,
+  turnEndedJs,
+  turnStateJs,
+  type WaitOptions,
   waitForProjectWorkspace,
   workspaceDomHelpersJs,
 } from "./harness.js";
@@ -30,12 +33,15 @@ const helpers = `
   const byText = (selector, text) =>
     $$(selector).find((el) => el.textContent.trim().includes(text));
   ${setReactValueJs}
+  ${turnEndedJs}
+  ${turnStateJs}
   const pressKey = (key, mods = {}) =>
     window.dispatchEvent(new KeyboardEvent('keydown',
       { key, bubbles: true, cancelable: true, ...(mods.metaKey && !/Mac/.test(navigator.platform) ? { ...mods, metaKey: false, ctrlKey: true } : mods) }));
-  const composer = () =>
-    $$('section[aria-label]').find((el) => !el.inert && el.querySelector('[data-composer-input]'))
-      ?.querySelector('[data-composer-input]');
+  // The chat in front: a tab's, or the expanded floating one.
+  const frontChat = () =>
+    $$('section[aria-label]').find((el) => !el.inert && el.querySelector('[data-composer-input]'));
+  const composer = () => frontChat()?.querySelector('[data-composer-input]');
   const send = (text) => { const ta = composer(); setReactValue(ta, text); ta.closest('form').requestSubmit(); };
   const timeline = () => $$('[role="log"]').map((el) => el.textContent).join('\\n');
   const modal = () => $('section[aria-label="The agent has a question"]');
@@ -51,21 +57,23 @@ const helpers = `
 `;
 const run = <T>(body: string) =>
   app.eval<T>(`(() => { ${helpers}\n${body} })()`);
-const runWait = <T>(
-  body: string,
-  opts?: { timeoutMs?: number; label?: string },
-) => app.waitFor<T>(`(() => { ${helpers}\n${body} })()`, opts);
+const runWait = <T>(body: string, opts?: WaitOptions) =>
+  app.waitFor<T>(`(() => { ${helpers}\n${body} })()`, opts);
 
 /**
  * The chat's turn has ended: a message sent now starts a turn of its own
- * instead of reaching the one still finishing (ADR 0240).
+ * instead of reaching the one still finishing (ADR 0240). Read from the
+ * chat's status and activity line, not from its stop button (turnEndedJs):
+ * with an answer just sent, a message was steered into the turn still
+ * running ("Steered: ..."), and the question it should have asked never
+ * came.
  */
 const settled = () =>
-  runWait(
-    `const section = $$('section[aria-label]').find((el) => !el.inert && el.querySelector('[data-composer-input]'));
-     return !!section && !section.querySelector('[data-testid="chat-stop"]');`,
-    { timeoutMs: 30_000, label: "the turn before settled" },
-  );
+  runWait(`return turnEnded(frontChat());`, {
+    timeoutMs: 30_000,
+    label: "the turn before settled",
+    explain: `(() => { ${helpers}\nreturn turnState(frontChat()); })()`,
+  });
 
 describe("tool permissions", () => {
   it("boots, creates a project, a 'fake' connection, and a chat", async () => {
@@ -341,9 +349,52 @@ it("keeps working while questions are collapsed and consumes the answer in the s
 
 // ADR 0195: the chat keeps going around a question.
 describe("talking around questions", () => {
+  /**
+   * Nothing moves, and an open question has come to rest in its card.
+   *
+   * "No animation is running" alone can be true between two motions. A
+   * question's panels glide to its body's height from a measurement taken
+   * a frame or more after the body changed (its card grew, its most was
+   * set, Other opened), so a look taken in between saw the question where
+   * it was, not where it rests: its Submit cut off, or its footer a few
+   * pixels from where it settles. At rest the panels are as tall as the
+   * body they show (to the pixel their height is rounded to), and the card
+   * around them is no longer lurking.
+   */
   const settle = () =>
-    app.waitFor(
-      `!document.getAnimations().some(a => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)`,
+    runWait(
+      `if (document.getAnimations().some(a => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)) return false;
+       const panel = modal();
+       if (!panel || panel.closest('[inert]')) return true;
+       const body = [...panel.querySelectorAll('[data-question-body]')].find((el) => !el.closest('[inert]'));
+       const panels = body?.closest('[data-question-panels]');
+       if (!body || !panels) return false;
+       return !hereChat()?.hasAttribute('data-lurking') &&
+         Math.abs(panels.getBoundingClientRect().height - body.getBoundingClientRect().height) < 1;`,
+      {
+        label: "the chat and its question at rest",
+        explain: `(() => { ${helpers}
+          const panel = modal();
+          const body = panel && [...panel.querySelectorAll('[data-question-body]')].find((el) => !el.closest('[inert]'));
+          const panels = body?.closest('[data-question-panels]');
+          return JSON.stringify({
+            moving: document.getAnimations()
+              .filter(a => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)
+              .map(a => ({
+                what: a.transitionProperty ?? a.animationName ?? a.constructor.name,
+                on: a.effect?.target ? a.effect.target.tagName + '.' + String(a.effect.target.className).slice(0, 80) : null,
+                at: a.currentTime,
+                pending: a.pending,
+              })),
+            question: !!panel,
+            body: body?.getBoundingClientRect().height ?? null,
+            panels: panels?.getBoundingClientRect().height ?? null,
+            most: body ? getComputedStyle(body).maxHeight : null,
+            lurking: hereChat()?.hasAttribute('data-lurking') ?? null,
+            card: hereChat()?.getBoundingClientRect().height ?? null,
+          });
+        })()`,
+      },
     );
 
   it("opens a fresh floating chat", async () => {

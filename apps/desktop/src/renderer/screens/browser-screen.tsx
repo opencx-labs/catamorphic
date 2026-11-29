@@ -833,17 +833,31 @@ export function BrowserScreen({
           stepHistory(view, direction);
       }) as EventListener);
 
+      /**
+       * The page's address and title, or nothing once its guest has gone.
+       * A page that closes itself can still deliver the events it had under
+       * way, after its guest went, and reading a guest that is gone throws:
+       * there is nothing left to say about it.
+       */
+      const page = () => {
+        try {
+          return { url: view.getURL(), title: view.getTitle() };
+        } catch {
+          return null;
+        }
+      };
       const sync = () => {
-        setCanGoBack(view.canGoToOffset(-1));
-        setCanGoForward(view.canGoToOffset(1));
+        try {
+          setCanGoBack(view.canGoToOffset(-1));
+          setCanGoForward(view.canGoToOffset(1));
+        } catch {
+          // The guest went with its page: no history left to step through.
+        }
       };
       const report = (patch: Partial<BrowserPageState>) => {
-        onStateChangeRef.current({
-          url: view.getURL(),
-          title: view.getTitle(),
-          faviconUrl: null,
-          ...patch,
-        });
+        const current = page();
+        if (!current) return;
+        onStateChangeRef.current({ ...current, faviconUrl: null, ...patch });
       };
       // The back and forward list, read a beat after the page settles, so
       // closing the tab (or the app) keeps the way back.
@@ -907,7 +921,7 @@ export function BrowserScreen({
         if (!incognitoRef.current)
           void desktopApi.browserRecordHistory({
             url,
-            title: view.getTitle() || url,
+            title: page()?.title || url,
             project: historyProjectRef.current,
           });
       }) as EventListener);
@@ -925,7 +939,7 @@ export function BrowserScreen({
         if (!incognitoRef.current)
           void desktopApi.browserRecordHistory({
             url,
-            title: view.getTitle() || url,
+            title: page()?.title || url,
             project: historyProjectRef.current,
           });
       }) as EventListener);
@@ -934,20 +948,19 @@ export function BrowserScreen({
         pageTitleRef.current = title;
         report({ title });
         readHistory();
-        if (!incognitoRef.current)
-          void desktopApi.browserRetitleHistory({
-            url: view.getURL(),
-            title,
-          });
+        const current = page();
+        if (current && !incognitoRef.current)
+          void desktopApi.browserRetitleHistory({ url: current.url, title });
       }) as EventListener);
       listen("page-favicon-updated", ((event: CustomEvent) => {
         const { favicons } = event as unknown as { favicons: string[] };
         const nextFavicon = favicons[0] ?? null;
         setFaviconUrl(nextFavicon);
         report({ faviconUrl: nextFavicon });
-        if (nextFavicon && !incognitoRef.current) {
+        const current = page();
+        if (current && nextFavicon && !incognitoRef.current) {
           void desktopApi.browserSetHistoryFavicon({
-            url: view.getURL(),
+            url: current.url,
             faviconUrl: nextFavicon,
           });
         }

@@ -1520,6 +1520,11 @@ export function classifyTurnError(
     kind = "auth";
   else if (
     name === "usageLimitExceeded" ||
+    // Codex 0.172.0 names whose spend limit was reached; before it, these
+    // arrived as usageLimitExceeded.
+    name === "apiKeySpendLimitExceeded" ||
+    name === "projectSpendLimitExceeded" ||
+    name === "organizationSpendLimitExceeded" ||
     name === "rateLimitExceeded" ||
     status === 429
   )
