@@ -720,7 +720,9 @@ export const CacheFillSchema = z.object({
   cache: z.string(),
   machine: z.string().nullable(),
   status: z.enum(["queued", "running", "succeeded", "failed", "evicted"]),
-  reason: z.enum(["requested", "first-use"]),
+  reason: z.enum(["requested", "first-use", "prepare"]),
+  /** Restored from the host's cache store instead of filled (ADR 0360). */
+  restored: z.boolean(),
   commit: z.string().nullable(),
   generation: z.number().nullable(),
   attempts: z.number(),

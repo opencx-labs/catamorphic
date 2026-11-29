@@ -240,7 +240,10 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
       await place({ project: otherProject, chatKey: "pr-1" }),
     ).toBeUndefined();
     // Its project's cache fill is placed there and leaves it a spare.
-    const fill = await place({ fill: true });
+    const fill = await place({
+      fill: true,
+      workerNodeId: "worker.spare-2",
+    });
     expect(fill?.workerNodeId).toBe("worker.spare-2");
     if (!fill) throw new Error("not admitted");
     await allocate({

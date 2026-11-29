@@ -268,6 +268,69 @@ project's enabled workflows, and `machines-install` for pinned Linux
 worker images and user data. The `@catamorphic/work-server/testing` contract
 kit runs a plan and verbs against a simulated Work server.
 
+### Warm spares
+
+A machine made when a chat arrives starts cold: the chat waits while it
+boots, its Environment's image is built and its caches are filled. Keeping
+machines ready is host code, from three pieces (ADR 0360):
+
+- `onConnected({ machine, prepare })` on the machines hook runs once a
+  machine's worker connected and it serves. Work calls it again until it
+  resolves, so make it safe to repeat.
+- `prepare({ project, environment })` prepares that machine for an
+  Environment: its image is built or pulled there and each cache it
+  declares is filled there, from a revision of `main` that went live. A
+  workflow with `caches:write` does the same with
+  `host["catamorphic.environments"].prepareMachine({ environment, machine })`.
+  Asking again joins the preparation, and starts a failed one again.
+- A plan entry with `spare: true` and `for: [{ project }]` is a spare. It
+  takes only that project's chats that have a key, and its cache fills. Work
+  hands it to the first such chat as it places it: `for` narrows to that
+  key under the machine's lock, so two keys never share a spare, and
+  nothing is reset. Plan it for its key from then on.
+
+Each machine's facts carry `spare` and `preparations` (`preparing`,
+`prepared` or `failed`, with the error), so a plan tells a warm spare from a
+cold one, and placement prefers a machine prepared for the chat's
+Environment. `onePerChatKey({ spares })` with `prepareSpares` from
+`machines-policies` does all of this:
+
+```ts
+const review = { prefix: "pr", project, environment: "review" };
+const machines = {
+  ...provisioner,
+  plan: compose(onePerChatKey({ ...review, spares: 2, max: 20 })),
+  onConnected: prepareSpares(review),
+} satisfies MachinesHook;
+```
+
+Size `spares` by how many new chats can start within one preparation (the
+image build plus the fills). A spare is a running machine that does no
+work, and it counts toward `max`. A machine is prepared for an Environment
+only while the caches it holds were not evicted; Work makes a sandbox of the
+image again every 8 hours, so the machine's own cleanup keeps it.
+
+### A shared cache store
+
+By default each machine fills its own copy of an Environment's caches.
+Pass `hooks.cacheStore` to share them (ADR 0360). A store has two
+functions over a stream of bytes, `save({ key, archive })` and
+`restore({ key })`, keyed by project, Environment, cache and the revision
+of `main` a trusted fill ran at. After a fill publishes a cache on a machine,
+Work saves its archive; a machine that lacks the cache restores it before
+it runs the fill command. Work records each archive's digest when it saves
+and accepts a restore only when the bytes that arrive are those, then runs
+the size and secret checks a filled cache passes. Otherwise the machine
+fills, as with no store. Only a trusted fill's cache is ever saved.
+
+Cache archives pass through the control plane: the machine streams to
+`/api/cache-archives/<transfer>` and the server streams to your store, a
+chunk at a time, holding no transaction while bytes move. Size the server's
+network for one archive per save and one per restore, each up to the cache's
+`sizeMb` (16 GiB for the review pack), and keep that route reachable from
+every worker. The `machines-cache-store` recipe keeps archives in a
+directory every replica mounts.
+
 ### Waiting, stopping and recovery
 
 With a machines hook, chats wait when eligible capacity is unavailable.
@@ -975,9 +1038,14 @@ caches (ADR 0208):
   the next pass. The secret check catches a trusted fill command's
   accidents, not a hostile command. A workflow with `caches:write` asks for one with
   `host["catamorphic.environments"].fillCache({ environment, cache,
-  commit?, idempotencyKey })`, on a schedule; it cannot name a command, nor
-  any revision but one that went live (a deploy workflow runs before its own
-  revision does, so it cannot fill from it).
+  commit?, machine?, idempotencyKey })`, on a schedule; it cannot name a
+  command, nor any revision but one that went live (a deploy workflow runs
+  before its own revision does, so it cannot fill from it). It fills
+  `machine` when one is named, else every machine holding a copy or being
+  prepared for the Environment. A machine kept for one chat key takes its
+  project's fills. With a [shared cache store](#a-shared-cache-store), a
+  fill restores what a trusted fill of that revision saved instead of
+  running the command, and a first use restores the newest archive.
   Copies live on each machine as Docker volumes, one per generation. A
   machine with no copy, or one that lost it, mounts none (setup installs
   from the network as before) and Work queues a fill for it; one fill per

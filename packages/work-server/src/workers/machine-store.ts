@@ -497,6 +497,11 @@ export class MachineStore {
       .where("tenant_id", "=", this.deps.tenantId)
       .where("name", "=", args.name)
       .where("used_at", "is", null)
+      .execute(); // Nothing prepared there is of use to anyone now (ADR 0360).
+    await db
+      .deleteFrom("machine_preparations")
+      .where("tenant_id", "=", this.deps.tenantId)
+      .where("worker_node_id", "=", `${WORKER_NODE_PREFIX}${args.name}`)
       .execute();
   }
 

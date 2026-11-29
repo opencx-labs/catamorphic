@@ -59,8 +59,9 @@ export function registerCacheArchiveRoutes(
             body,
           });
         } catch (error) {
-          // Whatever was not read is dropped with the connection.
-          body.destroy();
+          // What was not read is read and dropped, so the machine hears
+          // the answer instead of a reset connection.
+          body.resume();
           if (error instanceof CacheTransferRefusedError)
             return reply.status(404).send({ error: error.message });
           throw error;
