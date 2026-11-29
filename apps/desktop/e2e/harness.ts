@@ -868,6 +868,78 @@ export async function focusWindow(app: AppHandle): Promise<void> {
 }
 
 /**
+ * Where to aim at an element once it rests: a point in it (its middle, or
+ * `at`, an expression of its box `r`) that the element is the topmost
+ * thing under, read the same twice a moment apart. `element` is an
+ * expression that finds it.
+ *
+ * One reading is not where an element stays. A section arriving above a
+ * sidebar row, a list taking a row in, a panel still sliding: each moves
+ * the element after it was read, and a press sent to that reading lands on
+ * whatever has moved there since (a section's header, the row above).
+ * Motion under way gives a different box every time, so two readings that
+ * agree are an element at rest. Whatever the page still has to draw before
+ * the element is where the test needs it is the caller's to wait for first.
+ */
+export async function restingPoint(
+  app: Pick<AppHandle, "eval">,
+  input: {
+    element: string;
+    /** What is aimed at, in the error of an element that never rested. */
+    label: string;
+    at?: string;
+    /** As for a wait: what the page was doing, when it never rested. */
+    explain?: string;
+    timeoutMs?: number;
+  },
+): Promise<{ x: number; y: number }> {
+  const timeoutMs = input.timeoutMs ?? 15_000;
+  const read = `(() => {
+    const el = ${input.element};
+    if (!el) return { found: false };
+    const r = el.getBoundingClientRect();
+    const aim = ${input.at ?? "{ x: r.x + r.width / 2, y: r.y + r.height / 2 }"};
+    const x = Math.round(aim.x), y = Math.round(aim.y);
+    const under = document.elementFromPoint(x, y);
+    return {
+      found: true, x, y,
+      box: [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 10) / 10).join(' '),
+      on: r.width > 0 && r.height > 0 && el.contains(under),
+      under: under ? under.tagName.toLowerCase() + (under.getAttribute('aria-label') ? '[' + under.getAttribute('aria-label') + ']' : '') + ' ' + JSON.stringify((under.textContent ?? '').trim().slice(0, 40)) : null,
+    };
+  })()`;
+  const deadline = performance.now() + timeoutMs;
+  let previous = "";
+  let last: { found: boolean; x?: number; y?: number; on?: boolean } = {
+    found: false,
+  };
+  while (performance.now() < deadline) {
+    last = await app.eval<typeof last>(read);
+    const reading = JSON.stringify(last);
+    if (
+      last.on &&
+      reading === previous &&
+      last.x !== undefined &&
+      last.y !== undefined
+    )
+      return { x: last.x, y: last.y };
+    previous = last.on ? reading : "";
+    await sleep(100);
+  }
+  const state = input.explain
+    ? await app.eval<unknown>(input.explain).then(
+        (value) =>
+          `; state: ${typeof value === "string" ? value : JSON.stringify(value)}`,
+        (error: unknown) =>
+          `; state unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    : "";
+  throw new Error(
+    `Timed out (${timeoutMs}ms) waiting for ${input.label} to rest where the pointer can reach it; last reading: ${JSON.stringify(last)}${state}`,
+  );
+}
+
+/**
  * Moves the CDP pointer onto `selector` in a web page (`view` is an
  * expression for its <webview>) until the page's own pointer events put it
  * there. The window routes input to a page a frame or more after it shows
