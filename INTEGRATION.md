@@ -1111,7 +1111,9 @@ and plan entries marked `spare` (ADR 0360). Core's part is host-injectable:
 machine })` prepares a machine for an Environment, `allocationPlaced` runs
 host code in the transaction that reserves an Allocation's capacity, under
 its machine's row lock, and an `EnvironmentProvider` is told the
-Environment's name so it can prefer a prepared machine. `caches.store` with
+Environment's name so it can prefer a prepared machine. `caches.machineAdmits`
+says which machines take a project's fills and preparations, so a request
+naming any other is refused as one naming no machine. `caches.store` with
 `caches.transferUrl` gives core a cache store: the host serves
 `core.cacheArchives.receive` (PUT) and `send` (GET) at that URL, as the Work
 server does at `/api/cache-archives/:id`, and archives stream through it.

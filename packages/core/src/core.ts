@@ -219,6 +219,18 @@ export interface CatamorphicCoreConfig {
      * (GET). Required with `store`.
      */
     transferUrl?: (args: { transferId: string }) => string;
+    /**
+     * Whether a machine may take a project's own trusted work with no chat
+     * key (a cache fill, a preparation), as the host's placement would
+     * decide it, online or not. A fill or preparation that names a machine
+     * it does not admit is refused like one naming an unknown machine.
+     * Absent, every machine of the tenant admits every project.
+     */
+    machineAdmits?: (args: {
+      tenantId: string;
+      projectId: string;
+      machine: string;
+    }) => Promise<boolean> | boolean;
   };
   /**
    * Host code run as an Allocation is placed on a machine, under the
@@ -989,6 +1001,9 @@ export class CatamorphicCore {
         : undefined;
     this.cacheFills = new CacheFillsService({
       ...(this.cacheArchives ? { archives: this.cacheArchives } : {}),
+      ...(config.caches?.machineAdmits
+        ? { machineAdmits: config.caches.machineAdmits }
+        : {}),
       db: this.db,
       projectManager: this.projectManager,
       projectEnvironments: this.projectEnvironments,

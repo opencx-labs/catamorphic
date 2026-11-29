@@ -25,6 +25,9 @@ Archives pass through the Work server on their way: a machine streams to
 the server, and the server streams to the store. Nothing is held in memory,
 but the server's network carries each cache once per save and once per
 restore, so size it for your largest cache (16 GiB for the review pack).
+Work stops a save that passes the cache's `sizeMb` with a quarter more and
+64 MiB for the archive's format, so a store needs that much room per
+archive it keeps.
 
 A store is two functions, `save({ key, archive })` and `restore({ key })`,
 over a stream of bytes. Write your own for an object store that takes

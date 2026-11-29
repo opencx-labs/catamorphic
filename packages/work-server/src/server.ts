@@ -656,6 +656,10 @@ async function createWorkServerInner(
       retentionDays: Math.round(
         execution.volumeRetentionMs / (24 * 60 * 60 * 1000),
       ),
+      // A fill or a preparation names only a machine that takes its
+      // project's work (ADR 0360).
+      machineAdmits: ({ projectId, machine }) =>
+        workers.machines.admitsProjectWork({ nodeId: machine, projectId }),
       // Machines stream archives to and from this server (ADR 0360).
       ...(hooks.cacheStore
         ? {

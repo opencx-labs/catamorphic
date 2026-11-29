@@ -83,6 +83,11 @@ CREATE TABLE environment_cache_transfers (
   direction text NOT NULL CHECK (direction IN ('save', 'restore')),
   -- sha256 of the token the machine sends, in hex.
   token_hash text NOT NULL,
+  -- When a stream began under the token: it opens one stream, once.
+  claimed_at timestamptz,
+  -- The most the stream may carry: a save's cache limit with an allowance
+  -- for the archive's format, a restore's recorded size.
+  max_bytes bigint NOT NULL,
   expires_at timestamptz NOT NULL,
   -- What the control plane saw pass, once the stream ended.
   digest text,

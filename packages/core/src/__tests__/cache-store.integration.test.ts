@@ -24,8 +24,10 @@ import {
 import {
   type CacheArchiveKey,
   CacheArchivesService,
+  CacheArchiveTooLargeError,
   type CacheStore,
   CacheTransferRefusedError,
+  cacheArchiveLimitBytes,
 } from "../services/cache-store.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
 import {
@@ -149,6 +151,10 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
   let archives: CacheArchivesService;
   let fills: CacheFillsService;
   let plainFills: CacheFillsService;
+  /** Fills on a host that says which machines take which project's work. */
+  let scopedFills: CacheFillsService;
+  /** The machines that host keeps for someone else. */
+  const others = new Set<string>();
   let preparations: MachinePreparationsService;
   let environments: ExecutionEnvironmentsService;
   const shared = memoryStore();
@@ -248,8 +254,15 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         transfers.push(`restore ${key}`);
         const stream = await archives.send(transferOf(from));
         if (!stream) throw new Error("The store has no archive of this cache");
-        const bytes = await collect(stream);
-        volumes.set(key, bytes);
+        // Unpacked as it arrives, as a machine does: what came before a
+        // stream failed is in the generation.
+        const parts: Uint8Array[] = [];
+        try {
+          for await (const part of stream) parts.push(part);
+        } finally {
+          volumes.set(key, Buffer.concat(parts));
+        }
+        const bytes = Buffer.concat(parts);
         return { digest: sha256(bytes), sizeBytes: bytes.byteLength };
       },
     };
@@ -357,6 +370,10 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     };
     fills = new CacheFillsService({ ...fillDeps, archives });
     plainFills = new CacheFillsService(fillDeps);
+    scopedFills = new CacheFillsService({
+      ...fillDeps,
+      machineAdmits: ({ machine }) => !others.has(machine),
+    });
     preparations = new MachinePreparationsService({
       db,
       cacheFills: fills,
@@ -372,6 +389,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     await db!.deleteFrom("environment_cache_requests").execute();
     await db!.deleteFrom("environment_cache_archives").execute();
     machines.clear();
+    others.clear();
     shared.kept.clear();
     shared.calls.length = 0;
     shared.behavior.tamper = undefined;
@@ -701,6 +719,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         commit: published,
       },
       fillId: randomUUID(),
+      maxBytes: 1024,
     });
     if (!offered) throw new Error("not offered");
     const token = (offered.to.headers?.authorization ?? "").replace(
@@ -745,8 +764,201 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
           commit: published,
         },
         fillId: randomUUID(),
+        maxBytes: 1024,
       }),
     ).toBeUndefined();
+  });
+
+  it("uses a token up as its stream begins: of two streams at once, one reaches the store", async () => {
+    const offered = await archives.offer({
+      tenantId,
+      key: {
+        project: projectId,
+        environment: "review",
+        cache: "pnpm",
+        commit: published,
+      },
+      fillId: randomUUID(),
+      maxBytes: 1024,
+    });
+    if (!offered) throw new Error("not offered");
+    const token = (offered.to.headers?.authorization ?? "").replace(
+      "Bearer ",
+      "",
+    );
+    // Both begin before either ended: the store is still reading the first.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slow = (async function* () {
+      yield Buffer.from("first ");
+      await held;
+      yield Buffer.from("stream");
+    })();
+    const first = archives.receive({
+      transferId: offered.transferId,
+      token,
+      body: slow,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await expect(
+      archives.receive({
+        transferId: offered.transferId,
+        token,
+        body: chunks(Buffer.from("a second stream that would replace it")),
+      }),
+    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+    release();
+    const kept = await first;
+    expect([...shared.kept.values()].map((bytes) => bytes.toString())).toEqual([
+      "first stream",
+    ]);
+    expect(kept.digest).toBe(sha256(Buffer.from("first stream")));
+    // After the digest is recorded the token still opens nothing.
+    expect(await archives.saved({ ...offered, machine: kept })).toBe(true);
+    await expect(
+      archives.receive({
+        transferId: offered.transferId,
+        token,
+        body: chunks(Buffer.from("replaced")),
+      }),
+    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+    expect([...shared.kept.values()].map((bytes) => bytes.toString())).toEqual([
+      "first stream",
+    ]);
+    expect(shared.calls.filter((call) => call.verb === "save")).toHaveLength(1);
+  });
+
+  it("stops a save that passes its cache's limit, and the store keeps nothing of it", async () => {
+    // A cache of 4 MiB may send 5 MiB and 64 MiB for the archive's format.
+    expect(cacheArchiveLimitBytes(4)).toBe(69 * 1024 * 1024);
+    const offered = await archives.offer({
+      tenantId,
+      key: {
+        project: projectId,
+        environment: "review",
+        cache: "pnpm",
+        commit: published,
+      },
+      fillId: randomUUID(),
+      maxBytes: 100,
+    });
+    if (!offered) throw new Error("not offered");
+    const token = (offered.to.headers?.authorization ?? "").replace(
+      "Bearer ",
+      "",
+    );
+    let produced = 0;
+    const endless = (async function* () {
+      for (;;) {
+        produced += 1;
+        yield Buffer.alloc(40, 1);
+      }
+    })();
+    await expect(
+      archives.receive({
+        transferId: offered.transferId,
+        token,
+        body: endless,
+      }),
+    ).rejects.toBeInstanceOf(CacheArchiveTooLargeError);
+    // Read no further than the chunk that passed the limit.
+    expect(produced).toBe(3);
+    expect(shared.kept.size).toBe(0);
+    expect(
+      await archives.saved({
+        ...offered,
+        machine: { digest: "0".repeat(64), sizeBytes: 120 },
+      }),
+    ).toBe(false);
+    expect(
+      await db!.selectFrom("environment_cache_archives").selectAll().execute(),
+    ).toEqual([]);
+  });
+
+  it("cuts a restore off at the size Work recorded, so a store cannot make a machine write more", async () => {
+    const { saved } = await filledAndSaved();
+    // The store answers with the saved archive and then far more.
+    shared.behavior.tamper = (kept) =>
+      Buffer.concat([kept, Buffer.alloc(50 * kept.byteLength, 7)]);
+    const b = await addMachine("b");
+    await request(b.lease.id);
+    let most = 0;
+    const set = b.fake.volumes.set.bind(b.fake.volumes);
+    b.fake.volumes.set = (key, bytes) => {
+      most = Math.max(most, bytes.byteLength);
+      return set(key, bytes);
+    };
+    await run();
+    // The machine never held more than the recorded size of the archive
+    // before the stream failed; then it was emptied and filled.
+    expect(most).toBeLessThanOrEqual(saved.byteLength);
+    expect(
+      b.fake.commands.some((entry) => entry.command.includes("-exec rm -rf")),
+    ).toBe(true);
+    expect(filledOn(b.fake)).toBe(1);
+    expect(
+      (await fillRows()).find((row) => row.worker_node_id === b.lease.id),
+    ).toMatchObject({ status: "succeeded", restored_from: null });
+  });
+
+  it("refuses a machine kept for someone else exactly as one Work does not know, and queues nothing", async () => {
+    const mine = await addMachine("mine");
+    const theirs = await addMachine("theirs");
+    others.add(theirs.lease.id);
+    const scopedPreparations = new MachinePreparationsService({
+      db: db!,
+      cacheFills: scopedFills,
+      executionEnvironments: environments,
+      executionAllocations: allocations(),
+    });
+    const said = async (work: () => Promise<unknown>) => {
+      try {
+        await work();
+      } catch (error) {
+        expect(error).toBeInstanceOf(CacheFillRefusedError);
+        return error instanceof Error ? error.message : "";
+      }
+      throw new Error("It was not refused");
+    };
+    const fillOn = (machine: string) => () =>
+      scopedFills.request({
+        identity: ada,
+        projectId,
+        environment: "review",
+        cache: "pnpm",
+        machine,
+        idempotencyKey: randomUUID(),
+      });
+    const prepareOn = (machine: string) => () =>
+      scopedPreparations.request({
+        identity: ada,
+        projectId,
+        environment: "review",
+        machine,
+      });
+    const unknown = "review-machine-that-never-was";
+    // One answer, whichever it is: the caller learns nothing of machines
+    // that are not its project's to use.
+    expect(await said(fillOn(theirs.lease.id))).toBe(
+      (await said(fillOn(unknown))).replace(unknown, theirs.lease.id),
+    );
+    expect(await said(prepareOn(theirs.lease.id))).toBe(
+      (await said(prepareOn(unknown))).replace(unknown, theirs.lease.id),
+    );
+    expect(await fillRows()).toEqual([]);
+    expect(await scopedPreparations.list({ tenantId })).toEqual([]);
+    expect(
+      await db!.selectFrom("environment_cache_requests").selectAll().execute(),
+    ).toEqual([]);
+    // Its own machine is taken as before.
+    expect((await fillOn(mine.lease.id)()).fills).toMatchObject([
+      { machine: mine.lease.id, status: "queued" },
+    ]);
+    expect(await prepareOn(mine.lease.id)()).toMatchObject({
+      status: "queued",
+    });
   });
 
   it("evicts a restored copy nobody mounted for the retention period, as a filled one", async () => {

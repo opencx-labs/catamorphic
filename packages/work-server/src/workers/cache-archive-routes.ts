@@ -1,9 +1,10 @@
 import { Readable } from "node:stream";
 import {
   type CacheArchivesService,
+  CacheArchiveTooLargeError,
   CacheTransferRefusedError,
 } from "@catamorphic/core";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 /** Where a machine streams one cache archive to or from (ADR 0360). */
 export const CACHE_ARCHIVE_ROUTE = "/api/cache-archives";
@@ -16,8 +17,25 @@ export function cacheArchiveUrl(args: {
   return `${args.base.replace(/\/+$/, "")}${CACHE_ARCHIVE_ROUTE}/${args.transferId}`;
 }
 
-/** No archive is bounded by a request body limit: its cache's size is. */
-const NO_BODY_LIMIT = 2 ** 44;
+/**
+ * Answer a machine whose upload is not taken, then drop its connection:
+ * what it still sends is not read to its end. Until the answer is out the
+ * rest is read and dropped, so the machine hears it instead of a reset.
+ */
+function refuseUpload(args: {
+  reply: FastifyReply;
+  body: Readable;
+  status: number;
+  error: string;
+}) {
+  const { reply, body } = args;
+  body.resume();
+  reply.raw.once("finish", () => body.destroy());
+  return reply
+    .header("connection", "close")
+    .status(args.status)
+    .send({ error: args.error });
+}
 
 function bearerOf(request: FastifyRequest): string {
   const header = request.headers.authorization;
@@ -31,8 +49,12 @@ function bearerOf(request: FastifyRequest): string {
  * restore, each with the one-time token Work handed it for that transfer.
  * The bytes pass through this process into or out of the host's store one
  * chunk at a time: nothing is buffered, each side waits for the other, and
- * no transaction or lock is held while they move. Any replica serves any
- * transfer; what passed is recorded for the fill's replica to read.
+ * no transaction or lock is held while they move. A token opens one stream,
+ * and a stream carries no more than Work set for it: a save its cache's
+ * limit with an allowance for the archive's format (answered 413 past it,
+ * and the store keeps nothing), a restore the size Work recorded (cut off
+ * past it). Any replica serves any transfer; what passed is recorded for
+ * the fill's replica to read.
  */
 export function registerCacheArchiveRoutes(
   app: FastifyInstance,
@@ -45,7 +67,6 @@ export function registerCacheArchiveRoutes(
     );
     scope.put<{ Params: { id: string } }>(
       `${CACHE_ARCHIVE_ROUTE}/:id`,
-      { bodyLimit: NO_BODY_LIMIT },
       async (request, reply) => {
         const body = request.body;
         if (!(body instanceof Readable))
@@ -59,11 +80,21 @@ export function registerCacheArchiveRoutes(
             body,
           });
         } catch (error) {
-          // What was not read is read and dropped, so the machine hears
-          // the answer instead of a reset connection.
-          body.resume();
           if (error instanceof CacheTransferRefusedError)
-            return reply.status(404).send({ error: error.message });
+            return refuseUpload({
+              reply,
+              body,
+              status: 404,
+              error: error.message,
+            });
+          if (error instanceof CacheArchiveTooLargeError)
+            return refuseUpload({
+              reply,
+              body,
+              status: 413,
+              error: error.message,
+            });
+          body.destroy();
           throw error;
         }
       },

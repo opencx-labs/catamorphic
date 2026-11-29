@@ -255,6 +255,7 @@ describe.skipIf(!db)(
         tenantId,
         key: target(),
         fillId: randomUUID(),
+        maxBytes: 64 * MIB,
       });
       if (!offered) throw new Error("not offered");
       expect(offered.to.url).toBe(
@@ -288,7 +289,7 @@ describe.skipIf(!db)(
       expect(archive).toMatchObject({ digest, sizeBytes: CHUNKS * MIB });
       if (!archive) throw new Error("not saved");
       // The same bytes come back, read a chunk at a time.
-      const opened = await archives.open({ archiveId: archive.id });
+      const opened = await archives.open({ archive });
       const response = await fetch(opened.from.url, {
         headers: { ...opened.from.headers },
       });
@@ -319,6 +320,7 @@ describe.skipIf(!db)(
         tenantId,
         key: target(OTHER),
         fillId: randomUUID(),
+        maxBytes: 4 * MIB,
       });
       if (!offered) throw new Error("not offered");
       const wrong = await put(
@@ -347,6 +349,72 @@ describe.skipIf(!db)(
           commit: OTHER,
         }),
       ).toBeUndefined();
+      // A save past the most its cache may hold is answered 413 after the
+      // chunk that passed it, and the store keeps nothing of it.
+      const large = await archives.offer({
+        tenantId,
+        key: target(OTHER),
+        fillId: randomUUID(),
+        maxBytes: 3 * MIB,
+      });
+      if (!large) throw new Error("not offered");
+      const over = await put(large.to, 40).then(
+        (sent) => sent.response.status,
+        // A machine cut off mid-upload may see the reset before the answer.
+        () => 413,
+      );
+      expect(over).toBe(413);
+      expect(produced).toBeLessThan(40);
+      expect(
+        fs.existsSync(
+          path.join(root, projectId, "review", "pnpm", `${OTHER}.tar`),
+        ),
+      ).toBe(false);
+      expect(
+        await archives.saved({
+          ...large,
+          machine: { digest: "0".repeat(64), sizeBytes: 40 * MIB },
+        }),
+      ).toBe(false);
+      // A store whose archive grew since Work recorded it: the machine is
+      // sent no more than the recorded size before the stream is cut.
+      const recorded = await archives.find({
+        projectId,
+        environment: "review",
+        cache: "pnpm",
+        commit: COMMIT,
+      });
+      if (!recorded) throw new Error("the first test saved one");
+      const file = path.join(
+        root,
+        projectId,
+        "review",
+        "pnpm",
+        `${COMMIT}.tar`,
+      );
+      fs.appendFileSync(file, Buffer.alloc(8 * MIB, 9));
+      const grown = await archives.open({ archive: recorded });
+      const stream = await fetch(grown.from.url, {
+        headers: { ...grown.from.headers },
+      });
+      let got = 0;
+      const cut = await (async () => {
+        const reader = stream.body?.getReader();
+        for (;;) {
+          const next = await reader?.read();
+          if (!next || next.done) return false;
+          got += next.value.byteLength;
+        }
+      })().catch(() => true);
+      expect(cut).toBe(true);
+      expect(got).toBeLessThanOrEqual(recorded.sizeBytes);
+      expect(
+        await archives.restored({
+          archive: recorded,
+          transferId: grown.transferId,
+          machine: { digest: recorded.digest, sizeBytes: got },
+        }),
+      ).toBe("mismatch");
       // An archive Work recorded that the store no longer has.
       const saved = await archives.find({
         projectId,
@@ -356,7 +424,7 @@ describe.skipIf(!db)(
       });
       if (!saved) throw new Error("the first test saved one");
       fs.rmSync(root, { recursive: true, force: true });
-      const opened = await archives.open({ archiveId: saved.id });
+      const opened = await archives.open({ archive: saved });
       const missing = await fetch(opened.from.url, {
         headers: { ...opened.from.headers },
       });

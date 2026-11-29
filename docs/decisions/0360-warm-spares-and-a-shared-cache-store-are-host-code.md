@@ -28,7 +28,8 @@ the whole project could be given to two keys before the next plan narrowed it.
   cache the live revision declares is filled there. One row per project,
   Environment and machine; asking again joins it and starts a failed one
   again. It is the project's trusted work as a fill is, at a revision that
-  went live. `fillCache` takes `machine`. Work makes the image's sandbox again
+  went live. `fillCache` takes `machine`. Either names only a machine that
+  takes its project's work: any other is refused like one Work does not know. Work makes the image's sandbox again
   every 8 hours, since a machine removes an image unused for a day (ADR 0336).
 - A plan names a spare: `{ for: [{ project }], spare: true }`. It takes only
   that project's chats that have a key, and its fills. As Work places the
@@ -55,6 +56,15 @@ revision restores that revision's archive, one that takes whatever is current
 control plane and the machine both counted the digest and size Work recorded
 at the save, and the generation then passes the size and secret checks of a
 filled one; anything else is emptied by an offline helper and the fill runs.
+A transfer's token opens one stream, used up in one statement as it begins.
+A save stops once it passed its cache's `sizeMb`, a quarter more and 64 MiB
+for the archive's format; a restore is cut off at the size Work recorded.
+An archive is unpacked as it arrives, before it is checked: on real
+containers an entry with `../`, a link to the directory above and a hard
+link out are refused, an absolute path lands in the generation, and a write
+through an absolute link lands in the throwaway container that holds the
+generation, never the host. Device nodes and setuid files do land in the
+generation, which no sandbox mounts unless its digest was verified.
 A restored copy is a fill row in a generation volume, so reservation,
 retention, retirement, pruning and reset treat it as a filled one. Only a
 trusted fill's generation is ever saved, never a chat's sandbox. With no
