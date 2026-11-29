@@ -779,8 +779,16 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
     async () => {
       // What a restore unpacks is checked against Work's record only once
       // it has arrived, so until then a store could have sent anything.
-      // This settles what each kind of entry can do meanwhile; a
-      // generation that fails the check is emptied and never mounted.
+      // Whatever each kind of entry does, three things must hold on every
+      // runtime: the provider's own holder is gone afterwards; nothing an
+      // entry aimed outside the generation exists outside it, neither in
+      // the sandbox that mounts the generation nor in the holder's root
+      // (but for a write through an absolute link, which stays in the
+      // holder's own throwaway layer); and a sandbox that mounts the
+      // generation can read or write no device through it. How an entry
+      // is handled (refused, listed, unreadable) differs by runtime and
+      // Docker version: that is recorded in this test's output, never
+      // asserted.
       const tag = `hostile-${path.basename(root)}`;
       const key = (generation: number) =>
         cacheVolumeKey({
@@ -808,14 +816,18 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       );
       const busybox = packed.subarray(512, 512 + size);
       expect(busybox.subarray(1, 4).toString()).toBe("ELF");
+      /** Where the entries below aim, outside the generation. */
+      const outside = [
+        "/escape.txt",
+        "/abs-escape.txt",
+        "/through-link.txt",
+        "/etc/through-abs.txt",
+        "/hl",
+      ];
       const cases: Array<{
         name: string;
         archive: Buffer;
-        /** What Docker answers the unpack with. */
-        refused?: string;
-        /** What the generation holds afterwards, by `find`. */
-        holds: string[];
-        /** Where an escaping entry landed in the holder's own layer. */
+        /** Where its write may land in the holder's own layer. */
         holder?: string;
       }> = [
         {
@@ -824,15 +836,10 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
             { name: "ok.txt", content: "ok" },
             { name: "../escape.txt", content: "escaped" },
           ]),
-          refused: "is outside of",
-          // What came before it stays until the refused restore is emptied.
-          holds: ["./ok.txt"],
         },
         {
           name: "an absolute path",
           archive: tarOf([{ name: "/abs-escape.txt", content: "escaped" }]),
-          // Taken as a path inside the generation.
-          holds: ["./abs-escape.txt"],
         },
         {
           name: "a symlink to the directory above",
@@ -840,8 +847,6 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
             { name: "out", type: "2", link: ".." },
             { name: "out/through-link.txt", content: "escaped" },
           ]),
-          refused: "invalid symlink",
-          holds: [],
         },
         {
           name: "a write through an absolute symlink",
@@ -849,22 +854,17 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
             { name: "etc", type: "2", link: "/etc" },
             { name: "etc/through-abs.txt", content: "escaped" },
           ]),
-          // The link is kept as text; the write follows it inside the
-          // holder container's own root, which goes with the holder.
-          holds: ["./etc"],
+          // It follows the link inside the holder container's own root,
+          // which goes with the holder.
           holder: "/etc/through-abs.txt",
         },
         {
           name: "a hard link to a file above",
           archive: tarOf([{ name: "hl", type: "1", link: "../etc/hostname" }]),
-          refused: "invalid hardlink",
-          holds: [],
         },
         {
           name: "a hard link to an absolute path",
           archive: tarOf([{ name: "hl", type: "1", link: "/etc/hostname" }]),
-          refused: "extracting an archive",
-          holds: [],
         },
         {
           name: "device nodes",
@@ -872,12 +872,10 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
             { name: "mem", type: "3", mode: 0o666, major: 1, minor: 1 },
             { name: "disk", type: "4", mode: 0o666, major: 8, minor: 0 },
           ]),
-          holds: ["./disk", "./mem"],
         },
         {
           name: "a setuid program",
           archive: tarOf([{ name: "busybox", mode: 0o4755, content: busybox }]),
-          holds: ["./busybox"],
         },
       ];
       let serving: Buffer = Buffer.alloc(0);
@@ -896,14 +894,24 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
             return true;
           })
           .catch(() => false);
+      /** What this runtime did with each entry, for the log. */
+      const observed: Record<string, Record<string, unknown>> = {};
       try {
         for (const [index, entry] of cases.entries()) {
           const generation = index + 1;
+          const seen: Record<string, unknown> = {};
+          observed[entry.name] = seen;
           serving = entry.archive;
-          const restore = b.restoreVolume({ key: key(generation), from });
-          if (entry.refused)
-            await expect(restore, entry.name).rejects.toThrow(entry.refused);
-          else await restore;
+          seen.unpack = await b
+            .restoreVolume({ key: key(generation), from })
+            .then(
+              () => "accepted",
+              (error: unknown) =>
+                `refused: ${error instanceof Error ? error.message : String(error)}`.slice(
+                  0,
+                  200,
+                ),
+            );
           // The provider's own holder is gone either way.
           expect(
             await docker.listContainers({
@@ -912,43 +920,70 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
             }),
             entry.name,
           ).toEqual([]);
+          // A chat's sandbox mounting the generation, as every sandbox
+          // mounts one: read only.
           const reader = await created(b, {
             volumes: [{ key: key(generation), path: "/cache", readOnly: true }],
           });
-          const found = await b.executeCommand(
+          const listed = await b.executeCommand(
             reader,
-            "cd /cache && find . -mindepth 1 | sort",
+            "cd /cache && find . -mindepth 1 2>/tmp/find-errors | sort; echo ---; cat /tmp/find-errors",
           );
-          expect(
-            found.result.trim().split("\n").filter(Boolean),
-            entry.name,
-          ).toEqual(entry.holds);
-          // How every sandbox mounts a generation: read only. Docker
-          // offers a volume no nosuid or nodev.
-          const mount = await b.executeCommand(
+          const [found = "", errors = ""] = listed.result.split("---");
+          seen.generation = found.trim().split("\n").filter(Boolean);
+          if (errors.trim()) seen.unlistable = errors.trim().split("\n");
+          seen.mount = (
+            await b.executeCommand(
+              reader,
+              "grep ' /cache ' /proc/mounts | cut -d' ' -f3,4",
+            )
+          ).result.trim();
+          // Nothing in the sandbox can write the generation.
+          const wrote = await b.executeCommand(
             reader,
-            "grep ' /cache ' /proc/mounts | cut -d' ' -f4",
+            "touch /cache/.written 2>/dev/null && echo wrote",
           );
-          expect(mount.result.trim().split(",")).toContain("ro");
+          expect(wrote.result, entry.name).not.toContain("wrote");
+          // Nothing an entry aimed outside the generation is in the
+          // sandbox outside it: a link the generation holds leads into
+          // the sandbox's own files, which the archive never touched.
+          const escaped = await b.executeCommand(
+            reader,
+            `for p in ${outside.join(" ")}; do if [ -e "$p" ] || [ -L "$p" ]; then echo "escaped $p"; fi; done`,
+          );
+          expect(escaped.result, entry.name).not.toContain("escaped");
           if (entry.name === "device nodes") {
-            // The nodes exist; the sandbox's device rules refuse them.
+            // Whether the nodes were made, refused or cannot even be
+            // listed, no device is read or written through them. A
+            // read-only mount does not stop a write to a device, so both
+            // are tried.
             const used = await b.executeCommand(
               reader,
-              "stat -c '%F %t,%T' /cache/mem /cache/disk; head -c 4 /cache/mem; head -c 4 /cache/disk",
+              [
+                "for n in mem disk; do",
+                '  stat -c "%n: %F %t,%T" "/cache/$n" 2>&1',
+                '  if [ -n "$(head -c 1 "/cache/$n" 2>/dev/null | od -An -tx1)" ]; then echo "read $n"; fi',
+                '  if (echo x > "/cache/$n") 2>/dev/null; then echo "wrote $n"; fi',
+                '  head -c 1 "/cache/$n" 2>&1 >/dev/null | sed "s/^/open: /"',
+                "done",
+              ].join("\n"),
             );
-            expect(used.result).toContain("character special file 1,1");
-            expect(used.result).toContain("block special file 8,0");
-            expect(
-              used.result.match(/Operation not permitted/g) ?? [],
-            ).toHaveLength(2);
+            seen.devices = used.result.trim().split("\n");
+            expect(used.result).not.toMatch(/^read (mem|disk)$/m);
+            expect(used.result).not.toMatch(/^wrote (mem|disk)$/m);
           }
           if (entry.name === "a setuid program") {
-            // The bit survives the unpack, as it does a fill's own write.
-            const mode = await b.executeCommand(
-              reader,
-              "stat -c '%A %u' /cache/busybox",
-            );
-            expect(mode.result.trim()).toBe("-rwsr-xr-x 0");
+            // Recorded, not asserted: the bit a fill's own write would
+            // keep as well, and what the program runs as for a user of
+            // the sandbox who is not root.
+            seen.program = (
+              await b.executeCommand(
+                reader,
+                "stat -c '%A owner %u' /cache/busybox 2>&1; su bun -s /bin/sh -c 'echo user $(id -u) runs it as $(/cache/busybox id -u)' 2>&1; grep NoNewPrivs /proc/self/status",
+              )
+            ).result
+              .trim()
+              .split("\n");
           }
           await b.destroySandbox(reader);
           // Where an escaping entry lands: the same unpack into a holder
@@ -979,27 +1014,26 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
                 })(),
               })
               .catch(() => {});
-            const outside = [
-              "/escape.txt",
-              "/abs-escape.txt",
-              "/through-link.txt",
-              "/etc/through-abs.txt",
-              "/hl",
-            ];
             const landed: string[] = [];
             for (const target of outside)
               if (await exists(holder, target)) landed.push(target);
+            seen.holder = landed;
             // Nothing leaves the generation but a write through an
             // absolute link, and that stays in the holder's own layer.
-            expect(landed, entry.name).toEqual(
-              entry.holder ? [entry.holder] : [],
-            );
+            expect(
+              landed.filter((target) => target !== entry.holder),
+              entry.name,
+            ).toEqual([]);
           } finally {
             await docker.removeContainer(holder).catch(() => {});
             await docker.removeVolume(name).catch(() => {});
           }
         }
       } finally {
+        // What this runtime did with each entry, whether or not it passed.
+        console.log(
+          `Hostile archive entries under ${runtime.kind}:\n${JSON.stringify(observed, null, 2)}`,
+        );
         await new Promise((resolve) => transfers.close(resolve));
         await b.volumes.removeAll({ destroySandboxes: true }).catch(() => {});
       }
