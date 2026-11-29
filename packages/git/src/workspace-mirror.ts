@@ -2,7 +2,15 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gitErrorText, nativeGit, TRANSFER_TIMEOUT_MS } from "./native-git.js";
+import {
+  gitErrorText,
+  initManagedRepository,
+  markManagedRepository,
+  nativeGit,
+  nativeGitEnvironment,
+  TRANSFER_TIMEOUT_MS,
+  wasStopped,
+} from "./native-git.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -88,11 +96,11 @@ async function ensureMirror(mirrorPath: string): Promise<void> {
     () => true,
     () => false,
   );
-  if (exists) return;
-  await fs.mkdir(mirrorPath, { recursive: true });
-  await nativeGit(mirrorPath, ["init", "--bare", "--quiet"]);
-  // Pinned refs keep what sessions stand on; nothing else is kept.
-  await nativeGit(mirrorPath, ["config", "gc.auto", "0"]);
+  // A mirror made before Work marked its repositories is marked now.
+  if (exists) return markManagedRepository(mirrorPath);
+  // Pinned refs keep what sessions stand on; nothing else is kept, and
+  // nothing is ever pruned.
+  await initManagedRepository({ path: mirrorPath, bare: true });
 }
 
 /**
@@ -113,7 +121,36 @@ export async function fetchIntoMirror(opts: {
   assertPinRef(opts.pin);
   return withMirrorLock(opts.mirrorPath, async () => {
     await ensureMirror(opts.mirrorPath);
+    // A commit id is known only when one of the mirror's own refs holds
+    // it. That the object can be read is not enough: the mirror borrows
+    // the project's origin (ADR 0356), where other chats' checkpoints and
+    // members' drafts are too, and none of those is the repository's.
     const known =
+      isCommitId(ref) &&
+      (await nativeGit(opts.mirrorPath, [
+        "rev-list",
+        "--max-count=1",
+        ref,
+        "--not",
+        "--all",
+      ]).then(
+        (beyond) => beyond.trim() === "",
+        () => false,
+      ));
+    const auth = opts.credentials
+      ? { ...opts.credentials, url: opts.url }
+      : undefined;
+    const refused = (error: unknown) =>
+      new Error(
+        `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
+      );
+    // A commit id the mirror can read but none of its refs holds may have
+    // come from what it borrows. Fetching it here would ask the remote
+    // nothing: Git sends no request for an object it can already read. So
+    // the remote is asked from a repository that holds nothing, and only
+    // a commit it serves is pinned.
+    const readable =
+      !known &&
       isCommitId(ref) &&
       (await nativeGit(opts.mirrorPath, [
         "cat-file",
@@ -123,7 +160,45 @@ export async function fetchIntoMirror(opts: {
         () => true,
         () => false,
       ));
-    if (!known) {
+    if (readable) {
+      const probe = await fs.mkdtemp(path.join(tmpdir(), "work-probe-"));
+      try {
+        await initManagedRepository({
+          path: probe,
+          bare: true,
+          objectFormat: ref.length === 64 ? "sha256" : "sha1",
+        });
+        await nativeGit(
+          probe,
+          [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            // The commit alone where the remote can leave the rest out.
+            "--depth=1",
+            "--filter=tree:0",
+            "--end-of-options",
+            opts.url,
+            ref,
+          ],
+          auth,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ).catch((error: unknown) => {
+          throw refused(error);
+        });
+      } finally {
+        await fs.rm(probe, { recursive: true, force: true });
+      }
+    }
+    if (known || readable) {
+      await nativeGit(opts.mirrorPath, [
+        "update-ref",
+        "--end-of-options",
+        opts.pin,
+        ref,
+      ]);
+    } else {
       await nativeGit(
         opts.mirrorPath,
         [
@@ -131,18 +206,15 @@ export async function fetchIntoMirror(opts: {
           "--quiet",
           "--no-tags",
           "--no-write-fetch-head",
+          "--end-of-options",
           opts.url,
           `+${ref}:${opts.pin}`,
         ],
-        opts.credentials ? { ...opts.credentials, url: opts.url } : undefined,
+        auth,
         { timeoutMs: TRANSFER_TIMEOUT_MS },
       ).catch((error: unknown) => {
-        throw new Error(
-          `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
-        );
+        throw refused(error);
       });
-    } else {
-      await nativeGit(opts.mirrorPath, ["update-ref", opts.pin, ref]);
     }
     const commit = (
       await nativeGit(opts.mirrorPath, [
@@ -167,7 +239,12 @@ export async function unpinMirrorRef(opts: {
   );
   if (!exists) return;
   await withMirrorLock(opts.mirrorPath, () =>
-    nativeGit(opts.mirrorPath, ["update-ref", "-d", opts.pin]).catch(() => ""),
+    nativeGit(opts.mirrorPath, [
+      "update-ref",
+      "-d",
+      "--end-of-options",
+      opts.pin,
+    ]).catch(() => ""),
   );
 }
 
@@ -178,11 +255,15 @@ export async function mirrorChangedFiles(opts: {
   to: string;
   limit?: number;
 }): Promise<{ files: string[]; total: number }> {
+  // Commit ids only: never a path, a revision expression, or an option.
+  if (!COMMIT.test(opts.from) || !COMMIT.test(opts.to))
+    return { files: [], total: 0 };
   const output = await nativeGit(opts.mirrorPath, [
     "diff",
     "--name-only",
     "--no-renames",
     "-z",
+    "--end-of-options",
     opts.from,
     opts.to,
   ]).catch(() => "");
@@ -204,14 +285,20 @@ export async function copyFromMirror(opts: {
   assertPinRef(opts.pin);
   assertPinRef(opts.into);
   await withMirrorLock(opts.mirrorPath, () =>
-    nativeGit(opts.repoPath, [
-      "fetch",
-      "--quiet",
-      "--no-tags",
-      "--no-write-fetch-head",
-      opts.mirrorPath,
-      `+${opts.pin}:${opts.into}`,
-    ]),
+    nativeGit(
+      opts.repoPath,
+      [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--end-of-options",
+        opts.mirrorPath,
+        `+${opts.pin}:${opts.into}`,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    ),
   );
 }
 
@@ -233,7 +320,10 @@ const MOVE_AUTHOR = [
  * mirror. `reset` discards the checkout's own commits and changes; `rebase`
  * replays its commits since `from` onto `to` (keeping uncommitted changes)
  * and, when that conflicts, puts everything back as it was so the caller
- * can tell the agent instead of losing work.
+ * can tell the agent instead of losing work. A move that was stopped for
+ * running too long, or that could not be undone, is an error and never a
+ * conflict: the checkout may then stand part way, and its caller puts it
+ * back before anything reads its files as work.
  */
 export async function moveCheckoutBase(opts: {
   repoPath: string;
@@ -242,6 +332,8 @@ export async function moveCheckoutBase(opts: {
   from: string;
   to: string;
   update: "reset" | "rebase";
+  /** How long the move's own Git command may run; minutes when left out. */
+  timeoutMs?: number;
 }): Promise<BaseMoveOutcome> {
   await copyFromMirror({
     mirrorPath: opts.mirrorPath,
@@ -249,25 +341,50 @@ export async function moveCheckoutBase(opts: {
     repoPath: opts.repoPath,
     into: "refs/work/base",
   });
+  for (const id of [opts.from, opts.to])
+    if (!COMMIT.test(id))
+      throw new Error("A workspace's base is named by a full commit id");
+  // The new base is what was just fetched, not any commit the copy can read.
+  await nativeGit(opts.repoPath, [
+    "merge-base",
+    "--is-ancestor",
+    opts.to,
+    "refs/work/base",
+  ]).catch(() => {
+    throw new Error(
+      `The workspace's new base ${opts.to.slice(0, 12)} is not in what was fetched from the project's remote`,
+    );
+  });
   const head = async () =>
     (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim();
+  const budget = opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined;
   if (opts.update === "reset") {
-    await nativeGit(opts.repoPath, ["reset", "--quiet", "--hard", opts.to]);
+    await nativeGit(
+      opts.repoPath,
+      ["reset", "--quiet", "--hard", "--end-of-options", opts.to],
+      undefined,
+      budget,
+    );
     await nativeGit(opts.repoPath, ["clean", "-fdq"]);
     return { status: "moved", head: await head() };
   }
   try {
-    await nativeGit(opts.repoPath, [
-      ...MOVE_AUTHOR,
-      "rebase",
-      "--quiet",
-      "--autostash",
-      "--onto",
-      opts.to,
-      opts.from,
-    ]);
+    await nativeGit(
+      opts.repoPath,
+      [
+        ...MOVE_AUTHOR,
+        "rebase",
+        "--quiet",
+        "--autostash",
+        "--onto",
+        opts.to,
+        opts.from,
+      ],
+      undefined,
+      budget,
+    );
     return { status: "moved", head: await head() };
-  } catch {
+  } catch (error) {
     const files = (
       await nativeGit(opts.repoPath, [
         "diff",
@@ -277,9 +394,35 @@ export async function moveCheckoutBase(opts: {
     )
       .split("\n")
       .filter(Boolean);
-    await nativeGit(opts.repoPath, ["rebase", "--abort"]).catch(() => "");
+    const undone = await nativeGit(opts.repoPath, ["rebase", "--abort"]).then(
+      () => true,
+      () => false,
+    );
+    // Stopped for taking too long is not a conflict: nothing says the
+    // commits clash, and telling the agent so would be false.
+    if (wasStopped(error))
+      throw new Error(
+        "Moving the workspace onto its new base took too long and was stopped",
+      );
+    if (!undone && (await rebaseInProgress(opts.repoPath)))
+      throw new Error(
+        `The workspace could not be put back after its move onto a new base failed: ${gitErrorText(error)}`,
+      );
     return { status: "conflict", head: await head(), files };
   }
+}
+
+/** Whether a rebase stands part way in the checkout at `repoPath`. */
+export async function rebaseInProgress(repoPath: string): Promise<boolean> {
+  for (const state of ["rebase-merge", "rebase-apply"])
+    if (
+      await fs.access(path.join(repoPath, ".git", state)).then(
+        () => true,
+        () => false,
+      )
+    )
+      return true;
+  return false;
 }
 
 /**
@@ -316,12 +459,11 @@ export async function buildSeedPack(opts: {
     // A repository of its own that borrows the copy's objects and ends
     // history at the base, so the walk below stops there without a ref or
     // a shallow file ever being written into the copy itself.
-    await nativeGit(directory, [
-      "init",
-      "--bare",
-      "--quiet",
-      ...(opts.base.length === 64 ? ["--object-format=sha256"] : []),
-    ]);
+    await initManagedRepository({
+      path: directory,
+      bare: true,
+      objectFormat: opts.base.length === 64 ? "sha256" : "sha1",
+    });
     await fs.writeFile(
       path.join(directory, "objects", "info", "alternates"),
       `${objects}\n`,
@@ -438,11 +580,12 @@ function assertPinRef(ref: string): void {
 }
 
 /** Run Git and collect its binary standard output (a pack may be large). */
-function gitOutput(opts: {
+async function gitOutput(opts: {
   cwd: string;
   args: readonly string[];
   input?: string;
 }): Promise<Uint8Array> {
+  const env = await nativeGitEnvironment({ cwd: opts.cwd });
   return new Promise((resolve, reject) => {
     const child = execFile(
       "git",
@@ -451,7 +594,7 @@ function gitOutput(opts: {
         encoding: "buffer",
         maxBuffer: 2 * 1024 * 1024 * 1024,
         timeout: 15 * 60_000,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env,
       },
       (error, stdout) => {
         if (error) reject(error);

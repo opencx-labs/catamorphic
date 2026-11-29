@@ -1,5 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -12,10 +13,68 @@ export interface NativeGitAuth {
 }
 
 /** The oldest Git every command Work runs is known to work with. */
-const MINIMUM_GIT = [2, 30] as const;
+const MINIMUM_GIT = [2, 32] as const;
 
 /** How long a command that moves a whole history may run. */
 export const TRANSFER_TIMEOUT_MS = 2 * 60 * 60_000;
+
+/**
+ * How long a command that writes or reads a whole working tree may run: a
+ * large repository's files take minutes to write out, and a command killed
+ * part way leaves the tree half written.
+ */
+export const CHECKOUT_TIMEOUT_MS = 30 * 60_000;
+
+/** The commands whose cost follows the size of the working tree. */
+const WORKING_TREE_COMMANDS: ReadonlySet<string> = new Set([
+  "add",
+  "checkout",
+  "clean",
+  "commit",
+  "diff",
+  "grep",
+  "ls-files",
+  "merge",
+  "read-tree",
+  "rebase",
+  "reset",
+  "restore",
+  "stash",
+  "status",
+]);
+
+const NETWORK_COMMANDS: ReadonlySet<string> = new Set([
+  "fetch",
+  "push",
+  "clone",
+  "ls-remote",
+]);
+
+/** The Git command an argument list runs: the first that is not an option. */
+function commandOf(args: readonly string[]): string {
+  return args.find((arg) => !arg.startsWith("-") && !arg.includes("=")) ?? "";
+}
+
+/** How long a command may run when its caller names no budget. */
+function budgetFor(args: readonly string[]): number {
+  const command = commandOf(args);
+  return NETWORK_COMMANDS.has(command)
+    ? 15 * 60_000
+    : WORKING_TREE_COMMANDS.has(command)
+      ? CHECKOUT_TIMEOUT_MS
+      : 60_000;
+}
+
+/** Whether Git was stopped for running past its budget, not by its own error. */
+export function wasStopped(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === "object" &&
+    (("killed" in error && error.killed === true) ||
+      ("signal" in error &&
+        (error.signal === "SIGTERM" || error.signal === "SIGKILL")))
+  );
+}
 
 /** The Git program is missing on this machine, or too old for Work. */
 export class NativeGitUnavailableError extends Error {
@@ -67,19 +126,189 @@ export async function assertNativeGit(): Promise<{ version: string }> {
   return { version };
 }
 
-function gitEnvironment(auth?: NativeGitAuth): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
+/**
+ * The file that marks a repository as one Work made and manages: a chat's
+ * copy, a project's own copy, a bare origin, a mirror, a cache, a scratch
+ * repository. It sits in the Git directory, which no sandbox mounts.
+ */
+const MANAGED_MARKER = "work-managed";
+
+const exists = (file: string) =>
+  fs.access(file).then(
+    () => true,
+    () => false,
+  );
+
+/** Whether the repository at `repoPath` is one Work manages. */
+export async function isManagedRepository(repoPath: string): Promise<boolean> {
+  return (
+    (await exists(path.join(repoPath, ".git", MANAGED_MARKER))) ||
+    (await exists(path.join(repoPath, MANAGED_MARKER)))
+  );
+}
+
+/**
+ * Mark the repository at `repoPath` as one Work manages, so every Git
+ * command there runs with the environment Work builds for it and none of
+ * the service account's. Nothing is written where there is no repository.
+ * Never call it on a person's own folder.
+ */
+export async function markManagedRepository(repoPath: string): Promise<void> {
+  const worktree = path.join(repoPath, ".git");
+  const gitdir = (await fs.stat(worktree).catch(() => null))?.isDirectory()
+    ? worktree
+    : (await exists(path.join(repoPath, "HEAD"))) &&
+        (await exists(path.join(repoPath, "objects")))
+      ? repoPath
+      : null;
+  if (!gitdir) return;
+  const marker = path.join(gitdir, MANAGED_MARKER);
+  if (!(await exists(marker))) await fs.writeFile(marker, "");
+}
+
+/**
+ * What a managed repository's Git may inherit from the process that runs
+ * Work: where programs and temporary files are, the locale, and how to
+ * reach the network. Nothing named `GIT_*` beyond the two that only name
+ * certificate files, so no inherited variable can point Git at another
+ * repository, configuration, editor, or helper.
+ */
+const INHERITED = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "SYSTEMROOT",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "GIT_SSL_CAINFO",
+  "GIT_SSL_CAPATH",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "no_proxy",
+  "all_proxy",
+] as const;
+
+/**
+ * The configuration every command in a managed repository runs with, over
+ * whatever the repository's own configuration says. What an agent commits
+ * (`.gitattributes`, `.lfsconfig`, hooks it names) is data there: no
+ * filter, hook, signing program, or credential helper of the machine runs
+ * for it, and Git speaks only the transports Work itself uses.
+ */
+const MANAGED_CONFIG: ReadonlyArray<readonly [string, string]> = [
+  // Who Work is when a command names no author of its own (`-c` on the
+  // command still wins): never whoever the service account is.
+  ["user.name", "Work"],
+  ["user.email", "system@work.software"],
+  ["core.hooksPath", devNull],
+  ["core.attributesFile", devNull],
+  ["core.excludesFile", devNull],
+  ["core.fsmonitor", "false"],
+  ["credential.helper", ""],
+  ["commit.gpgSign", "false"],
+  ["tag.gpgSign", "false"],
+  // Large-file storage is the filter machines most often have installed
+  // for every repository; it would fetch from an address the files name.
+  ["filter.lfs.smudge", ""],
+  ["filter.lfs.clean", ""],
+  ["filter.lfs.process", ""],
+  ["filter.lfs.required", "false"],
+  ["submodule.recurse", "false"],
+  ["fetch.recurseSubmodules", "false"],
+  // Copies borrow from one another: nothing is repacked or pruned.
+  ["gc.auto", "0"],
+  // A code host over HTTPS (or HTTP, on a private network or a test), and
+  // the local paths Work passes between its own repositories. Nothing
+  // else: no `ext::`, `ssh://`, `git://` or helper of any other name.
+  ["protocol.allow", "never"],
+  ["protocol.https.allow", "always"],
+  ["protocol.http.allow", "always"],
+  ["protocol.file.allow", "always"],
+  // Work made these repositories under its own data folder; who owns the
+  // folder on disk (a restored volume) decides nothing here.
+  ["safe.directory", "*"],
+];
+
+export interface NativeGitOptions {
+  timeoutMs?: number;
+  /**
+   * Whether the repository is one Work manages. Left out, the repository
+   * says so itself (see {@link markManagedRepository}); a person's own
+   * folder keeps the person's configuration.
+   */
+  managed?: boolean;
+  /**
+   * Let Git look for a repository above `cwd`, as it does on a command
+   * line. Only for finding out what a folder a person chose is part of.
+   */
+  discover?: boolean;
+}
+
+/**
+ * The environment one Git command runs in. Git never looks above `cwd`
+ * for a repository unless asked to: a folder that should be a repository
+ * and is not (a copy whose creation stopped half way) fails there instead
+ * of acting on whatever repository encloses it.
+ */
+export async function nativeGitEnvironment(input: {
+  cwd: string;
+  auth?: NativeGitAuth;
+  managed?: boolean;
+  discover?: boolean;
+}): Promise<NodeJS.ProcessEnv> {
+  const managed = input.managed ?? (await isManagedRepository(input.cwd));
+  const config: Array<readonly [string, string]> = [
+    ...(managed ? MANAGED_CONFIG : []),
+    ...(input.auth
+      ? [
+          [
+            `http.${input.auth.url}.extraHeader`,
+            `Authorization: Basic ${Buffer.from(`${input.auth.username}:${input.auth.password}`).toString("base64")}`,
+          ] as const,
+        ]
+      : []),
+  ];
+  const inherited: NodeJS.ProcessEnv = {};
+  if (managed)
+    for (const name of INHERITED) {
+      const value = process.env[name];
+      if (value !== undefined) inherited[name] = value;
+    }
+  const env: NodeJS.ProcessEnv = {
+    ...(managed ? inherited : process.env),
     GIT_OPTIONAL_LOCKS: "0",
     GIT_TERMINAL_PROMPT: "0",
-    ...(auth
+    ...(managed
       ? {
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: `http.${auth.url}.extraHeader`,
-          GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString("base64")}`,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_SYSTEM: devNull,
+          GIT_CONFIG_GLOBAL: devNull,
+          GIT_ATTR_NOSYSTEM: "1",
         }
       : {}),
+    ...(input.discover
+      ? {}
+      : {
+          GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(input.cwd)),
+        }),
   };
+  if (config.length > 0) {
+    env.GIT_CONFIG_COUNT = String(config.length);
+    for (const [index, [key, value]] of config.entries()) {
+      env[`GIT_CONFIG_KEY_${index}`] = key;
+      env[`GIT_CONFIG_VALUE_${index}`] = value;
+    }
+  }
+  return env;
 }
 
 /** Native Git runs outside the host event loop and never refreshes the index on reads. */
@@ -87,16 +316,14 @@ export async function nativeGit(
   cwd: string,
   args: readonly string[],
   auth?: NativeGitAuth,
-  options?: { timeoutMs?: number },
+  options?: NativeGitOptions,
 ): Promise<string> {
-  // Large repository transfers need a different budget from local reads.
-  const networkOperation = ["fetch", "push", "clone", "ls-remote"].includes(
-    args.find((arg) => !arg.startsWith("-") && !arg.includes("=")) ?? "",
-  );
+  // A transfer, and a command over a whole working tree, need a different
+  // budget from a local read.
   return (
     await execute("git", ["-C", cwd, ...args], {
-      env: gitEnvironment(auth),
-      timeout: options?.timeoutMs ?? (networkOperation ? 15 * 60_000 : 60_000),
+      env: await nativeGitEnvironment({ cwd, auth, ...options }),
+      timeout: options?.timeoutMs ?? budgetFor(args),
       maxBuffer: 32 * 1024 * 1024,
     }).catch((error: unknown) => {
       throw isMissingProgram(error) ? missingGit() : error;
@@ -108,10 +335,11 @@ export async function nativeGitBytes(
   cwd: string,
   args: readonly string[],
   input?: Uint8Array,
+  options?: NativeGitOptions,
 ): Promise<Uint8Array> {
   const command = execute("git", ["-C", cwd, ...args], {
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-    timeout: 60_000,
+    env: await nativeGitEnvironment({ cwd, ...options }),
+    timeout: options?.timeoutMs ?? 60_000,
     maxBuffer: 64 * 1024 * 1024,
     encoding: "buffer",
   });
@@ -154,9 +382,14 @@ export async function nativeGitStream(opts: {
   onOutput?: (chunk: Uint8Array) => void | Promise<void>;
   auth?: NativeGitAuth;
   timeoutMs?: number;
+  managed?: boolean;
 }): Promise<void> {
   const child = spawn("git", ["-C", opts.cwd, ...opts.args], {
-    env: gitEnvironment(opts.auth),
+    env: await nativeGitEnvironment({
+      cwd: opts.cwd,
+      auth: opts.auth,
+      managed: opts.managed,
+    }),
     stdio: ["pipe", "pipe", "pipe"],
   });
   const timer = setTimeout(
@@ -212,15 +445,38 @@ export async function nativeGitStream(opts: {
   }
 }
 
+/**
+ * Everything Git prints as records ended by NUL (`-z`), however many there
+ * are: a listing of a large tree is read as it comes and never held as one
+ * buffer with a cap on its size.
+ */
+export async function nativeGitRecords(
+  cwd: string,
+  args: readonly string[],
+): Promise<string[]> {
+  const records: string[] = [];
+  for await (const record of nativeGitLines({
+    cwd,
+    args,
+    separator: "\0",
+    timeoutMs: CHECKOUT_TIMEOUT_MS,
+  }))
+    records.push(record);
+  return records;
+}
+
 /** The lines Git prints, one at a time, however many there are. */
 export async function* nativeGitLines(opts: {
   cwd: string;
   args: readonly string[];
   input?: string;
   timeoutMs?: number;
+  managed?: boolean;
+  /** What ends a record; a line break when left out. */
+  separator?: string;
 }): AsyncGenerator<string> {
   const child = spawn("git", ["-C", opts.cwd, ...opts.args], {
-    env: gitEnvironment(),
+    env: await nativeGitEnvironment({ cwd: opts.cwd, managed: opts.managed }),
     stdio: ["pipe", "pipe", "pipe"],
   });
   const timer = setTimeout(
@@ -249,7 +505,7 @@ export async function* nativeGitLines(opts: {
     for await (const chunk of child.stdout) {
       if (!(chunk instanceof Uint8Array)) continue;
       const lines = (rest + decoder.decode(chunk, { stream: true })).split(
-        "\n",
+        opts.separator ?? "\n",
       );
       rest = lines.pop() ?? "";
       for (const line of lines) yield line;
@@ -313,15 +569,23 @@ export async function borrowedObjects(repoPath: string): Promise<string[]> {
 export async function initManagedRepository(opts: {
   path: string;
   bare?: boolean;
+  /** The format of its object ids; `sha1` when left out. */
+  objectFormat?: "sha1" | "sha256";
 }): Promise<void> {
   await fs.mkdir(opts.path, { recursive: true });
-  await nativeGit(opts.path, [
-    "init",
-    "--quiet",
-    "--initial-branch=main",
-    "--object-format=sha1",
-    ...(opts.bare ? ["--bare"] : []),
-  ]);
+  await nativeGit(
+    opts.path,
+    [
+      "init",
+      "--quiet",
+      "--initial-branch=main",
+      `--object-format=${opts.objectFormat ?? "sha1"}`,
+      ...(opts.bare ? ["--bare"] : []),
+    ],
+    undefined,
+    { managed: true },
+  );
+  await markManagedRepository(opts.path);
   // Copies borrow from one another, so nothing may ever be pruned behind
   // a borrower's back: Work repacks nothing on its own.
   await nativeGit(opts.path, ["config", "gc.auto", "0"]);
@@ -371,10 +635,12 @@ export async function discoverLocalFolder(input: {
     ) {
       if (
         (
-          await nativeGit(ancestor, [
-            "rev-parse",
-            "--is-bare-repository",
-          ]).catch(() => "")
+          await nativeGit(
+            ancestor,
+            ["rev-parse", "--is-bare-repository"],
+            undefined,
+            { discover: true },
+          ).catch(() => "")
         ).trim() === "true"
       )
         throw new Error("Choose a working folder, not a bare Git repository");
@@ -392,7 +658,11 @@ export async function discoverLocalFolder(input: {
     ancestor = parent;
   }
   const root = await fs.realpath(
-    (await nativeGit(requested, ["rev-parse", "--show-toplevel"])).trim(),
+    (
+      await nativeGit(requested, ["rev-parse", "--show-toplevel"], undefined, {
+        discover: true,
+      })
+    ).trim(),
   );
   const common = (
     await nativeGit(root, ["rev-parse", "--git-common-dir"])

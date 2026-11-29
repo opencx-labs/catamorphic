@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
@@ -17,6 +18,9 @@ import {
   seedPackInstallScript,
   seedPackParts,
 } from "../workspace-mirror.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const execute = promisify(execFile);
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -70,6 +74,7 @@ describe("workspace refs (ADR 0178)", () => {
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/42/head"]);
 
     const remote = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     const manager = new ProjectManager(
@@ -151,6 +156,7 @@ describe("workspace refs (ADR 0178)", () => {
     const first = await commit({ "app.ts": "two\n" }, "First push");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
     const remote = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     const manager = new ProjectManager(

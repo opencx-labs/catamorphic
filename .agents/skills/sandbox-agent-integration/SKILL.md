@@ -332,7 +332,7 @@ remotesPath }` uses `FsBackend`/`FsRemoteBackend` from `@catamorphic/git`;
 `S3ObjectStore` (`@catamorphic/s3`, ADR 0012), `ArtifactsRemoteBackend`
 (`@catamorphic/cloudflare`). Every backend reads and writes repositories with
 the Git program and moves histories as packs (ADR 0356): the host machine
-needs Git 2.30 or newer, and an `ObjectRemoteBackend` takes a `cachePath` for
-the packs of large histories.
+needs Git 2.32 or newer, and an `ObjectRemoteBackend` requires a `cachePath`
+for the packs of large histories.
 
 Run, session, and subsession HTTP routes are listed in `INTEGRATION.md`.

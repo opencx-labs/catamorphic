@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { deflate } from "node:zlib";
 import { type GitObjectType, wrapObject } from "./git-object-codec.js";
+import { nativeGitEnvironment } from "./native-git.js";
 
 const deflateBytes = promisify(deflate);
 
@@ -21,6 +22,27 @@ export interface ObjectAnswer {
   size: number;
   /** The object's content; empty when only its header was asked for. */
   data: Uint8Array;
+}
+
+/**
+ * The most one object may weigh to be read into this process's memory
+ * where its reader names no limit of its own: a repository may hold files
+ * of any size, and reading one whole must never be what exhausts the host.
+ */
+export const OBJECT_MAX_BYTES = 64 * 1024 * 1024;
+
+/** An object is larger than its reader may hold in memory. */
+export class ObjectTooLargeError extends Error {
+  constructor(
+    readonly oid: string,
+    readonly size: number | null,
+    readonly maxBytes: number,
+  ) {
+    super(
+      `Object ${oid.slice(0, 12)} is larger than the ${Math.floor(maxBytes / (1024 * 1024))} MiB that can be read here`,
+    );
+    this.name = "ObjectTooLargeError";
+  }
 }
 
 /** How long an idle reader keeps its Git process. */
@@ -50,14 +72,12 @@ class ObjectReader {
     gitdir: string,
     private readonly contents: boolean,
     private readonly closed: () => void,
+    env: NodeJS.ProcessEnv,
   ) {
     this.child = spawn(
       "git",
       ["-C", gitdir, "cat-file", contents ? "--batch" : "--batch-check"],
-      {
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-        stdio: ["pipe", "pipe", "pipe"],
-      },
+      { env, stdio: ["pipe", "pipe", "pipe"] },
     );
     this.child.stdout.on("data", (chunk: Buffer) => this.receive(chunk));
     this.child.stderr.on("data", () => {});
@@ -192,16 +212,31 @@ class ObjectReader {
 }
 
 const readers = new Map<string, ObjectReader>();
+/** Readers being started, so two askers at once share one. */
+const starting = new Map<string, Promise<ObjectReader>>();
 
-function reader(gitdir: string, contents: boolean): ObjectReader {
+function reader(gitdir: string, contents: boolean): Promise<ObjectReader> {
   const key = `${contents ? "contents" : "headers"}\0${path.resolve(gitdir)}`;
   const current = readers.get(key);
-  if (current?.usable) return current;
-  const created: ObjectReader = new ObjectReader(gitdir, contents, () => {
-    if (readers.get(key) === created) readers.delete(key);
-  });
-  readers.set(key, created);
-  return created;
+  if (current?.usable) return Promise.resolve(current);
+  const pending = starting.get(key);
+  if (pending) return pending;
+  const started = nativeGitEnvironment({ cwd: gitdir })
+    .then((env) => {
+      const created: ObjectReader = new ObjectReader(
+        gitdir,
+        contents,
+        () => {
+          if (readers.get(key) === created) readers.delete(key);
+        },
+        env,
+      );
+      readers.set(key, created);
+      return created;
+    })
+    .finally(() => starting.delete(key));
+  starting.set(key, started);
+  return started;
 }
 
 /**
@@ -209,14 +244,19 @@ function reader(gitdir: string, contents: boolean): ObjectReader {
  * repository as it is now (the objects it borrows included), and `stop`
  * ends its Git process.
  */
-export function openObjectReader(input: {
+export async function openObjectReader(input: {
   gitdir: string;
   contents: boolean;
-}): {
+}): Promise<{
   ask(name: string): Promise<ObjectAnswer | null>;
   stop(): void;
-} {
-  const opened = new ObjectReader(input.gitdir, input.contents, () => {});
+}> {
+  const opened = new ObjectReader(
+    input.gitdir,
+    input.contents,
+    () => {},
+    await nativeGitEnvironment({ cwd: input.gitdir }),
+  );
   return {
     ask: (name) => opened.ask(name),
     stop: () => opened.stop(),
@@ -224,19 +264,29 @@ export function openObjectReader(input: {
 }
 
 /** An object's type and size in the repository at `gitdir`, or null when absent. */
-export function objectHeader(input: {
+export async function objectHeader(input: {
   gitdir: string;
   name: string;
 }): Promise<ObjectAnswer | null> {
-  return reader(input.gitdir, false).ask(input.name);
+  return (await reader(input.gitdir, false)).ask(input.name);
 }
 
-/** An object's content in the repository at `gitdir`, or null when absent. */
-export function objectContent(input: {
+/**
+ * An object's content in the repository at `gitdir`, or null when absent.
+ * Its size is asked first: one over `maxBytes` (see
+ * {@link OBJECT_MAX_BYTES}) is refused before a byte of it is read.
+ */
+export async function objectContent(input: {
   gitdir: string;
   name: string;
+  maxBytes?: number;
 }): Promise<ObjectAnswer | null> {
-  return reader(input.gitdir, true).ask(input.name);
+  const maxBytes = input.maxBytes ?? OBJECT_MAX_BYTES;
+  const header = await objectHeader(input);
+  if (!header) return null;
+  if (header.size > maxBytes)
+    throw new ObjectTooLargeError(header.oid, header.size, maxBytes);
+  return (await reader(input.gitdir, true)).ask(input.name);
 }
 
 /** Stop the Git processes reading a repository that is about to be removed. */

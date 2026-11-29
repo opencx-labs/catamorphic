@@ -1,7 +1,7 @@
-import nodeFs from "node:fs";
+import nodeFs, { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { draftRef } from "@catamorphic/workflow/project-layout";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { wrapObject } from "../git-object-codec.js";
@@ -37,6 +37,9 @@ import {
   parseTree,
   serializeTree,
 } from "../origin-objects.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const TENANT = "11111111-1111-4111-8111-111111111111";
 const PROJECT = "22222222-2222-4222-8222-222222222222";
@@ -153,7 +156,7 @@ describe("store conformance probe", () => {
     expect(await inner.has("conformance/x")).toBe(false);
     const manager = new ProjectManager(
       new FsBackend(await fs.mkdtemp(path.join(os.tmpdir(), "lax-"))),
-      new ObjectRemoteBackend({ store: lax }),
+      new ObjectRemoteBackend({ store: lax, cachePath: originCache() }),
     );
     await expect(
       manager.openDraft({
@@ -180,7 +183,7 @@ describe("store conformance probe", () => {
     };
     const manager = new ProjectManager(
       new FsBackend(await fs.mkdtemp(path.join(os.tmpdir(), "flaky-"))),
-      new ObjectRemoteBackend({ store: flaky }),
+      new ObjectRemoteBackend({ store: flaky, cachePath: originCache() }),
     );
     await expect(manager.draftSupport()).rejects.toThrow("store unreachable");
     expect(await manager.draftSupport()).toEqual({ supported: true });
@@ -198,7 +201,11 @@ describe("store conformance probe", () => {
 for (const [label, makeOrigin] of [
   [
     "object store",
-    () => new ObjectRemoteBackend({ store: new InMemoryObjectStore() }),
+    () =>
+      new ObjectRemoteBackend({
+        store: new InMemoryObjectStore(),
+        cachePath: originCache(),
+      }),
   ],
   [
     "bare repository",

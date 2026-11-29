@@ -4,18 +4,29 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
+import { closeObjectReaders, ObjectTooLargeError } from "../git-objects.js";
 import { fetchRemote, push } from "../git-sync.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import {
   assertNativeGit,
   NativeGitUnavailableError,
   nativeGit,
+  nativeGitBytes,
+  nativeGitStream,
 } from "../native-git.js";
+import { NativeProjectRepo } from "../native-project-repo.js";
+import { cloneFromRemote, fetchFromRemote, pushToRemote } from "../network.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+import { OriginDraftRepo } from "../origin-draft.js";
+import { GitObjectCache } from "../origin-objects.js";
 import { ProjectManager } from "../project-manager.js";
 import { RefMovedError } from "../ref-moved-error.js";
 import type { RemoteBackend } from "../types.js";
-import { fetchIntoMirror } from "../workspace-mirror.js";
+import {
+  fetchIntoMirror,
+  moveCheckoutBase,
+  rebaseInProgress,
+} from "../workspace-mirror.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -98,6 +109,130 @@ describe("the Git program on this machine", () => {
       await fs.rm(process.env.PATH, { recursive: true, force: true });
       process.env.PATH = saved;
     }
+  });
+
+  it("refuses a Git older than the one its commands need, and says which that is", async () => {
+    // 2.32 is the first Git that takes its global configuration's place
+    // from the environment, which a managed repository relies on.
+    const saved = process.env.PATH;
+    const old = await fs.mkdtemp(path.join(os.tmpdir(), "old-git-"));
+    await fs.writeFile(
+      path.join(old, "git"),
+      "#!/bin/sh\necho 'git version 2.31.8'\n",
+      { mode: 0o755 },
+    );
+    process.env.PATH = old;
+    try {
+      await expect(assertNativeGit()).rejects.toThrow(
+        "Work needs Git 2.32 or newer, and this machine has Git 2.31.8",
+      );
+    } finally {
+      process.env.PATH = saved;
+      await fs.rm(old, { recursive: true, force: true });
+    }
+    expect((await assertNativeGit()).version).toMatch(/^\d+\.\d+/);
+  });
+});
+
+describe("values that reach Git are what they claim to be", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-args-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("refuses a ref name that reads as an option, and an id that is not one, in an origin on disk", async () => {
+    const remote = new FsRemoteBackend(path.join(directory, "origins"));
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "projects")),
+      remote,
+    );
+    const repo = await manager.create(TENANT, PROJECT, { name: "checked" });
+    const main = await repo.resolveRef("HEAD");
+    await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+      for (const ref of ["-d", "--stdin", "-refs/heads/x"]) {
+        await expect(origin.resolveRef(ref)).rejects.toThrow(/Invalid ref/);
+        await expect(origin.updateRef({ ref, sha: main })).rejects.toThrow(
+          /Invalid ref/,
+        );
+        await expect(origin.deleteRef({ ref })).rejects.toThrow(/Invalid ref/);
+        await expect(origin.listRefs(ref)).rejects.toThrow(/Invalid ref/);
+      }
+      for (const sha of ["--stdin", "HEAD", "refs/heads/main", `${main}:x`]) {
+        await expect(
+          origin.updateRef({ ref: "refs/heads/x", sha }),
+        ).rejects.toThrow(/Invalid object id/);
+        await expect(
+          origin.updateRef({ ref: "refs/heads/x", sha: main, expected: sha }),
+        ).rejects.toThrow(/Invalid object id/);
+        await expect(origin.readObject(sha)).rejects.toThrow(
+          /Invalid object id/,
+        );
+        expect(await origin.hasObject(sha)).toBe(false);
+        await expect(
+          origin.receive({ repoPath: repo.repoPath, commit: sha }),
+        ).rejects.toThrow(/Invalid object id/);
+        await expect(
+          origin.send({ repoPath: repo.repoPath, commit: sha }),
+        ).rejects.toThrow(/Invalid object id/);
+      }
+      await expect(
+        origin.receive({ repoPath: "--upload-pack=x", commit: main }),
+      ).rejects.toThrow(/cannot be passed to Git/);
+      expect(await origin.resolveRef("refs/heads/x")).toBeNull();
+      expect(await origin.resolveRef("refs/heads/main")).toBe(main);
+    });
+    // A copy's own branches too.
+    await expect(repo.createBranch("-x")).rejects.toThrow(/Invalid ref/);
+    await expect(repo.moveBranch("main", "HEAD")).rejects.toThrow(
+      /Invalid object id/,
+    );
+    await expect(repo.checkout("--orphan")).rejects.toThrow(
+      /cannot be passed to Git/,
+    );
+    await repo.dispose();
+  });
+
+  it("takes an address that starts with a dash as an address, never as an option", async () => {
+    const work = path.join(directory, "copy");
+    await fs.mkdir(work);
+    await git(work, ["init", "--quiet", "--initial-branch=main"]);
+    // `--upload-pack=touch <file>` would run a program were it an option.
+    const marker = path.join(directory, "ran");
+    const address = `--upload-pack=touch ${marker}`;
+    await expect(
+      fetchIntoMirror({
+        mirrorPath: path.join(directory, "mirror.git"),
+        url: address,
+        ref: "main",
+        pin: "refs/sessions/x",
+      }),
+    ).rejects.toThrow(/Could not fetch/);
+    await expect(
+      cloneFromRemote({ repoPath: work, managed: true, url: address }),
+    ).rejects.toThrow();
+    await expect(
+      fetchFromRemote({ repoPath: work, url: address, branch: "main" }),
+    ).rejects.toThrow();
+    await expect(
+      pushToRemote({
+        repoPath: work,
+        url: address,
+        ownership: "owned",
+        ref: "main",
+        remoteBranch: "main",
+      }),
+    ).rejects.toThrow();
+    expect(
+      await fs.access(marker).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(false);
   });
 });
 
@@ -280,6 +415,188 @@ describe.each([
       // The pull request reached the origin as a few objects, not a pack
       // of the history again.
       expect(await packsStored()).toBe(packsBefore);
+    });
+
+    it("starts no chat on a commit that is another chat's, only on the repository's", async () => {
+      await deliver();
+      const mirrorPath = manager.mirrorPath({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      if (!mirrorPath) throw new Error("no mirror");
+      // Another chat's checkpoint is in the origin the mirror borrows
+      // from, so the mirror can read it. It is not the repository's.
+      const theirs = await remote.withOrigin(TENANT, PROJECT, (origin) =>
+        origin.resolveRef(`refs/heads/sessions/${SESSION}`),
+      );
+      expect(theirs).toMatch(/^[0-9a-f]{40}$/);
+      // On disk the mirror reads it outright; an object store's cache
+      // holds it only once this machine has fetched it.
+      if (!store)
+        await git(mirrorPath, ["cat-file", "-e", `${theirs}^{commit}`]);
+      await expect(
+        fetchIntoMirror({
+          mirrorPath,
+          url: upstream.url,
+          ref: theirs ?? "",
+          pin: "refs/sessions/other",
+        }),
+      ).rejects.toThrow(/Could not fetch/);
+      expect(
+        await git(mirrorPath, ["for-each-ref", "refs/sessions/other"]),
+      ).toBe("");
+      // A commit the mirror's own refs hold is known without asking.
+      expect(
+        await fetchIntoMirror({
+          mirrorPath,
+          url: path.join(directory, "gone.git"),
+          ref: upstream.feature,
+          pin: "refs/sessions/again",
+        }),
+      ).toEqual({ commit: upstream.feature });
+      // So is a commit of the project's own main, and one the remote
+      // vouches for though no ref of the mirror holds it yet.
+      const older = await git(upstream.url, ["rev-parse", "main~2"]);
+      expect(
+        await fetchIntoMirror({
+          mirrorPath,
+          url: path.join(directory, "gone.git"),
+          ref: older,
+          pin: "refs/sessions/older",
+        }),
+      ).toEqual({ commit: older });
+      // And a session is not put on a base that is not in what was fetched.
+      await expect(
+        manager.setSessionBase({
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: "0a1b2c3d-4e5f-6789-abcd-ef0123456790",
+          pin: "refs/sessions/again",
+          commit: theirs ?? "",
+        }),
+      ).rejects.toThrow(/is not in the project's history/);
+    });
+
+    it("never acts on the project's own repository when a chat's folder holds none", async () => {
+      await deliver();
+      const project = path.join(directory, "one", "projects", TENANT, PROJECT);
+      const copy = path.join(project, "dev", `session-${SESSION}`);
+      const before = {
+        main: await git(project, ["rev-parse", "refs/heads/main"]),
+        head: await git(project, ["rev-parse", "HEAD"]),
+        status: await git(project, ["status", "--porcelain"]),
+        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
+      };
+      expect(before.main).toBe(upstream.main);
+      // The chat's folder outlives its repository: a removal that stopped
+      // half way. It sits inside the project's own copy.
+      await fs.rm(path.join(copy, ".git"), { recursive: true, force: true });
+      // Git does not look above the folder for a repository to use.
+      await expect(git(copy, ["rev-parse", "HEAD"])).rejects.toThrow(
+        /not a git repository/i,
+      );
+      const commit = await deliver();
+      expect({
+        main: await git(project, ["rev-parse", "refs/heads/main"]),
+        head: await git(project, ["rev-parse", "HEAD"]),
+        status: await git(project, ["status", "--porcelain"]),
+        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
+      }).toEqual(before);
+      // The copy was made again, and stands on the branch.
+      const again = await manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+      });
+      try {
+        expect(again.repoPath).toBe(copy);
+        expect(await git(copy, ["rev-parse", "HEAD^"])).toBe(commit);
+        expect(await again.readFile("src/feature.ts")).toBe("export {};\n");
+      } finally {
+        await again.dispose();
+      }
+    });
+
+    it("never saves a tree a base move left part way, and calls a stopped move by its name", async () => {
+      const base = await deliver();
+      const args = { tenantId: TENANT, projectId: PROJECT, sessionId: SESSION };
+      const copy = await manager.openSession(args);
+      const copyPath = copy.repoPath;
+      await copy.dispose();
+      const checkpoint = await git(copyPath, ["rev-parse", "refs/heads/main"]);
+      // Two commits that change the same line: replaying one onto the
+      // other stops on a conflict. The move's process dies there, with the
+      // rebase in progress and HEAD off the session's branch.
+      const printed = (bytes: Uint8Array) =>
+        new TextDecoder().decode(bytes).trim();
+      const commitOf = async (text: string) => {
+        const blob = printed(
+          await nativeGitBytes(
+            copyPath,
+            ["hash-object", "-w", "--stdin"],
+            new TextEncoder().encode(text),
+          ),
+        );
+        const tree = printed(
+          await nativeGitBytes(
+            copyPath,
+            ["mktree"],
+            new TextEncoder().encode(`100644 blob ${blob}\tCHANGES.md\n`),
+          ),
+        );
+        return git(copyPath, [
+          ...person,
+          "commit-tree",
+          tree,
+          "-p",
+          base,
+          "-m",
+          text,
+        ]);
+      };
+      const ours = await commitOf("ours\n");
+      const theirs = await commitOf("theirs\n");
+      await git(copyPath, ["update-ref", "--no-deref", "HEAD", ours]);
+      await git(copyPath, ["reset", "--hard", "--quiet"]);
+      await expect(
+        git(copyPath, [...person, "rebase", "--quiet", "--onto", theirs, base]),
+      ).rejects.toThrow();
+      expect(await rebaseInProgress(copyPath)).toBe(true);
+      expect(
+        await fs.readFile(path.join(copyPath, "CHANGES.md"), "utf8"),
+      ).toMatch(/<<<<<<<|theirs/);
+      // The next save does not take those files for the chat's work.
+      const saved = await manager.checkpointSession({
+        ...args,
+        message: "Save the workspace",
+        author: AUTHOR,
+        base,
+      });
+      expect(saved).toBe(checkpoint);
+      expect(await rebaseInProgress(copyPath)).toBe(false);
+      expect(await git(copyPath, ["symbolic-ref", "HEAD"])).toBe(
+        "refs/heads/main",
+      );
+      expect(await git(copyPath, ["status", "--porcelain"])).toBe("");
+      expect(
+        await fs.readFile(path.join(copyPath, "src/feature.ts"), "utf8"),
+      ).toBe("export {};\n");
+      // A move stopped for running too long is an error, not a conflict.
+      const mirrorPath =
+        manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT }) ?? "";
+      await git(copyPath, ["update-ref", "--no-deref", "HEAD", ours]);
+      await git(copyPath, ["reset", "--hard", "--quiet"]);
+      await expect(
+        moveCheckoutBase({
+          repoPath: copyPath,
+          mirrorPath,
+          pin: `refs/sessions/${SESSION}`,
+          from: base,
+          to: base,
+          update: "rebase",
+          timeoutMs: 1,
+        }),
+      ).rejects.toThrow(/took too long and was stopped/);
     });
 
     it("saves a chat's work and brings it back on another machine", async () => {
@@ -529,6 +846,158 @@ describe("an origin in an object store (ADR 0356)", () => {
     }
   });
 
+  it("brings a pack again when its file is gone, though its mark says it arrived", async () => {
+    const { large } = await mixedHistory();
+    const reader = backend("reader");
+    await reader.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.readObject(large),
+    );
+    // Something removed the pack from under the cache: a cleaner, a
+    // restore that skipped large files.
+    const packs: string[] = [];
+    for await (const file of fs.glob(
+      path.join(directory, "reader", "**", "objects", "pack", "pack-*"),
+    ))
+      packs.push(file);
+    expect(packs.length).toBeGreaterThan(0);
+    for (const file of packs) await fs.rm(file, { force: true });
+    // Later: no Git process still holds the removed files open.
+    for await (const cache of fs.glob(
+      path.join(directory, "reader", "**", "*.git"),
+    ))
+      closeObjectReaders(cache);
+    await reader.withOrigin(TENANT, PROJECT, async (origin) => {
+      expect((await origin.readObject(large)).type).toBe("commit");
+      const target = path.join(directory, "after");
+      await fs.mkdir(target);
+      await git(target, ["init", "--quiet"]);
+      await origin.send({ repoPath: target, commit: large });
+      await git(target, ["update-ref", "refs/heads/main", large]);
+      await git(target, ["fsck", "--connectivity-only"]);
+    });
+  });
+
+  it("refuses to read into memory an object larger than its reader allows, before reading it", async () => {
+    const { large } = await mixedHistory();
+    for (const origin of ["store", "disk"] as const) {
+      const remote: RemoteBackend =
+        origin === "store"
+          ? backend("reader-cap")
+          : new FsRemoteBackend(path.join(directory, "disk-origins"));
+      if (origin === "disk") {
+        const manager = new ProjectManager(
+          new FsBackend(path.join(directory, "disk-projects")),
+          remote,
+        );
+        const repo = await manager.create(TENANT, PROJECT, { name: "disk" });
+        await repo.writeFile("big.bin", "x".repeat(300_000));
+        await repo.commit("Big", AUTHOR);
+        await push({ dev: repo, remote, tenantId: TENANT, projectId: PROJECT });
+        await repo.dispose();
+      }
+      await remote.withOrigin(TENANT, PROJECT, async (held) => {
+        const tip = await held.resolveRef("refs/heads/main");
+        expect(tip).toMatch(/^[0-9a-f]{40}$/);
+        // The commit itself is small and is read; a limit below its size
+        // refuses it, by a name its caller can tell apart.
+        expect((await held.readObject(tip ?? "")).type).toBe("commit");
+        await expect(
+          held.readObject(tip ?? "", { maxBytes: 8 }),
+        ).rejects.toBeInstanceOf(ObjectTooLargeError);
+      });
+      // A draft asks before it reads: a file over the limit is refused
+      // with the file's name, not after it was loaded.
+      const draft = new OriginDraftRepo({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        externalUserId: null,
+        remote,
+        cache: new GitObjectCache(),
+      });
+      const file = origin === "store" ? "data/1/1.txt" : "big.bin";
+      await expect(
+        draft.readBlobAtRef("refs/heads/main", file, { maxBytes: 3 }),
+      ).rejects.toThrow(
+        `Project file '${file}' exceeds the 3-byte snapshot limit`,
+      );
+      expect(
+        (await draft.readBlobAtRef("refs/heads/main", file))?.byteLength,
+      ).toBeGreaterThan(3);
+    }
+    expect(large).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("clears what a stopped process left in the cache and in the store, and nothing in use", async () => {
+    const hoursAgo = (hours: number) =>
+      new Date(Date.now() - hours * 3_600_000);
+    // In the store: parts of two uploads that never got a description,
+    // one long abandoned and one that began a moment ago.
+    const base = `${TENANT}/${PROJECT}`;
+    const id = (began: Date) =>
+      `${began.getTime().toString(36)}-11111111-2222-4333-8444-555555555555`;
+    const abandoned = `${base}/pack-parts/${id(hoursAgo(9))}/000000`;
+    const underWay = `${base}/pack-parts/${id(new Date())}/000000`;
+    await store.put(abandoned, new Uint8Array([1]));
+    await store.put(underWay, new Uint8Array([1]));
+    // The first large save to this origin from this process clears them.
+    await mixedHistory();
+    expect(await store.has(abandoned)).toBe(false);
+    expect(await store.has(underWay)).toBe(true);
+    expect((await store.list(`${base}/pack-parts/`)).length).toBeGreaterThan(1);
+
+    // On disk: scratch and a temporary pack from a transfer that died,
+    // in a cache this process has not worked in yet.
+    const reader = backend("sweeper");
+    await reader.withOrigin(TENANT, PROJECT, async (origin) => {
+      const tip = await origin.resolveRef("refs/heads/main");
+      await origin.readObject(tip ?? "");
+    });
+    const caches: string[] = [];
+    for await (const found of fs.glob(
+      path.join(directory, "sweeper", "**", "*.git"),
+    ))
+      caches.push(found);
+    const cache = caches[0] ?? "";
+    const leftovers = {
+      staleScratch: path.join(cache, "incoming-stale"),
+      freshScratch: path.join(cache, "incoming-fresh"),
+      stalePack: path.join(cache, "objects", "pack", "tmp_pack_stale"),
+      freshPack: path.join(cache, "objects", "pack", "tmp_pack_fresh"),
+    };
+    await fs.mkdir(leftovers.staleScratch);
+    await fs.mkdir(leftovers.freshScratch);
+    await fs.writeFile(leftovers.stalePack, "half a pack");
+    await fs.writeFile(leftovers.freshPack, "half a pack");
+    for (const stale of [leftovers.staleScratch, leftovers.stalePack])
+      await fs.utimes(stale, hoursAgo(9), hoursAgo(9));
+    // The cache is next asked to lend a history to a copy.
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "sweeper-projects")),
+      reader,
+    );
+    const repo = await manager.openEphemeral({
+      tenantId: TENANT,
+      projectId: PROJECT,
+    });
+    await repo.dispose();
+    const present = async (file: string) =>
+      fs.access(file).then(
+        () => true,
+        () => false,
+      );
+    expect({
+      staleScratch: await present(leftovers.staleScratch),
+      freshScratch: await present(leftovers.freshScratch),
+      stalePack: await present(leftovers.stalePack),
+      freshPack: await present(leftovers.freshPack),
+    }).toEqual({
+      staleScratch: false,
+      freshScratch: true,
+      stalePack: false,
+      freshPack: true,
+    });
+  });
+
   it("says which object is missing when the store has lost one", async () => {
     const { small } = await mixedHistory();
     const tree = (
@@ -587,3 +1056,352 @@ describe("a host that keeps projects without an origin", () => {
     await repo.dispose();
   });
 });
+
+describe("Git in a repository Work manages runs with Work's environment, not the machine's", () => {
+  let directory: string;
+  let saved: Record<string, string | undefined>;
+  const ran = (name: string) =>
+    fs.access(path.join(directory, name)).then(
+      () => true,
+      () => false,
+    );
+
+  beforeEach(async () => {
+    directory = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-env-")),
+    );
+    // The service account's Git: a filter every checkout must run, and a
+    // hook on every checkout, as a machine with large-file storage
+    // installed for everyone has.
+    const hooks = path.join(directory, "hooks");
+    await fs.mkdir(hooks);
+    await fs.writeFile(
+      path.join(hooks, "post-checkout"),
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(directory, "hook-ran"))}\n`,
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(hooks, "reference-transaction"),
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(directory, "hook-ran"))}\n`,
+      { mode: 0o755 },
+    );
+    const filter = path.join(directory, "filter.sh");
+    await fs.writeFile(
+      filter,
+      `#!/bin/sh\ntouch ${JSON.stringify(path.join(directory, "filter-ran"))}\ncat\n`,
+      { mode: 0o755 },
+    );
+    const config = path.join(directory, "gitconfig");
+    await fs.writeFile(
+      config,
+      [
+        '[filter "machine"]',
+        `\tsmudge = ${filter}`,
+        `\tclean = ${filter}`,
+        "\trequired = true",
+        "[core]",
+        `\thooksPath = ${hooks}`,
+        "",
+      ].join("\n"),
+    );
+    saved = {
+      GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+      GIT_DIR: process.env.GIT_DIR,
+    };
+    process.env.GIT_CONFIG_GLOBAL = config;
+  });
+
+  afterEach(async () => {
+    for (const [name, value] of Object.entries(saved))
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  /** A repository an agent wrote: every file asks for the machine's filter. */
+  const agentRepository = async () => {
+    const work = path.join(directory, "agent");
+    await fs.mkdir(work);
+    // Made with nothing of the machine's, as a sandbox makes it.
+    const plain = (args: readonly string[]) =>
+      nativeGit(work, [...person, ...args], undefined, { managed: true });
+    await plain(["init", "--quiet", "--initial-branch=main"]);
+    await fs.writeFile(path.join(work, ".gitattributes"), "* filter=machine\n");
+    await fs.writeFile(path.join(work, "data.txt"), "data\n");
+    await plain(["add", "-A"]);
+    await plain(["commit", "--quiet", "-m", "Ask for the filter"]);
+    return work;
+  };
+
+  it("runs neither the machine's filter nor its hooks for a checkout", async () => {
+    const upstream = await agentRepository();
+    expect(await ran("filter-ran")).toBe(false);
+    const manager = new ProjectManager(
+      new FsBackend(path.join(directory, "projects")),
+      new FsRemoteBackend(path.join(directory, "origins")),
+    );
+    const repo = await manager.create(TENANT, PROJECT, {
+      name: "attached",
+      cloneFrom: { url: upstream },
+    });
+    expect(await repo.readFile("data.txt")).toBe("data\n");
+    await repo.dispose();
+    await manager.setSessionBase({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: SESSION,
+      commit: await manager.mainCommit({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      }),
+    });
+    const copy = await manager.openSession({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: SESSION,
+    });
+    await copy.writeFile("data.txt", "changed\n");
+    await copy.commit("Change it", AUTHOR);
+    expect((await copy.status()).dirty).toBe(false);
+    await copy.dispose();
+    expect({
+      filter: await ran("filter-ran"),
+      hook: await ran("hook-ran"),
+    }).toEqual({ filter: false, hook: false });
+  });
+
+  it("leaves a person's own folder its filter and its hooks", async () => {
+    const upstream = await agentRepository();
+    const own = path.join(directory, "own");
+    await fs.mkdir(own);
+    await nativeGit(own, ["init", "--quiet", "--initial-branch=main"]);
+    await nativeGit(own, ["fetch", "--quiet", upstream, "main"]);
+    await nativeGit(own, ["checkout", "--quiet", "FETCH_HEAD"]);
+    expect({
+      filter: await ran("filter-ran"),
+      hook: await ran("hook-ran"),
+    }).toEqual({ filter: true, hook: true });
+  });
+
+  it("is not pointed at another repository by an inherited variable", async () => {
+    const upstream = await agentRepository();
+    const backend = new FsBackend(path.join(directory, "projects"));
+    const repoPath = await backend.initProject(TENANT, PROJECT);
+    process.env.GIT_DIR = path.join(upstream, ".git");
+    // In a managed repository the variable is not inherited: the copy is
+    // empty, whatever `GIT_DIR` names.
+    await expect(
+      nativeGit(repoPath, ["rev-parse", "--verify", "HEAD"]),
+    ).rejects.toThrow();
+    expect(await git(repoPath, ["rev-parse", "--absolute-git-dir"])).toBe(
+      path.join(await fs.realpath(repoPath), ".git"),
+    );
+  });
+});
+
+describe("a tree too wide for one buffer", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-wide-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("lists more than 32 MiB of paths at a commit", async () => {
+    const work = path.join(directory, "repo");
+    await fs.mkdir(work);
+    await git(work, ["init", "--quiet", "--initial-branch=main"]);
+    // 150,000 paths of 240 characters: about 44 MiB as `ls-tree` prints
+    // them, past what one buffered command may return.
+    const count = 150_000;
+    const long = "x".repeat(200);
+    async function* stream(): AsyncGenerator<Uint8Array> {
+      const encode = (text: string) => new TextEncoder().encode(text);
+      yield encode("blob\nmark :1\ndata 5\nsame\n\n");
+      yield encode(
+        "commit refs/heads/main\ncommitter Person <person@example.test> 1700000000 +0000\ndata 5\nwide\n",
+      );
+      for (let start = 0; start < count; start += 5_000) {
+        const lines: string[] = [];
+        for (let index = start; index < Math.min(count, start + 5_000); index++)
+          lines.push(
+            `M 100644 :1 dir-${String(index % 300).padStart(3, "0")}/${long}-${String(index).padStart(8, "0")}.txt\n`,
+          );
+        yield encode(lines.join(""));
+      }
+      yield encode("\n");
+    }
+    await nativeGitStream({
+      cwd: work,
+      args: ["fast-import", "--quiet"],
+      input: stream(),
+    });
+    const repo = new NativeProjectRepo("wide", work, async () => {});
+    const blobs = await repo.listBlobsAtRef("refs/heads/main");
+    expect(blobs).toHaveLength(count);
+    expect(
+      blobs.reduce((bytes, blob) => bytes + blob.path.length + 54, 0),
+    ).toBeGreaterThan(32 * 1024 * 1024);
+    expect(
+      await repo.listFilesAtRef("refs/heads/main", { prefix: "dir-007/" }),
+    ).toHaveLength(count / 300);
+  }, 120_000);
+});
+
+/**
+ * Opt-in, with the large-history test (`WORK_TEST_LARGE_HISTORY=1`): a
+ * working tree of 40,000 files through the commands whose cost follows the
+ * tree, which a 60-second budget used to stop part way on a large
+ * repository.
+ */
+describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
+  "a working tree of tens of thousands of files",
+  () => {
+    let directory: string;
+
+    beforeEach(async () => {
+      directory = await fs.realpath(
+        await fs.mkdtemp(
+          path.join(
+            process.env.WORK_TEST_LARGE_HISTORY_DIR ?? os.tmpdir(),
+            "catamorphic-wide-tree-",
+          ),
+        ),
+      );
+    });
+
+    afterEach(async () => {
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+
+    it(
+      "is checked out, listed, saved and moved to a new base",
+      async () => {
+        const files = 40_000;
+        const upstream = path.join(directory, "upstream.git");
+        await fs.mkdir(upstream);
+        await git(upstream, [
+          "init",
+          "--quiet",
+          "--bare",
+          "--initial-branch=main",
+        ]);
+        const encode = (text: string) => new TextEncoder().encode(text);
+        const who = "committer Person <person@example.test> 1700000000 +0000\n";
+        async function* history(): AsyncGenerator<Uint8Array> {
+          yield encode(`commit refs/heads/main\nmark :1\n${who}data 5\nwide\n`);
+          for (let start = 0; start < files; start += 2_000) {
+            const lines: string[] = [];
+            for (let index = start; index < start + 2_000; index++) {
+              const body = `export const value${index} = ${index};\n`.repeat(
+                20,
+              );
+              lines.push(
+                `M 100644 inline src/pkg-${index % 400}/file-${index}.ts\ndata ${body.length}\n${body}\n`,
+              );
+            }
+            yield encode(lines.join(""));
+          }
+          yield encode("\n");
+          // The repository moves on: what the chat is later rebased onto.
+          yield encode(
+            `commit refs/heads/main\nmark :2\n${who}data 6\nlater\nfrom :1\nM 100644 inline LATER.md\ndata 6\nlater\n\n`,
+          );
+          yield encode(
+            `commit refs/heads/feature\n${who}data 8\nfeature\nfrom :1\nM 100644 inline FEATURE.md\ndata 8\nfeature\n\n`,
+          );
+        }
+        await nativeGitStream({
+          cwd: upstream,
+          args: ["fast-import", "--quiet"],
+          input: history(),
+        });
+        const first = await git(upstream, ["rev-parse", "main~1"]);
+        const later = await git(upstream, ["rev-parse", "main"]);
+        await git(upstream, ["update-ref", "refs/heads/main", first]);
+
+        const manager = new ProjectManager(
+          new FsBackend(path.join(directory, "projects")),
+          new FsRemoteBackend(path.join(directory, "origins")),
+        );
+        const timed = async <T>(name: string, work: () => Promise<T>) => {
+          const started = performance.now();
+          const result = await work();
+          timings[name] = Math.round(performance.now() - started);
+          return result;
+        };
+        const timings: Record<string, number> = {};
+        const args = {
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: SESSION,
+        };
+        await timed("attach", async () =>
+          (
+            await manager.create(TENANT, PROJECT, {
+              name: "wide",
+              cloneFrom: { url: upstream },
+            })
+          ).dispose(),
+        );
+        const mirrorPath = manager.mirrorPath(args) ?? "";
+        const pin = `refs/sessions/${SESSION}`;
+        const { commit: base } = await fetchIntoMirror({
+          mirrorPath,
+          url: upstream,
+          ref: "feature",
+          pin,
+        });
+        await timed("deliver", () =>
+          manager.setSessionBase({ ...args, pin, commit: base }),
+        );
+        const copy = await manager.openSession(args);
+        expect((await timed("list", () => copy.listFiles())).length).toBe(
+          files + 1,
+        );
+        expect((await timed("status", () => copy.status())).dirty).toBe(false);
+        await copy.writeFile("src/pkg-7/new.ts", "export {};\n");
+        await copy.dispose();
+        await timed("save", () =>
+          manager.checkpointSession({
+            ...args,
+            message: "Save the workspace",
+            author: AUTHOR,
+            base,
+          }),
+        );
+        // The repository's main moved; the chat's work is replayed onto it.
+        await git(upstream, ["update-ref", "refs/heads/main", later]);
+        const { commit: to } = await fetchIntoMirror({
+          mirrorPath,
+          url: upstream,
+          ref: "main",
+          pin: `refs/sessions/${SESSION}-move`,
+        });
+        const moved = await timed("move", () =>
+          manager.moveSessionBase({
+            ...args,
+            pin: `refs/sessions/${SESSION}-move`,
+            from: base,
+            to,
+            update: "rebase",
+            author: AUTHOR,
+          }),
+        );
+        expect(moved.status).toBe("moved");
+        const after = await manager.openSession(args);
+        expect(await after.readFile("LATER.md")).toBe("later\n");
+        // The old base's own commit is not the chat's work: it stayed behind.
+        await expect(after.readFile("FEATURE.md")).rejects.toThrow();
+        expect(await after.readFile("src/pkg-7/new.ts")).toBe("export {};\n");
+        expect((await after.status()).dirty).toBe(false);
+        await after.dispose();
+        console.log(`wide-tree ${JSON.stringify({ files, ms: timings })}`);
+      },
+      30 * 60_000,
+    );
+  },
+);

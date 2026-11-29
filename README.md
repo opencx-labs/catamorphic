@@ -1006,7 +1006,7 @@ Linux. Windows development orchestration is not supported.
 - **React Flow**: workflow visualization; **Jotai** + **TanStack Query**: frontend state
 - **ts-morph**: TypeScript AST parsing
 - **Kysely**: type-safe SQL
-- **Git**: every repository on disk is read and written with the Git program, 2.30 or newer, which the machine running Work must have (ADR 0356)
+- **Git**: every repository on disk is read and written with the Git program, 2.32 or newer, which the machine running Work must have (ADR 0356)
 - **OpenTelemetry**: `@opentelemetry/api` instrumentation throughout
 - **Turborepo**: build orchestration
 

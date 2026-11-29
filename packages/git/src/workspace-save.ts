@@ -8,7 +8,14 @@ import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { nativeGit, nativeGitBytes } from "./native-git.js";
+import {
+  initManagedRepository,
+  nativeGit,
+  nativeGitBytes,
+  nativeGitEnvironment,
+  nativeGitLines,
+  objectsDirectory,
+} from "./native-git.js";
 import type { DraftChange } from "./origin-draft.js";
 import { isPersonalFile } from "./personal-files.js";
 
@@ -209,9 +216,34 @@ export function assertSavedTree(input: {
   }
 }
 
-/** Git with nothing inherited that could prompt or lock. */
-function gitEnvironment(): NodeJS.ProcessEnv {
-  return { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+/**
+ * Refuse a commit a save names without bringing it, unless the session's
+ * own history already holds it: it must be `known` (the workspace's base,
+ * its last saved head) or an ancestor of one. That it exists in the
+ * session's copy is not enough: the copy borrows its origin's objects
+ * (ADR 0356), where other chats' checkpoints and members' drafts are too.
+ */
+export async function assertHeldCommit(input: {
+  repoPath: string;
+  commit: string;
+  known: readonly string[];
+}): Promise<void> {
+  const refused = () =>
+    new WorkspaceSaveError(
+      "the branch stands on a commit that did not arrive with the save",
+    );
+  for (const oid of [input.commit, ...input.known])
+    if (!OBJECT_ID.test(oid)) throw refused();
+  const beyond = await nativeGit(input.repoPath, [
+    "rev-list",
+    "--max-count=1",
+    input.commit,
+    "--not",
+    ...input.known,
+  ]).catch(() => {
+    throw refused();
+  });
+  if (beyond.trim()) throw refused();
 }
 
 /**
@@ -227,6 +259,16 @@ export class ReceivedPack {
     private readonly directory: string,
     /** Bytes of an object id in the sandbox's repository. */
     private readonly idBytes: 20 | 32,
+    /**
+     * The ids of the objects the pack itself brought, listed before the
+     * repository borrowed anything. A save may name only these as new: an
+     * id that merely exists in what is borrowed (the session's copy, and
+     * through it everything its origin holds) proves nothing about whose
+     * it is.
+     */
+    private readonly own: ReadonlySet<string>,
+    /** What Git runs with in this repository: Work's, nothing inherited. */
+    private readonly env: NodeJS.ProcessEnv,
   ) {}
 
   /** Index the pack arriving as `chunks`, in order. */
@@ -242,21 +284,24 @@ export class ReceivedPack {
   }): Promise<ReceivedPack> {
     const directory = await fs.mkdtemp(path.join(tmpdir(), "work-save-"));
     try {
-      await nativeGit(directory, [
-        "init",
-        "--bare",
-        "--quiet",
-        ...(input.objectFormat === "sha256" ? ["--object-format=sha256"] : []),
-      ]);
+      await initManagedRepository({
+        path: directory,
+        bare: true,
+        objectFormat: input.objectFormat,
+      });
+      // The pack is self-contained: it is indexed, and what it brought
+      // listed, before this repository can see any other object.
+      await indexPack({ directory, chunks: input.chunks });
+      const own = new Set<string>();
+      for await (const line of nativeGitLines({
+        cwd: directory,
+        args: ["cat-file", "--batch-check", "--batch-all-objects"],
+      })) {
+        const oid = line.slice(0, line.indexOf(" "));
+        if (OBJECT_ID.test(oid)) own.add(oid);
+      }
       if (input.borrow) {
-        const objects = (
-          await nativeGit(input.borrow, [
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
-          ])
-        ).trim();
+        const objects = await objectsDirectory(input.borrow);
         if (/[\n"]/.test(objects))
           throw new Error("The saved copy's path cannot be borrowed from");
         await fs.writeFile(
@@ -264,10 +309,11 @@ export class ReceivedPack {
           `${objects}\n`,
         );
       }
-      await indexPack({ directory, chunks: input.chunks });
       return new ReceivedPack(
         directory,
         input.objectFormat === "sha256" ? 32 : 20,
+        own,
+        await nativeGitEnvironment({ cwd: directory, managed: true }),
       );
     } catch (error) {
       await fs.rm(directory, { recursive: true, force: true });
@@ -301,7 +347,13 @@ export class ReceivedPack {
     let total = 0;
     for (const [index, line] of lines.entries()) {
       const [oid, type, size] = line.split(" ");
-      if (oid !== oids[index] || type !== "blob" || !/^\d+$/.test(size ?? ""))
+      if (
+        oid !== oids[index] ||
+        type !== "blob" ||
+        !/^\d+$/.test(size ?? "") ||
+        // Named, and found only in what this repository borrows.
+        !this.own.has(oid ?? "")
+      )
         throw new WorkspaceSaveError(
           "the workspace's pack lacks a file it names",
         );
@@ -318,8 +370,11 @@ export class ReceivedPack {
    * of them is kept: `head` and everything it reaches that `known` (the
    * workspace's base and its last saved head) does not. Every commit must
    * be here whole, with history that ends at `known`; every tree may name
-   * only what a checkout may hold; and together they are bounded. Returns
-   * the new commits, newest first.
+   * only what a checkout may hold; and together they are bounded. Every
+   * one of those objects must have come in the pack itself: a commit, a
+   * folder or a file that this repository only borrows (another chat's
+   * checkpoint, a member's draft) is somebody else's, however well its id
+   * is known. Returns the new commits, newest first.
    */
   async assertHistory(input: {
     head: string;
@@ -374,9 +429,13 @@ export class ReceivedPack {
     let total = 0;
     for (const [index, line] of listed.entries()) {
       const [oid, type, size] = line.split(" ");
-      if (oid !== objects[index] || !/^\d+$/.test(size ?? ""))
+      if (
+        oid !== objects[index] ||
+        !/^\d+$/.test(size ?? "") ||
+        !this.own.has(oid ?? "")
+      )
         throw new WorkspaceSaveError(
-          "the branch's commits name an object that did not arrive",
+          "the branch's commits name an object that did not arrive with them",
         );
       total += Number(size);
       if (total > input.maxBytes)
@@ -502,12 +561,15 @@ export class ReceivedPack {
     const packer = spawn(
       "git",
       ["-C", this.directory, "pack-objects", "--revs", "--stdout", "--quiet"],
-      { env: gitEnvironment(), stdio: ["pipe", "pipe", "ignore"] },
+      { env: this.env, stdio: ["pipe", "pipe", "ignore"] },
     );
     const unpacker = spawn(
       "git",
       ["-C", input.repoPath, "unpack-objects", "--strict", "-q"],
-      { env: gitEnvironment(), stdio: ["pipe", "ignore", "pipe"] },
+      {
+        env: await nativeGitEnvironment({ cwd: input.repoPath }),
+        stdio: ["pipe", "ignore", "pipe"],
+      },
     );
     const stderr: Buffer[] = [];
     unpacker.stderr.on("data", (chunk: Buffer) => {
@@ -580,7 +642,7 @@ export class ReceivedPack {
     maxBytes: number;
     write: (chunk: Uint8Array) => Promise<void>;
   }): Promise<void> {
-    this.reader ??= new BlobReader(this.directory);
+    this.reader ??= new BlobReader(this.directory, this.env);
     const reader = this.reader;
     try {
       await reader.copy(input);
@@ -594,6 +656,10 @@ export class ReceivedPack {
 
   /** The manifest blob, parsed and checked. */
   async changes(input: { manifest: string }): Promise<SavedChange[]> {
+    if (!this.own.has(input.manifest))
+      throw new WorkspaceSaveError(
+        "the workspace's list of changes is missing",
+      );
     return parseSavedChanges(
       await this.read({ oid: input.manifest, maxBytes: MAX_MANIFEST_BYTES }),
     );
@@ -615,7 +681,10 @@ async function indexPack(input: {
     "git",
     // Git checks every object's form as it indexes, not only its checksum.
     ["-C", input.directory, "index-pack", "--stdin", "--fsck-objects"],
-    { env: gitEnvironment(), stdio: ["pipe", "ignore", "pipe"] },
+    {
+      env: await nativeGitEnvironment({ cwd: input.directory }),
+      stdio: ["pipe", "ignore", "pipe"],
+    },
   );
   const stderr: Buffer[] = [];
   child.stderr.on("data", (chunk: Buffer) => {
@@ -667,9 +736,9 @@ class BlobReader {
   /** Reads are answered in order: one waits for the one before it. */
   private last: Promise<void> = Promise.resolve();
 
-  constructor(directory: string) {
+  constructor(directory: string, env: NodeJS.ProcessEnv) {
     this.child = spawn("git", ["-C", directory, "cat-file", "--batch"], {
-      env: gitEnvironment(),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.on("error", () => {});

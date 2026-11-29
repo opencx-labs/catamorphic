@@ -1,6 +1,7 @@
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import {
   DraftRefNotAllowedError,
   FsBackend,
@@ -16,6 +17,9 @@ import { draftRef } from "@catamorphic/workflow/project-layout";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DeploymentService } from "../services/deployment-service.js";
 
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
+
 const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const PROJECT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const ALICE = "alice";
@@ -28,7 +32,11 @@ const BOB = "bob@example.com";
 for (const [label, makeOrigin] of [
   [
     "an object store",
-    () => new ObjectRemoteBackend({ store: new InMemoryObjectStore() }),
+    () =>
+      new ObjectRemoteBackend({
+        store: new InMemoryObjectStore(),
+        cachePath: originCache(),
+      }),
   ],
   [
     "a bare repository",

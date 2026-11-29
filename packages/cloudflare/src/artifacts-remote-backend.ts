@@ -11,6 +11,7 @@ import {
   FsOriginRepo,
   gitErrorText,
   initManagedRepository,
+  markManagedRepository,
   nativeGit,
   RefMovedError,
 } from "@catamorphic/git";
@@ -182,6 +183,8 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
   private async ensureMirror(gitdir: string): Promise<void> {
     try {
       await fs.access(path.join(gitdir, "HEAD"));
+      // A mirror made before Work marked its repositories is marked now.
+      await markManagedRepository(gitdir);
     } catch {
       await initManagedRepository({ path: gitdir, bare: true });
     }
@@ -223,6 +226,7 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
         "--no-tags",
         "--no-write-fetch-head",
         "--prune",
+        "--end-of-options",
         opts.url,
         "+refs/heads/*:refs/heads/*",
       ],
@@ -260,11 +264,13 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
         timeoutMs: TRANSFER_TIMEOUT_MS,
       });
     for (const ref of deleted) {
-      await push([opts.url, `:${ref}`]).catch((error: unknown) => {
-        throw new Error(
-          `Artifacts refused to delete ${ref}: ${gitErrorText(error)}`,
-        );
-      });
+      await push(["--end-of-options", opts.url, `:${ref}`]).catch(
+        (error: unknown) => {
+          throw new Error(
+            `Artifacts refused to delete ${ref}: ${gitErrorText(error)}`,
+          );
+        },
+      );
     }
     for (const [ref] of changed) {
       // A compare-and-swap in the mirror only holds across replicas when
@@ -275,6 +281,7 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
       const expected = opts.remoteRefs.get(ref) ?? null;
       await push([
         conditional ? `--force-with-lease=${ref}:${expected ?? ""}` : "--force",
+        "--end-of-options",
         opts.url,
         `${ref}:${ref}`,
       ]).catch((error: unknown) => {

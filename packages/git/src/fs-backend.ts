@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { initManagedRepository, nativeGit } from "./native-git.js";
+import {
+  initManagedRepository,
+  markManagedRepository,
+  nativeGit,
+} from "./native-git.js";
 import { ensurePersonalFilesExcluded } from "./personal-files.js";
 import type {
   InitProjectOptions,
@@ -85,6 +89,13 @@ export class FsBackend implements StorageBackend {
     }
     await ensurePersonalFilesExcluded({ repoPath: projectPath });
     await this.excludeOwnStorage({ tenantId, projectId, projectPath });
+    // A copy in Work's own storage runs Git with Work's environment
+    // (ADR 0356); one made before copies were marked is marked now.
+    if (
+      projectPath ===
+      this.resolveInternalPath(tenantId, projectId, externalUserId)
+    )
+      await markManagedRepository(projectPath);
     return {
       repoPath: projectPath,
       release: async () => {},
@@ -128,6 +139,11 @@ export class FsBackend implements StorageBackend {
     }
     await ensurePersonalFilesExcluded({ repoPath: projectPath });
     await this.excludeOwnStorage({ tenantId, projectId, projectPath });
+    if (
+      projectPath ===
+      this.resolveInternalPath(tenantId, projectId, opts?.externalUserId)
+    )
+      await markManagedRepository(projectPath);
     return projectPath;
   }
 

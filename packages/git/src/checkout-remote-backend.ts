@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
+import { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
 import {
   hasLocalGit,
   nativeGit,
@@ -7,6 +8,7 @@ import {
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
+import { assertObjectId, isObjectId, isValidRefName } from "./ref-names.js";
 import type {
   CommitInfo,
   OriginRepo,
@@ -54,7 +56,7 @@ class CheckoutOrigin implements OriginRepo {
     this.gitdir = root;
   }
   private publicationRef(ref: string): string {
-    if (!ref.startsWith("refs/heads/"))
+    if (!ref.startsWith("refs/heads/") || !isValidRefName(ref))
       throw new Error(`Unsupported publication ref: ${ref}`);
     return `${PUBLISHED_REF_PREFIX}/${ref.slice("refs/heads/".length)}`;
   }
@@ -90,8 +92,11 @@ class CheckoutOrigin implements OriginRepo {
     sha: string;
     expected?: string | null;
   }): Promise<void> {
+    assertObjectId(input.sha);
+    if (input.expected) assertObjectId(input.expected);
     await nativeGit(this.root, [
       "update-ref",
+      "--end-of-options",
       this.publicationRef(input.ref),
       input.sha,
       ...(input.expected !== undefined
@@ -100,14 +105,17 @@ class CheckoutOrigin implements OriginRepo {
     ]);
   }
   async deleteRef(input: { ref: string; expected?: string }): Promise<void> {
+    if (input.expected !== undefined) assertObjectId(input.expected);
     await nativeGit(this.root, [
       "update-ref",
       "-d",
+      "--end-of-options",
       this.publicationRef(input.ref),
       ...(input.expected !== undefined ? [input.expected] : []),
     ]);
   }
   async hasObject(sha: string): Promise<boolean> {
+    if (!isObjectId(sha)) return false;
     return nativeGit(this.root, ["cat-file", "-e", sha]).then(
       () => true,
       () => false,
@@ -115,7 +123,14 @@ class CheckoutOrigin implements OriginRepo {
   }
   async readObject(
     sha: string,
+    options?: { maxBytes?: number },
   ): Promise<{ type: "blob" | "tree" | "commit" | "tag"; data: Uint8Array }> {
+    assertObjectId(sha);
+    const maxBytes = options?.maxBytes ?? OBJECT_MAX_BYTES;
+    const size = Number(
+      (await nativeGit(this.root, ["cat-file", "-s", sha])).trim(),
+    );
+    if (size > maxBytes) throw new ObjectTooLargeError(sha, size, maxBytes);
     const type = (await nativeGit(this.root, ["cat-file", "-t", sha])).trim();
     if (
       type !== "blob" &&
@@ -174,6 +189,7 @@ class CheckoutOrigin implements OriginRepo {
       fs.realpath(input.to),
     ]);
     if (from === to) return;
+    assertObjectId(input.commit);
     await nativeGit(
       to,
       [
@@ -183,6 +199,7 @@ class CheckoutOrigin implements OriginRepo {
         "--quiet",
         "--no-tags",
         "--no-write-fetch-head",
+        "--end-of-options",
         from,
         input.commit,
       ],

@@ -13,14 +13,20 @@ For more than one machine, read [Machines: control plane, replicas, and workers]
 One process, zero external services by default: PGlite, bare Git origins,
 and local-process execution under one data directory (`/data` in the image).
 It is **single-tenant only**: local-process execution gives processes the
-host's filesystem and network (ADR 0047). It needs the Git program, 2.30 or
+host's filesystem and network (ADR 0047). It needs the Git program, 2.32 or
 newer, on its machine and stops at startup with a plain reason without it
 (ADR 0356): every repository it keeps is read and written with Git, in packs,
 so a repository's size is bounded by the disk, not by memory. An attached
 repository's history is on that disk in the project's origin (`remotes/`, or
 `projects/.origins` on network Postgres) and once more in the project's own
 copy made at attach; the server's mirror of the repository and each chat's
-copy borrow it and add only what is new and their files. It serves the API at `/api`, sign-in
+copy borrow it and add only what is new and their files. In the repositories
+it manages the server runs Git with an environment of its own: the service
+account's system and global Git configuration, hooks, filters, signing and
+credential helpers do not apply there. A proxy or a private certificate
+authority for the code host is given through the environment
+(`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` or `GIT_SSL_CAINFO`), not through
+`git config --global`. It serves the API at `/api`, sign-in
 at `/login`, the mobile PWA at `/`, `/readyz` (503 while the machine's
 lease is not renewing, or the machine is disabled), and `/healthz` (503 only
 once a replica's lease is lost for good, when the process also exits; run it
