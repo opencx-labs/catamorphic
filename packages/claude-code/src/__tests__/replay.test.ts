@@ -319,6 +319,127 @@ it("an interrupt the CLI does not stop for aborts it and still reads as interrup
   expect(JSON.stringify(outcome?.events)).not.toContain("aborted by user");
 });
 
+/**
+ * A CLI whose provider is slow: it says so, then runs until it is aborted
+ * or, with `dies`, until its process ends in the SDK's words for that.
+ */
+function slowCli(input: { dies?: string } = {}) {
+  const seen = { interrupts: 0, aborted: false };
+  const query: ClaudeQuery = ({ options }) => {
+    const signal = options.abortController?.signal;
+    if (!signal) throw new Error("The adapter passed no abort controller");
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: "system",
+          subtype: "api_retry",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: 1_000,
+          error_status: 529,
+          error: "overloaded",
+          uuid: "00000000-0000-4000-8000-000000000001",
+          session_id: "session-slow",
+        };
+        if (input.dies) throw new Error(input.dies);
+        await new Promise((_resolve, reject) => {
+          const aborted = () => {
+            seen.aborted = true;
+            reject(new Error("Claude Code process aborted by user"));
+          };
+          if (signal.aborted) aborted();
+          else signal.addEventListener("abort", aborted, { once: true });
+        });
+      },
+      interrupt: () => {
+        seen.interrupts += 1;
+        return new Promise(() => {});
+      },
+      close: () => {},
+    };
+  };
+  return { query, seen };
+}
+
+it("ends the CLI without interrupting it when nobody asked for the stop (ADR 0357)", async () => {
+  const places = await directories();
+  const base = CLAUDE_SCENARIOS.find((entry) => entry.name === "interrupt");
+  const step = base?.attempts[0];
+  if (!base || !step) throw new Error("interrupt is missing");
+  const cli = slowCli();
+  const [outcome] = await runScenario({
+    scenario: {
+      ...base,
+      attempts: [
+        {
+          ...step,
+          host: {
+            // Work is stopping: the turn is told so, not that anyone asked.
+            onEvent: (event, control) => {
+              if (event.type === "diagnostic")
+                control.interrupt("host_stopped");
+            },
+          },
+        },
+      ],
+    },
+    directories: places,
+    modelUrl: MODEL_URL,
+    fixtureServer: { transport: "stdio", command: "fixture-mcp-server" },
+    runner: () =>
+      new InProcessRunner({
+        adapters: {
+          "claude-code": createClaudeCodeAdapter({
+            query: cli.query,
+            // Long enough that only the abort could have ended it.
+            interruptGraceMs: 60_000,
+          }),
+        },
+        version: "replay",
+      }),
+  });
+  expect(outcome?.completed).toMatchObject({ status: "interrupted" });
+  // An interrupt makes the CLI write "[Request interrupted by user]" into
+  // the transcript its agent reads when the thread resumes: it got none.
+  expect(cli.seen.interrupts).toBe(0);
+  expect(cli.seen.aborted).toBe(true);
+  expect(outcome?.completed?.error).toBeUndefined();
+  expect(outcome?.completed?.process).toBeUndefined();
+});
+
+it("reports a CLI killed by a signal as its process ending, with nobody having asked (ADR 0357)", async () => {
+  const places = await directories();
+  const base = CLAUDE_SCENARIOS.find((entry) => entry.name === "interrupt");
+  const step = base?.attempts[0];
+  if (!base || !step) throw new Error("interrupt is missing");
+  const cli = slowCli({
+    dies: "Claude Code process terminated by signal SIGTERM",
+  });
+  const [outcome] = await runScenario({
+    scenario: { ...base, attempts: [{ ...step, host: {} }] },
+    directories: places,
+    modelUrl: MODEL_URL,
+    fixtureServer: { transport: "stdio", command: "fixture-mcp-server" },
+    runner: () =>
+      new InProcessRunner({
+        adapters: {
+          "claude-code": createClaudeCodeAdapter({ query: cli.query }),
+        },
+        version: "replay",
+      }),
+  });
+  // Never "interrupted": nobody stopped it. Work recovers it as a turn
+  // whose machine was lost.
+  expect(outcome?.completed).toMatchObject({
+    status: "failed",
+    process: { signal: "SIGTERM" },
+  });
+  expect(outcome?.completed?.error?.message).toContain(
+    "terminated by signal SIGTERM",
+  );
+  expect(cli.seen.interrupts).toBe(0);
+});
+
 it("sends the CLI's stderr once, as written, never again cut when the turn fails (ADR 0333)", async () => {
   const places = await directories();
   const scenario = CLAUDE_SCENARIOS.find(

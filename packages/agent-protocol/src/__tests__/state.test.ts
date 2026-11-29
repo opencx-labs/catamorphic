@@ -52,6 +52,7 @@ function turn(id: string, ordinal: number, status: Turn["status"]): Turn {
     providerThreadId: null,
     retryAt: null,
     cancellationRequested: false,
+    ending: null,
     error: null,
     outcome: null,
     checkpoint: { before: null, after: null },

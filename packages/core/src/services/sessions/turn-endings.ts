@@ -79,14 +79,23 @@ export function continuedNotice(ending: UnaskedEnding): string {
 
 /**
  * Why a turn whose attempt ended this way ends, when no one's stop
- * explains it (ADR 0357): its harness's process ended, or it was stopped
- * and nobody had asked, which only Work's own stopping does.
+ * explains it (ADR 0357). Its harness's process ended; or it was told to
+ * stop while Work itself was stopping; or its harness ended the turn as
+ * interrupted with Work having asked nothing, which is something outside
+ * Work ending it (a signal its CLI takes as an interrupt), recorded as its
+ * process ending.
  */
-export function unaskedEnding(completion: {
-  status: "completed" | "failed" | "interrupted";
-  process?: { exitCode?: number; signal?: string };
-}): UnaskedEnding | undefined {
-  if (completion.status === "interrupted") return { cause: "host_stopped" };
+export function unaskedEnding(
+  completion: {
+    status: "completed" | "failed" | "interrupted";
+    process?: { exitCode?: number; signal?: string };
+  },
+  input: { hostStopping: boolean },
+): UnaskedEnding | undefined {
+  if (completion.status === "interrupted")
+    return input.hostStopping
+      ? { cause: "host_stopped" }
+      : { cause: "process_ended" };
   if (completion.status === "failed" && completion.process)
     return { cause: "process_ended", ...completion.process };
   return undefined;

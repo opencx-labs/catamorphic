@@ -28,6 +28,7 @@ function recordingHost(): { host: AttemptHost; events: HarnessEvent[] } {
       subpaths: async () => [],
     },
     signal: new AbortController().signal,
+    now: () => Math.round(performance.now()),
   };
   return { host, events };
 }
@@ -124,7 +125,7 @@ describe("desktopAdapter", () => {
     const { host, events } = recordingHost();
     const control = adapter.start(attempt, host);
     await Promise.resolve();
-    control.interrupt("Stopped");
+    control.interrupt({ cause: "asked" });
     await control.finished;
     expect(events.at(-1)).toEqual({
       type: "turn.completed",

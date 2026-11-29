@@ -798,13 +798,50 @@ describe("Codex adapter, replayed from the pinned app-server", () => {
     expect(
       all(events, "item.completed").find((e) => e.key === reply?.key)?.status,
     ).toBe("failed");
+    // Its process ended with nobody having asked (ADR 0357): how is said,
+    // so Work recovers the turn instead of reading it as stopped.
     expect(completionOf(run)).toEqual({
       type: "turn.completed",
       status: "failed",
       error: {
         message: "Codex stopped before it finished the turn. Retry the turn.",
       },
+      process: { exitCode: 1 },
     });
+  });
+
+  it("closes Codex without interrupting its turn when nobody asked for the stop (ADR 0357)", async () => {
+    const recorded = await loadCodexFixture("simple-reply");
+    const cut = recorded.entries.findIndex(
+      (entry) =>
+        "emit_inbound" in entry &&
+        entry.emit_inbound.method === "item/agentMessage/delta",
+    );
+    let stopped = false;
+    // The recording ends with the adapter closing the process: a
+    // `turn/interrupt`, which Codex would keep in its rollout as its
+    // user's interrupt, is a frame the replay does not expect.
+    const run = await replay("simple-reply", {
+      transcript: {
+        ...recorded,
+        entries: [
+          ...recorded.entries.slice(0, cut + 1),
+          { client_close: true },
+        ],
+      },
+      scripts: {
+        0: {
+          onEvent: (event, act) => {
+            if (event.type !== "item.delta" || stopped) return;
+            stopped = true;
+            act.stopUnasked();
+          },
+        },
+      },
+    });
+    expect(stopped).toBe(true);
+    expect(completionOf(run)).toMatchObject({ status: "interrupted" });
+    expect(completionOf(run)?.process).toBeUndefined();
   });
 
   it("reports a frame the adapter sent out of turn as a replay mismatch", async () => {

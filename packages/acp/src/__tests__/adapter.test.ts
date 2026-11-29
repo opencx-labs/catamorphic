@@ -704,6 +704,37 @@ describe("ACP adapter", () => {
     expect(Date.now() - interruptedAt).toBeLessThan(5_000);
   });
 
+  it("ends the agent without its cancel when nobody asked for the stop (ADR 0357)", async () => {
+    const space = workspace();
+    const turn = run(attempt(space, "[[hang]]"));
+    await turn.until(() => turn.text("assistant_message") === "Working");
+    // Work is stopping: the turn is told so, not that anyone asked.
+    turn.send({ kind: "interrupt", cause: "host_stopped" });
+    await turn.finished();
+    expect(turn.completed()).toMatchObject({ status: "interrupted" });
+    // The agent was never sent `session/cancel`, which it may keep in its
+    // session as its user's cancellation.
+    expect(space.state().cancelled).toBeUndefined();
+    expect(turn.completed()?.process).toBeUndefined();
+  });
+
+  it("reports an agent killed by a signal as its process ending, with nobody having asked (ADR 0357)", async () => {
+    const space = workspace();
+    const turn = run(attempt(space, "[[hang]]"));
+    await turn.until(() => turn.text("assistant_message") === "Working");
+    // Its process is killed from outside: this one process, by its pid.
+    const group = turn.events().find((event) => event.type === "process.group");
+    if (group?.type !== "process.group") throw new Error("No agent process");
+    process.kill(group.pgid, "SIGKILL");
+    await turn.finished();
+    // Never "interrupted": nobody stopped it.
+    expect(turn.completed()).toMatchObject({
+      status: "failed",
+      process: { signal: "SIGKILL" },
+    });
+    expect(turn.completed()?.error?.message).toContain("exited (SIGKILL)");
+  });
+
   it("kills an interrupted agent that ignores the cancel and the stop alike", async () => {
     const space = workspace();
     const turn = run(

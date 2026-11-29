@@ -90,8 +90,8 @@ export function desktopAdapter({
           const control = await ready.catch(() => undefined);
           return control ? control.steer(input) : false;
         },
-        interrupt: (reason) => {
-          if (inner) inner.interrupt(reason);
+        interrupt: (input) => {
+          if (inner) inner.interrupt(input);
           else if (!stopped) {
             stopped = true;
             host.emit({ type: "turn.completed", status: "interrupted" });
@@ -128,6 +128,7 @@ function friendlyHost({
     request: (key, request, options) => host.request(key, request, options),
     nativeState: host.nativeState,
     signal: host.signal,
+    now: () => host.now(),
   };
 }
 

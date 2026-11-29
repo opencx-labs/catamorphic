@@ -62,12 +62,17 @@ describe("subsession tools", () => {
   });
 
   it("holds a call less long when answers take longer to travel back, never under half the limit", () => {
-    // Answers lately took 20 seconds to be acknowledged: 40 are left.
-    expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 20_000 })).toBe(
+    // Answers lately took 10 seconds to be acknowledged: half again, and
+    // the 5 seconds before the limit at which the runner answers a wait.
+    expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 10_000 })).toBe(
       40_000,
     );
     // A quick path changes nothing.
     expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 300 })).toBe(45_000);
+    // Always whole milliseconds, which is all a timer takes.
+    expect(
+      Number.isInteger(toolAnswerMs({ timeoutMs: 1_200, answerTripMs: 211 })),
+    ).toBe(true);
     // A path slower than the limit still leaves half of it to wait in.
     expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 90_000 })).toBe(
       30_000,

@@ -344,6 +344,18 @@ stop; each lost turn queues at most one continuation, and Stop or newer input
 still takes precedence. Codex's temporary workspace routing discovery failure
 uses the existing durable retry backoff when no work began.
 
+A turn that did not complete says why on its record (`turn.ending`, ADR 0357):
+`stopped` with who asked, `host_stopped`, `process_ended` with the exit code or
+signal, or `machine_lost`. Only `stopped` is someone's stop. A turn cut short by
+anything else is recovered as a lost machine's turn is: it continues by itself
+where its agent recovers by continuing, told what happened and that nobody asked
+it to stop; otherwise its error says what happened and the next turn's input
+begins with a note saying so. One whose harness had not begun it runs again as
+the same turn. Its harness is ended, never interrupted, so its own transcript
+records no user interrupt. Quitting Work mid-turn is `host_stopped`: those turns
+continue at the next start. A host shows the interrupted turn's `error.message`
+as the reason and never words such a turn as the person's stop.
+
 ## Switching agents
 
 Choosing an agent updates the same session even when its harness differs

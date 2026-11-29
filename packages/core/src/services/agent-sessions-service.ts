@@ -87,6 +87,7 @@ import {
   extraToolResult,
   type HarnessPermissions,
   isMediaAttachment,
+  localAnswerLeadMs,
   type McpToolPolicyLayers,
   mergePolicyLayers,
   narrowingLayer,
@@ -16193,7 +16194,7 @@ export class AgentSessionsService {
       return "Delegation is disabled for this agent. Do not call spawn_subsession.";
     }
     return [
-      `Subsessions are your subagents. spawn_subsession starts one on a bounded, self-contained task that runs in parallel with you, at most ${policy.maxConcurrentChildren} at a time: use it wherever you would use a subagent or a Task tool, such as parallel research or exploration, independent reviews, or work to keep out of this conversation. Its result arrives here as a message from it, during your turn while you still work, and so does anything it reports later. A subagent whose agent declares results submits them typed with submit_result, and its latest result of each name comes with that message and in its list and wait outputs. By default a subagent works in your workspace: your files as they are now, with nothing to set up again, its commands running beside yours. One that writes edits those same files, so give subagents that write in parallel workspace: own, a workspace of their own started where yours started. ${startsCopies(policy) ? "A copy of yourself starts on this chat's model and effort, another agent on its own" : "You start the agents listed below, never a copy of yourself, so always name one in agent; each starts on its own model and effort"}; set model or effort to run a subagent stronger or cheaper, naming the model as that agent's harness does (one it does not offer is refused with the list). read_only and delegate: false need no grant. read_only runs a subagent that changes nothing, where its harness has a read-only mode (Claude Code: plan mode, without a shell; Codex: its read-only sandbox), with only those of Work's tools that read.`,
+      `Subsessions are your subagents. spawn_subsession starts one on a bounded, self-contained task that runs in parallel with you, at most ${policy.maxConcurrentChildren} at a time: use it wherever you would use a subagent or a Task tool, such as parallel research or exploration, independent reviews, or work to keep out of this conversation. Its result arrives here as a message from it, during your turn while you still work, and so does anything it reports later. One cut short by something other than a stop (Work stopping, its process ending) tells you so, and whether it continues by itself or waits for your message. A subagent whose agent declares results submits them typed with submit_result, and its latest result of each name comes with that message and in its list and wait outputs. By default a subagent works in your workspace: your files as they are now, with nothing to set up again, its commands running beside yours. One that writes edits those same files, so give subagents that write in parallel workspace: own, a workspace of their own started where yours started. ${startsCopies(policy) ? "A copy of yourself starts on this chat's model and effort, another agent on its own" : "You start the agents listed below, never a copy of yourself, so always name one in agent; each starts on its own model and effort"}; set model or effort to run a subagent stronger or cheaper, naming the model as that agent's harness does (one it does not offer is refused with the list). read_only and delegate: false need no grant. read_only runs a subagent that changes nothing, where its harness has a read-only mode (Claude Code: plan mode, without a shell; Codex: its read-only sandbox), with only those of Work's tools that read.`,
       await this.delegationChoices(identity, projectId, sourceAgent),
     ].join("\n");
   }
@@ -18158,20 +18159,28 @@ function startsCopies(policy: AgentDelegationPolicy): boolean {
  * How long after an agent made a call Work's tools hold it, for a harness
  * whose client waits `timeoutMs` for the answer (ADRs 0351, 0357): the
  * limit less what the answer needs to travel back. That is a quarter of
- * the limit, at most 15 seconds, or as long as answers have lately taken
- * to be acknowledged when that is more, and never more than half the
- * limit, so a slow path shortens a wait without ending it at once.
+ * the limit, at most 15 seconds, or more when answers have lately taken
+ * long to be acknowledged: then half again as long as the slowest of
+ * them, since one answer's trip says only roughly what the next takes,
+ * and the time before the limit at which the runner answers a wait
+ * itself. Never more than half the limit, so a slow path shortens a wait
+ * without ending it at once.
  */
 export function toolAnswerMs(input: {
   timeoutMs: number;
   answerTripMs?: number;
 }): number {
   const { timeoutMs } = input;
+  const measured =
+    input.answerTripMs === undefined
+      ? 0
+      : input.answerTripMs * 1.5 + localAnswerLeadMs(timeoutMs);
   const reserve = Math.min(
     timeoutMs / 2,
-    Math.max(Math.min(15_000, timeoutMs / 4), input.answerTripMs ?? 0),
+    Math.max(Math.min(15_000, timeoutMs / 4), measured),
   );
-  return Math.max(0, timeoutMs - reserve);
+  // Whole milliseconds: a timer takes nothing else.
+  return Math.max(0, Math.floor(timeoutMs - reserve));
 }
 
 /**

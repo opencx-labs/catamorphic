@@ -58,6 +58,8 @@ export interface HostScript {
     act: {
       steer: (text: string) => void;
       interrupt: () => void;
+      /** Work is stopping: an interrupt nobody asked for (ADR 0357). */
+      stopUnasked: () => void;
       /** Its host went away, rather than a person stopping its turn. */
       kill: () => void;
       /** End the wait on a request without an answer (ADR 0195). */
@@ -122,6 +124,7 @@ export async function driveAttempt(input: {
       });
     },
     interrupt: () => send({ kind: "interrupt" }),
+    stopUnasked: () => send({ kind: "interrupt", cause: "host_stopped" }),
     kill: () => {
       void runner.kill();
     },

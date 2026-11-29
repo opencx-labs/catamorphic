@@ -310,6 +310,7 @@ describe("mayRunAgain (ADR 0228)", () => {
     providerThreadId: null,
     retryAt: null,
     cancellationRequested: false,
+    ending: null,
     error: { message: "401 OAuth access token has expired", kind: "auth" },
     outcome: null,
     checkpoint: { before: null, after: null },

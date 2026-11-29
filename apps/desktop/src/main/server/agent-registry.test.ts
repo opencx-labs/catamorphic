@@ -511,6 +511,7 @@ function credentialHost(): AttemptHost {
       subpaths: async () => [],
     },
     signal: new AbortController().signal,
+    now: () => Math.round(performance.now()),
   };
 }
 

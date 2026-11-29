@@ -782,7 +782,8 @@ export class TurnEngine {
         const unasked =
           attempt.ending && attempt.ending.cause !== "stopped"
             ? attempt.ending
-            : unaskedEnding({ status: outcome });
+            : // Its last holder went while it settled the stop it made.
+              unaskedEnding({ status: outcome }, { hostStopping: true });
         await this.finalize(local, {
           identity,
           session,
@@ -848,7 +849,9 @@ export class TurnEngine {
           turn = retried.turn;
           continue;
         }
-        const unasked = unaskedEnding(result.completion);
+        const unasked = unaskedEnding(result.completion, {
+          hostStopping: this.stopping || result.hostStopped === true,
+        });
         await this.finalize(local, {
           identity,
           session,
@@ -1864,6 +1867,8 @@ export class TurnEngine {
         };
         /** The harness began the turn on its input. */
         started?: boolean;
+        /** This holder told the attempt to stop because Work was stopping. */
+        hostStopped?: boolean;
         /** How far the runner, left up while its harness winds down, was read. */
         cursor?: number;
       }
@@ -1980,6 +1985,8 @@ export class TurnEngine {
     let interruptAt = runner.interruptSentAt
       ? Date.parse(runner.interruptSentAt)
       : null;
+    /** An interrupt nobody asked for went out: Work is stopping (ADR 0357). */
+    let hostStopped = false;
     const agentId = ctx.session.agent_id;
 
     /** A restart asked of this attempt (ADR 0333): it ends here, unasked. */
@@ -2034,6 +2041,14 @@ export class TurnEngine {
           .map((command) => command.id),
         status: "sent",
       });
+      if (
+        frames.some(
+          (frame) =>
+            frame.command.kind === "interrupt" &&
+            frame.command.cause === "host_stopped",
+        )
+      )
+        hostStopped = true;
       // Only an interrupt that went out: one dropped as moot stops nothing.
       if (
         frames.some((frame) => frame.command.kind === "interrupt") &&
@@ -2226,6 +2241,7 @@ export class TurnEngine {
           attempt,
           completion,
           started: runner.started === true,
+          hostStopped,
           cursor: runner.cursor,
         };
       }
@@ -2270,6 +2286,7 @@ export class TurnEngine {
           attempt,
           completion: { status: "interrupted" },
           started: runner.started === true,
+          hostStopped,
         };
       }
     }
@@ -3878,8 +3895,9 @@ export class TurnEngine {
    * same (`ending`, ADR 0357) settles as a turn whose machine was lost
    * does: interrupted with the reason, and continued by itself where its
    * agent recovers by continuing. When its harness had not begun it,
-   * nothing of it ran, so the same turn runs again instead, except that a
-   * harness whose process ended before it began fails the turn as before.
+   * nothing of it ran: stopped by Work's own stopping, the same turn runs
+   * again; ended by its harness's process, it settles as the harness said
+   * (one that cannot start fails the turn as before), never continued.
    * Someone's stop, read under the session's lock, always stands.
    */
   private async settle(
@@ -3943,6 +3961,8 @@ export class TurnEngine {
     let continued = false;
     /** Nothing of the turn ran: the same turn runs again. */
     let rerun = false;
+    /** Its harness had begun it: what a continuation carries on from. */
+    let cutShort: UnaskedEnding | undefined;
     await db.transaction().execute(async (trx) => {
       await this.assertOwned(local, trx);
       // Input delivered while the turn ends either commits before the
@@ -3976,11 +3996,13 @@ export class TurnEngine {
         retryAt = null;
         const began = input.started === true;
         if (unasked.cause === "process_ended" && !began)
-          // A harness that cannot start fails the turn with its own words.
+          // A harness that ended before it began the turn settles it as it
+          // said: one that cannot start fails it with its own words.
           settled = {
             ...settled,
-            status: "failed",
+            status: input.status,
             ending: unasked,
+            error: input.error ?? { message: cutShortMessage(unasked) },
             retryAt: null,
             completedAt: now,
           };
@@ -3997,7 +4019,8 @@ export class TurnEngine {
             retryAt: null,
             completedAt: null,
           };
-        } else
+        } else {
+          cutShort = unasked;
           settled = {
             ...settled,
             status: "interrupted",
@@ -4006,6 +4029,7 @@ export class TurnEngine {
             retryAt: null,
             completedAt: now,
           };
+        }
       }
       const events: SessionEvent[] = [];
       const attemptEnding = rerun ? unasked : settled.ending;
@@ -4049,18 +4073,14 @@ export class TurnEngine {
           ? []
           : await this.requeueSteers(trx, input.turn, now);
       events.push(...requeued);
-      if (
-        settled.status === "interrupted" &&
-        settled.ending &&
-        settled.ending.cause !== "stopped"
-      ) {
+      if (cutShort) {
         const continuation = await this.continuation(trx, {
           turn: settled,
           providerThreadId: input.attempt.providerThreadId,
           session: input.session,
           recovery,
           requeued: requeued.length,
-          ending: settled.ending,
+          ending: cutShort,
           now,
         });
         events.push(...continuation);
