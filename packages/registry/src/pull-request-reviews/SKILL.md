@@ -234,6 +234,15 @@ reviewer is told to wait for one to finish or stop one, then start the
 next. Set it to the fan-out the doctrine asks for, such as
 `"delegation": { "maxConcurrentChildren": 6 }`.
 
+Subagents started together start together (ADR 0358). One that finds the
+workspace prepared (the same sandbox, base, setup and secrets its parent's
+turn left) waits behind nobody and makes a few calls into the sandbox for
+its own start. Read a turn's attempts to see where a slow start went: its
+`workspace.wait` phase is recorded only when a change to the workspace was
+under way (its setup, a moved base, a turn its owner did not write), and
+`setup.dispatch` and `setup.workflow` say how long the setup workflow's run
+took to start and to run.
+
 The sandbox's limits do not grow with the fan-out. Every subagent's
 commands run in the one command container, which `requirements.resources`
 limits: with `commands` apart and no limits named there or on the machine,

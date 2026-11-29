@@ -253,7 +253,10 @@ import {
   type PullRequestsService,
   PullRequestUnavailableError,
 } from "./pull-requests-service.js";
-import { ExecutorNotConnectedError } from "./remote-operations.js";
+import {
+  ExecutorNotConnectedError,
+  RemoteSandboxUnknownError,
+} from "./remote-operations.js";
 import {
   ReplicaClaimBusyError,
   takeReplicaClaim,
@@ -7130,9 +7133,10 @@ export class AgentSessionsService {
       });
       if (!stored || !preparedFor(stored, wanted)) return false;
       // A sandbox that stopped is started under the claim, with the rest.
-      const status = await provider
-        .getSandboxStatus(wanted.build)
-        .catch(() => undefined);
+      // One its machine no longer holds fails the preparation here, as it
+      // always did: its Allocation is retired where the machine said so,
+      // and the turn is prepared again from the start (ADR 0348).
+      const status = await provider.getSandboxStatus(wanted.build);
       if (status !== "started") return false;
       const prepared = await joinPreparedWorkspace({
         db: this.db,
@@ -7176,6 +7180,13 @@ export class AgentSessionsService {
       // when it was prepared.
       useModels(
         await this.configureSandboxGateway(grants).catch((error: unknown) => {
+          // A machine that is gone, or no longer holds the sandbox, is not
+          // a gateway that could not be set up: the turn is handed back.
+          if (
+            error instanceof ExecutorNotConnectedError ||
+            error instanceof RemoteSandboxUnknownError
+          )
+            throw error;
           console.warn(
             `[catamorphic] Could not configure the gateway for session ${sessionId}`,
             error,
