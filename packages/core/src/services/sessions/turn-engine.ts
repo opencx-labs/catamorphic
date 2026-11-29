@@ -14,6 +14,7 @@ import {
   type RuntimeRequestResponse,
   type SessionEvent,
   type Turn,
+  type TurnEnding,
   type TurnError,
   type TurnOutcome,
 } from "@catamorphic/agent-protocol";
@@ -23,6 +24,7 @@ import {
   type HarnessEvent,
   type HostCall,
   type HostToolResult,
+  type InterruptCause,
   RUNNER_PROTOCOL_VERSION,
   type RunnerCommandFrame,
   type RunnerFrame,
@@ -35,7 +37,7 @@ import {
   withSpan,
   withTelemetryContext,
 } from "@catamorphic/otel";
-import type { Span } from "@opentelemetry/api";
+import { type Span, trace } from "@opentelemetry/api";
 import {
   type Kysely,
   type RawBuilder,
@@ -81,6 +83,7 @@ import { SecretMask } from "./secret-mask.js";
 import type { SessionLog } from "./session-log.js";
 import {
   attemptFromRow,
+  endingFromColumn,
   itemFromRow,
   providerThreadFromRow,
   requestFromRow,
@@ -90,6 +93,14 @@ import {
   waitingNotificationTurns,
 } from "./session-rows.js";
 import { batchStreamedRead } from "./stream-batch.js";
+import {
+  continuationPrompt,
+  continuedNotice,
+  cutShortMessage,
+  cutShortNote,
+  type UnaskedEnding,
+  unaskedEnding,
+} from "./turn-endings.js";
 import { derivedId, ingestHarnessEvents } from "./turn-ingest.js";
 import type { ClaimedTurn, TurnCommandKind, TurnQueue } from "./turn-queue.js";
 
@@ -240,8 +251,16 @@ export interface TurnEngineHost {
     attempt: Attempt;
     name: string;
     input: JsonValue;
-    /** When this host read the call: what its answer is timed from. */
-    readAt: number;
+    /**
+     * When the agent made the call, on this host's clock (ADR 0357): what
+     * its client's limit counts from.
+     */
+    calledAt: number;
+    /**
+     * How long an answer has lately taken to reach this attempt's runner
+     * and be acknowledged, when one was: what a wait ends early by.
+     */
+    answerTripMs?: number;
     /** Fires when the agent should stop waiting (ADR 0264). */
     stopWaiting: AbortSignal;
   }): Promise<HostToolResult>;
@@ -266,7 +285,13 @@ export interface TurnEngineHost {
     session: SessionRow;
     turn: Turn;
     reply: Item | null;
+    /** The same turn runs again by itself: a passing failure, or nothing of it ran. */
     retrying: boolean;
+    /**
+     * The turn was cut short by nobody's stop and a continuation of it is
+     * queued (ADR 0357).
+     */
+    continued: boolean;
   }): Promise<void>;
   /** This holder stopped working the turn, however it ended: let go of what it kept. */
   released?(input: { sessionId: string; turnId: string }): void;
@@ -339,6 +364,17 @@ interface LocalTurn {
   /** Host call results sent and not acknowledged yet, by frame id: sent again. */
   results: Map<string, RunnerCommandFrame>;
   resultsSentAt: number;
+  /** When each of them was first sent: its acknowledgement times the trip. */
+  resultsFirstSentAt: Map<string, number>;
+  /** How long the last few answers took to be acknowledged (ADR 0357). */
+  answerTrips: number[];
+  /**
+   * The running attempt's runner clock against this host's (ADR 0357): the
+   * smallest difference between when a frame was read here and when its
+   * runner wrote it. That is the clocks' offset plus the fastest hand-over
+   * seen, so a call's age is how much later than that its frame arrived.
+   */
+  clock?: { attemptId: string; least: number };
   /**
    * The secret values masked in the running attempt's output (ADR 0206);
    * undefined until this holder prepared or took over the attempt.
@@ -387,9 +423,22 @@ export function steeredTurnId(turnId: string, itemId: string): string {
   return derivedId(turnId, `steer:${itemId}`);
 }
 
-/** The text a continuation turn gives the agent (ADR 0198). */
-export const CONTINUATION_PROMPT =
-  "Your previous turn was interrupted because the machine running it stopped. Continue where you left off. First check what was already done (files, commands, messages) so you do not repeat anything that had side effects.";
+/** How a turn settled, on its `agent.turn` span (ADR 0357). */
+function recordEnding(input: {
+  turn: Pick<Turn, "status" | "ending">;
+  continued: boolean;
+}): void {
+  trace.getActiveSpan()?.setAttributes({
+    "catamorphic.agent.turn.status": input.turn.status,
+    ...(input.turn.ending
+      ? { "catamorphic.agent.turn.ending": input.turn.ending.cause }
+      : {}),
+    "catamorphic.agent.turn.continued": input.continued,
+  });
+}
+
+/** How many of an attempt's answers time the trip back (ADR 0357). */
+const ANSWER_TRIPS_KEPT = 8;
 
 const BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
 /**
@@ -517,8 +566,11 @@ export class TurnEngine {
             .catch(() => {}),
         );
       } else {
+        // Nobody asked these turns to stop: Work is stopping (ADR 0357).
         pending.push(
-          this.requestInterrupt(local.claim.turn.id).catch(() => {}),
+          this.requestInterrupt(local.claim.turn.id, "host_stopped").catch(
+            () => {},
+          ),
         );
         local.wake();
       }
@@ -530,7 +582,10 @@ export class TurnEngine {
     this.leases.stop();
   }
 
-  private async requestInterrupt(turnId: string): Promise<void> {
+  private async requestInterrupt(
+    turnId: string,
+    cause: InterruptCause,
+  ): Promise<void> {
     await this.deps.db.transaction().execute(async (trx) => {
       const row = await trx
         .selectFrom("agent_turns")
@@ -542,6 +597,7 @@ export class TurnEngine {
         turnId,
         attemptId: row.active_attempt_id,
         kind: "interrupt",
+        ...(cause === "host_stopped" ? { payload: { cause } } : {}),
       });
     });
   }
@@ -580,6 +636,8 @@ export class TurnEngine {
       finalizing: false,
       results: new Map(),
       resultsSentAt: 0,
+      resultsFirstSentAt: new Map(),
+      answerTrips: [],
     };
     const nextWake = () =>
       new Promise<void>((resolve) => {
@@ -732,12 +790,22 @@ export class TurnEngine {
           turn,
           attempt,
         });
+        // Taken over while it finalized: what its attempt's record says
+        // of its end decides as it did for the holder before (ADR 0357).
+        const outcome = attemptOutcome(attempt);
+        const unasked =
+          attempt.ending && attempt.ending.cause !== "stopped"
+            ? attempt.ending
+            : // Its last holder went while it settled the stop it made.
+              unaskedEnding({ status: outcome }, { hostStopping: true });
         await this.finalize(local, {
           identity,
           session,
           turn,
           attempt,
-          completion: { status: attemptOutcome(attempt) },
+          completion: { status: outcome },
+          ...(unasked ? { ending: unasked } : {}),
+          started: attempt.runner?.started === true,
           ...(cursor === undefined ? {} : { cursor }),
         });
         return;
@@ -774,6 +842,7 @@ export class TurnEngine {
             turn: result.turn,
             attempt: result.attempt,
             reason: result.reason,
+            ending: result.ending,
           });
           return;
         }
@@ -794,12 +863,17 @@ export class TurnEngine {
           turn = retried.turn;
           continue;
         }
+        const unasked = unaskedEnding(result.completion, {
+          hostStopping: this.stopping || result.hostStopped === true,
+        });
         await this.finalize(local, {
           identity,
           session,
           turn: result.turn,
           attempt: result.attempt,
           completion: result.completion,
+          ...(unasked ? { ending: unasked } : {}),
+          started: result.started === true,
           ...(result.cursor === undefined ? {} : { cursor: result.cursor }),
         });
         return;
@@ -916,11 +990,14 @@ export class TurnEngine {
         ctx.cursor,
       );
     local.results.clear();
+    local.resultsFirstSentAt.clear();
     const due = Date.now() + hostRetryDelay(retry.afterMs);
     for (;;) {
       if (local.abort.signal.aborted) return { kind: "settled" };
       const current = await this.loadTurn(ctx.turn.id);
-      // A person's stop, or this process stopping, ends it here.
+      // A person's stop ends it here. So does this process stopping:
+      // nothing of the turn ran, so it runs again when Work is back
+      // (ADR 0357).
       if (current.cancellationRequested || this.stopping) {
         await this.finalize(local, {
           identity: ctx.identity,
@@ -928,6 +1005,8 @@ export class TurnEngine {
           turn: current,
           attempt: failed,
           completion: { status: "interrupted" },
+          ending: { cause: "host_stopped" },
+          started: false,
         });
         return { kind: "settled" };
       }
@@ -1024,6 +1103,7 @@ export class TurnEngine {
       if (cursor === undefined || !local.channel) continue;
       await this.drainRunner(local, { ...ctx, attempt }, local.channel, cursor);
       local.results.clear();
+      local.resultsFirstSentAt.clear();
     }
   }
 
@@ -1074,6 +1154,7 @@ export class TurnEngine {
             providerThreadId: null,
             nativeTurnRef: null,
             error: null,
+            ending: null,
             createdAt: now(),
             startedAt: now(),
             completedAt: null,
@@ -1185,12 +1266,22 @@ export class TurnEngine {
         : undefined;
     const continuing =
       binding.binding.mode === "resume" || binding.binding.mode === "restore";
+    // What cut the turn this one continues short, or the turn before it
+    // when nothing continued that one (ADR 0357).
+    const continued = turn.continuationOf
+      ? await this.endingOf(turn.continuationOf)
+      : null;
+    const cutShort =
+      reason === "initial" && !turn.continuationOf
+        ? await this.cutShortBefore(turn)
+        : undefined;
     const { input, steered, read } = await this.attemptInput({
       turn,
       attempt,
       reason,
       inputItem: inputItem ? itemFromRow(inputItem) : null,
       riders,
+      continuation: continuationPrompt(continued),
       handoff:
         [
           binding.handoff,
@@ -1198,6 +1289,7 @@ export class TurnEngine {
           reason === "restart" && !continuing
             ? restartedPrompt(restartReason ?? "asked")
             : null,
+          cutShort ? cutShortNote(cutShort) : null,
           ...(prepared.notes ?? []),
         ]
           .filter(Boolean)
@@ -1424,6 +1516,8 @@ export class TurnEngine {
     inputItem: Item | null;
     riders: InputItem[];
     handoff: string | null;
+    /** What a turn with no input of its own (a continuation) is told. */
+    continuation: string;
     /** The attempt resumes the thread earlier attempts of the turn ran on. */
     continuing: boolean;
     /** Why the attempt before was restarted, for a `restart` (ADR 0333). */
@@ -1514,7 +1608,7 @@ export class TurnEngine {
           .map((item) => this.deps.inputText(item))
       : [
           ...input.riders.map((item) => this.deps.inputText(item)),
-          CONTINUATION_PROMPT,
+          input.continuation,
           ...joined.map((item) => this.deps.inputText(item)),
         ];
     const body = pieces.join("\n\n");
@@ -1531,6 +1625,41 @@ export class TurnEngine {
       steered: carried.map((item) => item.id),
       read: joined.filter((item) => item.status === "in_progress"),
     };
+  }
+
+  /** Why a turn ended without completing, as its record says. */
+  private async endingOf(turnId: string): Promise<TurnEnding | null> {
+    const row = await this.deps.db
+      .selectFrom("agent_turns")
+      .select("ending")
+      .where("id", "=", turnId)
+      .executeTakeFirst();
+    return endingFromColumn(row?.ending);
+  }
+
+  /**
+   * What cut the turn before this one short, when nobody had asked and
+   * nothing continued it (ADR 0357): this turn's input then begins with a
+   * note saying so, or its agent reads its own unfinished transcript as a
+   * stop someone made. A turn withdrawn or undone does not count as the
+   * one before.
+   */
+  private async cutShortBefore(turn: Turn): Promise<UnaskedEnding | undefined> {
+    const before = await this.deps.db
+      .selectFrom("agent_turns")
+      .select(["status", "ending"])
+      .where("session_id", "=", turn.sessionId)
+      .where("ordinal", "<", turn.ordinal)
+      .where("status", "not in", ["cancelled", "rolled_back"])
+      .orderBy("ordinal", "desc")
+      .limit(1)
+      .executeTakeFirst();
+    const ending = endingFromColumn(before?.ending);
+    return before?.status === "interrupted" &&
+      ending &&
+      ending.cause !== "stopped"
+      ? ending
+      : undefined;
   }
 
   /**
@@ -1733,7 +1862,13 @@ export class TurnEngine {
     },
   ): Promise<
     | { kind: "aborted"; channel: RunnerChannel | undefined }
-    | { kind: "lost"; turn: Turn; attempt: Attempt; reason: string }
+    | {
+        kind: "lost";
+        turn: Turn;
+        attempt: Attempt;
+        reason: string;
+        ending: UnaskedEnding;
+      }
     | { kind: "restart"; turn: Turn }
     | {
         kind: "completed";
@@ -1742,7 +1877,12 @@ export class TurnEngine {
         completion: {
           status: "completed" | "failed" | "interrupted";
           error?: TurnError;
+          process?: { exitCode?: number; signal?: string };
         };
+        /** The harness began the turn on its input. */
+        started?: boolean;
+        /** This holder told the attempt to stop because Work was stopping. */
+        hostStopped?: boolean;
         /** How far the runner, left up while its harness winds down, was read. */
         cursor?: number;
       }
@@ -1757,6 +1897,7 @@ export class TurnEngine {
         turn,
         attempt,
         reason: "The agent's runner never started.",
+        ending: { cause: "machine_lost" },
       };
     let channel = local.channel;
     if (!channel) {
@@ -1797,6 +1938,11 @@ export class TurnEngine {
           });
           if (restarted.kind !== "declined") return restarted;
         }
+        // A runner in this process went with it: Work itself stopped.
+        const ending: UnaskedEnding =
+          runner.location.kind === "in_process"
+            ? { cause: "host_stopped" }
+            : { cause: "machine_lost" };
         return {
           kind: "lost",
           turn,
@@ -1804,8 +1950,8 @@ export class TurnEngine {
           reason:
             (await this.deps.host
               .runnerLost?.({ session: ctx.session, location: runner.location })
-              .catch(() => undefined)) ??
-            "The machine running this turn stopped before it finished.",
+              .catch(() => undefined)) ?? cutShortMessage(ending),
+          ending,
         };
       }
       local.channel = channel;
@@ -1845,6 +1991,7 @@ export class TurnEngine {
           status: "completed" | "failed" | "interrupted";
           error?: TurnError;
           ref?: NativeRef;
+          process?: { exitCode?: number; signal?: string };
         }
       | undefined;
     /** Why the harness reported its thread gone, if it did (ADR 0245). */
@@ -1852,6 +1999,8 @@ export class TurnEngine {
     let interruptAt = runner.interruptSentAt
       ? Date.parse(runner.interruptSentAt)
       : null;
+    /** An interrupt nobody asked for went out: Work is stopping (ADR 0357). */
+    let hostStopped = false;
     const agentId = ctx.session.agent_id;
 
     /** A restart asked of this attempt (ADR 0333): it ends here, unasked. */
@@ -1906,6 +2055,14 @@ export class TurnEngine {
           .map((command) => command.id),
         status: "sent",
       });
+      if (
+        frames.some(
+          (frame) =>
+            frame.command.kind === "interrupt" &&
+            frame.command.cause === "host_stopped",
+        )
+      )
+        hostStopped = true;
       // Only an interrupt that went out: one dropped as moot stops nothing.
       if (
         frames.some((frame) => frame.command.kind === "interrupt") &&
@@ -1962,6 +2119,8 @@ export class TurnEngine {
       });
       if (!read || local.abort.signal.aborted)
         return { kind: "aborted", channel };
+      // When each call in this read was made, on this host's clock.
+      const calledAt = this.callTimes(local, attempt.id, read.frames);
       for (const line of read.diagnostics)
         console.warn(
           `[catamorphic] agent runner (turn ${turn.id}): ${local.mask?.text(line) ?? line}`,
@@ -1998,6 +2157,7 @@ export class TurnEngine {
             channel,
             outcome.calls,
             outcome.completion ? ENDED_TOOL : undefined,
+            calledAt,
           ).catch((error) =>
             console.warn("[catamorphic] A host call failed", error),
           );
@@ -2007,7 +2167,8 @@ export class TurnEngine {
             restartWith: [...runner.restartWith, ...outcome.refusedSteers],
           };
           await this.saveRunner(local, attempt.id, runner);
-          await this.requestInterrupt(turn.id);
+          // For a person's message: theirs to have asked.
+          await this.requestInterrupt(turn.id, "asked");
           local.wake();
         }
       }
@@ -2080,6 +2241,7 @@ export class TurnEngine {
             );
             if (local.abort.signal.aborted) return { kind: "aborted", channel };
             local.results.clear();
+            local.resultsFirstSentAt.clear();
             return {
               kind: "restart",
               turn: { ...preparing, cancellationRequested: false },
@@ -2092,6 +2254,8 @@ export class TurnEngine {
           turn,
           attempt,
           completion,
+          started: runner.started === true,
+          hostStopped,
           cursor: runner.cursor,
         };
       }
@@ -2110,12 +2274,17 @@ export class TurnEngine {
           });
           if (restarted.kind !== "declined") return restarted;
         }
+        // Its runner's process ended with nobody having asked.
+        const ending: UnaskedEnding = {
+          cause: "process_ended",
+          ...read.exit,
+        };
         return {
           kind: "lost",
           turn,
           attempt,
-          reason:
-            "The agent stopped unexpectedly before it finished this turn.",
+          reason: cutShortMessage(ending),
+          ending,
         };
       }
       if (
@@ -2130,6 +2299,8 @@ export class TurnEngine {
           turn,
           attempt,
           completion: { status: "interrupted" },
+          started: runner.started === true,
+          hostStopped,
         };
       }
     }
@@ -2255,6 +2426,7 @@ export class TurnEngine {
     if (local.abort.signal.aborted)
       return { kind: "aborted", channel: ctx.channel };
     local.results.clear();
+    local.resultsFirstSentAt.clear();
     return { kind: "restart", turn: preparing };
   }
 
@@ -2426,6 +2598,7 @@ export class TurnEngine {
         );
     }
     local.results.clear();
+    local.resultsFirstSentAt.clear();
     // A person's stop stands: the turn ends, as for a harness that ignored it.
     if (stopped)
       return {
@@ -2517,7 +2690,16 @@ export class TurnEngine {
               attempt.consumed.includes(command.payload.itemId)))
         )
           return null;
-        return { id, command: { kind: "interrupt" } };
+        return {
+          id,
+          command: {
+            kind: "interrupt",
+            cause:
+              command.payload.cause === "host_stopped"
+                ? "host_stopped"
+                : "asked",
+          },
+        };
       case "stop":
         return { id, command: { kind: "stop" } };
       case "steer": {
@@ -2612,6 +2794,7 @@ export class TurnEngine {
       status: "completed" | "failed" | "interrupted";
       error?: TurnError;
       ref?: NativeRef;
+      process?: { exitCode?: number; signal?: string };
     };
   }> {
     const { db, log, queue } = this.deps;
@@ -2779,6 +2962,18 @@ export class TurnEngine {
             ? { nativeTurnRef: ingested.completed.ref }
             : {}),
           error: ingested.completed.error ?? null,
+          // Its harness's process ended unasked (ADR 0357): the record
+          // says so from here, for whoever settles the turn.
+          ...(ingested.completed.status === "failed" &&
+          ingested.completed.process &&
+          ingested.completed.error?.kind === undefined
+            ? {
+                ending: {
+                  cause: "process_ended" as const,
+                  ...ingested.completed.process,
+                },
+              }
+            : {}),
           completedAt: new Date().toISOString(),
         };
         extra.push({ type: "attempt.changed", attempt });
@@ -2971,7 +3166,7 @@ export class TurnEngine {
         .execute();
       for (const callId of delivered) {
         await this.forgetCall(trx, attempt.id, callId);
-        local.results.delete(`result:${attempt.id}:${callId}`);
+        this.answerDelivered(local, `result:${attempt.id}:${callId}`);
         const { [callId]: _done, ...rest } = runner.calls;
         runner = { ...runner, calls: rest };
       }
@@ -3044,9 +3239,16 @@ export class TurnEngine {
      * earlier holder may have run it, or its attempt ended.
      */
     refusal: string | undefined,
+    /**
+     * When the agent made each call, on this host's clock (ADR 0357); a
+     * call not named was made, as far as this host knows, as it was read.
+     */
+    calledAt: ReadonlyMap<string, number> = new Map(),
   ): Promise<void> {
-    // One read brought these calls: each is answered in turn, and a wait in
-    // any of them ends by what the agent's client allows from here.
+    // One read may bring several calls: each is answered in turn, and a
+    // wait in any of them ends by what the agent's client allows from when
+    // that call was made. Calls made together share the limit, so a wait in
+    // an earlier one has ended by the time a later one is due.
     const readAt = Date.now();
     for (const [callId, call] of calls) {
       if (local.abort.signal.aborted) return;
@@ -3112,7 +3314,10 @@ export class TurnEngine {
             attempt: ctx.attempt,
             name: call.name,
             input: call.input,
-            readAt,
+            calledAt: Math.min(calledAt.get(callId) ?? readAt, readAt),
+            ...(local.answerTrips.length > 0
+              ? { answerTripMs: Math.max(...local.answerTrips) }
+              : {}),
             stopWaiting: AbortSignal.any([
               local.abort.signal,
               local.waits.signal,
@@ -3159,13 +3364,66 @@ export class TurnEngine {
         },
       }),
     );
-    for (const frame of frames) local.results.set(frame.id, frame);
+    for (const frame of frames) {
+      local.results.set(frame.id, frame);
+      if (!local.resultsFirstSentAt.has(frame.id))
+        local.resultsFirstSentAt.set(frame.id, Date.now());
+    }
     local.resultsSentAt = Date.now();
     await channel
       .send(frames)
       .catch((caught) =>
         console.warn("[catamorphic] Could not send a host result", caught),
       );
+  }
+
+  /**
+   * A result the runner acknowledged: no longer sent again, and how long
+   * it took times the trip an answer makes (ADR 0357). The acknowledgement
+   * travels back too, so this is never less than the answer's own trip.
+   */
+  private answerDelivered(local: LocalTurn, frameId: string): void {
+    local.results.delete(frameId);
+    const sentAt = local.resultsFirstSentAt.get(frameId);
+    if (sentAt === undefined) return;
+    local.resultsFirstSentAt.delete(frameId);
+    local.answerTrips = [
+      ...local.answerTrips.slice(1 - ANSWER_TRIPS_KEPT),
+      Date.now() - sentAt,
+    ];
+  }
+
+  /**
+   * When the agent made each call these frames carry, on this host's
+   * clock (ADR 0357). A runner times its frames on a clock of its own,
+   * which says nothing beside this host's except through what was read:
+   * the smallest difference between a frame's reading here and its writing
+   * there is the two clocks' offset plus the fastest hand-over seen. A
+   * call read later than that by some time was made that long ago. Never
+   * in the future, and a runner that times nothing (an older one, still
+   * running) is taken as called when read.
+   */
+  private callTimes(
+    local: LocalTurn,
+    attemptId: string,
+    frames: readonly RunnerFrame[],
+  ): Map<string, number> {
+    const readAt = Date.now();
+    const times = new Map<string, number>();
+    const clock =
+      local.clock?.attemptId === attemptId
+        ? local.clock
+        : { attemptId, least: Number.POSITIVE_INFINITY };
+    for (const frame of frames)
+      if (Number.isFinite(frame.at))
+        clock.least = Math.min(clock.least, readAt - frame.at);
+    local.clock = clock;
+    for (const frame of frames) {
+      if (frame.type !== "call" || !Number.isFinite(frame.calledAt)) continue;
+      const age = Math.max(0, readAt - frame.calledAt - clock.least);
+      times.set(frame.callId, readAt - age);
+    }
+    return times;
   }
 
   private async forgetCall(
@@ -3242,7 +3500,10 @@ export class TurnEngine {
     // call ids mean other calls to this one.
     const own = `result:${attemptId}:`;
     for (const id of local.results.keys())
-      if (!id.startsWith(own)) local.results.delete(id);
+      if (!id.startsWith(own)) {
+        local.results.delete(id);
+        local.resultsFirstSentAt.delete(id);
+      }
     await channel
       .send([...local.results.values()])
       .catch((error) =>
@@ -3345,7 +3606,8 @@ export class TurnEngine {
         const calls: Array<[string, HostCall]> = [];
         for (const frame of read.frames) {
           if (frame.type === "call") calls.push([frame.callId, frame.call]);
-          else if (frame.type === "ack") local.results.delete(frame.commandId);
+          else if (frame.type === "ack")
+            this.answerDelivered(local, frame.commandId);
         }
         if (calls.length > 0)
           await this.answerCalls(local, ctx, channel, calls, ENDED_TOOL);
@@ -3570,6 +3832,10 @@ export class TurnEngine {
         status: "completed" | "failed" | "interrupted";
         error?: TurnError;
       };
+      /** Why it ended, when nobody's stop explains it (ADR 0357). */
+      ending?: UnaskedEnding;
+      /** The attempt's harness began the turn on its input. */
+      started?: boolean;
       /** How far the attempt's runner, still up, was read. */
       cursor?: number;
     },
@@ -3603,7 +3869,7 @@ export class TurnEngine {
       : undefined;
     const inputText = inputItem
       ? itemText(itemFromRow(inputItem))
-      : CONTINUATION_PROMPT;
+      : continuationPrompt(null);
     // Its runner is answered while the host finalizes, so the turn settles
     // with everything its harness stored on the way out.
     const drained =
@@ -3632,9 +3898,23 @@ export class TurnEngine {
       error: finalized.failure ?? ctx.completion.error ?? null,
       outcome: { ...turn.outcome, ...finalized.outcome },
       checkpointAfter: finalized.checkpointAfter,
+      // A finalization that failed is why the turn failed.
+      ...(ctx.ending && !finalized.failure
+        ? { ending: ctx.ending, started: ctx.started === true }
+        : {}),
     });
   }
 
+  /**
+   * Settle a turn. One nobody asked to stop that was cut short all the
+   * same (`ending`, ADR 0357) settles as a turn whose machine was lost
+   * does: interrupted with the reason, and continued by itself where its
+   * agent recovers by continuing. When its harness had not begun it,
+   * nothing of it ran: stopped by Work's own stopping, the same turn runs
+   * again; ended by its harness's process, it settles as the harness said
+   * (one that cannot start fails the turn as before), never continued.
+   * Someone's stop, read under the session's lock, always stands.
+   */
   private async settle(
     local: LocalTurn,
     given: {
@@ -3646,6 +3926,8 @@ export class TurnEngine {
       error?: TurnError | null;
       outcome: TurnOutcome;
       checkpointAfter: string | null;
+      ending?: UnaskedEnding;
+      started?: boolean;
     },
   ): Promise<void> {
     const { db, log, queue } = this.deps;
@@ -3661,9 +3943,17 @@ export class TurnEngine {
       BACKOFF_MS[
         Math.min(input.turn.attemptCount - 1, BACKOFF_MS.length - 1)
       ] ?? 60_000;
-    const retryAt = transient
+    let retryAt = transient
       ? new Date(Date.now() + delay + Math.floor(Math.random() * delay * 0.2))
       : null;
+    const recovery = input.ending
+      ? await this.deps.host
+          .harnessOf({ identity: input.identity, session: input.session })
+          .then(
+            (harness) => harness.recovery,
+            () => "stop" as const,
+          )
+      : ("stop" as const);
     let settled: Turn = {
       ...input.turn,
       status: transient ? "queued" : input.status,
@@ -3671,6 +3961,7 @@ export class TurnEngine {
       activityAt: null,
       providerRetry: null,
       cancellationRequested: false,
+      ending: null,
       error: input.status === "completed" ? null : (input.error ?? null),
       outcome: input.outcome,
       checkpoint: {
@@ -3682,30 +3973,81 @@ export class TurnEngine {
       updatedAt: now,
     };
     let reply: Item | null = null;
+    let continued = false;
+    /** Nothing of the turn ran: the same turn runs again. */
+    let rerun = false;
+    /** Its harness had begun it: what a continuation carries on from. */
+    let cutShort: UnaskedEnding | undefined;
     await db.transaction().execute(async (trx) => {
       await this.assertOwned(local, trx);
       // Input delivered while the turn ends either commits before the
       // steered items are read (and runs as a turn of its own) or waits
       // and finds no turn to join: never steered into a settled turn.
       await log.lock(trx, input.turn.sessionId);
+      const stop = await trx
+        .selectFrom("agent_turns")
+        .select(["cancellation_requested_at", "ending"])
+        .where("id", "=", input.turn.id)
+        .executeTakeFirst();
+      const stopped = Boolean(stop?.cancellation_requested_at);
       // A person's stop stands: a turn they stopped is not tried again.
-      if (transient) {
-        const stop = await trx
-          .selectFrom("agent_turns")
-          .select("cancellation_requested_at")
-          .where("id", "=", input.turn.id)
-          .executeTakeFirst();
-        if (stop?.cancellation_requested_at) {
-          transient = false;
+      if (transient && stopped) {
+        transient = false;
+        retryAt = null;
+        settled = {
+          ...settled,
+          status: "interrupted",
+          retryAt: null,
+          completedAt: now,
+        };
+      }
+      // Who asked stays on the record of a turn that did not complete.
+      if (stopped && settled.status !== "completed")
+        settled = { ...settled, ending: endingFromColumn(stop?.ending) };
+      const unasked =
+        !stopped && input.status !== "completed" ? input.ending : undefined;
+      if (unasked) {
+        transient = false;
+        retryAt = null;
+        const began = input.started === true;
+        if (unasked.cause === "process_ended" && !began)
+          // A harness that ended before it began the turn settles it as it
+          // said: one that cannot start fails it with its own words.
+          settled = {
+            ...settled,
+            status: input.status,
+            ending: unasked,
+            error: input.error ?? { message: cutShortMessage(unasked) },
+            retryAt: null,
+            completedAt: now,
+          };
+        else if (
+          !began &&
+          input.turn.attemptCount < MAX_TRANSIENT_RETRIES &&
+          input.session.status === "active"
+        ) {
+          rerun = true;
+          settled = {
+            ...settled,
+            status: "queued",
+            error: null,
+            retryAt: null,
+            completedAt: null,
+          };
+        } else {
+          cutShort = unasked;
           settled = {
             ...settled,
             status: "interrupted",
+            error: { message: cutShortMessage(unasked) },
+            ending: unasked,
             retryAt: null,
             completedAt: now,
           };
         }
       }
       const events: SessionEvent[] = [];
+      const attemptEnding = rerun ? unasked : settled.ending;
       if (
         input.attempt.status === "preparing" ||
         input.attempt.status === "running"
@@ -3722,7 +4064,14 @@ export class TurnEngine {
                   : "failed",
             completedAt: now,
             error: input.error ?? null,
+            ending: attemptEnding ?? null,
           },
+        });
+      // Its harness reported its end already: why it ended joins its record.
+      else if (attemptEnding && !input.attempt.ending)
+        events.push({
+          type: "attempt.changed",
+          attempt: { ...input.attempt, ending: attemptEnding },
         });
       // Whatever the attempt left open closes with the turn.
       events.push(
@@ -3734,8 +4083,24 @@ export class TurnEngine {
         })),
       );
       events.push({ type: "turn.changed", turn: settled });
-      if (!transient)
-        events.push(...(await this.requeueSteers(trx, input.turn, now)));
+      const requeued =
+        transient || rerun
+          ? []
+          : await this.requeueSteers(trx, input.turn, now);
+      events.push(...requeued);
+      if (cutShort) {
+        const continuation = await this.continuation(trx, {
+          turn: settled,
+          providerThreadId: input.attempt.providerThreadId,
+          session: input.session,
+          recovery,
+          requeued: requeued.length,
+          ending: cutShort,
+          now,
+        });
+        events.push(...continuation);
+        continued = continuation.length > 0;
+      }
       // The thread saw the turn once its harness began it there, however
       // it ended: a turn that failed after working (a rate limit, a lost
       // sign-in) is never handed back to the thread that did the work.
@@ -3770,8 +4135,7 @@ export class TurnEngine {
           });
       }
       const needsAttention =
-        (input.status === "failed" && !transient) ||
-        input.outcome.notification !== undefined;
+        settled.status === "failed" || input.outcome.notification !== undefined;
       if (needsAttention)
         events.push({
           type: "session.changed",
@@ -3779,7 +4143,12 @@ export class TurnEngine {
             attentionRevision: Number(input.session.attention_revision) + 1,
           },
         });
-      await log.append(trx, { sessionId: input.turn.sessionId, events });
+      await log.append(trx, {
+        sessionId: input.turn.sessionId,
+        // One continuation per turn, whoever settles it (see `lose`).
+        ...(continued ? { commandId: `continue:${input.turn.id}` } : {}),
+        events,
+      });
       // A completed attempt's output tails are not kept (ADR 0333).
       if (input.status === "completed")
         await trx
@@ -3796,6 +4165,13 @@ export class TurnEngine {
       });
       if (retryAt)
         await queue.scheduleRetry(trx, { turnId: input.turn.id, at: retryAt });
+      // Due at once: it runs when a holder next looks, here or after Work
+      // is back.
+      if (rerun)
+        await queue.scheduleRetry(trx, {
+          turnId: input.turn.id,
+          at: new Date(),
+        });
       await queue.release(trx, { turnId: input.turn.id });
       const replyRow = await trx
         .selectFrom("agent_items")
@@ -3807,17 +4183,126 @@ export class TurnEngine {
         .executeTakeFirst();
       reply = replyRow ? itemFromRow(replyRow) : null;
     });
+    recordEnding({ turn: settled, continued });
     await this.deps.host
       .settled({
         identity: input.identity,
         session: input.session,
         turn: settled,
         reply,
-        retrying: transient,
+        retrying: transient || rerun,
+        continued,
       })
       .catch((error) =>
         console.warn("[catamorphic] After-turn work failed", error),
       );
+  }
+
+  /**
+   * The continuation of a turn cut short by nobody's stop (ADRs 0198,
+   * 0357): a notice and a queued turn, when its agent recovers by
+   * continuing, its native thread can be resumed exactly, nothing newer
+   * waits, and it was not continued already. Empty otherwise. A
+   * continuation whose own process ended is not continued again: an agent
+   * that keeps dying would never stop.
+   */
+  private async continuation(
+    trx: Transaction<DB>,
+    input: {
+      turn: Turn;
+      providerThreadId: string | null;
+      session: SessionRow;
+      recovery: "continue" | "stop";
+      /** A person's steered messages that run as turns of their own. */
+      requeued: number;
+      ending: UnaskedEnding;
+      now: string;
+    },
+  ): Promise<SessionEvent[]> {
+    const { turn, now } = input;
+    if (
+      input.recovery !== "continue" ||
+      input.requeued > 0 ||
+      input.session.status !== "active" ||
+      !input.providerThreadId ||
+      (input.ending.cause === "process_ended" && turn.continuationOf !== null)
+    )
+      return [];
+    const thread = await trx
+      .selectFrom("agent_provider_threads")
+      .select("native_ref")
+      .where("id", "=", input.providerThreadId)
+      .executeTakeFirst();
+    const strong =
+      (thread?.native_ref as unknown as NativeRef | null)?.strength ===
+      "strong";
+    if (!strong) return [];
+    const newer = await trx
+      .selectFrom("agent_turns")
+      .select("id")
+      .where("session_id", "=", turn.sessionId)
+      .where("ordinal", ">", turn.ordinal)
+      .executeTakeFirst();
+    const alreadyContinued = await trx
+      .selectFrom("agent_turns")
+      .select("id")
+      .where("continuation_of", "=", turn.id)
+      .executeTakeFirst();
+    if (newer || alreadyContinued) return [];
+    const noticeId = derivedId(turn.id, "continued");
+    const turnId = derivedId(turn.id, "continuation");
+    return [
+      {
+        type: "item.added",
+        item: {
+          id: noticeId,
+          sessionId: turn.sessionId,
+          turnId,
+          attemptId: null,
+          parentItemId: null,
+          position: 0,
+          status: "completed",
+          nativeRef: null,
+          createdAt: now,
+          updatedAt: now,
+          startedAt: now,
+          endedAt: now,
+          kind: "notice",
+          code: "turn_continued",
+          text: continuedNotice(input.ending),
+          data: { continuationOf: turn.id, cause: input.ending.cause },
+        },
+      },
+      {
+        type: "turn.changed",
+        turn: {
+          id: turnId,
+          sessionId: turn.sessionId,
+          ordinal: turn.ordinal + 1,
+          status: "queued",
+          inputItemId: noticeId,
+          dispatch: "queue",
+          priority: 0,
+          activity: null,
+          activityAt: null,
+          providerRetry: null,
+          attemptCount: 0,
+          activeAttemptId: null,
+          providerThreadId: input.providerThreadId,
+          retryAt: null,
+          cancellationRequested: false,
+          ending: null,
+          error: null,
+          outcome: null,
+          checkpoint: { before: null, after: null },
+          continuationOf: turn.id,
+          createdAt: now,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: now,
+        },
+      },
+    ];
   }
 
   /**
@@ -3834,6 +4319,8 @@ export class TurnEngine {
       turn: Turn;
       attempt: Attempt;
       reason: string;
+      /** What took the runner away (ADR 0357). */
+      ending: UnaskedEnding;
     },
   ): Promise<void> {
     const { db, log, queue } = this.deps;
@@ -3842,6 +4329,7 @@ export class TurnEngine {
       .harnessOf({ identity: ctx.identity, session: ctx.session })
       .catch(() => ({ harness: "", agentId: null, recovery: "stop" as const }));
     let continued = false;
+    let ending: TurnEnding = ctx.ending;
     await db.transaction().execute(async (trx) => {
       await this.assertOwned(local, trx);
       // Read under the lock: an interrupt made meanwhile means no continuation.
@@ -3853,6 +4341,20 @@ export class TurnEngine {
           .where("id", "=", ctx.turn.id)
           .executeTakeFirstOrThrow(),
       );
+      // Someone's stop made meanwhile stands as why the turn ended.
+      if (turn.cancellationRequested && turn.ending) ending = turn.ending;
+      const lost: Turn = {
+        ...turn,
+        status: "interrupted",
+        activity: null,
+        activityAt: null,
+        providerRetry: null,
+        cancellationRequested: false,
+        ending,
+        error: { message: ctx.reason },
+        completedAt: now,
+        updatedAt: now,
+      };
       const events: SessionEvent[] = [
         {
           type: "attempt.changed",
@@ -3861,6 +4363,7 @@ export class TurnEngine {
             status: "lost",
             completedAt: now,
             error: { message: ctx.reason },
+            ending: ctx.ending,
           },
         },
         ...(await closeOpenWork(trx, {
@@ -3869,20 +4372,7 @@ export class TurnEngine {
           reason: "The agent that asked stopped before it was answered.",
           now,
         })),
-        {
-          type: "turn.changed",
-          turn: {
-            ...turn,
-            status: "interrupted",
-            activity: null,
-            activityAt: null,
-            providerRetry: null,
-            cancellationRequested: false,
-            error: { message: ctx.reason },
-            completedAt: now,
-            updatedAt: now,
-          },
-        },
+        { type: "turn.changed", turn: lost },
       ];
       // A person's steered messages run as turns of their own; then there
       // is newer work, and nothing to continue on its own.
@@ -3895,9 +4385,6 @@ export class TurnEngine {
             .where("id", "=", ctx.attempt.providerThreadId)
             .executeTakeFirst()
         : undefined;
-      const strong =
-        (thread?.native_ref as unknown as NativeRef | null)?.strength ===
-        "strong";
       // The thread took this turn's input before its runner went away: a
       // continuation on it is not handed the turn again.
       if (thread)
@@ -3909,81 +4396,18 @@ export class TurnEngine {
             updatedAt: now,
           },
         });
-      const newer = await trx
-        .selectFrom("agent_turns")
-        .select("id")
-        .where("session_id", "=", turn.sessionId)
-        .where("ordinal", ">", turn.ordinal)
-        .executeTakeFirst();
-      const alreadyContinued = await trx
-        .selectFrom("agent_turns")
-        .select("id")
-        .where("continuation_of", "=", turn.id)
-        .executeTakeFirst();
-      if (
-        harness.recovery === "continue" &&
-        strong &&
-        !newer &&
-        requeued.length === 0 &&
-        !alreadyContinued &&
-        !turn.cancellationRequested &&
-        ctx.session.status === "active"
-      ) {
-        const noticeId = derivedId(turn.id, "continued");
-        const ordinal = turn.ordinal + 1;
-        const turnId = derivedId(turn.id, "continuation");
-        events.push(
-          {
-            type: "item.added",
-            item: {
-              id: noticeId,
-              sessionId: turn.sessionId,
-              turnId,
-              attemptId: null,
-              parentItemId: null,
-              position: 0,
-              status: "completed",
-              nativeRef: null,
-              createdAt: now,
-              updatedAt: now,
-              startedAt: now,
-              endedAt: now,
-              kind: "notice",
-              code: "turn_continued",
-              text: "The machine running the last turn stopped. The agent continues where it left off.",
-              data: { continuationOf: turn.id },
-            },
-          },
-          {
-            type: "turn.changed",
-            turn: {
-              id: turnId,
-              sessionId: turn.sessionId,
-              ordinal,
-              status: "queued",
-              inputItemId: noticeId,
-              dispatch: "queue",
-              priority: 0,
-              activity: null,
-              activityAt: null,
-              providerRetry: null,
-              attemptCount: 0,
-              activeAttemptId: null,
-              providerThreadId: ctx.attempt.providerThreadId,
-              retryAt: null,
-              cancellationRequested: false,
-              error: null,
-              outcome: null,
-              checkpoint: { before: null, after: null },
-              continuationOf: turn.id,
-              createdAt: now,
-              startedAt: null,
-              completedAt: null,
-              updatedAt: now,
-            },
-          },
-        );
-        continued = true;
+      if (!turn.cancellationRequested) {
+        const continuation = await this.continuation(trx, {
+          turn: lost,
+          providerThreadId: ctx.attempt.providerThreadId,
+          session: ctx.session,
+          recovery: harness.recovery,
+          requeued: requeued.length,
+          ending: ctx.ending,
+          now,
+        });
+        events.push(...continuation);
+        continued = continuation.length > 0;
       }
       await log.append(trx, {
         sessionId: turn.sessionId,
@@ -4000,6 +4424,10 @@ export class TurnEngine {
       await queue.release(trx, { turnId: turn.id });
     });
     if (local.channel) await local.channel.kill().catch(() => {});
+    recordEnding({
+      turn: { status: "interrupted", ending },
+      continued,
+    });
     await this.deps.host
       .settled({
         identity: ctx.identity,
@@ -4007,10 +4435,12 @@ export class TurnEngine {
         turn: {
           ...ctx.turn,
           status: "interrupted",
+          ending,
           error: { message: ctx.reason },
         },
         reply: null,
-        retrying: continued,
+        retrying: false,
+        continued,
       })
       .catch((error) =>
         console.warn("[catamorphic] After-turn work failed", error),
@@ -4167,6 +4597,7 @@ export class TurnEngine {
         retryAt: null,
         cancellationRequested: false,
         error: null,
+        ending: null,
         outcome: null,
         checkpoint: { before: null, after: null },
         continuationOf: null,
@@ -4234,6 +4665,7 @@ export class TurnEngine {
           providerThreadId: null,
           nativeTurnRef: null,
           error: null,
+          ending: null,
           createdAt: now,
           startedAt: now,
           completedAt: null,

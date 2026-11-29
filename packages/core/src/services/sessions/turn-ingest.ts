@@ -56,6 +56,8 @@ export interface IngestResult {
     status: "completed" | "failed" | "interrupted";
     error?: TurnError;
     ref?: NativeRef;
+    /** The harness's process ended unasked (ADR 0357). */
+    process?: { exitCode?: number; signal?: string };
   };
   usage?: AgentTurnUsage;
   title?: string;
@@ -432,6 +434,7 @@ export async function ingestHarnessEvents(input: {
             ? { error: mask ? mask.value(event.error) : event.error }
             : {}),
           ...(event.ref ? { ref: event.ref } : {}),
+          ...(event.process ? { process: event.process } : {}),
         };
         break;
     }

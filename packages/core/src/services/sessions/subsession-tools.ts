@@ -159,6 +159,8 @@ export function subsessionTools(
       description:
         "Wait until one of your running subsessions (or those given) finishes, or the timeout; call again to keep waiting. Each finished one's result arrives as a message in this chat.",
       readOnly: true,
+      // It reports how the children stand now, whenever it is called.
+      waits: true,
       parameters: {
         session_ids: z.array(z.string().min(1)).max(100).optional(),
         timeout_ms: z.number().int().min(0).max(60_000).default(60_000),

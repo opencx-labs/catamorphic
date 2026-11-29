@@ -36,6 +36,7 @@ export function withSandboxPaths(
           host.request(key, outward(request), options),
         nativeState: host.nativeState,
         signal: host.signal,
+        now: () => host.now(),
       };
       const { env, ...rest } = attempt;
       return adapter.start(

@@ -8,12 +8,14 @@ import type { DB } from "@catamorphic/db";
 import type { Kysely, Transaction } from "kysely";
 import {
   attemptFromRow,
+  endingFromColumn,
   itemFromRow,
   providerThreadFromRow,
   requestFromRow,
   sessionFieldsFromRow,
   turnFromRow,
 } from "./session-rows.js";
+import { endingLine } from "./turn-endings.js";
 
 type Executor = Kysely<DB> | Transaction<DB>;
 
@@ -340,7 +342,7 @@ export async function readTranscript(input: {
     .orderBy("position", "desc")
     .$if(input.limit !== undefined, (query) => query.limit(input.limit ?? 0))
     .execute();
-  return rows
+  const messages = rows
     .reverse()
     .map(itemFromRow)
     .flatMap((item): TranscriptMessage[] => {
@@ -398,6 +400,88 @@ export async function readTranscript(input: {
         ];
       return [];
     });
+  // A chat read up to one of its items is read as it stood then.
+  return input.through
+    ? messages
+    : withEndings({ db: input.db, sessionId: input.sessionId, messages });
+}
+
+/**
+ * The transcript with a line after each turn that ended without
+ * completing and whose record says why (ADR 0357): who stopped it, or what
+ * cut it short when nobody did, and whether it continued by itself. A
+ * reader of the chat then never takes an unfinished turn for a person's
+ * stop.
+ */
+async function withEndings(input: {
+  db: Executor;
+  sessionId: string;
+  messages: TranscriptMessage[];
+}): Promise<TranscriptMessage[]> {
+  const turnIds = [
+    ...new Set(input.messages.flatMap((message) => message.turnId ?? [])),
+  ];
+  if (turnIds.length === 0) return input.messages;
+  const ended = await input.db
+    .selectFrom("agent_turns")
+    .select(["id", "ending", "completed_at", "updated_at"])
+    .where("session_id", "=", input.sessionId)
+    .where("id", "in", turnIds)
+    .where("status", "in", ["interrupted", "failed"])
+    .where("ending", "is not", null)
+    .execute();
+  if (ended.length === 0) return input.messages;
+  const continued = new Set(
+    (
+      await input.db
+        .selectFrom("agent_turns")
+        .select("continuation_of")
+        .where("session_id", "=", input.sessionId)
+        .where(
+          "continuation_of",
+          "in",
+          ended.map((turn) => turn.id),
+        )
+        .execute()
+    ).map((turn) => turn.continuation_of),
+  );
+  const lines = new Map(
+    ended.flatMap((turn): Array<[string, TranscriptMessage]> => {
+      const ending = endingFromColumn(turn.ending);
+      return ending
+        ? [
+            [
+              turn.id,
+              {
+                id: `${turn.id}:ending`,
+                role: "system",
+                content: endingLine({
+                  ending,
+                  continued: continued.has(turn.id),
+                }),
+                turnId: turn.id,
+                status: "completed",
+                createdAt: (turn.completed_at ?? turn.updated_at).toISOString(),
+                author: null,
+              },
+            ],
+          ]
+        : [];
+    }),
+  );
+  // After the last line of its turn.
+  const last = new Map<string, number>();
+  input.messages.forEach((message, index) => {
+    if (message.turnId && lines.has(message.turnId))
+      last.set(message.turnId, index);
+  });
+  return input.messages.flatMap((message, index) => {
+    const line =
+      message.turnId && last.get(message.turnId) === index
+        ? lines.get(message.turnId)
+        : undefined;
+    return line ? [message, line] : [message];
+  });
 }
 
 /** The turn's final reply: its last assistant message, if any. */

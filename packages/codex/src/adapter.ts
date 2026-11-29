@@ -17,6 +17,7 @@ import {
   type HarnessAdapter,
   type HarnessCapabilities,
   type HostToolDescriptor,
+  processExit,
   RequestClosedError,
   type RequestDraft,
 } from "@catamorphic/agent-protocol/runner";
@@ -286,13 +287,7 @@ class CodexAttempt {
   control(): AttemptControl {
     // A dead host cannot answer tools or store native state. Close its
     // process before a continuation tries to open the same thread.
-    const onAbort = () => {
-      if (this.completed) return;
-      this.hostStopped = true;
-      this.interruptRequested = true;
-      this.complete({ status: "interrupted" });
-      void this.client?.close();
-    };
+    const onAbort = () => this.endUnasked();
     this.host.signal.addEventListener("abort", onAbort, { once: true });
     if (this.host.signal.aborted) onAbort();
     const finished = this.run().finally(() =>
@@ -300,9 +295,24 @@ class CodexAttempt {
     );
     return {
       steer: (input) => this.steer(input),
-      interrupt: () => this.interrupt(),
+      interrupt: (input) =>
+        input.cause === "host_stopped" ? this.endUnasked() : this.interrupt(),
       finished,
     };
+  }
+
+  /**
+   * End the turn with nobody having asked (ADR 0357): its host is gone or
+   * Work is stopping. Codex is closed, never sent `turn/interrupt`, which
+   * it records in its rollout as its user's interrupt for the agent to
+   * read when the thread resumes.
+   */
+  private endUnasked(): void {
+    if (this.completed) return;
+    this.hostStopped = true;
+    this.interruptRequested = true;
+    this.complete({ status: "interrupted" });
+    void this.client?.close();
   }
 
   private async run(): Promise<void> {
@@ -514,10 +524,10 @@ class CodexAttempt {
     session.client = client;
     this.client = client;
     const sessions = this.sessions;
-    void client.exited.then(() => {
+    void client.exited.then((exit) => {
       session.ended();
       if (session.thread) sessions?.forget(session.thread.id, session);
-      session.attempt?.codexExited();
+      session.attempt?.codexExited(exit);
     });
     await client.initialize();
     const thread = await this.openThread(client, binding);
@@ -548,7 +558,10 @@ class CodexAttempt {
   }
 
   /** Codex's process ended while this attempt was its own. */
-  private codexExited(): void {
+  private codexExited(exit: {
+    code: number | null;
+    signal: string | null;
+  }): void {
     if (this.completed || this.finishing) return;
     // Its stderr already reached Work as it was written (ADR 0333).
     this.log.flush();
@@ -562,6 +575,8 @@ class CodexAttempt {
               message:
                 "Codex stopped before it finished the turn. Retry the turn.",
             },
+            // Its process ended with nobody having asked (ADR 0357).
+            process: processExit(exit),
           },
     );
   }
@@ -1094,6 +1109,7 @@ class CodexAttempt {
     status: "completed" | "failed" | "interrupted";
     error?: TurnError;
     ref?: { id: string; strength: "strong" };
+    process?: { exitCode?: number; signal?: string };
   }): void {
     if (this.completed) return;
     this.completed = true;

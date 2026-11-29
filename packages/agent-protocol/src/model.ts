@@ -351,7 +351,10 @@ export type TurnStatus =
   | "finalizing"
   | "completed"
   | "failed"
-  /** Stopped by a person, or by the machine running it going away. */
+  /**
+   * Ended before it finished, by someone's stop or by nobody's: its
+   * `ending` says which (ADR 0357).
+   */
   | "interrupted"
   /** Withdrawn before it ran. */
   | "cancelled"
@@ -387,6 +390,35 @@ export interface TurnError {
   /** True only when the provider confirmed it rejected the turn before any work. */
   retrySafe?: boolean;
 }
+
+/**
+ * Why a turn or an attempt ended without completing (ADR 0357). Only
+ * `stopped` is somebody's stop: every other cause is one nobody asked for,
+ * and a turn it cut short is continued or says so to its next turn.
+ */
+export type TurnEnding =
+  | {
+      cause: "stopped";
+      /** Who asked, by their id in the host's directory. */
+      by: string;
+      /**
+       * How they asked, when it was not the chat's own stop: their agent in
+       * another chat stopped this one (`sessionId` names that chat), a
+       * message they sent to run at once took the turn's place, or they
+       * closed or archived the chat.
+       */
+      through?: "agent" | "message" | "closing";
+      sessionId?: string;
+    }
+  /** Work itself stopped while the turn ran: it quit, restarted or was ended. */
+  | { cause: "host_stopped" }
+  /**
+   * The agent's own process ended while the turn ran, by itself or ended
+   * from outside, with its exit code or signal where known.
+   */
+  | { cause: "process_ended"; exitCode?: number; signal?: string }
+  /** The machine or sandbox running the turn went away (ADR 0198). */
+  | { cause: "machine_lost" };
 
 /** A model request the harness is retrying inside the current attempt. */
 export interface ProviderRetry {
@@ -436,6 +468,12 @@ export interface Turn {
   /** When a queued retry becomes due. */
   retryAt: string | null;
   cancellationRequested: boolean;
+  /**
+   * Why the turn ended without completing, or, while it still runs, who
+   * asked it to stop (ADR 0357). Null for a turn that completed, failed
+   * with its `error` alone, or was withdrawn before it ran.
+   */
+  ending: TurnEnding | null;
   error: TurnError | null;
   outcome: TurnOutcome | null;
   /** Workspace commits around the turn (ADR 0044); rollback restores `before`. */
@@ -480,6 +518,8 @@ export interface Attempt {
   providerThreadId: string | null;
   nativeTurnRef: NativeRef | null;
   error: TurnError | null;
+  /** Why the attempt ended without completing (ADR 0357). */
+  ending: TurnEnding | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;

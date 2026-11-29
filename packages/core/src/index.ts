@@ -950,9 +950,13 @@ export {
   subsessionTools,
 } from "./services/sessions/subsession-tools.js";
 export {
-  CONTINUATION_PROMPT,
-  steeredTurnId,
-} from "./services/sessions/turn-engine.js";
+  continuationPrompt,
+  cutShortMessage,
+  cutShortNote,
+  endingLine,
+  type UnaskedEnding,
+} from "./services/sessions/turn-endings.js";
+export { steeredTurnId } from "./services/sessions/turn-engine.js";
 export {
   humanizeSkillName,
   type ProjectSkill,
