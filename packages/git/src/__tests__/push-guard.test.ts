@@ -100,37 +100,33 @@ describe("push guard for attached remotes", () => {
   it("refuses the default branch and foreign branches before reaching the remote", async () => {
     await commit(root, "local.md", "local");
     const before = await refs();
-    for (const native of [true, false]) {
-      for (const remoteBranch of ["main", "feature", "other"]) {
-        await expect(
-          pushToRemote({
-            repoPath: root,
-            native,
-            url: origin,
-            ownership: "attached",
-            ref: "HEAD",
-            remoteBranch,
-          }),
-        ).rejects.toThrow(RemotePushRefusedError);
-      }
-      // A refspec in disguise is refused too.
-      for (const [ref, remoteBranch] of [
-        ["+HEAD", "work/x"],
-        ["HEAD:refs/heads/main", "work/x"],
-        ["HEAD", "work/x:refs/heads/main"],
-        ["HEAD", "refs/heads/main"],
-      ] as const) {
-        await expect(
-          pushToRemote({
-            repoPath: root,
-            native,
-            url: origin,
-            ownership: "attached",
-            ref,
-            remoteBranch,
-          }),
-        ).rejects.toThrow(RemotePushRefusedError);
-      }
+    for (const remoteBranch of ["main", "feature", "other"]) {
+      await expect(
+        pushToRemote({
+          repoPath: root,
+          url: origin,
+          ownership: "attached",
+          ref: "HEAD",
+          remoteBranch,
+        }),
+      ).rejects.toThrow(RemotePushRefusedError);
+    }
+    // A refspec in disguise is refused too.
+    for (const [ref, remoteBranch] of [
+      ["+HEAD", "work/x"],
+      ["HEAD:refs/heads/main", "work/x"],
+      ["HEAD", "work/x:refs/heads/main"],
+      ["HEAD", "refs/heads/main"],
+    ] as const) {
+      await expect(
+        pushToRemote({
+          repoPath: root,
+          url: origin,
+          ownership: "attached",
+          ref,
+          remoteBranch,
+        }),
+      ).rejects.toThrow(RemotePushRefusedError);
     }
     expect(await refs()).toBe(before);
   });
@@ -139,7 +135,6 @@ describe("push guard for attached remotes", () => {
     const local = await commit(root, "local.md", "local");
     await pushToRemote({
       repoPath: root,
-      native: true,
       url: origin,
       ownership: "attached",
       ref: "HEAD",
@@ -150,7 +145,6 @@ describe("push guard for attached remotes", () => {
     ).toBe(local);
     await pushToRemote({
       repoPath: root,
-      native: true,
       url: origin,
       ownership: "owned",
       ref: "HEAD",

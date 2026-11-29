@@ -1,0 +1,291 @@
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { deflate } from "node:zlib";
+import { type GitObjectType, wrapObject } from "./git-object-codec.js";
+
+const deflateBytes = promisify(deflate);
+
+const OBJECT_TYPES: readonly string[] = ["blob", "tree", "commit", "tag"];
+
+function isObjectType(value: string): value is GitObjectType {
+  return OBJECT_TYPES.includes(value);
+}
+
+/** What one `git cat-file --batch` answer says about an object. */
+export interface ObjectAnswer {
+  oid: string;
+  type: GitObjectType;
+  size: number;
+  /** The object's content; empty when only its header was asked for. */
+  data: Uint8Array;
+}
+
+/** How long an idle reader keeps its Git process. */
+const IDLE_MS = 5_000;
+
+/**
+ * One long-lived `git cat-file` on a repository, answering object lookups
+ * in the order they are asked. Reading a tree at a time through a process
+ * each would cost more in process starts than in Git. The process sees
+ * objects and packs written after it started; it is stopped when idle and
+ * never keeps this process alive.
+ */
+class ObjectReader {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly waiting: Array<{
+    resolve: (answer: ObjectAnswer | null) => void;
+    reject: (error: Error) => void;
+  }> = [];
+  private chunks: Buffer[] = [];
+  private buffered = 0;
+  private header: { oid: string; type: GitObjectType; size: number } | null =
+    null;
+  private failure: Error | null = null;
+  private idle: NodeJS.Timeout | undefined;
+
+  constructor(
+    gitdir: string,
+    private readonly contents: boolean,
+    private readonly closed: () => void,
+  ) {
+    this.child = spawn(
+      "git",
+      ["-C", gitdir, "cat-file", contents ? "--batch" : "--batch-check"],
+      {
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    this.child.stdout.on("data", (chunk: Buffer) => this.receive(chunk));
+    this.child.stderr.on("data", () => {});
+    this.child.stdin.on("error", () => {});
+    this.child.once("error", (error) => this.fail(error));
+    this.child.once("close", () =>
+      this.fail(new Error("Git stopped while reading objects")),
+    );
+    this.hold(false);
+    this.touch();
+  }
+
+  /**
+   * Keep this process alive only while an answer is awaited: an idle
+   * reader must never hold a host open.
+   */
+  private hold(held: boolean): void {
+    for (const handle of [
+      this.child,
+      this.child.stdin,
+      this.child.stdout,
+      this.child.stderr,
+    ]) {
+      if (!("ref" in handle && "unref" in handle)) continue;
+      if (held) handle.ref();
+      else handle.unref();
+    }
+  }
+
+  private settle(answer: ObjectAnswer | null): void {
+    this.waiting.shift()?.resolve(answer);
+    if (this.waiting.length === 0) this.hold(false);
+  }
+
+  get usable(): boolean {
+    return this.failure === null;
+  }
+
+  ask(name: string): Promise<ObjectAnswer | null> {
+    if (this.failure) return Promise.reject(this.failure);
+    if (/[\n\0]/.test(name) || !name)
+      return Promise.reject(new Error("Invalid object name"));
+    this.touch();
+    return new Promise((resolve, reject) => {
+      if (this.waiting.length === 0) this.hold(true);
+      this.waiting.push({ resolve, reject });
+      this.child.stdin.write(`${name}\n`);
+    });
+  }
+
+  private touch(): void {
+    clearTimeout(this.idle);
+    this.idle = setTimeout(() => {
+      if (this.waiting.length > 0) return this.touch();
+      this.stop();
+    }, IDLE_MS);
+    this.idle.unref?.();
+  }
+
+  stop(): void {
+    clearTimeout(this.idle);
+    this.fail(new Error("The object reader was closed"));
+    this.child.stdin.end();
+    if (this.child.exitCode === null && this.child.signalCode === null)
+      this.child.kill();
+  }
+
+  private fail(error: Error): void {
+    if (this.failure) return;
+    this.failure = error;
+    this.closed();
+    for (const waiter of this.waiting.splice(0)) waiter.reject(error);
+  }
+
+  private receive(chunk: Buffer): void {
+    this.chunks.push(chunk);
+    this.buffered += chunk.byteLength;
+    while (this.advance()) {
+      // Each pass settles one answer.
+    }
+  }
+
+  /** Take `length` bytes off the front of what has arrived. */
+  private take(length: number): Buffer {
+    const all =
+      this.chunks.length === 1
+        ? (this.chunks[0] ?? Buffer.alloc(0))
+        : Buffer.concat(this.chunks);
+    const taken = all.subarray(0, length);
+    const rest = all.subarray(length);
+    this.chunks = rest.byteLength > 0 ? [rest] : [];
+    this.buffered = rest.byteLength;
+    return taken;
+  }
+
+  private advance(): boolean {
+    if (!this.header) {
+      // A header is short: look for its newline in what has arrived.
+      const all =
+        this.chunks.length === 1
+          ? (this.chunks[0] ?? Buffer.alloc(0))
+          : Buffer.concat(this.chunks);
+      this.chunks = all.byteLength > 0 ? [all] : [];
+      const end = all.indexOf(0x0a);
+      if (end < 0) return false;
+      const line = this.take(end + 1)
+        .subarray(0, end)
+        .toString("utf8");
+      const [oid = "", type = "", size = ""] = line.split(" ");
+      if (!isObjectType(type)) {
+        // `<name> missing`, or a name Git could not read as one object.
+        this.settle(null);
+        return true;
+      }
+      if (!this.contents) {
+        this.settle({ oid, type, size: Number(size), data: new Uint8Array() });
+        return true;
+      }
+      this.header = { oid, type, size: Number(size) };
+    }
+    // The content, then the newline Git ends every answer with.
+    if (this.buffered < this.header.size + 1) return false;
+    const data = new Uint8Array(this.take(this.header.size + 1)).slice(
+      0,
+      this.header.size,
+    );
+    const answer = { ...this.header, data };
+    this.header = null;
+    this.settle(answer);
+    return true;
+  }
+}
+
+const readers = new Map<string, ObjectReader>();
+
+function reader(gitdir: string, contents: boolean): ObjectReader {
+  const key = `${contents ? "contents" : "headers"}\0${path.resolve(gitdir)}`;
+  const current = readers.get(key);
+  if (current?.usable) return current;
+  const created: ObjectReader = new ObjectReader(gitdir, contents, () => {
+    if (readers.get(key) === created) readers.delete(key);
+  });
+  readers.set(key, created);
+  return created;
+}
+
+/**
+ * A reader of its own on a repository, for one piece of work: it sees the
+ * repository as it is now (the objects it borrows included), and `stop`
+ * ends its Git process.
+ */
+export function openObjectReader(input: {
+  gitdir: string;
+  contents: boolean;
+}): {
+  ask(name: string): Promise<ObjectAnswer | null>;
+  stop(): void;
+} {
+  const opened = new ObjectReader(input.gitdir, input.contents, () => {});
+  return {
+    ask: (name) => opened.ask(name),
+    stop: () => opened.stop(),
+  };
+}
+
+/** An object's type and size in the repository at `gitdir`, or null when absent. */
+export function objectHeader(input: {
+  gitdir: string;
+  name: string;
+}): Promise<ObjectAnswer | null> {
+  return reader(input.gitdir, false).ask(input.name);
+}
+
+/** An object's content in the repository at `gitdir`, or null when absent. */
+export function objectContent(input: {
+  gitdir: string;
+  name: string;
+}): Promise<ObjectAnswer | null> {
+  return reader(input.gitdir, true).ask(input.name);
+}
+
+/** Stop the Git processes reading a repository that is about to be removed. */
+export function closeObjectReaders(gitdir: string): void {
+  const resolved = path.resolve(gitdir);
+  for (const [key, entry] of readers)
+    if (key.endsWith(`\0${resolved}`)) entry.stop();
+}
+
+/**
+ * Write one object as a loose file under `objects` (a repository's object
+ * folder), as Git itself stores a new object: deflated, under its id. One
+ * already there is left alone. Returns its id.
+ */
+export async function writeLooseObject(input: {
+  objects: string;
+  type: GitObjectType;
+  data: Uint8Array;
+}): Promise<string> {
+  const { wrapped, sha } = wrapObject(input);
+  await writeWrappedObject({ objects: input.objects, sha, wrapped });
+  return sha;
+}
+
+/** Write an object already in wrapped form (`<type> <length>\0<content>`). */
+export async function writeWrappedObject(input: {
+  objects: string;
+  sha: string;
+  wrapped: Uint8Array;
+}): Promise<void> {
+  const directory = path.join(input.objects, input.sha.slice(0, 2));
+  const target = path.join(directory, input.sha.slice(2));
+  if (
+    await fs.access(target).then(
+      () => true,
+      () => false,
+    )
+  )
+    return;
+  await fs.mkdir(directory, { recursive: true });
+  const staged = path.join(directory, `tmp_obj_${randomUUID()}`);
+  try {
+    await fs.writeFile(staged, await deflateBytes(input.wrapped), {
+      mode: 0o444,
+    });
+    // An object is immutable: whoever wrote this id first wrote these bytes.
+    await fs.rename(staged, target);
+  } catch (error) {
+    await fs.rm(staged, { force: true });
+    throw error;
+  }
+}

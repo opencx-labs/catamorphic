@@ -1,7 +1,6 @@
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import git from "isomorphic-git";
+import { initManagedRepository, nativeGit } from "./native-git.js";
 import { ensurePersonalFilesExcluded } from "./personal-files.js";
 import type {
   InitProjectOptions,
@@ -112,7 +111,19 @@ export class FsBackend implements StorageBackend {
       () => false,
     );
     if (!hasRepo) {
-      await git.init({ fs: nodeFs, dir: projectPath, defaultBranch: "main" });
+      // A folder a person chose keeps Git's own defaults; a copy Work
+      // manages is never repacked behind a borrower's back.
+      if (
+        opts?.rootPath ||
+        projectPath !==
+          this.resolveInternalPath(tenantId, projectId, opts?.externalUserId)
+      )
+        await nativeGit(projectPath, [
+          "init",
+          "--quiet",
+          "--initial-branch=main",
+        ]);
+      else await initManagedRepository({ path: projectPath });
     }
     await ensurePersonalFilesExcluded({ repoPath: projectPath });
     return projectPath;
