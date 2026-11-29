@@ -126,6 +126,7 @@ import {
 import { EASE_STANDARD, motionMs } from "../lib/motion.js";
 import { usePopoverDismiss } from "../lib/popover-dismiss.js";
 import { usePullRequestStatuses } from "../lib/pr-status.js";
+import { aroundQuestionBody } from "../lib/question-fit.js";
 import { ipcErrorText } from "../lib/remote-workspace.js";
 import { LOCAL_CHATS_POLL_MS } from "../lib/session-change-hints.js";
 import { parseSkillInvocation } from "../lib/skill-entries.js";
@@ -2742,7 +2743,8 @@ function ChatDockContent({
   // than a floating card holds, so its body's most is what the timeline and
   // the requests share, less everything else in the requests: the panel's
   // header and Submit and the composer below always show, and only the
-  // options scroll.
+  // options scroll. Everything else is measured around the question's own
+  // box, which glides after its body (aroundQuestionBody).
   const requestsRef = useRef<HTMLDivElement>(null);
   const requestsContentRef = useRef<HTMLDivElement>(null);
   const asking = shownQuestions.length > 0;
@@ -2759,8 +2761,7 @@ function ChatDockContent({
       );
       if (!body) return;
       const room = requests.clientHeight + (timeline?.offsetHeight ?? 0);
-      const around = content.offsetHeight - body.offsetHeight;
-      const most = Math.floor(room - around);
+      const most = Math.floor(room - aroundQuestionBody({ content, body }));
       // Rounding moves the sum a pixel either way; that is no new room.
       if (applied !== undefined && Math.abs(most - applied) < 2) return;
       applied = most;

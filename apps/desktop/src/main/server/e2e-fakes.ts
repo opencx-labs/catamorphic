@@ -2014,16 +2014,19 @@ export const catalog = defineWorkflow(({ defineBoundary }) => ({
 
   // The live line (e2e/chat-live-line.e2e.ts): the agent's own words from
   // its thinking hold it through their steps, a step's description fills it
-  // when the agent said nothing, and a bare command gets Work's verb.
+  // when the agent said nothing, and a bare command gets Work's verb. Each
+  // step lasts until the test has seen its line (`stepReleased`).
   if (prompt.includes("live line")) {
     yield { type: "title", content: "Parser fix" };
+    let steps = 0;
     const step = async function* (
       id: string,
       command: string,
       description?: string,
     ): AsyncGenerator<FakeStep> {
       yield { type: "command", content: command, description, toolUseId: id };
-      await turn.pause(1400);
+      steps += 1;
+      await stepReleased(turn, steps, 1400);
       yield {
         type: "command",
         status: "ended",
@@ -2949,6 +2952,37 @@ export const catalog = defineWorkflow(({ defineBoundary }) => ({
   yield { type: "title", content: "Quick chat" };
   yield { type: "text", content: `You said: ${message}` };
 }
+/**
+ * Holds a scripted step until the test has seen it. A step that ends on a
+ * timer can end before a slow renderer drew what it changed: the line a
+ * step gives the chat is replaced by the next step's, and the test waits
+ * for words that already went by. A test names a file
+ * (`CATAMORPHIC_E2E_STEP_GATE`) and writes in it how many steps it has let
+ * go, each once it saw what it looks for. Without one (a manual run) the
+ * step lasts `ms`.
+ */
+async function stepReleased(
+  turn: FakeTurn,
+  step: number,
+  ms: number,
+): Promise<void> {
+  const gate = process.env.CATAMORPHIC_E2E_STEP_GATE;
+  if (!gate) return turn.pause(ms);
+  const released = () => {
+    try {
+      return Number(fs.readFileSync(gate, "utf8")) || 0;
+    } catch {
+      return 0;
+    }
+  };
+  const deadline = Date.now() + 60_000;
+  while (!turn.interrupted() && released() < step) {
+    if (Date.now() > deadline)
+      throw new Error(`The test did not let step ${step} go`);
+    await turn.pause(20);
+  }
+}
+
 /** Credential-free scenarios still author ordinary source and execute real host transitions. */
 function sessionWorkflowFixture({
   scenario,

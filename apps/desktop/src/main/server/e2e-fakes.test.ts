@@ -13,7 +13,7 @@ import type {
   RequestDraft,
 } from "@catamorphic/agent-protocol/runner";
 import { STOPPED_WAITING_NOTE } from "@catamorphic/sandbox";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { E2eFakeAdapter, E2eLocalSandboxProvider } from "./e2e-fakes.js";
 
 let workingDirectory: string;
@@ -283,6 +283,47 @@ it("stops a slow turn when interrupted", async () => {
     type: "turn.completed",
     status: "interrupted",
   });
+});
+
+it("holds each live line step until the test has let it go", async () => {
+  // The count of steps let go, in the file the test names: a step that
+  // ended on a timer could end before a slow renderer drew its line.
+  const gate = path.join(workingDirectory, "steps-released");
+  await fs.writeFile(gate, "0");
+  vi.stubEnv("CATAMORPHIC_E2E_STEP_GATE", gate);
+  try {
+    const { host, events } = hostFor({});
+    const control = new E2eFakeAdapter().start(
+      attemptFor("keep the live line honest"),
+      host,
+    );
+    const started = () =>
+      events.flatMap((event) =>
+        event.type === "item.started" && event.key.startsWith("live-")
+          ? [event.key]
+          : [],
+      );
+    const ended = () =>
+      events.flatMap((event) =>
+        event.type === "item.completed" && event.key.startsWith("live-")
+          ? [event.key]
+          : [],
+      );
+    for (const step of [1, 2, 3, 4]) {
+      await vi.waitFor(() => expect(started()).toHaveLength(step));
+      // Under way until it is let go: only the steps before it have ended.
+      expect(ended()).toHaveLength(step - 1);
+      await fs.writeFile(gate, String(step));
+    }
+    await control.finished;
+    expect(ended()).toEqual(["live-1", "live-2", "live-3", "live-4"]);
+    expect(events.at(-1)).toEqual({
+      type: "turn.completed",
+      status: "completed",
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("fails an auth error once, with the provider's own words", async () => {

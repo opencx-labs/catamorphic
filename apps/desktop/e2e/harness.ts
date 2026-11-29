@@ -52,6 +52,15 @@ async function freeCdpPort(): Promise<number> {
 class PageException extends Error {}
 
 /**
+ * What a test is told once the window's renderer process is gone. On a
+ * host short of memory the OS kills a renderer first (the Docker desktop
+ * with more containers than its memory holds): that is the host's failure,
+ * not the test's, and the error says so.
+ */
+export const RENDERER_GONE =
+  "The app window's renderer process is gone: it crashed, or the OS killed it (a host out of memory kills renderers first). Nothing the test waited for can happen now.";
+
+/**
  * DevTools' answer to a check sent as its page navigates or reloads: the
  * document it ran in went, and the next one is not there yet.
  */
@@ -64,14 +73,22 @@ function navigating(error: unknown): boolean {
   );
 }
 
+export interface WaitOptions {
+  timeoutMs?: number;
+  /** What is waited for, in the error of a wait that timed out. */
+  label?: string;
+  /**
+   * An expression evaluated once the wait has timed out. Its value joins
+   * the error: what has focus, what is still moving, what the page shows.
+   */
+  explain?: string;
+}
+
 export interface FrameHandle {
   getRendererErrors: () => string[];
   /** Evaluate JS inside the frame; resolves the JSON-serialized result. */
   eval: <T = unknown>(expression: string) => Promise<T>;
-  waitFor: <T = unknown>(
-    expression: string,
-    opts?: { timeoutMs?: number; label?: string },
-  ) => Promise<T>;
+  waitFor: <T = unknown>(expression: string, opts?: WaitOptions) => Promise<T>;
   close: () => void;
 }
 
@@ -89,11 +106,13 @@ export interface AppHandle {
   reload: () => Promise<void>;
   /** Evaluate JS in the app window; resolves the JSON-serialized result. */
   eval: <T = unknown>(expression: string) => Promise<T>;
-  /** Wait until `expression` evaluates truthy (500ms poll, throws on timeout). */
-  waitFor: <T = unknown>(
-    expression: string,
-    opts?: { timeoutMs?: number; label?: string },
-  ) => Promise<T>;
+  /**
+   * Wait until `expression` evaluates truthy (200ms poll, throws on timeout).
+   * `explain` is an expression evaluated once the wait has timed out: its
+   * value joins the error, so a failure says what the page was doing
+   * instead of only that the condition stayed false.
+   */
+  waitFor: <T = unknown>(expression: string, opts?: WaitOptions) => Promise<T>;
   screenshot: (filePath: string) => Promise<void>;
   /** Simulate failed requests inside this isolated renderer only. */
   blockRequests: (patterns: string[]) => Promise<void>;
@@ -491,6 +510,8 @@ async function createClient(
   } = {},
 ) {
   let nextId = 1;
+  /** Set once this target's renderer process has crashed or been killed. */
+  let gone: Error | undefined;
   const rendererErrors: string[] = [];
   const listeners = new Map<string, Set<(params: unknown) => void>>();
   const pending = new Map<
@@ -535,6 +556,14 @@ async function createClient(
           .join("\n"),
       );
     }
+    if (message.method === "Inspector.targetCrashed") {
+      // Nothing the test waits for can happen in a renderer that is gone,
+      // and its DevTools calls are never answered: each would run to its
+      // own minute-long timeout, so a killed renderer read as a hung test.
+      gone = new Error(RENDERER_GONE);
+      for (const waiter of pending.values()) waiter.reject(gone);
+      pending.clear();
+    }
     if (message.method)
       for (const listener of listeners.get(message.method) ?? [])
         listener(message.params);
@@ -551,6 +580,7 @@ async function createClient(
     params?: unknown,
     timeoutMs = 60_000,
   ): Promise<unknown> => {
+    if (gone) return Promise.reject(gone);
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -590,6 +620,8 @@ async function createClient(
   // Frame targets only need Runtime; Page powers the window screenshot.
   if (opts.page !== false) {
     await send("Page.enable", undefined, opts.attachTimeoutMs);
+    // Reports the renderer's crash (Inspector.targetCrashed, above).
+    await send("Inspector.enable", undefined, opts.attachTimeoutMs);
   }
 
   const evaluate = async <T>(expression: string): Promise<T> => {
@@ -612,7 +644,7 @@ async function createClient(
 
   const waitFor = async <T>(
     expression: string,
-    opts?: { timeoutMs?: number; label?: string },
+    opts?: WaitOptions,
   ): Promise<T> => {
     const timeoutMs = opts?.timeoutMs ?? 15_000;
     const deadline = performance.now() + timeoutMs;
@@ -635,8 +667,18 @@ async function createClient(
       if (last) return last as T;
       await sleep(200);
     }
+    // What the page was doing, when the caller knows how to ask. A page
+    // that cannot answer leaves the timeout as the error.
+    const state = opts?.explain
+      ? await evaluate<unknown>(opts.explain).then(
+          (value) =>
+            `; state: ${typeof value === "string" ? value : JSON.stringify(value)}`,
+          (error: unknown) =>
+            `; state unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      : "";
     throw new Error(
-      `Timed out (${timeoutMs}ms) waiting for ${opts?.label ?? expression}; last value: ${JSON.stringify(last)}${thrown ? `; last error: ${thrown}` : ""}`,
+      `Timed out (${timeoutMs}ms) waiting for ${opts?.label ?? expression}; last value: ${JSON.stringify(last)}${thrown ? `; last error: ${thrown}` : ""}${state}`,
     );
   };
 
@@ -786,6 +828,61 @@ export const setReactValueJs = `const setReactValue = (el, value) => {
   };`;
 
 /**
+ * Page-side helper source for suite `helpers` strings: whether a chat's
+ * turn has ended, so a message sent now starts a turn of its own instead
+ * of reaching the one still finishing (ADR 0240). `section` is the chat
+ * (its `section[aria-label]`).
+ *
+ * The stop button alone does not say so. It is also away while a question
+ * waits, and an answer just sent leaves the question waiting until the
+ * server has taken it: a message sent in that moment was steered into the
+ * turn still running, and the turn it should have started never came.
+ * The chat's own status says whether its turn works or waits, and the
+ * activity line stays from the moment a message is on its way until the
+ * turn's last words are in.
+ */
+export const turnEndedJs = `const turnEnded = (section) => {
+    if (!section || section.querySelector('[data-testid="chat-stop"], [data-testid="chat-activity"]')) return false;
+    const status = section.querySelector('[data-testid="session-inspector-trigger"]')?.getAttribute('aria-label');
+    return !!status && !/, (Working|Waiting for your answer), /.test(status);
+  };`;
+
+/** What a chat says of its turn, for a wait on {@link turnEndedJs} that timed out. */
+export const turnStateJs = `const turnState = (section) => JSON.stringify({
+    status: section?.querySelector('[data-testid="session-inspector-trigger"]')?.getAttribute('aria-label') ?? null,
+    stop: !!section?.querySelector('[data-testid="chat-stop"]'),
+    activity: section?.querySelector('[data-testid="chat-activity"]')?.textContent ?? null,
+    log: (section?.querySelector('[role="log"]')?.textContent ?? '').slice(-200),
+  });`;
+
+/**
+ * Waits until the page in front holds the keys.
+ *
+ * A page takes the keys once it is ready, however long its load takes
+ * (opened from the address bar or by the app), and that focus finishes
+ * later, in the page's own process: the app's window blurs then. A page on
+ * its way yields only to a person's key or press, so whatever a test does
+ * from script before the focus has landed loses to it: a composer it
+ * focused loses the keys, a popover it opened closes on the window's blur,
+ * a message it typed goes to the page. `explain` is the suite's own state
+ * for a wait that timed out.
+ */
+export async function pageHoldsKeys(
+  app: Pick<AppHandle, "waitFor">,
+  opts: { explain?: string } = {},
+): Promise<void> {
+  await app.waitFor(
+    "document.activeElement?.tagName === 'WEBVIEW' && !document.hasFocus()",
+    {
+      label: "the page holds the keys",
+      explain:
+        opts.explain ??
+        "(() => { const active = document.activeElement; return { active: active && [active.tagName, active.getAttribute('aria-label')], windowHasFocus: document.hasFocus(), pages: [...document.querySelectorAll('webview')].map((view) => view.getAttribute('src')) }; })()",
+    },
+  );
+}
+
+/**
  * Makes the app's window the key window, as a person working in it has.
  * Electron's `sendInputEvent` reaches a page only while its window is
  * focused, and on macOS a test app can start out inactive.
@@ -794,6 +891,78 @@ export async function focusWindow(app: AppHandle): Promise<void> {
   await app.waitFor(
     "window.catamorphicDesktop.devWindow('focus').then((state) => state?.focused === true)",
     { label: "the window is key" },
+  );
+}
+
+/**
+ * Where to aim at an element once it rests: a point in it (its middle, or
+ * `at`, an expression of its box `r`) that the element is the topmost
+ * thing under, read the same twice a moment apart. `element` is an
+ * expression that finds it.
+ *
+ * One reading is not where an element stays. A section arriving above a
+ * sidebar row, a list taking a row in, a panel still sliding: each moves
+ * the element after it was read, and a press sent to that reading lands on
+ * whatever has moved there since (a section's header, the row above).
+ * Motion under way gives a different box every time, so two readings that
+ * agree are an element at rest. Whatever the page still has to draw before
+ * the element is where the test needs it is the caller's to wait for first.
+ */
+export async function restingPoint(
+  app: Pick<AppHandle, "eval">,
+  input: {
+    element: string;
+    /** What is aimed at, in the error of an element that never rested. */
+    label: string;
+    at?: string;
+    /** As for a wait: what the page was doing, when it never rested. */
+    explain?: string;
+    timeoutMs?: number;
+  },
+): Promise<{ x: number; y: number }> {
+  const timeoutMs = input.timeoutMs ?? 15_000;
+  const read = `(() => {
+    const el = ${input.element};
+    if (!el) return { found: false };
+    const r = el.getBoundingClientRect();
+    const aim = ${input.at ?? "{ x: r.x + r.width / 2, y: r.y + r.height / 2 }"};
+    const x = Math.round(aim.x), y = Math.round(aim.y);
+    const under = document.elementFromPoint(x, y);
+    return {
+      found: true, x, y,
+      box: [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 10) / 10).join(' '),
+      on: r.width > 0 && r.height > 0 && el.contains(under),
+      under: under ? under.tagName.toLowerCase() + (under.getAttribute('aria-label') ? '[' + under.getAttribute('aria-label') + ']' : '') + ' ' + JSON.stringify((under.textContent ?? '').trim().slice(0, 40)) : null,
+    };
+  })()`;
+  const deadline = performance.now() + timeoutMs;
+  let previous = "";
+  let last: { found: boolean; x?: number; y?: number; on?: boolean } = {
+    found: false,
+  };
+  while (performance.now() < deadline) {
+    last = await app.eval<typeof last>(read);
+    const reading = JSON.stringify(last);
+    if (
+      last.on &&
+      reading === previous &&
+      last.x !== undefined &&
+      last.y !== undefined
+    )
+      return { x: last.x, y: last.y };
+    previous = last.on ? reading : "";
+    await sleep(100);
+  }
+  const state = input.explain
+    ? await app.eval<unknown>(input.explain).then(
+        (value) =>
+          `; state: ${typeof value === "string" ? value : JSON.stringify(value)}`,
+        (error: unknown) =>
+          `; state unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    : "";
+  throw new Error(
+    `Timed out (${timeoutMs}ms) waiting for ${input.label} to rest where the pointer can reach it; last reading: ${JSON.stringify(last)}${state}`,
   );
 }
 

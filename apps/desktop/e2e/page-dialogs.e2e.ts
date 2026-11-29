@@ -8,6 +8,8 @@ import {
   launchApp,
   pointerOnPage,
   setReactValueJs,
+  turnEndedJs,
+  turnStateJs,
 } from "./harness.js";
 import { pressNativeMacKey } from "./native-pointer.js";
 
@@ -696,8 +698,30 @@ describe("page dialogs", () => {
 describe("agents and page dialogs", () => {
   let serial = 0;
   const helpers = `${setReactValueJs}
+${turnEndedJs}
+${turnStateJs}
 const composer=()=>[...document.querySelectorAll('section[aria-label]')].find(el=>!el.closest('[inert]') && el.querySelector('[data-composer-input]'))?.querySelector('[data-composer-input]');
 const logs=()=>[...document.querySelectorAll('[role="log"]')].map(el=>el.textContent).join('\\n');`;
+  /**
+   * The chat's turn, what its composer still holds and every page's
+   * state, for a call whose result never came: whether the message was
+   * sent, whether the turn ran, and whether a page the agent opened ever
+   * attached and loaded.
+   */
+  const callState = `(()=>{${helpers};
+    const input=composer();
+    const pages=[...document.querySelectorAll('webview')].map((view)=>{
+      let state;
+      try { state={url:view.getURL(),loading:view.isLoading(),guest:view.getWebContentsId()}; }
+      catch (error) { state={unattached:String(error).slice(0,80)}; }
+      return {src:view.getAttribute('src'),shown:view.checkVisibility({visibilityProperty:true}),...state};
+    });
+    return JSON.stringify({
+      turn:JSON.parse(turnState(input?.closest('section[aria-label]'))),
+      composer:(input?.value ?? input?.textContent ?? null)?.slice(0,80) ?? null,
+      pages,
+    });
+  })()`;
   /** A workspace tool, called by the fake agent as a model would. */
   const tool = async (
     name: string,
@@ -707,16 +731,18 @@ const logs=()=>[...document.querySelectorAll('[role="log"]')].map(el=>el.textCon
     const prefix = `E2E result ${serial}: `;
     const prompt = `E2E workspace tool ${JSON.stringify({ name, input, serial })}`;
     // The call before has ended: this one is a turn of its own (ADR 0240).
+    // The stop button alone does not say so; sent into a turn that still
+    // runs, the call is steered into it and never made.
     await app.waitFor(
-      `(()=>{${helpers};const section=composer()?.closest('section[aria-label]');return !!section && !section.querySelector('[data-testid="chat-stop"]');})()`,
-      { label: "the call before settled" },
+      `(()=>{${helpers};return turnEnded(composer()?.closest('section[aria-label]'));})()`,
+      { label: "the call before ended", explain: callState },
     );
     await app.eval(
       `(()=>{${helpers};setReactValue(composer(),${JSON.stringify(prompt)});composer().closest('form').requestSubmit();})()`,
     );
     const result = await app.waitFor<string>(
       `(()=>{${helpers};const text=logs();const start=text.lastIndexOf(${JSON.stringify(prefix)});return start<0?false:text.slice(start+${prefix.length}).split('E2E end')[0];})()`,
-      { label: `${name} result` },
+      { label: `${name} result`, explain: callState },
     );
     return JSON.parse(result);
   };

@@ -6,6 +6,8 @@ import { nativeGit } from "@catamorphic/git";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   type AppHandle,
+  focusWindow,
+  pageHoldsKeys as holdsKeys,
   launchApp,
   pointerOnPage,
   removeE2eDirectory,
@@ -51,6 +53,54 @@ const panel = `${card}?.closest('[data-resource-inspector]')`;
 const menu = `document.querySelector('[data-sidebar-menu][aria-label="Actions for Popup fixture"]')`;
 const copyButton = (label: string) =>
   `${card}?.querySelector('[aria-label="${label}"]')`;
+/**
+ * What a wait that timed out says about the window: what holds the keys,
+ * what is open, what is under the pointer, and what moved focus or pressed
+ * since the last step that started a record (`recordInput`).
+ */
+const windowState = `(() => {
+  const name = (el) => !el ? null : el.tagName.toLowerCase() + (el.getAttribute('aria-label') ? '[' + el.getAttribute('aria-label') + ']' : '');
+  const at = window.__popupPointer;
+  const copy = ${card}?.querySelector('[aria-label="Copy Git remote"]');
+  return {
+    active: name(document.activeElement),
+    windowHasFocus: document.hasFocus(),
+    list: ${listbox}?.getAttribute('aria-hidden') === 'false' ? 'open' : 'closed',
+    card: !!${card},
+    menu: !!${menu},
+    pointer: at ?? null,
+    underPointer: at ? name(document.elementFromPoint(at.x, at.y)) : null,
+    copy: copy ? { copied: copy.dataset.copied ?? null, failed: copy.dataset.copyFailed ?? null, opacity: getComputedStyle(copy).opacity, hovered: copy.matches(':hover') } : null,
+    seen: (window.__popupEvents ?? []).slice(-16),
+  };
+})()`;
+/**
+ * Starts a record of what can close the list or a card, or keep a press
+ * from landing: the window's blur and focus, focus moving, and presses.
+ */
+const recordInput = () =>
+  app.eval(`(() => {
+    window.__popupEvents = [];
+    window.__popupSince = performance.now();
+    if (window.__popupWatched) return true;
+    window.__popupWatched = true;
+    const name = (target) => target === window ? 'window' : !(target instanceof Element) ? String(target) : target.tagName.toLowerCase() + (target.getAttribute('aria-label') ? '[' + target.getAttribute('aria-label') + ']' : '');
+    const note = (what) => window.__popupEvents.push(Math.round(performance.now() - window.__popupSince) + 'ms ' + what);
+    for (const type of ['blur', 'focus'])
+      addEventListener(type, (event) => { if (event.target === window) note(type + ' window'); }, true);
+    for (const type of ['focusin', 'pointerdown', 'click'])
+      addEventListener(type, (event) => note(type + ' ' + name(event.target)), true);
+    addEventListener('pointermove', (event) => { window.__popupPointer = { x: event.clientX, y: event.clientY }; }, true);
+    return true;
+  })()`);
+/**
+ * The page holds the keys. A page opened from script takes focus once it
+ * is ready, and that focus finishes later, in the page's own process: the
+ * window blurs then, and its blur closes the project list (a popover
+ * closes when a frame takes focus). A list opened between the two closed
+ * again at once.
+ */
+const pageHoldsKeys = () => holdsKeys(app, { explain: windowState });
 /** Settled at full or no opacity: shown or hidden, not mid-fade. */
 const shown = (label: string) =>
   `getComputedStyle(${copyButton(label)}).opacity === '1'`;
@@ -61,7 +111,7 @@ const hidden = (label: string) =>
 const centerOf = (expression: string, label: string) =>
   app.waitFor<{ x: number; y: number }>(
     `(() => { const el = ${expression}; if (!el) return false; const r = el.getBoundingClientRect(); const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2); return r.width > 0 && el.getAnimations({ subtree: true }).every(a => a.playState !== 'running') && el.contains(document.elementFromPoint(x, y)) && { x, y }; })()`,
-    { label },
+    { label, explain: windowState },
   );
 const move = (point: { x: number; y: number }) => app.movePointer(point);
 const press = (point: { x: number; y: number }) => app.clickPointer(point);
@@ -85,26 +135,32 @@ const still = (expression: string) =>
 const listOpen = () =>
   app.waitFor(
     `${listbox}?.getAttribute('aria-hidden') === 'false' && ${still(listbox)}`,
-    { label: "project list open" },
+    { label: "project list open", explain: windowState },
   );
 const listClosed = () =>
   app.waitFor(`${listbox}?.getAttribute('aria-hidden') === 'true'`, {
     label: "project list closed",
+    explain: windowState,
   });
 const cardOpen = () =>
   app.waitFor(`!!${card} && ${still(panel)}`, {
     label: "Popup fixture's card open",
+    explain: windowState,
   });
 const cardClosed = () =>
-  app.waitFor(`!${card}`, { label: "Popup fixture's card closed" });
+  app.waitFor(`!${card}`, {
+    label: "Popup fixture's card closed",
+    explain: windowState,
+  });
 const menuOpen = () =>
   app.waitFor(
     `!!${menu} && !!document.querySelector('[data-menu-shield]') && ${menu}.getAnimations({ subtree: true }).every(a => a.playState !== 'running')`,
-    { label: "actions menu open" },
+    { label: "actions menu open", explain: windowState },
   );
 const menuClosed = () =>
   app.waitFor(`!${menu} && !document.querySelector('[data-menu-shield]')`, {
     label: "actions menu closed",
+    explain: windowState,
   });
 /** Open the project list and rest the pointer on the fixture's row. */
 const hoverFixture = async () => {
@@ -216,6 +272,8 @@ beforeAll(async () => {
   await app.waitFor(`${trigger}?.textContent.includes('Popup home')`, {
     label: "home project in front",
   });
+  await pageHoldsKeys();
+  await recordInput();
 });
 afterAll(async () => {
   await app?.stop();
@@ -322,6 +380,32 @@ describe("a project's card", () => {
 
   it("copies its Git remote", async () => {
     const title = await centerOf(`${card}?.querySelector('h2')`, "card title");
+    // On macOS a press on a window that is not key only makes it key, and
+    // the clipboard takes a copy only from a focused document.
+    await focusWindow(app);
+    await recordInput();
+    // The confirmation lasts a moment: how the copy went is kept as it is
+    // said, and each frame of it is looked at, so no poll has to land
+    // inside that moment.
+    await app.eval(`(() => {
+      const button = ${copyButton("Copy Git remote")};
+      const outcome = window.__copyOutcome = { copied: false, shown: false, failed: false };
+      const read = () => {
+        if (button.dataset.copyFailed === 'true') outcome.failed = true;
+        if (button.dataset.copied !== 'true') return;
+        outcome.copied = true;
+        if (getComputedStyle(button).opacity === '1') outcome.shown = true;
+      };
+      const observer = new MutationObserver(read);
+      observer.observe(button, { attributes: true, attributeFilter: ['data-copied', 'data-copy-failed'] });
+      const sample = () => {
+        read();
+        if (outcome.shown || outcome.failed) observer.disconnect();
+        else requestAnimationFrame(sample);
+      };
+      sample();
+      return true;
+    })()`);
     await press(
       await centerOf(
         `${card}?.querySelector('[aria-label="Copy Git remote"]')`,
@@ -330,10 +414,15 @@ describe("a project's card", () => {
     );
     // The press came as the pointer arrived: the button fades in as it
     // confirms.
-    await app.waitFor(
-      `${copyButton("Copy Git remote")}?.dataset.copied === 'true' && ${shown("Copy Git remote")}`,
-      { label: "copied, shown" },
+    const outcome = await app.waitFor<{
+      copied: boolean;
+      shown: boolean;
+      failed: boolean;
+    }>(
+      "(window.__copyOutcome.shown || window.__copyOutcome.failed) && window.__copyOutcome",
+      { label: "copied, shown", explain: windowState },
     );
+    expect(outcome.failed, "the clipboard refused the copy").toBe(false);
     // Its confirmation stays in view when the pointer leaves the row, with
     // nothing fading it, then the button rests hidden again. Every frame
     // between the pointer leaving and the confirmation ending is sampled:
@@ -344,7 +433,7 @@ describe("a project's card", () => {
     await move(title);
     await app.waitFor(
       `!${copyButton("Copy Git remote")}.dataset.copied && ${hidden("Copy Git remote")}`,
-      { label: "hidden after the confirmation" },
+      { label: "hidden after the confirmation", explain: windowState },
     );
     const away = await app.eval<boolean[]>("window.__copiedAway");
     expect(away.length).toBeGreaterThan(0);

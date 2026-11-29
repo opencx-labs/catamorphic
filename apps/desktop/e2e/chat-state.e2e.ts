@@ -38,6 +38,13 @@ async function clickMessageLink(modifiers = 0) {
       link.closest('[data-chat-local-id]').getAnimations().every(animation=>animation.playState!=='running') && point;
   })()`);
   await app.movePointer(point);
+  // What the press reaches, for a wait on its outcome that timed out.
+  await app.eval(
+    `(() => { window.__linkPress = { at: ${JSON.stringify(point)}, events: [] };
+      const note = (event) => window.__linkPress.events.push([event.type, event.target instanceof Element ? event.target.tagName + (event.target.closest('a') ? ' in ' + event.target.closest('a').getAttribute('href') : '') : String(event.target), event.clientX, event.clientY, event.altKey, event.metaKey, event.ctrlKey]);
+      for (const type of ['pointerdown', 'click']) window.addEventListener(type, note, { capture: true, once: true });
+      return true; })()`,
+  );
   for (const type of ["mousePressed", "mouseReleased"]) {
     await app.cdp("Input.dispatchMouseEvent", {
       type,
@@ -48,6 +55,21 @@ async function clickMessageLink(modifiers = 0) {
     });
   }
 }
+
+/** Where the link is and what the last press on it reached. */
+const linkPressState = () => `(() => {
+  const link = document.querySelector('.cat-markdown a[href="${origin}/preview"]');
+  const box = link?.getBoundingClientRect();
+  const active = document.activeElement;
+  return JSON.stringify({
+    press: window.__linkPress ?? null,
+    link: box ? [box.x, box.y, box.width, box.height] : null,
+    activity: document.querySelector('[data-chat-local-id] [data-testid="chat-activity"]')?.textContent ?? null,
+    floating: !!document.querySelector('[data-floating-surface]'),
+    pages: [...document.querySelectorAll('webview')].map((view) => view.getAttribute('src')),
+    active: active && [active.tagName, active.getAttribute('aria-label')],
+  });
+})()`;
 
 /** A real press at an element's center, where the person would click. */
 async function pressCenter(selector: string) {
@@ -138,6 +160,10 @@ it("settles a new chat and shows Option-click previews above the chat", async ()
   await clickMessageLink(1);
   await app.waitFor(
     "!!document.querySelector('[data-floating-surface] webview')",
+    {
+      label: "the Option-clicked link opened a floating page",
+      explain: linkPressState(),
+    },
   );
   await app.waitFor(
     `(() => {

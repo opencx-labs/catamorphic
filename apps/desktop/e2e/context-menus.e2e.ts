@@ -8,6 +8,7 @@ import {
   NEW_TAB_INPUT,
   openProjectSwitcher,
   pointerOnPage,
+  restingPoint,
   setReactValueJs,
   waitForProjectWorkspace,
   workspaceDomHelpersJs,
@@ -148,10 +149,12 @@ const recordDismissals = () =>
     if (window.__menuWatched) return true;
     window.__menuWatched = true;
     const name = (target) => target === window ? 'window' : !(target instanceof Element) ? String(target) : target.tagName.toLowerCase() + (target.getAttribute('aria-label') ? '[' + target.getAttribute('aria-label') + ']' : '');
+    // A press also says which sidebar row or section it landed in, and where.
+    const where = (event) => !(event.target instanceof Element) || !('clientX' in event) ? '' : ' at ' + Math.round(event.clientX) + ',' + Math.round(event.clientY) + ' in ' + (event.target.closest('[data-point-key]')?.dataset.pointKey ?? event.target.closest('[data-sidebar-section]')?.dataset.sidebarSection ?? 'no row') + ' ' + JSON.stringify((event.target.textContent ?? '').trim().slice(0, 24));
     const note = (what) => window.__menuEvents.push(Math.round(performance.now() - window.__menuSince) + 'ms ' + what);
     addEventListener('blur', (event) => { if (event.target === window) note('blur window'); }, true);
     for (const type of ['focusin', 'pointerdown', 'contextmenu', 'keydown', 'scroll'])
-      addEventListener(type, (event) => note(type + ' ' + name(event.target) + (event.key ? ' ' + event.key : '')), true);
+      addEventListener(type, (event) => note(type + ' ' + name(event.target) + (event.key ? ' ' + event.key : '') + (type === 'contextmenu' || type === 'pointerdown' ? where(event) : '')), true);
     new MutationObserver((records) => {
       for (const record of records) note(record.attributeName + ' ' + name(record.target));
     }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['inert', 'hidden'] });
@@ -273,6 +276,13 @@ beforeAll(async () => {
   );
   await app.press("Enter");
   await loaded("Menu lab");
+  // The sidebar draws the saved pages after the calls that saved them
+  // return: the pinned one leaves the list for a tile in a section of its
+  // own, which appears above the list and moves every row under it down.
+  await app.waitFor(
+    `(() => { const pinned = ${row("Pinned site")}, docs = ${row("Docs")}; return !!pinned?.closest('[data-sidebar-section="pinned"]') && !!docs?.closest('[data-sidebar-section="bookmarks"]') && document.querySelectorAll('[data-workspace-visible=true] [data-point-key="sidebar:Pinned site"]').length === 1; })()`,
+    { label: "the saved pages in the sidebar", explain: sidebarState },
+  );
 });
 afterAll(async () => {
   await app?.stop();
@@ -281,28 +291,34 @@ afterAll(async () => {
 
 const row = (label: string) =>
   `document.querySelector('[data-workspace-visible=true] [data-point-key="sidebar:${label}"]')`;
+/**
+ * What the left sidebar shows, for the error of a wait that timed out: its
+ * sections and rows, top to bottom, with where each one is.
+ */
+const sidebarState = `[...document.querySelectorAll('[data-workspace-visible=true] aside[data-sidebar=left] [data-sidebar-section], [data-workspace-visible=true] aside[data-sidebar=left] [data-point-key]')].map((el) => (el.dataset.pointKey ?? 'section ' + el.dataset.sidebarSection) + ' y=' + Math.round(el.getBoundingClientRect().y) + ' h=' + Math.round(el.getBoundingClientRect().height)).join('; ')`;
+/** A sidebar row's button, where the pointer presses it. */
+const rowButton = (label: string) =>
+  `${row(label)}?.querySelector('[data-tree-primary], button')`;
 /** Right-click a sidebar row at its middle, as the pointer would. */
 const rowMenu = async (label: string) => {
-  const point = await app.waitFor<{ x: number; y: number }>(
-    `(() => { const el = ${row(label)}?.querySelector('[data-tree-primary], button'); if (!el) return false; const r = el.getBoundingClientRect(); const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2); return r.width > 0 && el.contains(document.elementFromPoint(x, y)) && { x, y }; })()`,
-    { label: `${label} row reachable` },
-  );
   for (let attempt = 0; ; attempt += 1) {
     // A window that is not key closes a menu as it opens (on blur).
     await focusWindow(app);
     await recordDismissals();
+    // Aimed where the row rests: a row read while a section above it was
+    // still arriving took the press on that section's header (macOS CI:
+    // the right-click reached a button and no menu opened).
+    const point = await restingPoint(app, {
+      element: rowButton(label),
+      label: `the ${label} row`,
+      explain: sidebarState,
+    });
     await mouse(point, "right");
     // Opened, even if it has gone again since: settling says why it went.
-    await app
-      .waitFor("window.__menuOpened === true", { label: `${label} menu open` })
-      .catch(async (error: unknown) => {
-        const seen = await app.eval<string[]>(
-          "(window.__menuEvents ?? []).slice(-16)",
-        );
-        throw new Error(
-          `${String(error)}; since the right-click: ${seen.join("; ")}`,
-        );
-      });
+    await app.waitFor("window.__menuOpened === true", {
+      label: `${label} menu open after a right-click at ${point.x},${point.y}`,
+      explain: `({ since: (window.__menuEvents ?? []).slice(-16), sidebar: ${sidebarState} })`,
+    });
     try {
       await settled();
       return point;
@@ -458,13 +474,22 @@ describe("sidebar menus", () => {
 
   it("give way to the menu of another row right-clicked while open", async () => {
     await rowMenu("Docs");
-    const tile = await app.eval<{ x: number; y: number }>(
-      `(() => { const r = ${row("Pinned site")}.querySelector('button').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`,
-    );
+    // Under the open menu's shield, which takes the press and lets the
+    // right-click's menu through to the tile: where the tile is, at rest.
+    const tile = await restingPoint(app, {
+      element: `document.querySelector('[data-menu-shield]')`,
+      at: `(() => { const tile = ${rowButton("Pinned site")}.getBoundingClientRect(); return { x: tile.x + tile.width / 2, y: tile.y + tile.height / 2 }; })()`,
+      label: "the pinned tile under the menu's shield",
+      explain: sidebarState,
+    });
+    await recordDismissals();
     await mouse(tile, "right");
     await app.waitFor(
       `(() => { const menus = document.querySelectorAll('[data-sidebar-menu]'); return menus.length === 1 && menus[0].textContent.includes('Unpin'); })()`,
-      { label: "the tile's menu replaced the row's" },
+      {
+        label: `the tile's menu replaced the row's after a right-click at ${tile.x},${tile.y}`,
+        explain: `({ since: (window.__menuEvents ?? []).slice(-16), menus: [...document.querySelectorAll('[data-sidebar-menu]')].map((menu) => menu.getAttribute('aria-label')), sidebar: ${sidebarState} })`,
+      },
     );
     await app.press("Escape");
     await closed();

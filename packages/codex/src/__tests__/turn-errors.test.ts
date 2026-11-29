@@ -23,3 +23,24 @@ it("retries provider routing discovery after a restart only before any work", ()
     ),
   ).toEqual({ message: "thread abc already has an active writer" });
 });
+
+it.each([
+  "usageLimitExceeded",
+  "apiKeySpendLimitExceeded",
+  "projectSpendLimitExceeded",
+  "organizationSpendLimitExceeded",
+])("explains %s as a limit the provider set", (codexErrorInfo) => {
+  const error = {
+    message: "Your API organization has reached its spend limit.",
+    codexErrorInfo,
+  };
+  expect(classifyTurnError(error, { workStarted: false })).toEqual({
+    message: error.message,
+    kind: "rate_limit",
+    retrySafe: true,
+  });
+  expect(classifyTurnError(error, { workStarted: true })).toEqual({
+    message: error.message,
+    kind: "rate_limit",
+  });
+});
