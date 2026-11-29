@@ -1352,6 +1352,34 @@ export class CatamorphicCore {
       // Read at call time: triggers are constructed further down.
       hostOnlyKind: (kind) => this.triggers?.isHostOnlyKind(kind) === true,
     });
+    // A machine gave room back (its cleanup destroyed a released
+    // workspace): queued runs that found no room are tried now, not at
+    // their backoff (ADR 0325). One pass at a time; a hint that comes
+    // during one asks for another, as the room it tells of may be newer
+    // than what that pass read.
+    const roomPass = { running: false, again: false };
+    const tryWaitingRuns = (): void => {
+      if (roomPass.running) {
+        roomPass.again = true;
+        return;
+      }
+      roomPass.running = true;
+      void this.runs
+        .startQueuedRuns({ roomFreed: true })
+        .catch((error: unknown) =>
+          console.warn(
+            "[catamorphic] Queued runs waiting for room were not tried at once",
+            error,
+          ),
+        )
+        .finally(() => {
+          roomPass.running = false;
+          if (!roomPass.again) return;
+          roomPass.again = false;
+          tryWaitingRuns();
+        });
+    };
+    this.wakeups.subscribe("capacity", tryWaitingRuns);
     const hostCallFollowers = new HostCallFollowers();
     hostCallFollowers.register({
       prefix: SESSION_EXEC_WAIT_PREFIX,

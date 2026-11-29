@@ -86,6 +86,11 @@ export async function registerWorkMachine(args: {
   placement?: {
     workers(): Promise<Map<string, ScheduledPlacement>>;
   };
+  /**
+   * This machine gave a workspace's room back: hint the queue, so a run
+   * that found no room is tried now.
+   */
+  roomFreed?: () => void;
 }) {
   const nodes = new WorkerNodesService(args.db);
   let signIns = args.signIns?.() ?? [];
@@ -450,6 +455,7 @@ export async function registerWorkMachine(args: {
       db: args.db,
       workerNode: lease,
       provider: args.sandboxProvider,
+      ...(args.roomFreed ? { roomFreed: args.roomFreed } : {}),
     })
       .catch((error) =>
         console.warn("[catamorphic] Workspace cleanup deferred", error),

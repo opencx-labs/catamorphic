@@ -3,13 +3,14 @@
  * events, session events a live stream may be waiting for, a change
  * lists of chats show (anything but streamed text and progress on an
  * item: a chat's fields, its attention or visibility, a turn's status or
- * activity, a step, a request, a watcher), or work that began waiting for
- * a machine. Two are about work somebody is blocked on (ADR 0358):
- * `waited`, work a waiting emitter needs moved now (a waited event was
- * recorded, its run was queued, a parked command may go on), which ends
- * even a quick wait of the loops that move it; and `runs`, something such
- * an emitter looks at changed (a job of a run was processed, a run asked
- * something of it).
+ * activity, a step, a request, a watcher), work that began waiting for
+ * a machine, or a machine that gave room back (a released workspace was
+ * destroyed), which queued runs that found no room wait for. Two are about
+ * work somebody is blocked on (ADR 0358): `waited`, work a waiting emitter
+ * needs moved now (a waited event was recorded, its run was queued, a
+ * parked command may go on), which ends even a quick wait of the loops
+ * that move it; and `runs`, something such an emitter looks at changed (a
+ * job of a run was processed, a run asked something of it).
  */
 export type WorkTopic =
   | "execution"
@@ -18,6 +19,7 @@ export type WorkTopic =
   | "sessions"
   | "chats"
   | "placement"
+  | "capacity"
   | "waited"
   | "runs";
 

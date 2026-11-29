@@ -539,6 +539,9 @@ async function createWorkServerInner(
   // Work retired from a machine that is gone (ADR 0348) is admitted again
   // by the same sweep.
   let workRetired = () => {};
+  // A machine gave a workspace's room back: queued runs that found no room
+  // are tried at once, by this process's queue.
+  let roomFreed = () => {};
   // Something happened to a machine (ADR 0349): delivered once the core
   // is up, to the projects it is for and to the host's own listener.
   let machineEvent: (event: MachineEvent) => Promise<void> = async () => {};
@@ -553,6 +556,7 @@ async function createWorkServerInner(
     enrollmentSecret: authSecret,
     connected: () => workerConnected(),
     retired: () => workRetired(),
+    roomFreed: () => roomFreed(),
     event: (event) => machineEvent(event),
     log,
   });
@@ -582,6 +586,7 @@ async function createWorkServerInner(
     disk: () => diskCare.latest(),
     sandboxProvider,
     placement: { workers: () => workers.placements() },
+    roomFreed: () => roomFreed(),
   });
   disposers.push(() => machine.stop());
   let maintaining: Promise<void> | undefined;
@@ -834,6 +839,7 @@ async function createWorkServerInner(
   const core = catamorphic.core;
   workerConnected = () => core.wakeups.notify("agent");
   workRetired = () => core.wakeups.notify("agent");
+  roomFreed = () => core.wakeups.notify("capacity");
   // Any replica recovers the work of replicas that are gone for good: runs
   // move to a live machine, chats are admitted again on their next turn.
   {
