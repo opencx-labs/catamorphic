@@ -899,6 +899,15 @@ export {
   pullRequestTool,
 } from "./services/sessions/pull-request-tool.js";
 export {
+  RESULT_CHECK_EVENT,
+  RESULT_CHECK_WAIT_MS,
+  RESULT_REFUSAL_LIMITS,
+  type ResultCheckOutcome,
+  ResultChecksService,
+  type ResultRefusal,
+  ResultRefusalError,
+} from "./services/sessions/result-checks.js";
+export {
   STREAM_MAX_PENDING_BYTES,
   STREAM_MAX_PENDING_EVENTS,
 } from "./services/sessions/session-feed.js";

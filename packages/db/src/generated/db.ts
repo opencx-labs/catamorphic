@@ -959,6 +959,23 @@ export interface ReplicaClaims {
   name: string;
 }
 
+export interface ResultChecks {
+  attempt_id: string;
+  created_at: Generated<Timestamp>;
+  deadline_at: Timestamp;
+  event_id: string;
+  name: string;
+  project_id: string;
+  reason: string | null;
+  refusals: Generated<Json>;
+  result_item_id: string | null;
+  session_id: string;
+  settled_at: Timestamp | null;
+  status: Generated<string>;
+  submission: string;
+  turn_id: string;
+}
+
 export interface ScheduleBindings {
   activation_id: string;
   created_at: Generated<Timestamp>;
@@ -1737,6 +1754,7 @@ export interface DB {
   rate_reservation_buckets: RateReservationBuckets;
   remote_operations: RemoteOperations;
   replica_claims: ReplicaClaims;
+  result_checks: ResultChecks;
   schedule_bindings: ScheduleBindings;
   schedule_occurrences: ScheduleOccurrences;
   session_actions: SessionActions;

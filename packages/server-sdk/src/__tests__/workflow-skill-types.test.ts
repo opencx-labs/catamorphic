@@ -157,7 +157,7 @@ it("shipped workflow recipes typecheck against the public API and real host trig
     skills.files[".work/triggers/github.ts"],
   );
   const files = { ...skills.files, ...packs };
-  expect(skills.count).toBe(14);
+  expect(skills.count).toBe(15);
   expect(parseProject(files).triggerKinds.map((kind) => kind.name)).toEqual([
     "github.delivery",
     "github.issue_comment",
@@ -168,6 +168,47 @@ it("shipped workflow recipes typecheck against the public API and real host trig
     "slack.message",
   ]);
   await typecheck(files);
+});
+
+it("a workflow that checks a submitted result typechecks and passes the host's check (ADR 0359)", async () => {
+  // The check session-workflows teaches, alone in a project as its author
+  // would have it: bound to the kind, refusing with the operation.
+  const { files } = recipeFiles([HOST_SKILLS["session-workflows/SKILL.md"]]);
+  const [name, source] =
+    Object.entries(files).find(([, content]) =>
+      content.includes('trigger("session.result-check"'),
+    ) ?? [];
+  if (!name || !source) throw new Error("No result check recipe");
+  expect(source).toContain('host["catamorphic.sessions"].refuseResult(');
+  const project = { [name]: source };
+  const parsed = parseProject(project);
+  expect(parsed.errors).toEqual([]);
+  expect(
+    parsed.workflows.map((workflow) => ({
+      name: workflow.functionName,
+      triggers: workflow.graph.triggers.map((trigger) => ({
+        kind: trigger.kind,
+        config: trigger.config,
+      })),
+    })),
+  ).toEqual([
+    {
+      name: "checkVotes",
+      triggers: [{ kind: "session.result-check", config: { names: ["vote"] } }],
+    },
+  ]);
+  const check = checkProject(project, {
+    triggerKinds: HOST_KINDS.map((kind) => ({
+      name: kind.name,
+      configJsonSchema: kind.configJsonSchema,
+      payloadJsonSchema: kind.payloadJsonSchema,
+      ...(kind.requiredPermissions
+        ? { requiredPermissions: kind.requiredPermissions }
+        : {}),
+    })),
+  });
+  expect(check.findings).toEqual([]);
+  await typecheck(project);
 });
 
 it("the onboarding automation in the Work server setup guide typechecks and passes the host's check", async () => {

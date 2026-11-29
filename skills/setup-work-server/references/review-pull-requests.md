@@ -253,6 +253,17 @@ that still has it is invalid. The pack's skill has the workflow ("Optional:
 a trusted procedure, and pushes during a review"), and
 [Setup and volumes](cluster-deployment.md#setup-and-volumes) the contract.
 
+What counts as a result is the project's to decide as well. Work records a
+`finding` or a `review` once its JSON Schema accepts it. For a rule a schema
+cannot say (a finding cites a file in the diff, a verdict has two confirming
+votes), add a project workflow bound to `session.result-check` (ADR 0359):
+Work asks it before it records a matching result, the reviewer's
+`submit_result` call waits for its run (at most a minute), and the workflow
+refuses with `refuseResult({ reason })`, which the reviewer reads and
+corrects in the same turn. A check that fails leaves the result unrecorded,
+so turn its automation off while it is broken. The pack's skill says more
+("`.work/agents/reviewer.json`").
+
 ## 5. Turn it on
 
 Someone with `automations:write`, in a role whose `environments` list

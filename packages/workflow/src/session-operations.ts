@@ -686,6 +686,19 @@ export interface SessionHostOperations {
     Target & { set: Record<string, JsonValue | null> },
     { sessionId: string; metadata: Record<string, JsonValue> }
   >;
+  /**
+   * Refuse the result this run was started to check (ADR 0359), with a
+   * reason its agent reads: what is wrong and what to send instead, at
+   * most 2 000 characters. Only a run a `session.result-check` event
+   * started for a project automation may call it, and only while the
+   * agent's `submit_result` call still waits for the check, at most a
+   * minute: the run names no chat or result, since it refuses the one its
+   * event is about. Nothing is recorded for a refused result, and the
+   * agent may submit a corrected one. A run that ends without calling it
+   * lets the result through; one that fails leaves it unrecorded too, as
+   * unchecked. Saying the same reason again changes nothing.
+   */
+  refuseResult: Call<{ reason: string }, { refused: true }>;
   /** Stop this workflow's temporary activation, retaining its source and runs. */
   stop: Call<{ idempotencyKey: string }, { stopped: boolean }>;
 }

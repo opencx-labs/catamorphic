@@ -195,6 +195,95 @@ describe("session workflow trigger contracts", () => {
     );
   });
 
+  it("types a result's check, and selects it by name and agent (ADR 0359)", () => {
+    const kind = SESSION_TRIGGER_KINDS.find(
+      (entry) => entry.name === "session.result-check",
+    );
+    // The envelope core builds before it records the event: what it asks
+    // listeners of, and what a bound workflow then receives.
+    const event = (detail: Json) => ({
+      id: "0b6f6a43-1a41-4b62-8f55-6f3c2f7f8d10",
+      sequence: 0,
+      projectId: "p",
+      source: "session",
+      kind: "session.result-check",
+      externalId: "2f0c8f2e-3c58-4f39-9a55-0b7d7b2a8f11",
+      occurredAt: "2026-11-29T10:00:00.000Z",
+      receivedAt: "2026-11-29T10:00:00.000Z",
+      payload: {
+        sessionId: "child",
+        agentId: "project:p:verifier",
+        externalUserId: "catamorphic:project",
+        actor: { kind: "system", code: "session.result-check" },
+        causation: [],
+        detail,
+        session: {
+          id: "child",
+          key: null,
+          title: "Verify finding 3",
+          status: "active",
+          workStatus: "open",
+          activity: null,
+          parentSessionId: "parent",
+          stateRevision: 4,
+          authorityHostId: "h",
+          authorityRevision: 1,
+        },
+      },
+    });
+    const vote = event({
+      name: "vote",
+      value: { finding: 3, confirmed: true, commit: "a".repeat(40) },
+      sessionId: "child",
+      turnId: "t",
+      attemptId: "a",
+      agentId: "project:p:verifier",
+      parentSessionId: "parent",
+      input: { itemId: "i", position: 7, kind: "inbound_message" },
+      commit: "a".repeat(40),
+    });
+    expect(kind?.modes).toEqual(["async"]);
+    expect(kind?.validatePayload(vote)).toEqual({ ok: true });
+    // A chat with no workspace and no input yet says so with nulls.
+    expect(
+      kind?.validatePayload(
+        event({
+          name: "vote",
+          value: "yes",
+          sessionId: "child",
+          turnId: "t",
+          attemptId: "a",
+          agentId: null,
+          parentSessionId: null,
+          input: null,
+          commit: null,
+        }),
+      ),
+    ).toEqual({ ok: true });
+    // What a workflow reads is what the kind promises: nothing is left out.
+    expect(kind?.validatePayload(event({ name: "vote" })).ok).toBe(false);
+    expect(kind?.validateConfig({ names: ["vote"] }).ok).toBe(true);
+    expect(kind?.matches?.({ config: {}, payload: vote })).toBe(true);
+    expect(
+      kind?.matches?.({
+        config: { names: ["vote"], agentId: "project:p:verifier" },
+        payload: vote,
+      }),
+    ).toBe(true);
+    expect(
+      kind?.matches?.({ config: { names: ["finding"] }, payload: vote }),
+    ).toBe(false);
+    expect(
+      kind?.matches?.({
+        config: { agentId: "project:p:reviewer" },
+        payload: vote,
+      }),
+    ).toBe(false);
+    expect(
+      kind?.matches?.({ config: { sessionId: "parent" }, payload: vote }),
+    ).toBe(false);
+  });
+
   it("types a workspace setup's detail, and selects by chat, agent and reason (ADR 0355)", () => {
     const kind = SESSION_TRIGGER_KINDS.find(
       (entry) => entry.name === "session.workspace-setup",
