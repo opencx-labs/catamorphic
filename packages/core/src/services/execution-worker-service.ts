@@ -35,6 +35,11 @@ export interface ExecutionWorkerOptions {
    * the host's `idlePollMs`; without either it waits `pollIntervalMs`.
    */
   idlePollIntervalMs?: number;
+  /**
+   * How often each loop runs upkeep: reclaiming expired leases, draining
+   * exhausted jobs, and the maintenance pass. Defaults to 5 seconds.
+   */
+  maintenanceSweepMs?: number;
   kinds?: readonly ExecutionJobKind[];
 }
 
@@ -186,6 +191,8 @@ export class ExecutionWorkerService {
         pollIntervalMs: options.pollIntervalMs ?? 500,
         idlePollIntervalMs:
           options.idlePollIntervalMs ?? this.pacing.idlePollMs,
+        maintenanceSweepMs:
+          options.maintenanceSweepMs ?? MAINTENANCE_SWEEP_INTERVAL_MS,
         kinds: options.kinds ?? ALL_JOB_KINDS,
       }),
     );
@@ -221,6 +228,7 @@ export class ExecutionWorkerService {
     leaseSeconds: number;
     pollIntervalMs: number;
     idlePollIntervalMs?: number;
+    maintenanceSweepMs: number;
     kinds: readonly ExecutionJobKind[];
   }): Promise<void> {
     const { signal } = args.controller;
@@ -276,9 +284,10 @@ export class ExecutionWorkerService {
    */
   private async sweepMaintenance(args: {
     swept: { at: number };
+    maintenanceSweepMs: number;
   }): Promise<void> {
     const now = Date.now();
-    if (now - args.swept.at >= MAINTENANCE_SWEEP_INTERVAL_MS) {
+    if (now - args.swept.at >= args.maintenanceSweepMs) {
       args.swept.at = now;
       await this.jobs.requeueExpired({ limit: 100 });
       await this.drainExhausted();
@@ -340,12 +349,16 @@ export class ExecutionWorkerService {
     claimLimit: number;
     leaseSeconds: number;
     pollIntervalMs: number;
+    maintenanceSweepMs: number;
     kinds: readonly ExecutionJobKind[];
     swept: { at: number };
     pacer: PollPacer;
   }): Promise<void> {
     const { signal } = args.controller;
-    await this.sweepMaintenance({ swept: args.swept });
+    await this.sweepMaintenance({
+      swept: args.swept,
+      maintenanceSweepMs: args.maintenanceSweepMs,
+    });
     const claimedAt = performance.now();
     const claimed = await this.jobs.claim({
       workerId: args.workerId,

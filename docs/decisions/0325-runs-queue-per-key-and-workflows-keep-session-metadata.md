@@ -98,8 +98,14 @@ unavailable for now included, retries with backoff (`queue_attempts`,
 `queue_attempted_at`, the last error in `error`) and fails after 8 errors,
 freeing the key. Waiting for room is counted apart (`queue_room_waits`),
 never toward that bound, has no bound of its own, and is retried every 5 to
-30 seconds, and at once when any run settles. The
-sweep pages by tenant. A member's queued run without an enablement starts
+30 seconds, at once when any run settles, and at once when a machine gives
+room back. (Added 2026-11-29: a settled run's room comes back when its
+workspace is destroyed, a moment after the settle that tried the next in
+line, so that run found no room and waited out 5 seconds for each try, 20 to
+25 in practice. Now the process that holds the machine's lease gives the
+room back before it tries the next run, and a machine's cleanup anywhere
+else hints `capacity` (ADR 0229), which tries every run waiting for room.)
+The sweep pages by tenant. A member's queued run without an enablement starts
 as the member is now, narrowed to what the enrolling identity held; a
 project principal's, as the principal it enrolled as. Kind-derived delivery
 keys are scoped by the enablement they start, and interactive fires carry

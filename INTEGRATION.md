@@ -1436,6 +1436,14 @@ id and local lease token with the injected Environment runtime binding. Keep
 heartbeats and cleanup independent; call cleanup only on the sandbox's physical
 owner. Stock provisioning is an example, not a library dependency.
 
+A workspace's room comes back when its cleanup destroys it, a moment after the
+work in it settles. Pass `roomFreed: () => core.wakeups.notify("capacity")` to
+`cleanupWorkerAllocations`: queued runs that found no room are then tried as
+soon as a pass gives room back, not at their backoff (5 to 30 seconds). A node
+whose runtime binding returns its local lease token needs no pass for a run
+that just settled: the process gives that room back before it tries the next
+run in line.
+
 Managed Allocations reserve resources atomically in the host's schema-scoped
 Postgres. A session holds its workspace between turns. Retiring it does not free
 capacity until sandbox destruction succeeds. Every Allocation owns at most one

@@ -643,6 +643,12 @@ export async function cleanupWorkerAllocations(args: {
   db: Kysely<DB>;
   workerNode: { id: string; token: string } | { id: string; remote: true };
   provider: SandboxProvider;
+  /**
+   * Called once when this pass gave any workspace's room back. A host
+   * hints its queue here (`core.wakeups.notify("capacity")`), so a run
+   * that found no room is tried now and not at its next backoff.
+   */
+  roomFreed?: () => void;
 }): Promise<number> {
   return withSpan(
     {
@@ -652,19 +658,7 @@ export async function cleanupWorkerAllocations(args: {
     },
     async () => {
       const node = args.workerNode;
-      const live = await args.db
-        .selectFrom("worker_nodes")
-        .select("id")
-        .where("id", "=", node.id)
-        .where("lease_expires_at", ">", sql<Date>`now()`)
-        .$if("token" in node, (query) =>
-          query.where("lease_token", "=", "token" in node ? node.token : ""),
-        )
-        .$if(!("token" in node), (query) =>
-          query.where("enabled", "=", true).where("remote", "is not", null),
-        )
-        .executeTakeFirst();
-      if (!live) return 0;
+      if (!(await mayCleanNode({ db: args.db, node }))) return 0;
       const rows = await retirableAllocations({
         db: args.db,
         workerNodeId: node.id,
@@ -687,6 +681,8 @@ export async function cleanupWorkerAllocations(args: {
           failures.push(error);
         }
       }
+      // Room is back whatever else this pass still does or fails at.
+      if (cleaned > 0) args.roomFreed?.();
       // Workspaces retired while the machine was away (ADR 0348): one that
       // came back with its disk still holds their sandboxes.
       const retired = await args.db
@@ -729,6 +725,61 @@ export async function cleanupWorkerAllocations(args: {
       return cleaned;
     },
   );
+}
+
+/**
+ * Whether this caller may destroy workspaces on a node: the process holding
+ * a local node's lease, or any host while a remote node's executor lease is
+ * live (ADR 0192).
+ */
+async function mayCleanNode(args: {
+  db: Kysely<DB>;
+  node: { id: string; token: string } | { id: string; remote: true };
+}): Promise<boolean> {
+  const { node } = args;
+  const live = await args.db
+    .selectFrom("worker_nodes")
+    .select("id")
+    .where("id", "=", node.id)
+    .where("lease_expires_at", ">", sql<Date>`now()`)
+    .$if("token" in node, (query) =>
+      query.where("lease_token", "=", "token" in node ? node.token : ""),
+    )
+    .$if(!("token" in node), (query) =>
+      query.where("enabled", "=", true).where("remote", "is not", null),
+    )
+    .executeTakeFirst();
+  return live !== undefined;
+}
+
+/**
+ * Give back the room of one released Allocation now, as its machine's
+ * cleanup would at its next pass: destroy its workspace and release its
+ * capacity. For the process that holds the machine's lease and has just
+ * settled the work in it, so what is next in line finds the room at once.
+ * False when the workspace still runs something, another host is cleaning
+ * it, or this process does not hold the lease.
+ */
+export async function retireReleasedAllocation(args: {
+  db: Kysely<DB>;
+  allocationId: string;
+  workerNode: { id: string; token: string };
+  provider: SandboxProvider;
+}): Promise<boolean> {
+  if (!(await mayCleanNode({ db: args.db, node: args.workerNode })))
+    return false;
+  const row = await retirableAllocations({
+    db: args.db,
+    workerNodeId: args.workerNode.id,
+  })
+    .where("id", "=", args.allocationId)
+    .executeTakeFirst();
+  if (!row) return false;
+  return retireAllocation({
+    db: args.db,
+    allocation: row,
+    provider: args.provider,
+  });
 }
 
 /**

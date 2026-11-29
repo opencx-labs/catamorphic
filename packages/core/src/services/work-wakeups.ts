@@ -3,8 +3,9 @@
  * events, session events a live stream may be waiting for, a change
  * lists of chats show (anything but streamed text and progress on an
  * item: a chat's fields, its attention or visibility, a turn's status or
- * activity, a step, a request, a watcher), or work that began waiting for
- * a machine.
+ * activity, a step, a request, a watcher), work that began waiting for
+ * a machine, or a machine that gave room back (a released workspace was
+ * destroyed), which queued runs that found no room wait for.
  */
 export type WorkTopic =
   | "execution"
@@ -12,7 +13,8 @@ export type WorkTopic =
   | "events"
   | "sessions"
   | "chats"
-  | "placement";
+  | "placement"
+  | "capacity";
 
 /** One wait for the next hint on a key; cancelled once it no longer waits. */
 export interface Wakeup {
