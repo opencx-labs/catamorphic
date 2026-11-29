@@ -37,6 +37,7 @@ import {
   sessionMessageAuthorSchema,
   settledAlertSchema,
   type Turn,
+  type TurnEnding,
   type TurnError,
   type TurnOutcome,
   taskNotificationStatusSchema,
@@ -1649,6 +1650,25 @@ const AgentTurnUsageSchema = describes<AgentTurnUsage>()(
   }),
 );
 
+/** Why a turn or an attempt ended without completing (ADR 0357). */
+const TurnEndingSchema = describes<TurnEnding>()(
+  z.discriminatedUnion("cause", [
+    z.object({
+      cause: z.literal("stopped"),
+      by: z.string(),
+      through: z.enum(["agent", "message", "closing"]).optional(),
+      sessionId: z.string().optional(),
+    }),
+    z.object({ cause: z.literal("host_stopped") }),
+    z.object({
+      cause: z.literal("process_ended"),
+      exitCode: z.number().int().optional(),
+      signal: z.string().optional(),
+    }),
+    z.object({ cause: z.literal("machine_lost") }),
+  ]),
+);
+
 const TurnOutcomeSchema = describes<TurnOutcome>()(
   z.object({
     changedFiles: z.array(
@@ -1692,6 +1712,9 @@ export const TurnSchema = describes<Turn>()(
       providerThreadId: z.string().nullable(),
       retryAt: z.string().nullable(),
       cancellationRequested: z.boolean(),
+      ending: TurnEndingSchema.nullable().describe(
+        "Why the turn ended without completing, or who asked a running turn to stop: stopped (by someone), host_stopped, process_ended or machine_lost. Only stopped is somebody's stop.",
+      ),
       error: TurnErrorSchema.nullable(),
       outcome: TurnOutcomeSchema.nullable(),
       checkpoint: z.object({
@@ -1734,6 +1757,7 @@ export const AttemptSchema = describes<Attempt>()(
       providerThreadId: z.string().nullable(),
       nativeTurnRef: NativeRefSchema.nullable(),
       error: TurnErrorSchema.nullable(),
+      ending: TurnEndingSchema.nullable(),
       createdAt: z.string(),
       startedAt: z.string().nullable(),
       completedAt: z.string().nullable(),

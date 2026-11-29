@@ -16,6 +16,7 @@ function delta(key: string, text: string): RunnerFrame {
   seq += 1;
   return {
     seq,
+    at: 0,
     type: "event",
     event: { type: "item.delta", key, field: "text", text },
   };
@@ -24,6 +25,7 @@ function completed(key: string): RunnerFrame {
   seq += 1;
   return {
     seq,
+    at: 0,
     type: "event",
     event: { type: "item.completed", key, status: "completed" },
   };

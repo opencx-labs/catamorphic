@@ -278,6 +278,9 @@ class AiSdkAttempt {
         this.waits = new AbortController();
         return true;
       },
+      // Whoever asked, or nobody (ADR 0357): the loop ends the same way,
+      // and its stored thread says only that the turn ended interrupted,
+      // never that a person stopped it.
       interrupt: () => this.abort.abort(),
       finished: this.run(),
     };

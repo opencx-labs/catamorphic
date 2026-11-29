@@ -39,6 +39,7 @@ import {
   sessionInputSchema,
   sessionPullRequests,
   type Turn,
+  type TurnEnding,
   type TurnError,
   withSessionMetadata,
 } from "@catamorphic/agent-protocol";
@@ -393,6 +394,10 @@ import {
   type SubsessionWorkspace,
   subsessionTools,
 } from "./sessions/subsession-tools.js";
+import {
+  cutShortMessage,
+  type UnaskedEnding,
+} from "./sessions/turn-endings.js";
 import {
   type FinalizedTurn,
   type OwnerOnlyCause,
@@ -1065,10 +1070,6 @@ const tracer = getTracer("@catamorphic/core");
 const PERSON_WORKSPACE_WAIT_MS = 60_000;
 /** Steps (readmit, wait, create) one opening takes at most. */
 const PERSON_WORKSPACE_PASSES = 200;
-
-/** Shown in place of a turn that died with the process. */
-export const INTERRUPTED_TURN_MESSAGE =
-  "This response was interrupted before it finished. Send a new message to continue.";
 
 /**
  * Author on turn-checkpoint commits — distinct from human commits and from
@@ -3565,6 +3566,7 @@ export class AgentSessionsService {
         retryAt: null,
         cancellationRequested: false,
         error: null,
+        ending: null,
         outcome: null,
         checkpoint: { before: null, after: null },
         continuationOf: null,
@@ -3580,6 +3582,12 @@ export class AgentSessionsService {
           turn: {
             ...turnFromRow(active),
             cancellationRequested: true,
+            // Whoever sent the message that takes its place (ADR 0357).
+            ending: {
+              cause: "stopped",
+              by: delivery.deliveredBy ?? session.external_user_id,
+              through: "message",
+            },
             updatedAt: now,
           },
         });
@@ -4474,6 +4482,8 @@ export class AgentSessionsService {
       turnId?: string;
       notifyParent?: boolean;
       signal?: AbortSignal;
+      /** The chat whose agent asked for the stop (ADR 0357). */
+      throughSessionId?: string;
     } = {},
   ): Promise<void> {
     const session = await this.requireSession(identity, projectId, sessionId);
@@ -4488,6 +4498,9 @@ export class AgentSessionsService {
           identity,
           session,
           ...(options.turnId ? { turnId: options.turnId } : {}),
+          ...(options.throughSessionId
+            ? { throughSessionId: options.throughSessionId }
+            : {}),
           commandId,
         });
         options.signal?.throwIfAborted();
@@ -4709,8 +4722,18 @@ export class AgentSessionsService {
       session: SessionRow;
       turnId?: string;
       commandId: string;
+      /** The chat whose agent asked, when it was not the person's own stop. */
+      throughSessionId?: string;
     },
   ): Promise<JsonObject> {
+    // Who asked stays with the turn as why it ended (ADR 0357).
+    const ending: TurnEnding = {
+      cause: "stopped",
+      by: input.identity.externalUserId,
+      ...(input.throughSessionId
+        ? { through: "agent", sessionId: input.throughSessionId }
+        : {}),
+    };
     const rows = await trx
       .selectFrom("agent_turns")
       .selectAll()
@@ -4728,7 +4751,12 @@ export class AgentSessionsService {
         // A transient retry waiting in the queue is withdrawn with it.
         events.push({
           type: "turn.changed",
-          turn: { ...turn, cancellationRequested: true, updatedAt: now },
+          turn: {
+            ...turn,
+            cancellationRequested: true,
+            ending,
+            updatedAt: now,
+          },
         });
         await this.queue.enqueueCommand(trx, {
           turnId: turn.id,
@@ -4745,6 +4773,7 @@ export class AgentSessionsService {
             turn: {
               ...turn,
               status: "interrupted",
+              ending,
               error: null,
               retryAt: null,
               completedAt: now,
@@ -4887,6 +4916,57 @@ export class AgentSessionsService {
     );
   }
 
+  /**
+   * A delegated subsession whose turn was cut short by nobody's stop (ADR
+   * 0357) tells its parent at once: that no person stopped it, what did,
+   * and what happens next. Its delegation stays running, so its result
+   * still reaches the parent when it finishes.
+   */
+  private async cutShortDelegation(input: {
+    identity: Identity;
+    session: SessionRow;
+    turnId: string;
+    ending: UnaskedEnding;
+    continued: boolean;
+  }): Promise<void> {
+    const sessionId = input.session.id;
+    const delegation = await this.db
+      .selectFrom("agent_delegations")
+      .select(["id", "source_session_id"])
+      .where("target_session_id", "=", sessionId)
+      .where("status", "=", "running")
+      .executeTakeFirst();
+    if (!delegation) return;
+    const title = await this.subsessionTitle(sessionId);
+    const next = input.continued
+      ? "It continues by itself where it left off and reports its result when it finishes, so keep waiting for it."
+      : "It does not continue by itself: it waits for a message. Message it to carry on, or read its chat to see where it stood.";
+    await this.notify(
+      input.identity,
+      input.session.project_id,
+      delegation.source_session_id,
+      {
+        task: {
+          type: "subsession",
+          id: sessionId,
+          title,
+          status: input.continued ? "update" : "stopped",
+        },
+        summary: input.continued
+          ? `${title} was cut short and continues by itself`
+          : `${title} was cut short and waits for a message`,
+        detail: `${cutShortMessage(input.ending)} No person stopped it, and it did not choose to stop. ${next}`,
+        source: { kind: "session", sessionId },
+        idempotencyKey: `delegation:${delegation.id}:cut-short:${input.turnId}`,
+      },
+    ).catch((error) =>
+      console.warn(
+        "[catamorphic] Could not tell a parent its subsession was cut short",
+        error,
+      ),
+    );
+  }
+
   /** Run a failed or interrupted turn again, as a new attempt of the same turn. */
   private async retryIn(
     trx: Transaction<DB>,
@@ -4937,6 +5017,7 @@ export class AgentSessionsService {
             ...turn,
             status: "queued",
             error: null,
+            ending: null,
             cancellationRequested: false,
             completedAt: null,
             retryAt: null,
@@ -5111,6 +5192,12 @@ export class AgentSessionsService {
           turn: {
             ...turnFromRow(active),
             cancellationRequested: true,
+            // Who sent the queued message now, in its place (ADR 0357).
+            ending: {
+              cause: "stopped",
+              by: input.identity.externalUserId,
+              through: "message",
+            },
             updatedAt: now,
           },
         });
@@ -6645,7 +6732,8 @@ export class AgentSessionsService {
     attempt: Attempt;
     name: string;
     input: JsonValue;
-    readAt: number;
+    calledAt: number;
+    answerTripMs?: number;
     stopWaiting: AbortSignal;
   }): Promise<HostToolResult> {
     const agent = await this.resolveAgent(
@@ -6655,14 +6743,22 @@ export class AgentSessionsService {
     // A harness whose client gives a tool call up after its own timeout
     // loses the answer of a wait that outlasts it: every wait in the tool
     // ends before then, as it ends when something reaches the chat (ADRs
-    // 0264, 0351).
+    // 0264, 0351). The limit counts from when the agent made the call,
+    // less what its answer needs to travel back (ADR 0357).
     const answerBy =
       agent.toolTimeoutMs === undefined
         ? undefined
         : AbortSignal.timeout(
             Math.max(
               0,
-              input.readAt + toolAnswerMs(agent.toolTimeoutMs) - Date.now(),
+              input.calledAt +
+                toolAnswerMs({
+                  timeoutMs: agent.toolTimeoutMs,
+                  ...(input.answerTripMs === undefined
+                    ? {}
+                    : { answerTripMs: input.answerTripMs }),
+                }) -
+                Date.now(),
             ),
           );
     const stopWaiting = answerBy
@@ -7607,6 +7703,11 @@ export class AgentSessionsService {
           : {},
       mcpServers: protocolMcpServers(mcpServers),
       hostTools: tools.map(hostToolDescriptor),
+      // The runner answers a waiting tool itself just before its agent's
+      // client would give the call up (ADR 0357).
+      ...(agent.toolTimeoutMs === undefined
+        ? {}
+        : { toolTimeoutMs: agent.toolTimeoutMs }),
       plugins:
         agent.harness.placement === "host"
           ? [...(agent.harness.plugins ?? [])]
@@ -7957,10 +8058,25 @@ export class AgentSessionsService {
     turn: Turn;
     reply: Item | null;
     retrying: boolean;
+    continued: boolean;
   }): Promise<void> {
     const { turn } = input;
     const workingDirectory = this.workingDirectories.get(turn.id) ?? "";
     this.workingDirectories.delete(turn.id);
+    // Cut short by nobody's stop (ADR 0357): its parent hears at once, in
+    // words that say so and what happens next.
+    if (
+      turn.status === "interrupted" &&
+      turn.ending &&
+      turn.ending.cause !== "stopped"
+    )
+      await this.cutShortDelegation({
+        identity: input.identity,
+        session: input.session,
+        turnId: turn.id,
+        ending: turn.ending,
+        continued: input.continued,
+      });
     // An interrupted or cancelled turn is no result: whoever stopped it
     // (the person, an archive) tells the parent.
     if (
@@ -8005,7 +8121,9 @@ export class AgentSessionsService {
         ? { errorKind: turn.error.kind }
         : {}),
       interrupted: turn.status === "interrupted",
-      retrying: input.retrying,
+      // The chat goes on by itself either way: the same turn again, or its
+      // continuation.
+      retrying: input.retrying || input.continued,
       ...(turn.outcome?.notification
         ? { notification: turn.outcome.notification }
         : {}),
@@ -12940,6 +13058,7 @@ export class AgentSessionsService {
     }
     await this.interrupt(identity, projectId, targetSessionId, {
       notifyParent: false,
+      throughSessionId: sourceSessionId,
     });
     await this.db
       .updateTable("agent_delegations")
@@ -14875,12 +14994,17 @@ export class AgentSessionsService {
           sessionId,
         );
         const cancelOpenTurns = (trx: Transaction<DB>) =>
-          this.stopSessionTurns(trx, { sessionIds, reason: "Chat closed" });
+          this.stopSessionTurns(trx, {
+            sessionIds,
+            reason: "Chat closed",
+            by: identity.externalUserId,
+          });
         input.signal?.throwIfAborted();
         await this.db.transaction().execute((trx) =>
           this.stopSessionTurns(trx, {
             sessionIds,
             reason: "Chat closed",
+            by: identity.externalUserId,
             signal: input.signal,
           }),
         );
@@ -14960,6 +15084,8 @@ export class AgentSessionsService {
     input: {
       sessionIds: readonly string[];
       reason: string;
+      /** Who closes or archives them (ADR 0357). */
+      by: string;
       signal?: AbortSignal;
     },
   ): Promise<void> {
@@ -14983,7 +15109,12 @@ export class AgentSessionsService {
       if (isActiveTurnStatus(turn.status)) {
         events.push({
           type: "turn.changed",
-          turn: { ...turn, cancellationRequested: true, updatedAt: now },
+          turn: {
+            ...turn,
+            cancellationRequested: true,
+            ending: { cause: "stopped", by: input.by, through: "closing" },
+            updatedAt: now,
+          },
         });
         await this.queue.enqueueCommand(trx, {
           turnId: turn.id,
@@ -15194,8 +15325,10 @@ export class AgentSessionsService {
                   status: "interrupted",
                   activity: null,
                   activityAt: null,
+                  // Nobody stopped it: Work did, while it ran (ADR 0357).
+                  ending: { cause: "host_stopped" },
                   error: {
-                    message: "The host stopped while this turn was running.",
+                    message: cutShortMessage({ cause: "host_stopped" }),
                   },
                   completedAt: now,
                   updatedAt: now,
@@ -15456,6 +15589,7 @@ export class AgentSessionsService {
       this.stopSessionTurns(trx, {
         sessionIds: impact.sessionIds,
         reason: "Session archived",
+        by: identity.externalUserId,
         signal: input.signal,
       }),
     );
@@ -18021,12 +18155,23 @@ function startsCopies(policy: AgentDelegationPolicy): boolean {
 }
 
 /**
- * How long Work's tools hold a call of a harness whose client waits
- * `timeoutMs` for an answer (ADR 0351): a quarter less, at most 15 seconds,
- * left for the call to arrive and its answer to travel back.
+ * How long after an agent made a call Work's tools hold it, for a harness
+ * whose client waits `timeoutMs` for the answer (ADRs 0351, 0357): the
+ * limit less what the answer needs to travel back. That is a quarter of
+ * the limit, at most 15 seconds, or as long as answers have lately taken
+ * to be acknowledged when that is more, and never more than half the
+ * limit, so a slow path shortens a wait without ending it at once.
  */
-export function toolAnswerMs(timeoutMs: number): number {
-  return Math.max(0, timeoutMs - Math.min(15_000, timeoutMs / 4));
+export function toolAnswerMs(input: {
+  timeoutMs: number;
+  answerTripMs?: number;
+}): number {
+  const { timeoutMs } = input;
+  const reserve = Math.min(
+    timeoutMs / 2,
+    Math.max(Math.min(15_000, timeoutMs / 4), input.answerTripMs ?? 0),
+  );
+  return Math.max(0, timeoutMs - reserve);
 }
 
 /**
@@ -18134,6 +18279,9 @@ function hostToolDescriptor(tool: ExtraTool): HostToolDescriptor {
     name: tool.name,
     description: tool.description,
     inputSchema: protocolJson(z.toJSONSchema(shape)),
+    // Only a tool that reads, waits and keeps no place between calls may
+    // be answered by the runner (ADR 0357).
+    ...(tool.readOnly === true && tool.waits === true ? { wait: true } : {}),
   };
 }
 

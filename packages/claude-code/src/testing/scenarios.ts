@@ -798,8 +798,7 @@ const interrupt: ClaudeScenario = {
         }),
       host: {
         onEvent: (event, control) => {
-          if (event.type === "item.delta")
-            control.interrupt("The person stopped it");
+          if (event.type === "item.delta") control.interrupt();
         },
       },
     },

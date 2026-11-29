@@ -764,11 +764,12 @@ describe("ACP adapter", () => {
         subpaths: async () => [],
       },
       signal: new AbortController().signal,
+      now: () => Math.round(performance.now()),
     });
     const deadline = Date.now() + 20_000;
     while (!asked && Date.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 20));
-    control.interrupt();
+    control.interrupt({ cause: "asked" });
     await control.finished;
     expect(asked?.aborted).toBe(true);
     const said = events.flatMap((event) =>

@@ -294,7 +294,7 @@ it("an interrupt the CLI does not stop for aborts it and still reads as interrup
           ...step,
           host: {
             onEvent: (event, control) => {
-              if (event.type === "diagnostic") control.interrupt("Stopped");
+              if (event.type === "diagnostic") control.interrupt();
             },
           },
         },

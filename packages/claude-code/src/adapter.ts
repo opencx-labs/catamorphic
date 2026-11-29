@@ -24,6 +24,8 @@ import {
   diagnosticStream,
   type HarnessAdapter,
   type HarnessCapabilities,
+  type InterruptCause,
+  processExit,
   RequestClosedError,
 } from "@catamorphic/agent-protocol/runner";
 import {
@@ -186,6 +188,22 @@ function toJsonObject(value: unknown): JsonObject {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * How the CLI's process ended, from the SDK's words for it ("exited with
+ * code 1", "terminated by signal SIGTERM"); empty when it does not say.
+ */
+export function claudeExit(message: string): {
+  exitCode?: number;
+  signal?: string;
+} {
+  const code = /process exited with code (\d+)/.exec(message)?.[1];
+  const signal = /terminated by signal (SIG[A-Z0-9]+)/.exec(message)?.[1];
+  return processExit({
+    ...(code === undefined ? {} : { code: Number(code) }),
+    ...(signal === undefined ? {} : { signal }),
+  });
 }
 
 /** Form content an MCP elicitation result may carry. */
@@ -449,7 +467,8 @@ class ClaudeAttempt {
   }
 
   control(): AttemptControl {
-    const onStop = () => this.interrupt();
+    // The runner is stopping: nobody asked this turn to stop (ADR 0357).
+    const onStop = () => this.interrupt({ cause: "host_stopped" });
     this.host.signal.addEventListener("abort", onStop, { once: true });
     const finished = this.run().finally(() => {
       this.host.signal.removeEventListener("abort", onStop);
@@ -457,7 +476,7 @@ class ClaudeAttempt {
     });
     return {
       steer: (input) => this.steer(input),
-      interrupt: () => this.interrupt(),
+      interrupt: (input) => this.interrupt(input),
       finished,
     };
   }
@@ -758,9 +777,11 @@ class ClaudeAttempt {
     const message = error
       ? errorMessage(error)
       : "Claude Code stopped before finishing its turn.";
+    // Its process ended with nobody having asked (ADR 0357).
     this.settle({
       status: "failed",
       error: this.turnError({ message, providerRejected: false }),
+      process: claudeExit(message),
     });
   }
 
@@ -799,6 +820,8 @@ class ClaudeAttempt {
   private settle(input: {
     status: "completed" | "failed" | "interrupted";
     error?: TurnError;
+    /** The CLI's process ended unasked: how, where known (ADR 0357). */
+    process?: { exitCode?: number; signal?: string };
   }): void {
     if (this.settled) return;
     this.settled = true;
@@ -818,6 +841,7 @@ class ClaudeAttempt {
       status: input.status,
       ...(input.error ? { error: input.error } : {}),
       ...(last ? { ref: { id: last, strength: "strong" } } : {}),
+      ...(input.process ? { process: input.process } : {}),
     });
     this.resolveSettled();
   }
@@ -855,12 +879,20 @@ class ClaudeAttempt {
     return true;
   }
 
-  private interrupt(): void {
+  private interrupt(input: { cause: InterruptCause }): void {
     if (this.settled || this.interruptRequested) return;
     this.interruptRequested = true;
     const session = this.session;
     // Not started yet: the attempt settles as soon as `run` looks again.
     if (!session) return;
+    // Nobody asked for this stop (ADR 0357): the CLI is ended, never told
+    // to interrupt. An interrupt makes it write "[Request interrupted by
+    // user]" into its transcript, which the agent reads as its person's
+    // stop when the thread resumes.
+    if (input.cause === "host_stopped") {
+      session.abort.abort();
+      return;
+    }
     this.interruptTimer = setTimeout(
       () => session.abort.abort(),
       this.interruptGraceMs,

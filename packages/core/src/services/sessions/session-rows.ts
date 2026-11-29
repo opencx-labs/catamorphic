@@ -15,6 +15,7 @@ import {
   type SessionFields,
   type SessionMetadata,
   type Turn,
+  type TurnEnding,
   type TurnError,
   type TurnOutcome,
   type TurnStatus,
@@ -42,6 +43,13 @@ function iso(value: Date | null): string | null {
 /** A JSON column read back as the shape the projector wrote into it. */
 function stored<T>(value: Json | null | undefined): T | null {
   return value === null || value === undefined ? null : (value as unknown as T);
+}
+
+/** A turn's or an attempt's `ending` column (ADR 0357). */
+export function endingFromColumn(
+  value: Json | null | undefined,
+): TurnEnding | null {
+  return stored<TurnEnding>(value);
 }
 
 const TURN_STATUSES: readonly TurnStatus[] = [
@@ -86,6 +94,7 @@ export function turnFromRow(row: TurnRow): Turn {
         ? row.available_at.toISOString()
         : null,
     cancellationRequested: row.cancellation_requested_at !== null,
+    ending: stored<TurnEnding>(row.ending),
     error: stored<TurnError>(row.error),
     outcome: stored<TurnOutcome>(row.outcome),
     checkpoint: {
@@ -133,6 +142,7 @@ export function attemptFromRow(row: AttemptRow): Attempt {
     providerThreadId: row.provider_thread_id,
     nativeTurnRef: stored<NativeRef>(row.native_turn_ref),
     error: stored<TurnError>(row.error),
+    ending: stored<TurnEnding>(row.ending),
     createdAt: row.created_at.toISOString(),
     startedAt: iso(row.started_at),
     completedAt: iso(row.completed_at),

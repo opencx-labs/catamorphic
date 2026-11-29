@@ -216,6 +216,7 @@ export interface AgentTurnAttempts {
   completed_at: Timestamp | null;
   created_at: Generated<Timestamp>;
   diagnostics: Json | null;
+  ending: Json | null;
   error: Json | null;
   id: Generated<string>;
   native_turn_ref: Json | null;
@@ -259,6 +260,7 @@ export interface AgentTurns {
   continuation_of: string | null;
   created_at: Generated<Timestamp>;
   dispatch: Generated<string>;
+  ending: Json | null;
   error: Json | null;
   id: Generated<string>;
   input_item_id: string | null;

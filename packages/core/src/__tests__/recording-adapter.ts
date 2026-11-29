@@ -47,7 +47,7 @@ export class RecordingAdapter implements HarnessAdapter {
     void local;
     return {
       steer: async (input) => (control ? control.steer(input) : false),
-      interrupt: () => control?.interrupt(),
+      interrupt: (input) => control?.interrupt(input),
       finished: ready.catch((error: unknown) => {
         host.emit({
           type: "turn.completed",

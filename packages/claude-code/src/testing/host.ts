@@ -9,6 +9,7 @@ import type {
   HarnessEvent,
   HostCall,
   HostToolResult,
+  InterruptCause,
   RequestDraft,
   RunnerCommand,
   RunnerCommandFrame,
@@ -73,7 +74,8 @@ export interface HostControl {
     text: string;
     attachments?: AgentAttachment[];
   }): void;
-  interrupt(reason?: string): void;
+  /** `host_stopped` when nobody asked for the stop (ADR 0357). */
+  interrupt(cause?: InterruptCause): void;
 }
 
 /** How a scripted host answers an attempt. */
@@ -133,8 +135,8 @@ export async function driveAttempt(input: {
         input: { itemId, text, attachments: attachments ?? [] },
       });
     },
-    interrupt: (reason) => {
-      send({ kind: "interrupt", ...(reason ? { reason } : {}) });
+    interrupt: (cause) => {
+      send({ kind: "interrupt", ...(cause ? { cause } : {}) });
     },
   };
   const outcome: AttemptOutcome = {

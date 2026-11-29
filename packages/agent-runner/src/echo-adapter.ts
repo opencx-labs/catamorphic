@@ -36,6 +36,8 @@ const CAPABILITIES: HarnessCapabilities = {
  * - `[[wait <ms>]]` works for a while (interruptible)
  * - `[[hang]]` works until interrupted
  * - `[[fail <message>]]` fails the turn
+ * - `[[die <signal or code>]]` ends the turn as a harness whose process
+ *   ended with nobody asking does: by that signal (`SIGKILL`) or exit code
  * - `[[title <text>]]` sets the chat title
  * - `[[env <NAME>]]` says the variable as the attempt's environment has it
  * - `[[big <n>]]` says, and stores under subpath `big`, n three-byte characters
@@ -218,6 +220,21 @@ export class EchoAdapter implements HarnessAdapter {
             },
           });
           return;
+        } else if (name === "die") {
+          const code = Number(argument);
+          host.emit({
+            type: "turn.completed",
+            status: "failed",
+            error: {
+              message: `The echo harness's process ended (${argument || "unknown"}).`,
+            },
+            process: Number.isInteger(code)
+              ? { exitCode: code }
+              : argument
+                ? { signal: argument }
+                : {},
+          });
+          return;
         } else if (name === "fail") {
           host.emit({
             type: "turn.completed",
@@ -337,7 +354,14 @@ export class EchoAdapter implements HarnessAdapter {
         host.emit({ type: "input.consumed", itemIds: [input.itemId] });
         return true;
       },
-      interrupt: () => {
+      interrupt: ({ cause }) => {
+        // What it was told, for tests: a real harness acts on it (ADR 0357).
+        if (!interrupted)
+          host.emit({
+            type: "diagnostic",
+            level: "info",
+            message: `echo: told to stop (${cause})`,
+          });
         if (readsOnStop && !interrupted) takeDeferred();
         interrupted = true;
         wake?.();

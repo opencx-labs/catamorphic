@@ -55,9 +55,22 @@ describe("subsession tools", () => {
 
   it("holds a call a quarter less than the client waits, 15 seconds at most", () => {
     // An MCP client's 60 seconds leaves 45 for the wait.
-    expect(toolAnswerMs(60_000)).toBe(45_000);
-    expect(toolAnswerMs(20_000)).toBe(15_000);
-    expect(toolAnswerMs(600_000)).toBe(585_000);
-    expect(toolAnswerMs(0)).toBe(0);
+    expect(toolAnswerMs({ timeoutMs: 60_000 })).toBe(45_000);
+    expect(toolAnswerMs({ timeoutMs: 20_000 })).toBe(15_000);
+    expect(toolAnswerMs({ timeoutMs: 600_000 })).toBe(585_000);
+    expect(toolAnswerMs({ timeoutMs: 0 })).toBe(0);
+  });
+
+  it("holds a call less long when answers take longer to travel back, never under half the limit", () => {
+    // Answers lately took 20 seconds to be acknowledged: 40 are left.
+    expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 20_000 })).toBe(
+      40_000,
+    );
+    // A quick path changes nothing.
+    expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 300 })).toBe(45_000);
+    // A path slower than the limit still leaves half of it to wait in.
+    expect(toolAnswerMs({ timeoutMs: 60_000, answerTripMs: 90_000 })).toBe(
+      30_000,
+    );
   });
 });

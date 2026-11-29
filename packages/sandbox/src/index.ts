@@ -88,6 +88,8 @@ export {
 } from "./coding-agent/types.js";
 export {
   ANSWERED_IN_TIME_NOTE,
+  localAnswerLeadMs,
+  STILL_WAITING_NOTE,
   STOPPED_WAITING_NOTE,
   type WaitOutcome,
   waitUntil,

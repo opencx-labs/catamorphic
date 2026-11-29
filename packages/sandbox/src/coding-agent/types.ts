@@ -239,6 +239,15 @@ export interface ExtraTool {
    * every tool without it.
    */
   readOnly?: boolean;
+  /**
+   * The tool is a wait that only reads and keeps no place between calls:
+   * a call made again after its answer was lost repeats nothing and
+   * misses nothing. For an agent whose client gives a call up after a
+   * time, the runner answers such a call itself just before then, saying
+   * to call again (ADR 0357). Only with `readOnly`, and never for a tool
+   * that reads "since the last call" or has any effect.
+   */
+  waits?: boolean;
   execute(
     input: Record<string, unknown>,
     context: ExtraToolContext,

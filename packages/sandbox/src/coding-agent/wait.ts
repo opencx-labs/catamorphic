@@ -9,6 +9,22 @@ export const STOPPED_WAITING_NOTE =
 export const ANSWERED_IN_TIME_NOTE =
   "Work ended any wait in this call early, before your client would have stopped waiting for its answer. What it returned stands; wait again if you still need to.";
 
+/**
+ * What a runner answers a waiting tool's call with when no answer reached
+ * it before the agent's client would have given the call up (ADR 0357).
+ */
+export const STILL_WAITING_NOTE =
+  "Work ended this wait early, before your client would have stopped waiting for its answer, and nothing it waited for had been reported yet. Nothing was lost: call the tool again if you still need to wait.";
+
+/**
+ * How long before its client's limit a runner answers a waiting tool's
+ * call itself (ADR 0357): a tenth of the limit, five seconds at most, for
+ * the answer to cross from the runner to the agent beside it.
+ */
+export function localAnswerLeadMs(timeoutMs: number): number {
+  return Math.min(5_000, timeoutMs / 10);
+}
+
 /** How a {@link waitUntil} ended. */
 export type WaitOutcome = "ready" | "timeout" | "stopped";
 

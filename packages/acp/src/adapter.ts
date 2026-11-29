@@ -21,6 +21,7 @@ import {
   type HostToolResult,
   type McpServerSpec,
   NO_CAPABILITIES,
+  processExit,
 } from "@catamorphic/agent-protocol/runner";
 import {
   homeStartedCommand,
@@ -70,6 +71,17 @@ function definitionEnv(value: unknown): Record<string, string> {
         typeof entry[1] === "string",
     ),
   );
+}
+
+/** The agent's process ended during the turn: how, where known. */
+class AgentExitedError extends Error {
+  constructor(
+    message: string,
+    readonly exit: { exitCode?: number; signal?: string },
+  ) {
+    super(message);
+    this.name = "AgentExitedError";
+  }
 }
 
 /** How long an agent gets to exit after its turn before it is killed. */
@@ -267,8 +279,9 @@ function startAttempt(
       );
       spawned.once("exit", (code, signal) =>
         reject(
-          new Error(
+          new AgentExitedError(
             `${path.basename(executable)} exited (${signal ?? `code ${code}`}) during the turn.${stderr.length ? `\n${stderr.slice(-5).join("\n")}` : ""}`,
+            processExit({ code, signal }),
           ),
         ),
       );
@@ -634,6 +647,10 @@ function startAttempt(
               error: {
                 message: error instanceof Error ? error.message : String(error),
               },
+              // Its process ended with nobody having asked (ADR 0357).
+              ...(error instanceof AgentExitedError
+                ? { process: error.exit }
+                : {}),
             }
           : {}),
       });
@@ -642,10 +659,13 @@ function startAttempt(
   return {
     // ponytail: ACP has no steer; core restarts the attempt with the input.
     steer: async () => false,
-    interrupt: () => {
+    interrupt: ({ cause }) => {
       interrupted = true;
       for (const ask of asks) ask.abort();
-      if (connection && sessionId)
+      // Nobody asked for this stop (ADR 0357): the agent is ended, never
+      // sent `session/cancel`, which it may keep in its session as its
+      // user's cancellation for the model to read when the session reopens.
+      if (connection && sessionId && cause === "asked")
         void connection
           .notify(acp.methods.agent.session.cancel, { sessionId })
           .catch(() => {});
@@ -956,6 +976,9 @@ async function callHostTool(input: {
     isError: true,
   });
   const server = tool.server ?? "workspace";
+  // The agent's client counts its limit from here, before the call's
+  // policy is decided (ADR 0357).
+  const calledAt = host.now();
   if (input.attempt.toolPolicies[server]) {
     const verdict = await host.authorize({
       server,
@@ -966,7 +989,11 @@ async function callHostTool(input: {
   }
   let result: HostToolResult;
   try {
-    result = await host.callTool({ name: tool.name, input: input.arguments });
+    result = await host.callTool({
+      name: tool.name,
+      input: input.arguments,
+      calledAt,
+    });
   } catch (error) {
     return failure(error instanceof Error ? error.message : String(error));
   }
