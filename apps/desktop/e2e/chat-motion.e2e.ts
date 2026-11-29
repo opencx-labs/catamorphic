@@ -1874,11 +1874,14 @@ describe("chat motion", () => {
       label: "held Up reaches the tab's absolute top",
       explain,
     });
-    expect(
-      await run<string[]>(
-        "return window.__navigationTrace.map(entry=>entry.what);",
-      ),
-    ).toContain("row folded");
+    const arrived = await app.eval<{ trace: Array<{ what: string }> }>(explain);
+    const artifacts = process.env.CATAMORPHIC_E2E_ARTIFACTS_DIR;
+    if (artifacts)
+      fs.writeFileSync(
+        path.join(artifacts, "chat-motion-navigation.json"),
+        JSON.stringify(arrived, null, 1),
+      );
+    expect(arrived.trace.map((entry) => entry.what)).toContain("row folded");
     await key("ArrowDown", false, 1);
     await atMessage(1);
     expect(await run(`return composer().textContent;`)).toBe("Keep this draft");
