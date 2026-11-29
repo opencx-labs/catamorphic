@@ -120,7 +120,10 @@ export class MachinePreparationsService {
   constructor(
     private readonly deps: {
       db: Kysely<DB>;
-      cacheFills: Pick<CacheFillsService, "liveRevision" | "declaredAt">;
+      cacheFills: Pick<
+        CacheFillsService,
+        "liveRevision" | "declaredAt" | "requireMachine"
+      >;
       executionEnvironments: ExecutionEnvironmentsService;
       executionAllocations: ExecutionAllocationsService;
       /** How often a running step renews its claim; a quarter of it by default. */
@@ -169,16 +172,12 @@ export class MachinePreparationsService {
           throw new CacheFillRefusedError(
             `The project declares no Environment '${args.environment}' at ${commit.slice(0, 12)}, the revision a machine would be prepared from`,
           );
-        const node = await this.deps.db
-          .selectFrom("worker_nodes")
-          .select("id")
-          .where("id", "=", args.machine)
-          .where("tenant_id", "=", tenantId)
-          .executeTakeFirst();
-        if (!node)
-          throw new CacheFillRefusedError(
-            `Work knows no machine '${args.machine}'`,
-          );
+        // As a fill is: only a machine that takes this project's work.
+        await this.deps.cacheFills.requireMachine({
+          tenantId,
+          projectId: args.projectId,
+          machine: args.machine,
+        });
         const named = args.commit !== undefined ? commit : null;
         const started = await this.deps.db
           .insertInto("machine_preparations")

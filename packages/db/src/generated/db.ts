@@ -629,6 +629,7 @@ export interface EnvironmentCacheRequests {
 
 export interface EnvironmentCacheTransfers {
   archive_id: string;
+  claimed_at: Timestamp | null;
   completed_at: Timestamp | null;
   created_at: Generated<Timestamp>;
   digest: string | null;
@@ -636,6 +637,7 @@ export interface EnvironmentCacheTransfers {
   error: string | null;
   expires_at: Timestamp;
   id: Generated<string>;
+  max_bytes: Int8;
   size_bytes: Int8 | null;
   token_hash: string;
 }

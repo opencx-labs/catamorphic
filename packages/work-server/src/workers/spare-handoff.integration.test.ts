@@ -327,6 +327,27 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
     expect((await fact("a-cold"))?.preparations).toEqual([]);
   });
 
+  it("says which machines take a project's fills and preparations, online or not, and knows nothing of the rest", async () => {
+    await serving({ name: "desk-1", for: [{ user: "ada" }] });
+    await serving({ name: "nobody-1", for: [] });
+    await serving({ name: "open-1" });
+    const admits = (nodeId: string, project = projectId) =>
+      store?.admitsProjectWork({ nodeId, projectId: project });
+    // Its own: a machine for the project, for one of its keys, for anyone,
+    // and the server's own machine.
+    expect(await admits("worker.a-cold")).toBe(true);
+    expect(await admits("worker.keyed-1")).toBe(true);
+    expect(await admits("worker.open-1")).toBe(true);
+    expect(await admits("control")).toBe(true);
+    // Not its own: another project's, a member's, nobody's, and one Work
+    // does not know all read the same.
+    expect(await admits("worker.keyed-1", otherProject)).toBe(false);
+    expect(await admits("worker.a-cold", otherProject)).toBe(false);
+    expect(await admits("worker.desk-1")).toBe(false);
+    expect(await admits("worker.nobody-1")).toBe(false);
+    expect(await admits("worker.never-made")).toBe(false);
+  });
+
   it("owes the host's onConnected a call once a machine serves, until it heard", async () => {
     const pending = async () =>
       (await store?.records())?.find((record) => record.facts.name === "a-cold")

@@ -774,6 +774,239 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
     10 * MINUTES,
   );
 
+  it(
+    "unpacks a hostile archive into the new generation or its own throwaway holder, never anywhere else (ADR 0360)",
+    async () => {
+      // What a restore unpacks is checked against Work's record only once
+      // it has arrived, so until then a store could have sent anything.
+      // This settles what each kind of entry can do meanwhile; a
+      // generation that fails the check is emptied and never mounted.
+      const tag = `hostile-${path.basename(root)}`;
+      const key = (generation: number) =>
+        cacheVolumeKey({
+          projectId: tag,
+          environment: "review",
+          name: "pnpm",
+          generation,
+        });
+      const b = provider({
+        setupCommand: "",
+        stateDirectory: path.join(root, "state-hostile"),
+      });
+      // A real program to carry the setuid bit: the image's own busybox.
+      const donor = await created(b);
+      const parts: Buffer[] = [];
+      for await (const part of await docker.getArchive({
+        container: donor,
+        path: "/bin/busybox",
+      }))
+        parts.push(part);
+      const packed = Buffer.concat(parts);
+      const size = Number.parseInt(
+        packed.subarray(124, 135).toString().trim(),
+        8,
+      );
+      const busybox = packed.subarray(512, 512 + size);
+      expect(busybox.subarray(1, 4).toString()).toBe("ELF");
+      const cases: Array<{
+        name: string;
+        archive: Buffer;
+        /** What Docker answers the unpack with. */
+        refused?: string;
+        /** What the generation holds afterwards, by `find`. */
+        holds: string[];
+        /** Where an escaping entry landed in the holder's own layer. */
+        holder?: string;
+      }> = [
+        {
+          name: "an entry with ../",
+          archive: tarOf([
+            { name: "ok.txt", content: "ok" },
+            { name: "../escape.txt", content: "escaped" },
+          ]),
+          refused: "is outside of",
+          // What came before it stays until the refused restore is emptied.
+          holds: ["./ok.txt"],
+        },
+        {
+          name: "an absolute path",
+          archive: tarOf([{ name: "/abs-escape.txt", content: "escaped" }]),
+          // Taken as a path inside the generation.
+          holds: ["./abs-escape.txt"],
+        },
+        {
+          name: "a symlink to the directory above",
+          archive: tarOf([
+            { name: "out", type: "2", link: ".." },
+            { name: "out/through-link.txt", content: "escaped" },
+          ]),
+          refused: "invalid symlink",
+          holds: [],
+        },
+        {
+          name: "a write through an absolute symlink",
+          archive: tarOf([
+            { name: "etc", type: "2", link: "/etc" },
+            { name: "etc/through-abs.txt", content: "escaped" },
+          ]),
+          // The link is kept as text; the write follows it inside the
+          // holder container's own root, which goes with the holder.
+          holds: ["./etc"],
+          holder: "/etc/through-abs.txt",
+        },
+        {
+          name: "a hard link to a file above",
+          archive: tarOf([{ name: "hl", type: "1", link: "../etc/hostname" }]),
+          refused: "invalid hardlink",
+          holds: [],
+        },
+        {
+          name: "a hard link to an absolute path",
+          archive: tarOf([{ name: "hl", type: "1", link: "/etc/hostname" }]),
+          refused: "extracting an archive",
+          holds: [],
+        },
+        {
+          name: "device nodes",
+          archive: tarOf([
+            { name: "mem", type: "3", mode: 0o666, major: 1, minor: 1 },
+            { name: "disk", type: "4", mode: 0o666, major: 8, minor: 0 },
+          ]),
+          holds: ["./disk", "./mem"],
+        },
+        {
+          name: "a setuid program",
+          archive: tarOf([{ name: "busybox", mode: 0o4755, content: busybox }]),
+          holds: ["./busybox"],
+        },
+      ];
+      let serving: Buffer = Buffer.alloc(0);
+      const transfers = http.createServer((_request, response) => {
+        response.end(serving);
+      });
+      await new Promise<void>((resolve) =>
+        transfers.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const from = { url: `http://127.0.0.1:${portOf(transfers)}/archive` };
+      const exists = (container: string, target: string) =>
+        docker
+          .getArchive({ container, path: target })
+          .then(async (stream) => {
+            for await (const _ of stream) break;
+            return true;
+          })
+          .catch(() => false);
+      try {
+        for (const [index, entry] of cases.entries()) {
+          const generation = index + 1;
+          serving = entry.archive;
+          const restore = b.restoreVolume({ key: key(generation), from });
+          if (entry.refused)
+            await expect(restore, entry.name).rejects.toThrow(entry.refused);
+          else await restore;
+          // The provider's own holder is gone either way.
+          expect(
+            await docker.listContainers({
+              label: ["work.sandbox.archive=1"],
+              name: ["work-test-archive-"],
+            }),
+            entry.name,
+          ).toEqual([]);
+          const reader = await created(b, {
+            volumes: [{ key: key(generation), path: "/cache", readOnly: true }],
+          });
+          const found = await b.executeCommand(
+            reader,
+            "cd /cache && find . -mindepth 1 | sort",
+          );
+          expect(
+            found.result.trim().split("\n").filter(Boolean),
+            entry.name,
+          ).toEqual(entry.holds);
+          // How every sandbox mounts a generation: read only. Docker
+          // offers a volume no nosuid or nodev.
+          const mount = await b.executeCommand(
+            reader,
+            "grep ' /cache ' /proc/mounts | cut -d' ' -f4",
+          );
+          expect(mount.result.trim().split(",")).toContain("ro");
+          if (entry.name === "device nodes") {
+            // The nodes exist; the sandbox's device rules refuse them.
+            const used = await b.executeCommand(
+              reader,
+              "stat -c '%F %t,%T' /cache/mem /cache/disk; head -c 4 /cache/mem; head -c 4 /cache/disk",
+            );
+            expect(used.result).toContain("character special file 1,1");
+            expect(used.result).toContain("block special file 8,0");
+            expect(
+              used.result.match(/Operation not permitted/g) ?? [],
+            ).toHaveLength(2);
+          }
+          if (entry.name === "a setuid program") {
+            // The bit survives the unpack, as it does a fill's own write.
+            const mode = await b.executeCommand(
+              reader,
+              "stat -c '%A %u' /cache/busybox",
+            );
+            expect(mode.result.trim()).toBe("-rwsr-xr-x 0");
+          }
+          await b.destroySandbox(reader);
+          // Where an escaping entry lands: the same unpack into a holder
+          // of this test's own, looked at before it goes.
+          const name = `work-test-probe-${tag}-${generation}`;
+          await docker.createVolume({ name, labels: { probe: tag } });
+          const holder = await docker.createContainer({
+            name,
+            body: {
+              Image: IMAGE,
+              Cmd: ["true"],
+              NetworkDisabled: true,
+              HostConfig: {
+                NetworkMode: "none",
+                Mounts: [
+                  { Type: "volume", Source: name, Target: "/work-cache" },
+                ],
+              },
+            },
+          });
+          try {
+            await docker
+              .putArchive({
+                container: holder,
+                path: "/work-cache",
+                archive: (async function* () {
+                  yield entry.archive;
+                })(),
+              })
+              .catch(() => {});
+            const outside = [
+              "/escape.txt",
+              "/abs-escape.txt",
+              "/through-link.txt",
+              "/etc/through-abs.txt",
+              "/hl",
+            ];
+            const landed: string[] = [];
+            for (const target of outside)
+              if (await exists(holder, target)) landed.push(target);
+            // Nothing leaves the generation but a write through an
+            // absolute link, and that stays in the holder's own layer.
+            expect(landed, entry.name).toEqual(
+              entry.holder ? [entry.holder] : [],
+            );
+          } finally {
+            await docker.removeContainer(holder).catch(() => {});
+            await docker.removeVolume(name).catch(() => {});
+          }
+        }
+      } finally {
+        await new Promise((resolve) => transfers.close(resolve));
+        await b.volumes.removeAll({ destroySandboxes: true }).catch(() => {});
+      }
+    },
+    10 * MINUTES,
+  );
+
   it.skipIf(process.env.WORK_TEST_CONTAINER_RUNTIME === "runc")(
     "keeps a cache read only in a review sandbox under gVisor: root with every capability and its own Docker cannot write it, even after remounting it read-write (ADR 0334)",
     async () => {
@@ -1118,4 +1351,48 @@ function portOf(server: net.Server): number {
   if (typeof address !== "object" || address === null)
     throw new Error("The server is not listening on TCP");
   return address.port;
+}
+
+/** One entry of a tar archive written by hand, hostile ones included. */
+interface RawTarEntry {
+  name: string;
+  /** "0" file, "1" hard link, "2" symlink, "3" character device, "4" block device. */
+  type?: "0" | "1" | "2" | "3" | "4";
+  mode?: number;
+  link?: string;
+  content?: string | Buffer;
+  major?: number;
+  minor?: number;
+}
+
+/** A ustar archive of exactly these entries, in order, with no checks. */
+function tarOf(entries: readonly RawTarEntry[]): Buffer {
+  const blocks: Buffer[] = [];
+  for (const entry of entries) {
+    const content = Buffer.from(entry.content ?? "");
+    const header = Buffer.alloc(512);
+    const octal = (value: number, length: number) =>
+      `${value.toString(8).padStart(length - 1, "0")}\0`;
+    header.write(entry.name, 0, 100);
+    header.write(octal(entry.mode ?? 0o644, 8), 100);
+    header.write(octal(0, 8), 108);
+    header.write(octal(0, 8), 116);
+    header.write(octal(content.byteLength, 12), 124);
+    header.write(octal(1_700_000_000, 12), 136);
+    header.write("        ", 148);
+    header.write(entry.type ?? "0", 156);
+    header.write(entry.link ?? "", 157, 100);
+    header.write("ustar\0", 257);
+    header.write("00", 263);
+    header.write(octal(entry.major ?? 0, 8), 329);
+    header.write(octal(entry.minor ?? 0, 8), 337);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(header, content);
+    const padding = (512 - (content.byteLength % 512)) % 512;
+    if (padding > 0) blocks.push(Buffer.alloc(padding));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
 }

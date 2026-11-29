@@ -202,8 +202,10 @@ export {
 export {
   type CacheArchiveKey,
   CacheArchivesService,
+  CacheArchiveTooLargeError,
   type CacheStore,
   CacheTransferRefusedError,
+  cacheArchiveLimitBytes,
   type SavedCacheArchive,
 } from "./services/cache-store.js";
 export {

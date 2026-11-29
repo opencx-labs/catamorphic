@@ -7,7 +7,7 @@ import {
   type WorkerNodesService,
 } from "@catamorphic/core";
 import type { DB } from "@catamorphic/db";
-import { parseSignInCapability } from "@catamorphic/sandbox";
+import { accessTier, parseSignInCapability } from "@catamorphic/sandbox";
 import {
   type Kysely,
   type Selectable,
@@ -34,6 +34,7 @@ import {
   type PlannedMachine,
 } from "../machines/sequencer.js";
 import {
+  nodeAccess,
   type ScheduledPlacement,
   storedPlacement,
   type WorkerPlacement,
@@ -382,6 +383,31 @@ export class MachineStore {
       .where("admission_revision", "is not", null)
       .execute();
     return true;
+  }
+
+  /**
+   * Whether a machine takes a project's own trusted work that has no chat
+   * key (a cache fill, a preparation), as placement decides it (ADR 0360),
+   * online or not: one for anyone, for that project, or for one of its chat
+   * keys. A node that is no worker is a server's own, open to anyone.
+   */
+  async admitsProjectWork(args: {
+    nodeId: string;
+    projectId: string;
+  }): Promise<boolean> {
+    if (!args.nodeId.startsWith(WORKER_NODE_PREFIX)) return true;
+    const row = await this.row({
+      name: args.nodeId.slice(WORKER_NODE_PREFIX.length),
+    });
+    if (!row) return false;
+    return (
+      accessTier({
+        access: nodeAccess(storedPlacement(row).for),
+        owner: undefined,
+        projectId: args.projectId,
+        fill: true,
+      }) !== undefined
+    );
   }
 
   /** The host's `onConnected` heard this connection. */

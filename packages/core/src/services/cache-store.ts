@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { DB } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import type { VolumeArchive, VolumeTransfer } from "@catamorphic/sandbox";
@@ -51,6 +51,34 @@ export class CacheTransferRefusedError extends Error {
   }
 }
 
+/**
+ * A stream passed the most its transfer may carry: a save larger than its
+ * cache may be, or a restore longer than the archive Work recorded.
+ */
+export class CacheArchiveTooLargeError extends Error {
+  constructor(readonly limitBytes: number) {
+    super(
+      `The cache archive passed ${limitBytes} bytes, the most this transfer carries`,
+    );
+    this.name = "CacheArchiveTooLargeError";
+  }
+}
+
+const MIB = 1024 * 1024;
+
+/**
+ * The most a save of a cache of `sizeMb` may stream (ADR 0360): the cache's
+ * own limit, a quarter more and 64 MiB for the archive's format. A tar
+ * archive adds a 512-byte header to every entry (1.5 KiB for a long name)
+ * and pads every file to 512 bytes, while the limit a fill is held to
+ * counts whole disk blocks, so an archive of small files is usually the
+ * smaller of the two. A save past this fails, and the cache stays on its
+ * machine alone.
+ */
+export function cacheArchiveLimitBytes(sizeMb: number): number {
+  return Math.ceil(sizeMb * MIB * 1.25) + 64 * MIB;
+}
+
 /** How long a machine has to stream one archive. */
 const TRANSFER_MINUTES = 120;
 
@@ -67,12 +95,6 @@ export interface SavedCacheArchive {
 
 function hashOf(token: string): string {
   return createHash("sha256").update(token).digest("hex");
-}
-
-function sameHash(left: string, right: string): boolean {
-  const a = Buffer.from(left, "hex");
-  const b = Buffer.from(right, "hex");
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /**
@@ -154,6 +176,8 @@ export class CacheArchivesService {
     tenantId: string;
     key: CacheArchiveKey;
     fillId: string;
+    /** The most the save may stream; see {@link cacheArchiveLimitBytes}. */
+    maxBytes: number;
   }): Promise<
     { archiveId: string; transferId: string; to: VolumeTransfer } | undefined
   > {
@@ -194,6 +218,7 @@ export class CacheArchivesService {
     const transfer = await this.transfer({
       archiveId: archive.id,
       direction: "save",
+      maxBytes: args.maxBytes,
     });
     return {
       archiveId: archive.id,
@@ -247,13 +272,18 @@ export class CacheArchivesService {
       .execute();
   }
 
-  /** Begin restoring a saved archive onto a machine. */
+  /**
+   * Begin restoring a saved archive onto a machine. The transfer carries
+   * no more than the bytes Work recorded when it saved: a store that
+   * answers with more is cut off there.
+   */
   async open(args: {
-    archiveId: string;
+    archive: SavedCacheArchive;
   }): Promise<{ transferId: string; from: VolumeTransfer }> {
     const transfer = await this.transfer({
-      archiveId: args.archiveId,
+      archiveId: args.archive.id,
       direction: "restore",
+      maxBytes: args.archive.sizeBytes,
     });
     return { transferId: transfer.transferId, from: transfer.transfer };
   }
@@ -288,7 +318,9 @@ export class CacheArchivesService {
 
   /**
    * A machine streams an archive in (the PUT of a save): piped into the
-   * store as it arrives, counted and hashed on the way.
+   * store as it arrives, counted and hashed on the way. Its token is used
+   * up as the stream begins, and the stream fails once it passed the most
+   * its cache may hold, so the store keeps nothing of it.
    */
   async receive(args: {
     transferId: string;
@@ -303,7 +335,7 @@ export class CacheArchivesService {
       },
       async (span) => {
         const transfer = await this.claim({ ...args, direction: "save" });
-        const counted = counting(args.body);
+        const counted = counting(args.body, transfer.maxBytes);
         try {
           await this.deps.store.save({
             key: transfer.key,
@@ -331,8 +363,10 @@ export class CacheArchivesService {
 
   /**
    * A machine streams an archive out (the GET of a restore): piped from the
-   * store, counted and hashed on the way, and recorded once it ended.
-   * Undefined when the store has none.
+   * store, counted and hashed on the way, and recorded once it ended. The
+   * stream fails once it passed the size Work recorded for the archive, so
+   * a store cannot make a machine write more than what was saved. Undefined
+   * when the store has none.
    */
   async send(args: {
     transferId: string;
@@ -353,7 +387,7 @@ export class CacheArchivesService {
         .execute();
       return undefined;
     }
-    const counted = counting(archive);
+    const counted = counting(archive, transfer.maxBytes);
     const { db } = this.deps;
     const { transferId } = args;
     const failed = (error: unknown) => this.failed({ transferId, error });
@@ -397,6 +431,7 @@ export class CacheArchivesService {
   private async transfer(args: {
     archiveId: string;
     direction: "save" | "restore";
+    maxBytes: number;
   }): Promise<{ transferId: string; transfer: VolumeTransfer }> {
     const token = randomBytes(32).toString("base64url");
     const row = await this.deps.db
@@ -405,6 +440,7 @@ export class CacheArchivesService {
         archive_id: args.archiveId,
         direction: args.direction,
         token_hash: hashOf(token),
+        max_bytes: String(Math.max(0, Math.floor(args.maxBytes))),
         expires_at: sql<Date>`now() + make_interval(mins => ${TRANSFER_MINUTES})`,
       })
       .returning("id")
@@ -418,49 +454,47 @@ export class CacheArchivesService {
     };
   }
 
-  /** The transfer a token opens, once: its archive's key. */
+  /**
+   * The transfer a token opens, once: one statement uses the token up, so
+   * of two streams sent with it only the first reaches the store. A wrong
+   * token, another direction or a late one uses nothing up.
+   */
   private async claim(args: {
     transferId: string;
     token: string;
     direction: "save" | "restore";
-  }): Promise<{ key: CacheArchiveKey }> {
-    const row = /^[0-9a-f-]{36}$/i.test(args.transferId)
-      ? await this.deps.db
-          .selectFrom("environment_cache_transfers as transfer")
-          .innerJoin(
-            "environment_cache_archives as archive",
-            "archive.id",
-            "transfer.archive_id",
-          )
-          .select([
-            "transfer.token_hash",
-            "transfer.direction",
-            "transfer.completed_at",
-            "archive.project_id",
-            "archive.environment_name",
-            "archive.cache_name",
-            "archive.commit_sha",
-          ])
-          .where("transfer.id", "=", args.transferId)
-          .where("transfer.expires_at", ">", sql<Date>`now()`)
-          .executeTakeFirst()
-      : undefined;
-    if (
-      !row ||
-      row.direction !== args.direction ||
-      row.completed_at ||
-      !sameHash(row.token_hash, hashOf(args.token))
-    )
-      throw new CacheTransferRefusedError(
+  }): Promise<{ key: CacheArchiveKey; maxBytes: number }> {
+    const refused = () =>
+      new CacheTransferRefusedError(
         "This cache transfer is unknown, already used, or past its time",
       );
+    if (!/^[0-9a-f-]{36}$/i.test(args.transferId)) throw refused();
+    const claimed = await this.deps.db
+      .updateTable("environment_cache_transfers")
+      .set({ claimed_at: sql<Date>`now()` })
+      .where("id", "=", args.transferId)
+      .where("direction", "=", args.direction)
+      // The token is 256 random bits: only its hash is kept or compared.
+      .where("token_hash", "=", hashOf(args.token))
+      .where("claimed_at", "is", null)
+      .where("expires_at", ">", sql<Date>`now()`)
+      .returning(["archive_id", "max_bytes"])
+      .executeTakeFirst();
+    if (!claimed) throw refused();
+    const archive = await this.deps.db
+      .selectFrom("environment_cache_archives")
+      .select(["project_id", "environment_name", "cache_name", "commit_sha"])
+      .where("id", "=", claimed.archive_id)
+      .executeTakeFirst();
+    if (!archive) throw refused();
     return {
       key: {
-        project: row.project_id,
-        environment: row.environment_name,
-        cache: row.cache_name,
-        commit: row.commit_sha,
+        project: archive.project_id,
+        environment: archive.environment_name,
+        cache: archive.cache_name,
+        commit: archive.commit_sha,
       },
+      maxBytes: Number(claimed.max_bytes),
     };
   }
 
@@ -496,8 +530,15 @@ export class CacheArchivesService {
 /** What a restore's transfer says when the store had no archive. */
 const MISSING = "missing";
 
-/** A stream that counts and hashes what passes through it. */
-function counting(source: AsyncIterable<Uint8Array>): {
+/**
+ * A stream that counts and hashes what passes through it, and fails with
+ * {@link CacheArchiveTooLargeError} before handing on a chunk that would
+ * take it past `maxBytes`.
+ */
+function counting(
+  source: AsyncIterable<Uint8Array>,
+  maxBytes: number,
+): {
   stream: AsyncIterable<Uint8Array>;
   result: () => VolumeArchive;
 } {
@@ -507,6 +548,8 @@ function counting(source: AsyncIterable<Uint8Array>): {
   return {
     stream: (async function* () {
       for await (const chunk of source) {
+        if (sizeBytes + chunk.byteLength > maxBytes)
+          throw new CacheArchiveTooLargeError(maxBytes);
         hash.update(chunk);
         sizeBytes += chunk.byteLength;
         yield chunk;

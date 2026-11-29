@@ -18,7 +18,10 @@ import {
   withAllocationSandboxPolicy,
 } from "./allocation-sandbox-provider.js";
 import { CACHE_PROVENANCE_FILE, queueMachineFill } from "./cache-mounts.js";
-import type { CacheArchivesService } from "./cache-store.js";
+import {
+  type CacheArchivesService,
+  cacheArchiveLimitBytes,
+} from "./cache-store.js";
 import type {
   ExecutionAllocation,
   ExecutionAllocationsService,
@@ -171,6 +174,8 @@ export interface EnvironmentCacheState {
 interface FillOutcome {
   sizeBytes: number;
   commit: string;
+  /** The cache's limit at the revision it filled from, in MiB. */
+  sizeMb: number;
   machine: SandboxProvider;
   key: string;
   /** The archive it was restored from, when the fill command did not run. */
@@ -273,6 +278,19 @@ export class CacheFillsService {
        * every machine fills its own.
        */
       archives?: CacheArchivesService;
+      /**
+       * Whether a machine may take a project's own trusted work that has
+       * no chat key (a cache fill, a preparation), whoever asks and whether
+       * or not it is online: what the host's placement would answer. A
+       * request that names a machine it does not admit is refused as one
+       * that names no machine at all. Absent, every machine of the tenant
+       * admits every project.
+       */
+      machineAdmits?: (args: {
+        tenantId: string;
+        projectId: string;
+        machine: string;
+      }) => Promise<boolean> | boolean;
     },
   ) {
     this.placementWaits = new PlacementWaitsService(deps.db, deps.wakeups);
@@ -334,6 +352,7 @@ export class CacheFillsService {
         if (args.machine !== undefined)
           await this.requireMachine({
             tenantId: args.identity.tenantId,
+            projectId: args.projectId,
             machine: args.machine,
           });
         const holders =
@@ -385,9 +404,16 @@ export class CacheFillsService {
     );
   }
 
-  /** Fail unless `machine` is a machine of this tenant. */
+  /**
+   * Fail unless `machine` is a machine of this tenant that takes this
+   * project's own work. One answer for a machine Work does not know and
+   * for one kept for another project or a member, so a caller learns
+   * nothing of machines that are not its project's to use, and nothing is
+   * queued for a machine placement would refuse.
+   */
   async requireMachine(args: {
     tenantId: string;
+    projectId: string;
     machine: string;
   }): Promise<void> {
     const node = await this.deps.db
@@ -396,9 +422,11 @@ export class CacheFillsService {
       .where("id", "=", args.machine)
       .where("tenant_id", "=", args.tenantId)
       .executeTakeFirst();
-    if (!node)
+    const admitted =
+      node !== undefined && ((await this.deps.machineAdmits?.(args)) ?? true);
+    if (!admitted)
       throw new CacheFillRefusedError(
-        `Work knows no machine '${args.machine}'; name one by its id, as a fill's machine reads`,
+        `Work knows no machine '${args.machine}' that takes this project's work; name one by its id, as a fill's machine reads`,
       );
   }
 
@@ -1137,7 +1165,7 @@ export class CacheFillsService {
       );
       if (restored) {
         published = true;
-        return { ...restored, machine, key };
+        return { ...restored, sizeMb, machine, key };
       }
       const handle = await step(() =>
         guarded.createSandbox({
@@ -1207,7 +1235,7 @@ export class CacheFillsService {
         throw error;
       }
       published = true;
-      return { sizeBytes, commit, machine, key };
+      return { sizeBytes, commit, sizeMb, machine, key };
     } finally {
       if (sandboxId) {
         // A fill that failed while its sandbox still runs: what it wrote is
@@ -1271,6 +1299,10 @@ export class CacheFillsService {
       commit: args.commit,
     });
     if (!archive) return undefined;
+    // An archive its cache could not hold was saved under another limit:
+    // it is not brought onto a machine that reserved less.
+    const limitMb = args.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
+    if (archive.sizeBytes > cacheArchiveLimitBytes(limitMb)) return undefined;
     return withSpan(
       {
         tracer,
@@ -1284,9 +1316,7 @@ export class CacheFillsService {
         },
       },
       async (span) => {
-        const { transferId, from } = await archives.open({
-          archiveId: archive.id,
-        });
+        const { transferId, from } = await archives.open({ archive });
         let received: VolumeArchive | undefined;
         let refusal = "";
         try {
@@ -1342,6 +1372,7 @@ export class CacheFillsService {
   private async save(args: {
     fill: FillRow;
     commit: string;
+    sizeMb: number;
     machine: SandboxProvider;
     key: string;
   }): Promise<void> {
@@ -1374,6 +1405,8 @@ export class CacheFillsService {
             commit: args.commit,
           },
           fillId: fill.id,
+          // No more than its cache may hold, with room for the format.
+          maxBytes: cacheArchiveLimitBytes(args.sizeMb),
         });
         if (!offered) return;
         try {

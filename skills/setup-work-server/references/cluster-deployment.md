@@ -282,7 +282,9 @@ machines ready is host code, from three pieces (ADR 0360):
   declares is filled there, from a revision of `main` that went live. A
   workflow with `caches:write` does the same with
   `host["catamorphic.environments"].prepareMachine({ environment, machine })`.
-  Asking again joins the preparation, and starts a failed one again.
+  Asking again joins the preparation, and starts a failed one again. It
+  names only a machine that takes its project's work (for the project, one
+  of its chat keys, or anyone): any other is refused as an unknown machine.
 - A plan entry with `spare: true` and `for: [{ project }]` is a spare. It
   takes only that project's chats that have a key, and its cache fills. Work
   hands it to the first such chat as it places it: `for` narrows to that
@@ -328,7 +330,11 @@ Cache archives pass through the control plane: the machine streams to
 chunk at a time, holding no transaction while bytes move. Size the server's
 network for one archive per save and one per restore, each up to the cache's
 `sizeMb` (16 GiB for the review pack), and keep that route reachable from
-every worker. The `machines-cache-store` recipe keeps archives in a
+every worker. A transfer's token opens one stream. A save is stopped (413)
+once it passed the cache's `sizeMb`, a quarter more and 64 MiB for the
+archive's format, and a restore is cut off at the size Work recorded when it
+saved, so neither a worker nor the store can make the other side write
+without bound. The `machines-cache-store` recipe keeps archives in a
 directory every replica mounts.
 
 ### Waiting, stopping and recovery
