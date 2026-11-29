@@ -206,6 +206,24 @@ loads, and text over 4,096 code points where a pattern applies is refused.
 The shipped ones say "not blank" as `\S`, which means what the poster's own
 check means.
 
+A rule a schema cannot say is a workflow of your own (ADR 0359): bind
+`session.result-check` in its source, with `names` selecting the results it
+checks, and turn it on as a project automation. Work then asks it before it
+records a matching result, the reviewer's and its subagents' alike, and the
+`submit_result` call waits for its run, at most a minute. Its input carries
+the value and who submitted it (`detail.sessionId`, `detail.parentSessionId`,
+`detail.commit`). It refuses with
+`host["catamorphic.sessions"].refuseResult({ reason })`, and the reviewer
+reads the reason and submits again; a run that ends without refusing lets
+the result through. A finding that cites a file outside the diff
+(`changedPaths`), a vote that names another commit than the one its turn
+began on, a verdict with too few confirming votes (`read` with `include:
+["results"]` and `family: true`) are checked this way. A check that fails or
+runs past the minute leaves the result unrecorded and tells the reviewer the
+check did not finish, so keep it short, and turn the automation off to let
+results through unchecked while it is broken. This pack ships none: the
+poster's own validation in `review-report.ts` stays what guards GitHub.
+
 Its `stall` (`{ "minutes": 20 }`) is how long a review turn may make no
 progress (nothing from its harness but log lines, no model call) before Work
 records a stall and emits `session.turn-stalled` (ADR 0333). Its subagents'

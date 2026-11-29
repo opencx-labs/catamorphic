@@ -45,7 +45,10 @@ async function nativeGit(
  * Then the rest of a panel reviewer's path: the chat's agent starts
  * subagents that share its workspace, each submits a typed finding stamped
  * with the commit the workspace stands on, and a second project workflow
- * hears each finding as it is recorded and reads the whole panel's.
+ * hears each finding as it is recorded and reads the whole panel's. A third
+ * checks each finding before it is recorded (ADR 0359): one that cites a
+ * file the pull request does not change is refused with the reason, and the
+ * subagent's corrected finding is the one that counts.
  */
 const UPSTREAM_USER = "robot";
 const UPSTREAM_SECRET = `upstream-secret-${randomUUID()}`;
@@ -68,6 +71,8 @@ let projectId: string;
 let upstream: http.Server;
 let repository: string;
 let work: string;
+/** The commit the pull request branches from. */
+let baseCommit: string;
 /** One line per run of the Environment's command and of the install. */
 let setupLog: string;
 /** One line per finding the posting workflow heard. */
@@ -119,6 +124,7 @@ async function waitFor(
 const workflows = (
   log: string,
   findings: string,
+  base: string,
 ) => `import { appendFile } from "node:fs/promises";
 import {
   type BoundaryContext,
@@ -293,6 +299,77 @@ export const postFindings = defineWorkflow(({ defineBoundary }) => ({
     }),
   ],
 }));
+
+/**
+ * The commit the pull request branches from. A reviewer's own delivery
+ * workflow knows it from the code host's event; here it is a constant.
+ */
+const PULL_REQUEST_BASE = ${JSON.stringify(base)};
+
+/** The file a finding cites, when it cites one. */
+type Cited = { file: string | null };
+
+/**
+ * The project's rule a schema cannot say: a finding that cites a file cites
+ * one the pull request changes. It runs before the finding is recorded,
+ * and refuses with what the reviewer should cite instead.
+ *
+ * @displayname Check findings
+ */
+export const checkFindings = defineWorkflow(({ defineBoundary }) => ({
+  triggers: [trigger("session.result-check", { names: ["finding"] })],
+  steps: [
+    /** @displayname See what the pull request changes */
+    defineBoundary({
+      run: ({
+        input,
+        host,
+      }: BoundaryContext<TriggerPayload<"session.result-check">>) => {
+        const { value, commit, sessionId } = input.payload.detail;
+        // The schema accepted the value; here its type is unknown.
+        const file =
+          typeof value === "object" &&
+          value !== null &&
+          "file" in value &&
+          typeof value.file === "string"
+            ? value.file
+            : null;
+        const cited: Cited = { file };
+        // Nothing cited, or no workspace to compare: nothing to check.
+        if (file === null || commit === null) return { result: null, state: cited };
+        return host["catamorphic.sessions"].changedPaths(
+          { sessionId, from: PULL_REQUEST_BASE, to: commit },
+          { state: cited },
+        );
+      },
+    }),
+    /** @displayname Refuse a finding outside the diff */
+    defineBoundary({
+      run: ({
+        input,
+        host,
+      }: BoundaryContext<Carried<SessionChangedPaths | null, Cited>>) => {
+        const changed = input.result;
+        const file = input.state.file;
+        if (
+          file === null ||
+          !changed ||
+          !changed.complete ||
+          changed.truncated ||
+          changed.paths.includes(file)
+        )
+          return { refused: false };
+        return host["catamorphic.sessions"].refuseResult({
+          reason:
+            file +
+            " is not in this pull request's diff. Cite a file it changes: " +
+            changed.paths.join(", ") +
+            ".",
+        });
+      },
+    }),
+  ],
+}));
 `;
 
 beforeAll(async () => {
@@ -314,6 +391,7 @@ beforeAll(async () => {
   await nativeGit(work, ["add", "-A"]);
   await nativeGit(work, [...author, "commit", "-q", "-m", "Initial"]);
   await nativeGit(work, ["push", "-q", repository, "main"]);
+  baseCommit = (await nativeGit(work, ["rev-parse", "HEAD"])).trim();
   await nativeGit(work, ["checkout", "-q", "-b", "feature"]);
   upstream = gitHttpServer({
     projectRoot: projects,
@@ -422,7 +500,11 @@ beforeAll(async () => {
               type: "object",
               additionalProperties: false,
               required: ["title"],
-              properties: { title: { type: "string", minLength: 1 } },
+              properties: {
+                title: { type: "string", minLength: 1 },
+                // The file it is about, when it is about one.
+                file: { type: "string", minLength: 1 },
+              },
             },
           },
         }),
@@ -438,15 +520,23 @@ beforeAll(async () => {
           type: "module",
           dependencies: { "@catamorphic/workflow": WORKFLOW_PACKAGE_VERSION },
         }),
-        ".work/workflows/src/reviews.ts": workflows(setupLog, findingsLog),
+        ".work/workflows/src/reviews.ts": workflows(
+          setupLog,
+          findingsLog,
+          baseCommit,
+        ),
       },
     },
   );
   expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
   // The workflows are the project's own automations: turned on once, with
-  // what they declare, they hear every pull request chat's setup and every
-  // finding its reviewers record.
-  for (const workflowName of ["prepareReview", "postFindings"]) {
+  // what they declare, they hear every pull request chat's setup, every
+  // finding its reviewers submit, and every finding they record.
+  for (const workflowName of [
+    "prepareReview",
+    "postFindings",
+    "checkFindings",
+  ]) {
     const request = {
       identity,
       projectId,
@@ -972,5 +1062,169 @@ describe("a pull request reviewer on Work, end to end", () => {
     ).toBe(true);
     // No setup ran for a subagent: the workspace was set up for its chat.
     expect(await setups()).toHaveLength(4);
+  }, 180_000);
+
+  it("a subagent's finding that cites a file outside the diff is refused by the project's check, and its corrected finding is the one recorded", async () => {
+    // The subagent submits a finding about a file the pull request does not
+    // touch, reads why it was refused, and submits it again about one it
+    // does: two steps of one turn. (The escaped space keeps the reviewer's
+    // own fake agent from reading the subagent's steps as its own.)
+    const finding = (file: string) =>
+      `tool submit_result ${JSON.stringify({ name: "finding", value: { title: "naming", file } })}`;
+    const spawn = JSON.stringify({
+      title: "naming",
+      task: `Check naming.\n${finding("docs/missing.md")} ;; ${finding("app.ts")}`,
+    }).replaceAll(" ;; ", "\\u0020;; ");
+    await sessions().sendMessage(
+      identity,
+      projectId,
+      sessionId,
+      `tool spawn_subsession ${spawn}`,
+    );
+    const subagent = async () =>
+      db()
+        .selectFrom("agent_sessions")
+        .select("id")
+        .where("parent_session_id", "=", sessionId)
+        .where("title", "=", "naming")
+        .executeTakeFirst();
+    const checks = async () => {
+      const child = await subagent();
+      return child
+        ? db()
+            .selectFrom("result_checks")
+            .select(["event_id", "status", "refusals", "result_item_id"])
+            .where("session_id", "=", child.id)
+            .orderBy("created_at")
+            .execute()
+        : [];
+    };
+    await waitFor(
+      async () => (await checks()).some((check) => check.status === "recorded"),
+      "the corrected finding to be recorded",
+      120_000,
+    );
+    const child = await subagent();
+    if (!child) throw new Error("No subagent");
+    const [refused, accepted] = await checks();
+    // Refused once, with the workflow's reason; nothing was recorded for it.
+    expect(refused?.status).toBe("refused");
+    expect(refused?.result_item_id).toBeNull();
+    const reason =
+      "docs/missing.md is not in this pull request's diff. Cite a file it changes: app.ts, pnpm-lock.yaml.";
+    expect(
+      z
+        .array(z.object({ workflowName: z.string(), reason: z.string() }))
+        .parse(refused?.refusals),
+    ).toEqual([{ workflowName: "checkFindings", reason }]);
+    expect(accepted?.status).toBe("recorded");
+    // Each submission was its own waited event, about the subagent's chat
+    // and naming the review's chat as its parent.
+    const CheckDetail = z.object({
+      detail: z.object({
+        name: z.string(),
+        value: z.object({ title: z.string(), file: z.string() }),
+        sessionId: z.string(),
+        parentSessionId: z.string().nullable(),
+        commit: z.string().nullable(),
+      }),
+    });
+    // The panel's earlier findings were checked too: these are this chat's.
+    const events = (
+      await db()
+        .selectFrom("project_events")
+        .select(["id", "payload", "waited"])
+        .where("project_id", "=", projectId)
+        .where("kind", "=", "session.result-check")
+        .orderBy("sequence")
+        .execute()
+    ).filter(
+      (event) =>
+        z.object({ sessionId: z.string() }).parse(event.payload).sessionId ===
+        child.id,
+    );
+    expect(events.map((event) => event.id)).toEqual([
+      refused?.event_id,
+      accepted?.event_id,
+    ]);
+    expect(
+      events.map((event) => {
+        expect(event.waited).toBe(true);
+        return CheckDetail.parse(event.payload).detail;
+      }),
+    ).toEqual(
+      ["docs/missing.md", "app.ts"].map((file) => ({
+        name: "finding",
+        value: { title: "naming", file },
+        sessionId: child.id,
+        parentSessionId: sessionId,
+        commit: thirdHead,
+      })),
+    );
+    // The check's runs ended well both times: refusing is not failing.
+    const checked = await db()
+      .selectFrom("workflow_runs")
+      .select(["status", "result"])
+      .where("project_id", "=", projectId)
+      .where("workflow_name", "=", "checkFindings")
+      .where("event_id", "in", [
+        refused?.event_id ?? "",
+        accepted?.event_id ?? "",
+      ])
+      .orderBy("created_at")
+      .execute();
+    expect(checked).toEqual([
+      { status: "completed", result: { refused: true } },
+      { status: "completed", result: { refused: false } },
+    ]);
+    // The subagent was told why, in the tool's answer, and then that the
+    // corrected finding was recorded; its log keeps a line about the first.
+    await waitFor(
+      async () =>
+        (await sessions().transcript(identity, projectId, child.id)).some(
+          (message) =>
+            message.role === "assistant" &&
+            message.content.includes("Recorded the finding result"),
+        ),
+      "the subagent to answer",
+    );
+    const said = await sessions().transcript(identity, projectId, child.id);
+    const answer = said
+      .filter((message) => message.role === "assistant")
+      .map((message) => message.content)
+      .join("\n");
+    expect(answer).toContain("the check refused it");
+    expect(answer).toContain(`checkFindings: ${reason}`);
+    expect(answer).toContain("Recorded the finding result");
+    expect(
+      said
+        .filter((message) => message.role === "system")
+        .map((message) => message.content),
+    ).toContain(
+      `This project's check refused the finding result, so it was not recorded. checkFindings: ${reason}`,
+    );
+    // Only the corrected finding is a result: for the review's chat reading
+    // its panel, and for the workflow that posts findings as recorded.
+    const named = (
+      await sessions().results(identity, projectId, sessionId, {
+        family: true,
+        name: "finding",
+      })
+    ).filter((result) => result.sessionId === child.id);
+    expect(named.map((result) => result.value)).toEqual([
+      { title: "naming", file: "app.ts" },
+    ]);
+    expect(named[0]?.id).toBe(accepted?.result_item_id);
+    await waitFor(
+      async () =>
+        fs.readFileSync(findingsLog, "utf8").includes('"title":"naming"'),
+      "the corrected finding to reach the posting workflow",
+    );
+    expect(
+      fs
+        .readFileSync(findingsLog, "utf8")
+        .split("\n")
+        .filter((line) => line.includes('"title":"naming"')),
+    ).toHaveLength(1);
   }, 180_000);
 });

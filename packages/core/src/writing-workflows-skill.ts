@@ -199,8 +199,10 @@ project chat; see \`session-workflows\`). \`mode: "message_only"\` with
 with its next turn); \`queue\` (the default) has the agent do work. \`exec\`
 runs a command in a chat's workspace and returns its exit code and output; a
 workflow that binds \`session.workspace-setup\` sets a chat's workspace up before
-its turns, and one that binds \`project.deploy\` runs before a published revision
-goes live (no configuration names a workflow). The first two are in
+its turns, one that binds \`session.result-check\` checks a typed result an
+agent submits before it is recorded and may refuse it (\`refuseResult\`), and
+one that binds \`project.deploy\` runs before a published revision goes live
+(no configuration names a workflow). The first three are in
 \`session-workflows\`, the deploy in \`workflow-lifecycle\`.
 
 A run holds no project permission it does not declare. Name the ones it needs
