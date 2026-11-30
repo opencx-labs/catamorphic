@@ -367,6 +367,96 @@ describe("Environment sandboxes from admission to creation (ADR 0176)", () => {
     );
   });
 
+  it("makes a new sandbox for a prepared deployment when the Allocation already has one (ADR 0365)", async () => {
+    // A sandbox takes its prepared deployment as it is made. One the
+    // Allocation already records (a preparation a restart cut short, whose
+    // machine forgot what it was made for) cannot be given the mount, and
+    // would be installed into and then refused at the seal.
+    const made: CreateSandboxOpts[] = [];
+    const destroyed: string[] = [];
+    const started: string[] = [];
+    const sandboxProvider = new Proxy({} as SandboxProvider, {
+      get(_target, prop) {
+        if (prop === "workspaceRoot") return "/workspace";
+        if (prop === "createSandbox")
+          return async (opts: CreateSandboxOpts) => {
+            made.push(opts);
+            const id = `sb-${made.length}`;
+            return {
+              id,
+              providerId: id,
+              sandboxType: "execution",
+              status: "started",
+            };
+          };
+        if (prop === "startSandbox")
+          return async (sandboxId: string) => {
+            started.push(sandboxId);
+          };
+        if (prop === "destroySandbox")
+          return async (sandboxId: string) => {
+            destroyed.push(sandboxId);
+          };
+        return undefined;
+      },
+    });
+    const capable = machine([
+      "images",
+      "images.build",
+      "containers",
+      "network.policy",
+    ]);
+    const admission = await environments([capable.binding]).admit({
+      identity,
+      projectId,
+      environment: "review",
+      requirements: { workload: "agent", topology: "controller" },
+    });
+    const allocation = await new ExecutionAllocationsService(db).create({
+      identity,
+      projectId,
+      environmentName: admission.environmentName,
+      workloadKind: "agent",
+      rootWorkloadId: crypto.randomUUID(),
+      policy: {
+        binding: admission.binding,
+        requirements: admission.effectiveRequirements,
+        sandbox: admission.sandbox,
+      },
+    });
+    const provider = allocationSandboxProvider({
+      db,
+      allocation,
+      provider: sandboxProvider,
+    });
+    const mount = {
+      key: `deployment-${"a".repeat(32)}`,
+      path: "/workspace/deployments/artifact-1/project",
+    };
+
+    const first = await provider.createSandbox({
+      preparedDeployment: { ...mount, mode: "prepare" },
+    });
+    expect(first.providerId).toBe("sb-1");
+    // Without a prepared deployment the Allocation's sandbox is its one.
+    expect((await provider.createSandbox({})).providerId).toBe("sb-1");
+    expect(started).toEqual(["sb-1"]);
+    expect(made).toHaveLength(1);
+
+    const again = await provider.createSandbox({
+      preparedDeployment: { ...mount, mode: "prepare" },
+    });
+    expect(again.providerId).toBe("sb-2");
+    expect(destroyed).toEqual(["sb-1"]);
+    expect(made[1]?.preparedDeployment).toEqual({ ...mount, mode: "prepare" });
+    const row = await db
+      .selectFrom("execution_allocations")
+      .select("sandbox_provider_id")
+      .where("id", "=", allocation.id)
+      .executeTakeFirstOrThrow();
+    expect(row.sandbox_provider_id).toBe("sb-2");
+  });
+
   it("explains a missing Dockerfile", async () => {
     const capable = machine(["images", "images.build"]);
     await expect(

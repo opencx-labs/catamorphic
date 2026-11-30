@@ -393,55 +393,63 @@ export class DeploymentRuntimeService {
           return undefined;
         },
       );
-    const held = await start();
-    if (held) return { sandboxId: held, start: "copy" };
-    return this.store.withPreparationLock({
-      machine: scope.machine,
-      key,
-      operation: async (lock) => {
-        // Another start prepared it while this one waited.
-        const joined = await start();
-        if (joined) return { sandboxId: joined, start: "copy" };
-        await withSpan(
-          { tracer, name: "deployment_runtime.prepare", attributes },
-          async () => {
-            const preparing = await this.createSandbox({
+    const prepare = (lock: { signal: AbortSignal }): Promise<void> =>
+      withSpan(
+        { tracer, name: "deployment_runtime.prepare", attributes },
+        async () => {
+          const preparing = await this.createSandbox({
+            ...args,
+            preparedDeployment: {
+              key,
+              path: args.projectDirectory,
+              mode: "prepare",
+            },
+          });
+          try {
+            await this.materialize({
               ...args,
-              preparedDeployment: {
-                key,
-                path: args.projectDirectory,
-                mode: "prepare",
-              },
+              sandboxId: preparing.providerId,
             });
-            try {
-              await this.materialize({
-                ...args,
-                sandboxId: preparing.providerId,
-              });
-              // A claim that moved on is another start's to seal.
-              lock.signal.throwIfAborted();
-              args.signal.throwIfAborted();
-              await copies.seal({
-                sandboxId: preparing.providerId,
-                deploymentArtifactId: args.artifact.id,
-              });
-            } catch (error) {
-              await scope
-                .replaceSandbox({ sandboxId: preparing.providerId })
-                .catch(() => {});
-              throw error;
-            }
-            await scope.replaceSandbox({ sandboxId: preparing.providerId });
-          },
-        );
-        const sandboxId = await start();
-        if (!sandboxId)
-          throw new DeploymentPreparationError(
-            "The deployment was prepared on this machine, but no sandbox could start from its copy",
-          );
-        return { sandboxId, start: "prepared" };
-      },
-    });
+            // A claim that moved on is another start's to seal.
+            lock.signal.throwIfAborted();
+            args.signal.throwIfAborted();
+            await copies.seal({
+              sandboxId: preparing.providerId,
+              deploymentArtifactId: args.artifact.id,
+            });
+          } catch (error) {
+            await scope
+              .replaceSandbox({ sandboxId: preparing.providerId })
+              .catch(() => {});
+            throw error;
+          }
+          await scope.replaceSandbox({ sandboxId: preparing.providerId });
+        },
+      );
+    // The claim covers the install alone. Every start makes its own
+    // sandbox outside it, so the starts that waited for one preparation
+    // make theirs together, not one after another. A copy that went
+    // between its preparation and a start's sandbox is prepared again.
+    let prepared = false;
+    for (let round = 0; round < PREPARATION_ROUNDS; round += 1) {
+      const sandboxId = await start();
+      if (sandboxId)
+        return { sandboxId, start: prepared ? "prepared" : "copy" };
+      const preparedNow = await this.store.withPreparationLock({
+        machine: scope.machine,
+        key,
+        operation: async (lock) => {
+          // Another start prepared it while this one waited.
+          if (await copies.has({ key })) return false;
+          await prepare(lock);
+          return true;
+        },
+      });
+      prepared = prepared || preparedNow;
+    }
+    throw new DeploymentPreparationError(
+      "The deployment was prepared on this machine, but no sandbox could start from its copy",
+    );
   }
 
   async cancel(args: {
@@ -836,6 +844,12 @@ export class DeploymentRuntimeService {
     }
   }
 }
+
+/**
+ * How often one start looks for the copy, preparing it between looks: a
+ * copy that keeps vanishing is a machine's fault a run reports.
+ */
+const PREPARATION_ROUNDS = 3;
 
 const START_WORDS: Record<DeploymentStart, string> = {
   runtime: "found its runtime",

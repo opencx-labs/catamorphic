@@ -906,6 +906,7 @@ interface RunsServiceDeps {
   deploymentRuntimeOptions?: {
     maxConcurrency?: number;
     autoStopMinutes?: number;
+    log?: (line: string) => void;
   };
   executionJobs: ExecutionJobsService;
   executionEnvironments: ExecutionEnvironmentsService;
@@ -2721,7 +2722,9 @@ export class RunsService {
                   }),
               },
               // One line per start on a machine many runs share.
-              log: (line: string) => console.info(`[catamorphic] ${line}`),
+              log:
+                this.deps.deploymentRuntimeOptions?.log ??
+                ((line: string) => console.info(`[catamorphic] ${line}`)),
             }
           : {}),
       },

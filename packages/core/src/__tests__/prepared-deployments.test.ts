@@ -86,6 +86,10 @@ class Machine implements SandboxProvider {
   failNextInstall = false;
   /** Lose the copy just as the next sandbox would start from it. */
   loseCopyAtNextStart = false;
+  /** Sandboxes that start from a copy wait here when a test sets one. */
+  startGate: { opened: Promise<void> } | undefined;
+  /** How many sandboxes are being made from a copy right now. */
+  startsInFlight = 0;
 
   async createSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
     const id = `sandbox-${this.made.length + 1}`;
@@ -108,6 +112,9 @@ class Machine implements SandboxProvider {
     }
     const copy = this.sealed.get(mount.key);
     if (!copy) return { ...handle, preparedDeployment: "absent" };
+    this.startsInFlight += 1;
+    await this.startGate?.opened;
+    this.startsInFlight -= 1;
     for (const [file, content] of copy.files)
       sandbox.files.set(`${mount.path}/${file}`, content);
     return { ...handle, preparedDeployment: "started" };
@@ -246,8 +253,10 @@ class Machine implements SandboxProvider {
 
 /** One preparation per machine and key at a time, as the claim gives. */
 class PreparationLocks {
-  private readonly held = new Map<string, Promise<void>>();
+  private readonly turns = new Map<string, Promise<void>>();
   waiting = 0;
+  /** How many operations hold a claim right now. */
+  held = 0;
   /** A claim a test takes away while its preparation runs. */
   readonly claim = new AbortController();
 
@@ -255,9 +264,9 @@ class PreparationLocks {
     name: string,
     operation: (lock: { signal: AbortSignal }) => Promise<Result>,
   ): Promise<Result> {
-    const previous = this.held.get(name);
+    const previous = this.turns.get(name);
     const turn = gate();
-    this.held.set(
+    this.turns.set(
       name,
       (previous ?? Promise.resolve()).then(() => turn.opened),
     );
@@ -266,9 +275,11 @@ class PreparationLocks {
       await previous;
       this.waiting -= 1;
     }
+    this.held += 1;
     try {
       return await operation({ signal: this.claim.signal });
     } finally {
+      this.held -= 1;
       turn.open();
     }
   }
@@ -464,6 +475,39 @@ describe("a deployment prepared once per machine (ADR 0365)", () => {
     expect(machine.installs).toBe(1);
     expect(modes(machine)).toEqual(["prepare", "start", "start"]);
     expect(one.runtime.sandboxId).not.toBe(two.runtime.sandboxId);
+  });
+
+  it("makes the sandboxes of starts that waited for one preparation together, outside its claim", async () => {
+    const { machine, locks, run } = cluster();
+    const install = gate();
+    const installing = gate();
+    const starts = gate();
+    machine.installGate = install;
+    machine.onInstall = installing.open;
+    machine.startGate = starts;
+
+    // A burst: four first runs of one deployment.
+    const burst = [run(), run(), run(), run()];
+    await installing.opened;
+    await vi.waitFor(() => expect(locks.waiting).toBe(3));
+    install.open();
+
+    // All four sandboxes are being made at once: no start holds the claim
+    // while its sandbox is made, so none waits for another's.
+    await vi.waitFor(() => expect(machine.startsInFlight).toBe(4));
+    expect(locks.held).toBe(0);
+    starts.open();
+    const runs = await Promise.all(burst);
+
+    expect(machine.installs).toBe(1);
+    expect(modes(machine)).toEqual([
+      "prepare",
+      "start",
+      "start",
+      "start",
+      "start",
+    ]);
+    expect(new Set(runs.map(({ runtime }) => runtime.sandboxId)).size).toBe(4);
   });
 
   it("seals nothing when a preparation fails, and the next run prepares again", async () => {

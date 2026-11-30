@@ -228,7 +228,22 @@ export function allocationSandboxProvider(args: {
   };
   const create = async (opts: CreateSandboxOpts) => {
     const row = await requireActive();
-    if (row.sandbox_provider_id) {
+    // A sandbox takes its prepared deployment as it is made (ADR 0365).
+    // One the Allocation already has cannot be given it: a preparation a
+    // restart cut short, whose machine no longer knows what it was made
+    // for, would be installed into again and then refused at the seal. It
+    // is replaced, and the sandbox asked for is made.
+    if (row.sandbox_provider_id && opts.preparedDeployment)
+      await replaceAllocationSandbox({
+        db,
+        allocation,
+        provider,
+        sandboxId: row.sandbox_provider_id,
+        ...(args.workerLeaseToken
+          ? { workerLeaseToken: args.workerLeaseToken }
+          : {}),
+      });
+    else if (row.sandbox_provider_id) {
       const sandboxId = row.sandbox_provider_id;
       await healing(() => provider.startSandbox(sandboxId));
       return {
