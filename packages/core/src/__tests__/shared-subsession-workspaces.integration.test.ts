@@ -1802,12 +1802,13 @@ describe("subagents of a server agent (ADR 0322)", () => {
     watch = watching;
     const began = Date.now();
     try {
-      // Each works for a while, so none reports to its parent (which would
-      // start a turn of the parent's) while the starts are counted.
+      // Each works on until the test stops it, so none reports to its
+      // parent (which would start a turn of the parent's, in this sandbox)
+      // while the starts are counted.
       const creating = Promise.all(
         Array.from({ length: PANEL }, (_, index) =>
           sessions.createSubsession(identity, projectId, parent.id, {
-            task: `[[wait 3000]] Review part ${index}`,
+            task: `[[hang]] Review part ${index}`,
           }),
         ),
       );
@@ -1872,6 +1873,8 @@ describe("subagents of a server agent (ADR 0322)", () => {
         PANEL,
       );
       expect(starting.length).toBeLessThanOrEqual(PANEL * JOIN_CALLS);
+      for (const id of ids)
+        await sessions.interruptSubsession(identity, projectId, parent.id, id);
       await until("the panel rests", () => rested(parent.id, ...ids), 120_000);
     } finally {
       open();
