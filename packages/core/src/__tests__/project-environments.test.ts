@@ -277,7 +277,9 @@ describe("project Environment policy", () => {
         review: {
           workloads: ["agent"],
           network: { egress: "gateway" },
-          secrets: ["NPM_TOKEN", "DATABASE_URL"],
+          // The setup's token is its alone: the Environment's sessions get
+          // the database URL and never the token (ADR 0358).
+          secrets: ["DATABASE_URL"],
           setup: {
             command: "pnpm install --frozen-lockfile",
             network: { allow: ["Registry.npmjs.org", "npm.pkg.github.com"] },
@@ -287,6 +289,7 @@ describe("project Environment policy", () => {
       },
     });
     expect(parsed.entries[0]?.invalid).toBeUndefined();
+    expect(parsed.environments.review?.secrets).toEqual(["DATABASE_URL"]);
     expect(parsed.environments.review?.setup).toEqual({
       command: "pnpm install --frozen-lockfile",
       network: { allow: ["registry.npmjs.org", "npm.pkg.github.com"] },
@@ -351,14 +354,13 @@ describe("project Environment policy", () => {
       "volumes: A volume would carry what agents wrote into the next setup's wider network",
     ],
     [
-      "setup secrets the Environment does not list",
+      "a setup secret that is no secret name",
       {
         network: { egress: "gateway" },
-        secrets: ["NPM_TOKEN"],
         setup: {
           command: "pnpm install",
           network: { allow: ["npmjs.org"] },
-          secrets: ["DATABASE_URL"],
+          secrets: ["WORK_TOKEN"],
         },
       },
       "setup.secrets",

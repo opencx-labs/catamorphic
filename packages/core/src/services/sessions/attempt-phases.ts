@@ -15,11 +15,13 @@ import { type Kysely, type RawBuilder, sql } from "kysely";
 /**
  * Every phase an attempt may record, in the order a first attempt meets
  * them. The names are part of the read contract: workflows compare them.
+ * `workspace.wait` is recorded only for a turn that waited behind a change
+ * to the workspace (ADR 0358): one that finds it prepared waits for nobody.
  */
 export const ATTEMPT_PHASES = [
   /** The chat waited for a machine (ADR 0258), until it was placed. */
   "machine.wait",
-  /** Another chat's turn was making or setting up the workspace they share (ADR 0322). */
+  /** Another chat's turn was changing the workspace they share (ADRs 0322, 0358). */
   "workspace.wait",
   /** Making the workspace's sandbox, pulling or building its image included. */
   "sandbox.create",
@@ -32,9 +34,13 @@ export const ATTEMPT_PHASES = [
   /** The Environment's setup command (ADR 0208), on its own network or not. */
   "setup.environment",
   /**
-   * The wait for the runs of the workspace's setup event: the project's
-   * workflows bound to `session.workspace-setup` (ADR 0355).
+   * The wait for the runs of the workspace's setup event to start (ADRs
+   * 0355, 0358): from the event being recorded until every project workflow
+   * bound to `session.workspace-setup` was delivered it and its run began
+   * on its machine.
    */
+  "setup.dispatch",
+  /** The time those runs took, from there until every one of them ended. */
   "setup.workflow",
   /** The member's own setup command. */
   "setup.personal",

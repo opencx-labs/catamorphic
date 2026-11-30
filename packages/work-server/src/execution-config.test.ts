@@ -274,6 +274,8 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "containers",
     "volumes",
     "caches",
+    // A cache generation out as an archive and in from one (ADR 0360).
+    "caches.archive",
   ]);
   expect(gvisor.isolation).toBe("sandbox");
   expect(gvisor.backend).toMatchObject({ kind: "container", runtime: "runsc" });
@@ -293,6 +295,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "commands.separate",
     "volumes",
     "caches",
+    "caches.archive",
   ]);
   expect(runc.isolation).toBe("process");
   const localSettings = await resolveExecutionSettings({

@@ -16,6 +16,7 @@ import {
 import type { DB, Json } from "@catamorphic/db";
 import { type Kysely, sql, type Transaction } from "kysely";
 import type { WorkTopic, WorkWakeups } from "../work-wakeups.js";
+import { endingFromColumn } from "./session-rows.js";
 
 type Executor = Kysely<DB> | Transaction<DB>;
 
@@ -615,6 +616,7 @@ async function project(
         attempt_count: turn.attemptCount,
         active_attempt_id: turn.activeAttemptId,
         provider_thread_id: turn.providerThreadId,
+        ending: turn.ending ? json(turn.ending) : null,
         error: turn.error ? json(turn.error) : null,
         outcome: turn.outcome ? json(turn.outcome) : null,
         checkpoint_before: turn.checkpoint.before,
@@ -686,6 +688,7 @@ async function project(
           ? json(attempt.nativeTurnRef)
           : null,
         error: attempt.error ? json(attempt.error) : null,
+        ending: attempt.ending ? json(attempt.ending) : null,
         started_at: attempt.startedAt ? new Date(attempt.startedAt) : null,
         completed_at: attempt.completedAt
           ? new Date(attempt.completedAt)
@@ -955,6 +958,7 @@ function protocolEvent(event: SessionEvent): SessionEvent {
           providerThreadId: a.providerThreadId,
           nativeTurnRef: a.nativeTurnRef,
           error: a.error,
+          ending: a.ending ?? null,
           createdAt: a.createdAt,
           startedAt: a.startedAt,
           completedAt: a.completedAt,
@@ -1021,7 +1025,7 @@ async function currentTurns(
   if (ids.length === 0) return [...input.events];
   const rows = await trx
     .selectFrom("agent_turns")
-    .select(["id", "status", "cancellation_requested_at"])
+    .select(["id", "status", "cancellation_requested_at", "ending"])
     .where("session_id", "=", input.sessionId)
     .where("id", "in", ids)
     .execute();
@@ -1043,7 +1047,15 @@ async function currentTurns(
       row.cancellation_requested_at !== null
     )
       return [
-        { ...event, turn: { ...event.turn, cancellationRequested: true } },
+        {
+          ...event,
+          turn: {
+            ...event.turn,
+            cancellationRequested: true,
+            // Who asked stands with the request (ADR 0357).
+            ending: event.turn.ending ?? endingFromColumn(row.ending),
+          },
+        },
       ];
     return [event];
   });

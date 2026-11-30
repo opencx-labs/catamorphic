@@ -79,6 +79,7 @@ export function turn(
     providerThreadId: null,
     retryAt: null,
     cancellationRequested: false,
+    ending: null,
     error: null,
     outcome: null,
     checkpoint: { before: null, after: null },

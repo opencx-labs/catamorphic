@@ -143,6 +143,7 @@ describe("session log", () => {
             host.request(key, request, options),
           nativeState: host.nativeState,
           signal: host.signal,
+          now: () => host.now(),
         });
         return {
           ...control,

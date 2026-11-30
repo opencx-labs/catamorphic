@@ -16,7 +16,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0001](0001-code-is-the-source-of-truth.md) | Code is the source of truth for workflows and apps | Accepted (expanded by 0026) |
 | [0002](0002-embeddable-library-architecture.md) | Embeddable library architecture (server-sdk / fastify-plugin / react) | Accepted (updated by 0026) |
 | [0003](0003-postgres-schema-scoped-storage.md) | Postgres with schema-scoped tables, host-provided connection | Accepted |
-| [0004](0004-cloudflare-first-infrastructure.md) | Cloudflare-first infrastructure (Sandbox now, Artifacts next) | Accepted (updated by 0008, 0012; Daytona fallback removed by 0231) |
+| [0004](0004-cloudflare-first-infrastructure.md) | Cloudflare-first infrastructure (Sandbox now, Artifacts next) | Accepted (updated by 0008, 0012; Daytona fallback removed by 0231; amended by 0356) |
 | [0005](0005-opentelemetry-api-only-instrumentation.md) | OpenTelemetry instrumentation via `@opentelemetry/api` only | Accepted |
 | [0006](0006-postgres-backed-queue-and-scheduling.md) | Postgres-backed job queue and scheduling | Accepted; execution queue implemented by 0014, 0016, 0023-0026; claim fairness updated by 0028 |
 | [0007](0007-bun-and-unrestricted-workflow-runtime.md) | Bun runtime; workflows run as regular, unrestricted code | Accepted |
@@ -24,7 +24,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0009](0009-pluggable-coding-agents.md) | Coding agents are pluggable; Flue is the flagship server-side agent | Superseded by 0018 |
 | [0010](0010-skills-in-project-repo.md) | Per-project agent skills live in the project repo | Accepted; paths superseded by 0142 |
 | [0011](0011-registry-distributed-monaco-editor.md) | Code editor ships as a registry item; linking state lives in React hooks | Accepted |
-| [0012](0012-s3-compatible-origin-backend.md) | S3-compatible object storage as a git origin backend (`@catamorphic/s3`) | Accepted |
+| [0012](0012-s3-compatible-origin-backend.md) | S3-compatible object storage as a git origin backend (`@catamorphic/s3`) | Accepted (amended by 0356) |
 | [0013](0013-test-and-production-run-modes.md) | Explicit test and production workflow run modes | Superseded by 0040 |
 | [0014](0014-deployment-scoped-execution-runtimes.md) | Deployment-scoped execution runtimes | Accepted (updated by 0026) |
 | [0015](0015-first-class-batch-workflows.md) | First-class batch workflows | Superseded by 0026 |
@@ -57,7 +57,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0042](0042-parameterized-trigger-kinds-and-workflow-tools-mcp.md) | Parameterized trigger kinds (holes) and workflow tools over MCP | Accepted (refined by 0171) |
 | [0043](0043-general-purpose-projects.md) | Projects are general-purpose; the workflow workspace is scaffolded on demand | Accepted; paths superseded by 0142 |
 | [0044](0044-checkpoint-commits-and-remote-sync.md) | Checkpoint commits, remote sync, and the code-host seam | Accepted (push policy refined by 0170; GitHub code host superseded by 0177) |
-| [0045](0045-desktop-as-dev-shell.md) | The desktop is a dev shell: harness fidelity, worktrees, diffs, PRs | Accepted (refined by 0215: a chat's own worktree is set up; amended by 0277) |
+| [0045](0045-desktop-as-dev-shell.md) | The desktop is a dev shell: harness fidelity, worktrees, diffs, PRs | Accepted (refined by 0215: a chat's own worktree is set up; amended by 0277; amended by 0356) |
 | [0046](0046-plugin-activation-planes.md) | Plugin activation planes: capability providers and project lifecycle hooks | Accepted (project hooks amended by 0331) |
 | [0047](0047-local-process-execution.md) | Sandboxless execution is a provider: `@catamorphic/local-process` | Accepted (provider selection refined by 0064; container sandboxes by 0204) |
 | [0048](0048-app-feel-is-the-embedders.md) | An app's feel is entirely the embedder's: neutral kit defaults, host feel tokens | Accepted |
@@ -210,7 +210,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0195](0195-conversation-continues-around-agent-questions.md) | The conversation continues around agent questions: replies defer, agents close, no "Other" row | Accepted (amended by 0197; Other answers return by 0244) |
 | [0196](0196-installed-claude-code-first.md) | The person's own Claude Code runs first; Claude Code and Codex pins move by scheduled pull request | Accepted |
 | [0197](0197-agent-sessions-are-an-event-log-of-turns.md) | Agent sessions are an event log of turns | Accepted (amends 0195: replies to a waiting question steer the turn; input item kinds by 0217; result items by 0323; a reader without a stream reads what it missed by 0338) |
-| [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md) | Agent runners run harnesses beside their workspace | Accepted (amended by 0276: a chat can switch harnesses; by 0222: desktop harnesses stay warm; by 0225: a mounted connector's endpoint decides its calls; by 0245: a lost thread is replaced, handed the conversation; by 0275: a resumed Claude Code keeps its sign-in; by 0333: progress, stalls and restarts) |
+| [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md) | Agent runners run harnesses beside their workspace | Accepted (amended by 0276: a chat can switch harnesses; by 0222: desktop harnesses stay warm; by 0225: a mounted connector's endpoint decides its calls; by 0245: a lost thread is replaced, handed the conversation; by 0275: a resumed Claude Code keeps its sign-in; by 0333: progress, stalls and restarts; amended by 0357) |
 | [0199](0199-subscription-sign-ins-stay-on-the-machine.md) | Subscription sign-ins stay on the machine they were made on | Accepted (amended by 0213: on a member's own machine, one person per machine; Claude Code signs in there again by 0342; who delivered an input is a typed field by 0219) |
 | [0200](0200-sidebars-move-first-content-settles-after.md) | Sidebars move first; the content settles after them | Accepted |
 | [0201](0201-work-keeps-passkeys-in-the-profile-vault.md) | Work keeps passkeys in the profile's vault: the sheet saves and signs in, autofill offers them, Bitwarden and KeePassXC files import | Accepted (amends 0185, 0151; browsing windows by 0220) |
@@ -218,9 +218,9 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0203](0203-work-runs-chrome-extensions-from-the-web-store.md) | Work runs Chrome extensions from the Chrome Web Store: a host-owned `chrome.*` API on Electron, verified store installs, Chrome's toolbar, popups, side panel and dialogs | Accepted (amends 0194; amended by 0235) |
 | [0204](0204-sandboxes-on-any-linux-machine.md) | Sandboxes on any Linux machine: the container backend | Accepted (amended by 0332, 0336) |
 | [0205](0205-machine-classes-pools-and-retention.md) | Machine classes: cloud servers, pooled machines, and retention | Accepted (machines on demand by 0258; lost machines by 0348); machine policy superseded by 0349 |
-| [0206](0206-project-secrets-reach-environments-per-member.md) | Project secrets reach Environments, with a value per member | Accepted (amends 0162, 0175, 0184; refined by 0212; directory events by 0210) |
+| [0206](0206-project-secrets-reach-environments-per-member.md) | Project secrets reach Environments, with a value per member | Accepted (amends 0162, 0175, 0184; refined by 0212; directory events by 0210; amended by 0358) |
 | [0207](0207-operations-are-sealed-to-their-executor.md) | Operations are sealed to their executor; worker credentials rotate | Accepted (terminals and previews by 0209) |
-| [0208](0208-workspaces-keep-what-members-build.md) | Workspaces keep what members build: setup and volumes | Accepted (refined by 0215: setup also runs in a chat's own worktree; amended by 0257: setup is an object with its own network, and runs again when the base moves; by 0324: setup can be a workflow, which since 0355 binds `session.workspace-setup`; by 0332: with commands apart, setup and volumes belong to the command container; by 0334: read-only caches; by 0336: Work's leftovers go once unused; by 0353: the base arrives by Git; by 0354: a setup command hears what it runs on) |
+| [0208](0208-workspaces-keep-what-members-build.md) | Workspaces keep what members build: setup and volumes | Accepted (refined by 0215: setup also runs in a chat's own worktree; amended by 0257: setup is an object with its own network, and runs again when the base moves; by 0324: setup can be a workflow, which since 0355 binds `session.workspace-setup`; by 0332: with commands apart, setup and volumes belong to the command container; by 0334: read-only caches; by 0336: Work's leftovers go once unused; by 0353: the base arrives by Git; by 0354: a setup command hears what it runs on; amended by 0360) |
 | [0209](0209-people-reach-their-sandboxes.md) | People reach their sandboxes: terminals and previews | Accepted (the loopback API guard by 0211) |
 | [0210](0210-directory-events-start-workflows.md) | Directory events start workflows; workflows set members' secrets | Accepted |
 | [0211](0211-the-desktop-api-refuses-web-pages.md) | The desktop's loopback API refuses web pages | Accepted |
@@ -241,7 +241,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0226](0226-session-metadata-and-this-session.md) | Session metadata, and a sidebar section for the chat in front | Accepted (refines 0132, 0147, 0215; amended by 0234, 0325) |
 | [0227](0227-pages-ask-through-works-dialogs.md) | Pages ask through Work's dialogs: alerts, Leave site? and sign-ins over their tab | Accepted (amends 0150, 0151, 0194, 0202) |
 | [0228](0228-a-sign-in-that-can-still-refresh-is-retried.md) | A sign-in that can still refresh is retried, and a fixed one runs the turn again | Accepted (amends 0222; amended by 0269; diagnosis corrected by 0275) |
-| [0229](0229-idle-pollers-wait-for-hints.md) | Idle pollers wait for hints from their own process | Accepted (refines 0193, 0197, 0207) |
+| [0229](0229-idle-pollers-wait-for-hints.md) | Idle pollers wait for hints from their own process | Accepted (refines 0193, 0197, 0207; amended by 0358) |
 | [0230](0230-agent-terminals-mark-commands-in-bash-too.md) | Agent terminals mark commands in bash too | Accepted (amends 0223) |
 | [0231](0231-daytona-support-is-removed.md) | Daytona support is removed | Accepted (amends 0004, 0008, 0174) |
 | [0232](0232-bun-builds-and-checks-packages.md) | Bun builds and type checks the packages | Accepted |
@@ -256,21 +256,21 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0241](0241-acp-agents-run-their-own-command.md) | Hermes and other ACP agents run their own command: added in Settings, or approved from a project | Accepted (builds on 0050, 0198; amended by 0245; on the Work server by 0255; amended by 0277) |
 | [0244](0244-each-question-takes-its-own-answer-with-pills.md) | Each question takes its own answer, pills and all | Accepted (amends 0195) |
 | [0245](0245-a-harness-says-its-thread-is-gone.md) | A harness says its thread is gone; the turn goes on in a new one, handed the conversation | Accepted (amends 0198, 0241; amended by 0333) |
-| [0246](0246-a-restart-never-waits-on-work.md) | A restart never waits on work: working agents continue after it, a downloaded update stays downloaded | Accepted (amends 0083, 0198) |
+| [0246](0246-a-restart-never-waits-on-work.md) | A restart never waits on work: working agents continue after it, a downloaded update stays downloaded | Accepted (amends 0083, 0198; amended by 0357) |
 | [0247](0247-a-person-names-a-chat-and-it-keeps-the-name.md) | A person names a chat from its menu, and it keeps the name | Accepted (amends 0202) |
 | [0248](0248-sidebar-thumbs-take-lanes.md) | Sidebar thumbs take lanes, hidden at rest: the sidebar's own on its edge, a section's one lane in | Accepted (amends 0237) |
 | [0249](0249-a-window-coming-back-reads-only-what-it-missed.md) | A window coming back reads only what it missed: no refetch on focus, one catch-up for a hidden window | Accepted (refines 0229; extended to query-backed chat lists by 0338) |
 | [0250](0250-a-message-from-another-agent-reaches-a-working-agent.md) | A message from another agent reaches a working agent at its next step; a subagent's always reaches its parent | Accepted (extends 0240) |
 | [0255](0255-acp-agents-run-on-the-work-server.md) | ACP agents run on the Work server, their model through the gateway on loopback | Accepted (builds on 0180, 0198, 0241; amends 0212) |
 | [0256](0256-the-gateway-rewrites-model-requests.md) | The gateway rewrites model requests: host rewrites, then a connection's override and paths, before policy, failing closed | Accepted (amends 0180; amended by 0261) |
-| [0257](0257-setup-has-its-own-network.md) | Setup has its own network: the base checkout alone, widened for a while, narrow before the session's work arrives | Accepted (amends 0208; amended by 0324: `exec in: "setup"` from a setup workflow; by 0332: with commands apart only the command container widens; by 0334: such an Environment may declare read-only caches; every chat qualifies by 0344; by 0353: the base arrives by Git; by 0355: a sandbox a workflow listens for is kept until a run asks for the setup's network) |
+| [0257](0257-setup-has-its-own-network.md) | Setup has its own network: the base checkout alone, widened for a while, narrow before the session's work arrives | Accepted (amends 0208; amended by 0324: `exec in: "setup"` from a setup workflow; by 0332: with commands apart only the command container widens; by 0334: such an Environment may declare read-only caches; every chat qualifies by 0344; by 0353: the base arrives by Git; by 0355: a sandbox a workflow listens for is kept until a run asks for the setup's network; amended by 0358) |
 | [0258](0258-machines-on-demand.md) | Machines on demand: work waits for a machine, rules scale with it, and a machine drains under its node lock | Accepted (refines 0173, 0193, 0205; amended by 0348); machine policy superseded by 0349 |
 | [0259](0259-reviews-post-from-a-workflow.md) | Reviews post from a workflow: the review chat never writes to GitHub | Accepted (refines 0177, 0181; the report is a typed result by 0323; publication queues per chat by 0325; progress and findings post as verified by 0337) |
 | [0260](0260-every-returned-call-carries-state.md) | Every returned call carries state to the next step | Accepted (amends 0020, 0024) |
 | [0261](0261-customize-the-work-server-with-your-own-image.md) | Customize the Work server with your own image: the stock server is one file, and its configuration does not grow | Superseded by 0294 |
 | [0262](0262-recipes-are-registry-packs.md) | Recipes are registry packs: installed into a project and owned there, served by `registry.read` on every host | Accepted (refines 0126, 0179, 0181; amended by 0325) |
 | [0263](0263-theme-pictures-behind-sidebars-and-chat.md) | A theme can put a picture behind the sidebars and the chat | Accepted |
-| [0264](0264-a-wait-ends-when-something-reaches-the-agent.md) | A wait ends when something reaches the agent: one signal on every host tool call, one way to wait | Accepted (refines 0155, 0240) |
+| [0264](0264-a-wait-ends-when-something-reaches-the-agent.md) | A wait ends when something reaches the agent: one signal on every host tool call, one way to wait | Accepted (refines 0155, 0240; amended by 0357) |
 | [0265](0265-voice-yields-to-the-person-and-keeps-what-they-saw.md) | Voice yields to the person, and keeps what they saw as they spoke | Accepted (amends 0216, 0236; amended by 0267) |
 | [0266](0266-resources-list-what-work-runs.md) | Resources lists what Work runs, by who it runs for: CPU and memory per chat, tab, terminal and module, with End | Accepted (builds on 0102, 0140, 0234) |
 | [0267](0267-voice-waits-for-the-person-to-finish.md) | Voice waits for the person to finish: 0.8 s of silence ends a turn, and a reply ready while they talk plays after them | Superseded by 0311 |
@@ -326,9 +326,9 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0319](0319-the-desktop-compacts-rewritten-tables.md) | The desktop compacts the tables it rewrites | Accepted |
 | [0320](0320-pages-translate-on-the-device.md) | Pages translate on the device | Accepted |
 | [0321](0321-runner-state-stays-out-of-the-checkout.md) | Runner state stays out of the checkout | Accepted (amends 0198) |
-| [0322](0322-server-agents-start-subagents-in-their-workspace.md) | Agents on a server start subagents, which share their workspace by default | Accepted (amends 0090, 0202, 0278; pull request tool by 0345) |
-| [0323](0323-agents-submit-typed-results.md) | Agents submit typed results | Accepted (amends 0050, 0090, 0197, 0259; results are bounded per turn and patterns run in linear time by 0337) |
-| [0324](0324-workflows-run-commands-in-a-chats-workspace.md) | Workflows run commands in a chat's workspace, setup can be a workflow, and workspaces report their changes | Accepted (amends 0208, 0257; amended by 0332, 0336; by 0355: setup names no workflow, one binds `session.workspace-setup`) |
+| [0322](0322-server-agents-start-subagents-in-their-workspace.md) | Agents on a server start subagents, which share their workspace by default | Accepted (amends 0090, 0202, 0278; pull request tool by 0345; amended by 0358) |
+| [0323](0323-agents-submit-typed-results.md) | Agents submit typed results | Accepted (amends 0050, 0090, 0197, 0259; results are bounded per turn and patterns run in linear time by 0337; amended by 0359) |
+| [0324](0324-workflows-run-commands-in-a-chats-workspace.md) | Workflows run commands in a chat's workspace, setup can be a workflow, and workspaces report their changes | Accepted (amends 0208, 0257; amended by 0332, 0336; by 0355: setup names no workflow, one binds `session.workspace-setup`; amended by 0358) |
 | [0325](0325-runs-queue-per-key-and-workflows-keep-session-metadata.md) | Runs queue per key, and workflows keep state in session metadata | Accepted (amends 0027, 0226, 0259, 0262; supersedes 0292; the review publisher hears progress and findings by 0337) |
 | [0326](0326-workflows-record-project-events.md) | Workflows record project events | Accepted (amends 0156, 0158, 0171, 0177) |
 | [0327](0327-machine-provisioners-are-workflows.md) | Machine provisioners are workflows | Accepted (refines 0205, 0258; amended by 0336); machine policy superseded by 0349 |
@@ -338,9 +338,9 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0331](0331-project-deploy-workflow-and-host-project-hooks.md) | A project deploy workflow, and host project hooks that return secrets | Accepted (amends 0046; amended by 0355: deploy workflows bind `project.deploy`, the manifest names none) |
 | [0332](0332-commands-run-apart-from-the-agent.md) | The commands an agent runs execute apart from the agent | Accepted (amends 0175, 0180, 0204, 0208, 0257, 0259, 0324) |
 | [0333](0333-stalled-turns-are-visible-and-restartable.md) | A turn that stops making progress is visible, an event, and restartable | Accepted (amends 0198, 0245, 0328; amended by 0336) |
-| [0334](0334-read-only-caches-only-a-trusted-fill-writes.md) | Read-only caches that only a trusted fill writes | Accepted (amends 0208, 0257) |
+| [0334](0334-read-only-caches-only-a-trusted-fill-writes.md) | Read-only caches that only a trusted fill writes | Accepted (amends 0208, 0257; amended by 0360) |
 | [0335](0335-workflows-declare-their-store-documents.md) | Workflows declare the store documents they use | Accepted (amends 0055, 0158, 0330) |
-| [0336](0336-disk-is-a-resource-work-manages-on-machines.md) | Disk is a resource Work manages on machines | Accepted (amends 0100, 0204, 0208, 0324, 0327, 0333; its machine rules and classes superseded by 0349) |
+| [0336](0336-disk-is-a-resource-work-manages-on-machines.md) | Disk is a resource Work manages on machines | Accepted (amends 0100, 0204, 0208, 0324, 0327, 0333; its machine rules and classes superseded by 0349; amended by 0360) |
 | [0337](0337-reviews-show-progress-and-post-findings-as-verified.md) | Reviews show progress at once and post findings as they are verified | Accepted (amends 0259, 0323, 0325) |
 | [0338](0338-what-is-out-of-sight-is-data.md) | What is out of sight is data: sleeping tabs mount nothing, and a chat without a stream reads what it missed | Accepted (amends 0194, 0197; refines 0229, 0249) |
 | [0339](0339-the-desktops-backend-leaves-the-main-process.md) | The desktop's backend leaves the main process: its database first, then the server | Accepted (amended by 0341) |
@@ -353,10 +353,15 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0346](0346-one-set-of-session-operations-for-every-surface.md) | One set of session operations for every surface | Accepted (amends 0090, 0166, 0226) |
 | [0347](0347-the-mcp-surface-speaks-the-current-protocol.md) | The MCP surface speaks the current protocol; long turns are waited on, not held | Accepted (amends 0042, 0055, 0161, 0166, 0225) |
 | [0348](0348-every-lost-machine-recovers.md) | Every lost machine recovers: one loss rule, one retirement, replacement, and chats that continue | Accepted (amends 0173, 0190, 0192, 0205, 0258) |
-| [0349](0349-machines-are-decided-and-made-by-host-code.md) | Machines are decided and made by host code | Accepted (supersedes machine policy in 0167, 0205, 0258, 0327; amends 0164, 0294, 0348) |
+| [0349](0349-machines-are-decided-and-made-by-host-code.md) | Machines are decided and made by host code | Accepted (supersedes machine policy in 0167, 0205, 0258, 0327; amends 0164, 0294, 0348; amended by 0360) |
 | [0350](0350-machines-stop-and-resume.md) | Machines stop and resume; installation is a recipe | Accepted (amends 0100, 0173, 0204, 0205) |
-| [0351](0351-a-shared-subsession-stands-on-its-workspace-and-waits-end-in-time.md) | A shared subsession stands on its workspace, and a tool's wait ends before the agent's client gives up | Proposed (amends 0241, 0264, 0271, 0322, 0323) |
-| [0352](0352-an-opened-request-is-a-session-event-automations-answer-unattended-approvals.md) | An opened request is a session event, and a project's automations answer an unattended chat's approvals | Proposed (amends 0054, 0138, 0176, 0181; amended by 0355: an event's emitter can wait for the runs it starts) |
+| [0351](0351-a-shared-subsession-stands-on-its-workspace-and-waits-end-in-time.md) | A shared subsession stands on its workspace, and a tool's wait ends before the agent's client gives up | Proposed (amends 0241, 0264, 0271, 0322, 0323; amended by 0357) |
+| [0352](0352-an-opened-request-is-a-session-event-automations-answer-unattended-approvals.md) | An opened request is a session event, and a project's automations answer an unattended chat's approvals | Proposed (amends 0054, 0138, 0176, 0181; amended by 0355: an event's emitter can wait for the runs it starts; amended by 0359) |
 | [0353](0353-a-workspaces-base-arrives-by-git-and-the-environment-says-how.md) | A workspace's base arrives by Git, and the Environment says how it is checked out | Proposed (amends 0178, 0208, 0257, 0343, 0344) |
-| [0354](0354-an-attempt-records-its-preparations-phases-and-setup-hears-what-it-runs-on.md) | An attempt records its preparation's phases, and a setup command hears what it runs on | Proposed (amends 0198, 0208, 0258, 0324, 0333; amended by 0355: `setup.timeoutMinutes` times the wait for the setup event's runs) |
-| [0355](0355-hooks-are-triggers-a-waited-event-and-setup-asks-before-it-replaces.md) | Hooks are triggers, an event can be waited for, and setup asks before it replaces | Proposed (amends 0257, 0324, 0331, 0352, 0354) |
+| [0354](0354-an-attempt-records-its-preparations-phases-and-setup-hears-what-it-runs-on.md) | An attempt records its preparation's phases, and a setup command hears what it runs on | Proposed (amends 0198, 0208, 0258, 0324, 0333; amended by 0355: `setup.timeoutMinutes` times the wait for the setup event's runs; amended by 0358) |
+| [0355](0355-hooks-are-triggers-a-waited-event-and-setup-asks-before-it-replaces.md) | Hooks are triggers, an event can be waited for, and setup asks before it replaces | Proposed (amends 0257, 0324, 0331, 0352, 0354; amended by 0358; amended by 0359) |
+| [0356](0356-server-side-git-is-the-git-program.md) | Server-side Git is the Git program, and histories move as packs | Proposed (amends 0004, 0012, 0045) |
+| [0357](0357-a-wait-counts-from-the-call-and-a-turn-says-why-it-ended.md) | A tool's wait counts from the call, and a turn's record says why it ended | Proposed (amends 0198, 0246, 0264, 0351) |
+| [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md) | Chats that share a workspace start together, a setup's wait is recorded in parts, and a secret can be its setup's alone | Proposed (amends 0206, 0229, 0257, 0322, 0324, 0354, 0355) |
+| [0359](0359-a-projects-workflows-check-a-result-before-it-is-recorded.md) | A project's workflows check a result before it is recorded | Proposed (builds on 0355; amends 0323) |
+| [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md) | Warm spares and a shared cache store are host code | Proposed (amends 0349, 0334, 0336, 0208) |

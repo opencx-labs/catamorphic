@@ -341,10 +341,29 @@ by the Codex desktop app, which then owns the native writer lock.
 After machine loss, a local runner releases its outstanding calls and ends its
 harness process before the native thread is resumed. A surviving remote runner
 keeps its attempt and cursor while its machine is disconnected, then reattaches
-when it returns. A lost continuation can continue again after a later machine
-stop; each lost turn queues at most one continuation, and Stop or newer input
-still takes precedence. Codex's temporary workspace routing discovery failure
+when it returns. A continuation whose machine is lost can continue again after
+a later machine stop; each lost turn queues at most one continuation, and Stop
+or newer input still takes precedence. Codex's temporary workspace routing discovery failure
 uses the existing durable retry backoff when no work began.
+
+A turn that did not complete says why on its record (`turn.ending`, ADR 0357):
+`stopped` with who asked, `host_stopped`, `process_ended` with the exit code or
+signal, or `machine_lost`. Only `stopped` is someone's stop. A turn cut short by
+anything else is recovered as a lost machine's turn is: it continues by itself
+where its agent recovers by continuing, told what happened and that nobody asked
+it to stop; otherwise its error says what happened and the next turn's input
+begins with a note saying so. One whose harness had not begun it runs again as
+the same turn. Its harness is ended, never interrupted, so its own transcript
+records no user interrupt. A host shows the interrupted turn's `error.message`
+as the reason and never words such a turn as the person's stop.
+
+Quitting Work is not a recorded stop: it is `host_stopped`. A person who quits
+while an agent works gets that turn continued when Work reopens; stopping the
+turn first (Stop) is how they stop it. Restarts in a row keep continuing it, up
+to three continuations since the last message: the stop after that settles with
+the reason and the next message's turn is told, so a turn that ends Work itself
+cannot run again at every start. A continuation whose own process ends is not
+continued again. A lost machine's chain has no such cap.
 
 ## Switching agents
 

@@ -518,6 +518,96 @@ export class DockerClient {
     }
   }
 
+  /**
+   * A directory of a container as one tar stream, read as it arrives. The
+   * container need not run: Docker mounts its volumes to read them.
+   */
+  async getArchive(args: {
+    container: string;
+    path: string;
+  }): Promise<AsyncIterable<Buffer>> {
+    const path = `/containers/${encodeURIComponent(args.container)}/archive?path=${encodeURIComponent(args.path)}`;
+    const response = await new Promise<http.IncomingMessage>(
+      (resolve, reject) => {
+        const request = http.request(
+          {
+            ...this.target(),
+            method: "GET",
+            path,
+            headers: { host: "docker" },
+          },
+          resolve,
+        );
+        request.on("error", reject);
+        request.end();
+      },
+    );
+    if (response.statusCode === 200) return response;
+    const text = (await collect(response)).toString("utf8");
+    throw new DockerApiError(
+      response.statusCode ?? 502,
+      `Docker answered ${response.statusCode} reading an archive: ${errorMessage(parseJson(text), text)}`,
+    );
+  }
+
+  /**
+   * Extract a tar stream into a directory of a container, written as it
+   * arrives, keeping each entry's owner and mode. The container need not
+   * run.
+   */
+  async putArchive(args: {
+    container: string;
+    path: string;
+    archive: AsyncIterable<Uint8Array>;
+  }): Promise<void> {
+    const path = `/containers/${encodeURIComponent(args.container)}/archive?path=${encodeURIComponent(args.path)}`;
+    const answer = await new Promise<{ status: number; body: Buffer }>(
+      (resolve, reject) => {
+        const request = http.request(
+          {
+            ...this.target(),
+            method: "PUT",
+            path,
+            headers: {
+              host: "docker",
+              "content-type": "application/x-tar",
+              "transfer-encoding": "chunked",
+            },
+          },
+          (response) => {
+            collect(response).then(
+              (body) => resolve({ status: response.statusCode ?? 502, body }),
+              reject,
+            );
+          },
+        );
+        request.on("error", reject);
+        void (async () => {
+          for await (const chunk of args.archive)
+            if (!request.write(chunk))
+              await new Promise((drained) => request.once("drain", drained));
+          request.end();
+        })().catch((error: unknown) => {
+          request.destroy(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        });
+      },
+    );
+    if (answer.status >= 200 && answer.status < 300) return;
+    const text = answer.body.toString("utf8");
+    throw new DockerApiError(
+      answer.status,
+      `Docker answered ${answer.status} extracting an archive: ${errorMessage(parseJson(text), text)}`,
+    );
+  }
+
+  private target(): { socketPath: string } | { host: string; port: number } {
+    return "socketPath" in this.endpoint
+      ? { socketPath: this.endpoint.socketPath }
+      : { host: this.endpoint.host, port: this.endpoint.port };
+  }
+
   private send(args: {
     method: string;
     path: string;
@@ -645,6 +735,16 @@ export class DockerClient {
       });
     });
   }
+}
+
+/** A response's whole body. */
+function collect(response: http.IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    response.on("data", (chunk: Buffer) => chunks.push(chunk));
+    response.on("end", () => resolve(Buffer.concat(chunks)));
+    response.on("error", reject);
+  });
 }
 
 async function* frameIterator(args: {

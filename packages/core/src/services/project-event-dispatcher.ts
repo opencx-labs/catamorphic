@@ -4,6 +4,7 @@ import { getTracer, withSpan } from "@catamorphic/otel";
 import { type Kysely, sql } from "kysely";
 import { assertAgentSessionAccess } from "./agent-session-access.js";
 import type { TriggersService } from "./triggers-service.js";
+import type { WorkWakeups } from "./work-wakeups.js";
 import type { WorkflowEnablementsService } from "./workflow-enablements-service.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -20,6 +21,8 @@ export class ProjectEventDispatcher {
     private readonly db: Kysely<DB>,
     private readonly triggers: TriggersService,
     private readonly enablements: WorkflowEnablementsService,
+    /** Tells this process's workers a waited event's run is queued. */
+    private readonly wakeups?: WorkWakeups,
   ) {}
 
   async dispatch(input: { limit?: number } = {}): Promise<number> {
@@ -240,6 +243,10 @@ export class ProjectEventDispatcher {
               .where("event_id", "=", row.id)
               .where("lease_owner", "=", this.workerId)
               .execute();
+            // Its emitter waits (ADR 0355): the run's first job is claimed
+            // now, not at the end of a worker's quick wait, and the emitter
+            // sees its delivery made (ADR 0358).
+            if (row.waited) this.wakeups?.notify("waited");
             await this.db
               .updateTable("watchers")
               .set(({ ref }) => ({

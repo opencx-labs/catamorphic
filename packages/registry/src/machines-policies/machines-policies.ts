@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type {
   DesiredMachine,
+  MachineConnected,
   MachineFacts,
   MachinePlanFacts,
   MachinePrincipal,
@@ -19,6 +20,7 @@ import type {
  *   plan: compose(
  *     onePerPerson({ prefix: "desk", role: { project, role: "engineer" } }),
  *     onDemand({ prefix: "ci", max: 4, serves: (work) => work.pool.pool === "ci" }),
+ *     onePerChatKey({ prefix: "pr", project, spares: 2, environment: "review" }),
  *     stopWhenIdle({ minutes: 30 }),
  *     destroyStoppedAfter({ days: 14 }),
  *     replaceNeverEnrolled({ minutes: 20 }),
@@ -77,11 +79,15 @@ export function nameOf(value: string, limit = 40): string {
   return head ? `${head}-${hash}` : hash;
 }
 
-/** Whether a machine with these labels and principals would take this work. */
+/**
+ * Whether a machine with these labels and principals would take this work.
+ * A spare takes only its project's chats that have a key, and its fills.
+ */
 export function takes(
   machine: {
     labels?: Readonly<Record<string, string>>;
     for?: readonly MachinePrincipal[] | null;
+    spare?: boolean;
   },
   work: WaitingWork,
 ): boolean {
@@ -89,6 +95,7 @@ export function takes(
   if (!Object.entries(work.pool).every(([key, value]) => labels[key] === value))
     return false;
   if (machine.for === undefined || machine.for === null) return true;
+  if (machine.spare && work.kind !== "fill" && work.key === null) return false;
   return machine.for.some((principal) => {
     if ("user" in principal) return work.user === principal.user;
     if (work.user !== null || principal.project !== work.project) return false;
@@ -273,6 +280,17 @@ export function onDemand(
  * when its chat waits for one, and keeps it while `keep` says so (by
  * default, for as long as the machine exists: pair it with `stopWhenIdle`
  * and `destroyStoppedAfter`, or `dropWhenIdle`).
+ *
+ * `spares` keeps that many machines ready with no key, named
+ * `<prefix>-spare-<n>`, so a new chat does not wait for a machine to be
+ * made, its image built and its caches filled. Each is planned as a spare
+ * of the project: Work places the next new chat with a key there by itself
+ * and hands it the machine as it does, so no second key lands on it. The
+ * machine keeps its name and is that key's from then on, and the next plan
+ * names a new spare. Pair it with {@link prepareSpares} as the hook's
+ * `onConnected`, which prepares each machine for the Environment its chats
+ * run in; `environment` here only says in each spare's reason whether it
+ * is prepared yet.
  */
 export function onePerChatKey(
   config: {
@@ -282,35 +300,78 @@ export function onePerChatKey(
     serves?: (work: WaitingWork) => boolean;
     /** Whether a key that has a machine keeps it (a pull request still open). */
     keep?: (key: string) => boolean | Promise<boolean>;
-    /** At most this many machines; further keys wait (default 50). */
+    /** At most this many machines, spares included; further keys wait (default 50). */
     max?: number;
+    /** Machines kept ready with no key (default 0). */
+    spares?: number;
+    /** The Environment the project's chats run in, for a spare's reason. */
+    environment?: string;
     sizeFor?: (
       work: WaitingWork | undefined,
     ) => Readonly<Record<string, unknown>>;
   } & MachineShape,
 ): MachinePolicy {
+  const max = config.max ?? 50;
+  const spares = Math.max(0, Math.floor(config.spares ?? 0));
+  const mine = (machine: MachineFacts) =>
+    machine.managed && machine.name.startsWith(`${config.prefix}-`);
+  /** The key a machine is for: made for it, or a spare it took. */
+  const keyOf = (machine: MachineFacts): string | undefined => {
+    if (!mine(machine)) return undefined;
+    const [principal] = machine.for ?? [];
+    return principal &&
+      "key" in principal &&
+      principal.project === config.project &&
+      machine.for?.length === 1
+      ? principal.key
+      : undefined;
+  };
+  const isSpare = (machine: MachineFacts) => {
+    const [principal] = machine.for ?? [];
+    return (
+      mine(machine) &&
+      machine.spare &&
+      machine.for?.length === 1 &&
+      principal !== undefined &&
+      "project" in principal &&
+      principal.project === config.project
+    );
+  };
+  const warm = (machine: MachineFacts | undefined) =>
+    machine?.preparations.some(
+      (entry) =>
+        entry.status === "prepared" &&
+        entry.project === config.project &&
+        (config.environment === undefined ||
+          entry.environment === config.environment),
+    ) ?? false;
   return async ({ facts, machines }) => {
-    const keyOf = (machine: MachineFacts): string | undefined => {
-      if (!machine.managed || !machine.name.startsWith(`${config.prefix}-`))
-        return undefined;
-      const [principal] = machine.for ?? [];
-      return principal &&
-        "key" in principal &&
-        principal.project === config.project &&
-        machine.for?.length === 1
-        ? principal.key
-        : undefined;
-    };
     const planned = new Map<string, DesiredMachine>();
-    const entry = (
+    const keys = new Set<string>();
+    const keyed = (
+      name: string,
       key: string,
       options: Readonly<Record<string, unknown>>,
     ): DesiredMachine => ({
-      name: `${config.prefix}-${nameOf(key)}`,
+      name,
       for: [{ project: config.project, key }],
       ...shapeOf(config),
       options,
       reason: `For ${key}`,
+    });
+    const spare = (
+      name: string,
+      options: Readonly<Record<string, unknown>>,
+      fact?: MachineFacts,
+    ): DesiredMachine => ({
+      name,
+      for: [{ project: config.project }],
+      spare: true,
+      ...shapeOf(config),
+      options,
+      reason: warm(fact)
+        ? "A prepared spare: the next new chat takes it"
+        : "A spare being prepared: the next new chat takes it",
     });
     for (const machine of facts.machines) {
       const key = keyOf(machine);
@@ -321,25 +382,107 @@ export function onePerChatKey(
         !(await config.keep(key))
       )
         continue;
-      planned.set(key, entry(key, machine.options));
+      planned.set(machine.name, keyed(machine.name, key, machine.options));
+      keys.add(key);
     }
+    // The spares there are, prepared ones first; more than `spares` go.
+    const ready = facts.machines
+      .filter((machine) => isSpare(machine) && standing(machine))
+      .sort(
+        (left, right) =>
+          Number(warm(right)) - Number(warm(left)) ||
+          left.name.localeCompare(right.name),
+      )
+      .slice(0, spares);
+    for (const machine of ready)
+      planned.set(machine.name, spare(machine.name, machine.options, machine));
+    // A waiting chat lands on a spare by itself on its next try; one more
+    // than the spares can take gets a machine of its own.
+    let free = ready.length;
+    const names = new Set(facts.machines.map((machine) => machine.name));
     for (const work of facts.work) {
       if (
         work.project !== config.project ||
         work.user !== null ||
         work.key === null ||
-        planned.has(work.key) ||
-        planned.size >= (config.max ?? 50)
+        keys.has(work.key)
       )
         continue;
-      const candidate = entry(
+      const name = `${config.prefix}-${keyName(work.key)}`;
+      const candidate = keyed(
+        name,
         work.key,
         config.sizeFor?.(work) ?? config.options ?? {},
       );
-      if (takes(candidate, work) && (config.serves?.(work) ?? true))
-        planned.set(work.key, candidate);
+      if (!takes(candidate, work) || !(config.serves?.(work) ?? true)) continue;
+      if (free > 0) {
+        free -= 1;
+        keys.add(work.key);
+        continue;
+      }
+      if (planned.size >= max) continue;
+      planned.set(name, candidate);
+      keys.add(work.key);
+    }
+    // Spares about to be taken are replaced now rather than a pass later.
+    const taken = ready.length - free;
+    for (
+      let slot = 1, missing = spares + taken - ready.length;
+      missing > 0 && planned.size < max;
+      slot += 1
+    ) {
+      const name = `${config.prefix}-spare-${slot}`;
+      if (names.has(name) || planned.has(name)) continue;
+      planned.set(
+        name,
+        spare(name, config.sizeFor?.(undefined) ?? config.options ?? {}),
+      );
+      missing -= 1;
     }
     return [...machines, ...planned.values()];
+  };
+}
+
+/** A key's part of a machine name, never one a spare slot uses. */
+function keyName(key: string): string {
+  const name = nameOf(key);
+  return /^spare-\d+$/.test(name) ? nameOf(`key ${key}`) : name;
+}
+
+/**
+ * A machines hook's `onConnected` that prepares the machines one policy
+ * plans for an Environment as each connects: the Environment's image is
+ * built or pulled there and its caches filled, before any chat needs them.
+ * With `onePerChatKey({ spares })` this is what makes a spare a warm one.
+ * Work calls `onConnected` again until it resolves, and preparing again
+ * joins the preparation under way.
+ */
+export function prepareSpares(config: {
+  prefix: string;
+  project: string;
+  environment: string;
+}): (args: MachineConnected) => Promise<void> {
+  return async ({ machine, prepare }) => {
+    if (!machine.managed || !machine.name.startsWith(`${config.prefix}-`))
+      return;
+    const serves = (machine.for ?? []).some(
+      (principal) =>
+        "project" in principal && principal.project === config.project,
+    );
+    if (!serves) return;
+    await prepare({
+      project: config.project,
+      environment: config.environment,
+    });
+  };
+}
+
+/** Run several `onConnected` handlers in order, as one. */
+export function eachConnected(
+  ...handlers: ReadonlyArray<(args: MachineConnected) => Promise<void> | void>
+): NonNullable<MachinesHook["onConnected"]> {
+  return async (args) => {
+    for (const handler of handlers) await handler(args);
   };
 }
 
@@ -371,6 +514,8 @@ export function stopWhenIdle(
     machines.map((machine) => {
       const fact = factOf(facts, machine);
       if (!fact?.managed || machine.state !== undefined) return machine;
+      // A spare is idle by design: it waits for its chat.
+      if (machine.spare) return machine;
       if (config.only && !config.only(machine)) return machine;
       if (wanted(facts, machine)) return machine;
       const stopped =
@@ -412,6 +557,8 @@ export function dropWhenIdle(
     machines.filter((machine) => {
       const fact = factOf(facts, machine);
       if (!fact?.managed || wanted(facts, machine)) return true;
+      // A spare is idle by design: it waits for its chat.
+      if (machine.spare) return true;
       if (config.only && !config.only(machine)) return true;
       return !(
         (fact.state === "serving" || fact.state === "draining") &&

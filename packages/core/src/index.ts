@@ -200,6 +200,15 @@ export {
   cacheNote,
 } from "./services/cache-mounts.js";
 export {
+  type CacheArchiveKey,
+  CacheArchivesService,
+  CacheArchiveTooLargeError,
+  type CacheStore,
+  CacheTransferRefusedError,
+  cacheArchiveLimitBytes,
+  type SavedCacheArchive,
+} from "./services/cache-store.js";
+export {
   type CapabilityContext,
   type CapabilityProviderRuntime,
   CapabilityRegistry,
@@ -389,6 +398,7 @@ export {
   RecordedEventRefusedError,
 } from "./services/events-capability.js";
 export {
+  type AllocationPlacedHook,
   type AllocationReleaseReason,
   type EnvironmentAllocationPolicy,
   type EnvironmentSandbox,
@@ -460,6 +470,12 @@ export {
   httpUpstreamTarget,
   type LiveHttpGrant,
 } from "./services/http-gateway.js";
+export {
+  MACHINE_PREPARATION_ATTEMPTS,
+  MACHINE_PREPARATION_REFRESH_HOURS,
+  type MachinePreparationState,
+  MachinePreparationsService,
+} from "./services/machine-preparations.js";
 export {
   type GrantMembershipInput,
   type Membership,
@@ -899,6 +915,15 @@ export {
   pullRequestTool,
 } from "./services/sessions/pull-request-tool.js";
 export {
+  RESULT_CHECK_EVENT,
+  RESULT_CHECK_WAIT_MS,
+  RESULT_REFUSAL_LIMITS,
+  type ResultCheckOutcome,
+  ResultChecksService,
+  type ResultRefusal,
+  ResultRefusalError,
+} from "./services/sessions/result-checks.js";
+export {
   STREAM_MAX_PENDING_BYTES,
   STREAM_MAX_PENDING_EVENTS,
 } from "./services/sessions/session-feed.js";
@@ -927,9 +952,13 @@ export {
   subsessionTools,
 } from "./services/sessions/subsession-tools.js";
 export {
-  CONTINUATION_PROMPT,
-  steeredTurnId,
-} from "./services/sessions/turn-engine.js";
+  continuationPrompt,
+  cutShortMessage,
+  cutShortNote,
+  endingLine,
+  type UnaskedEnding,
+} from "./services/sessions/turn-endings.js";
+export { steeredTurnId } from "./services/sessions/turn-engine.js";
 export {
   humanizeSkillName,
   type ProjectSkill,

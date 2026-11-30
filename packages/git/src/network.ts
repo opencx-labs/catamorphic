@@ -1,13 +1,22 @@
-import nodeFs from "node:fs";
+import { getTracer, withSpan } from "@catamorphic/otel";
 import { MANAGED_BRANCH_PREFIX } from "@catamorphic/workflow/project-layout";
-import git from "isomorphic-git";
-import http from "isomorphic-git/http/node";
-import { type NativeGitAuth, nativeGit } from "./native-git.js";
+import {
+  gitErrorText,
+  type NativeGitAuth,
+  nativeGit,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
 import { isValidRefName } from "./ref-names.js";
 import type { GitCredentials } from "./types.js";
 
+const tracer = getTracer("@catamorphic/git");
+
 export interface CloneFromRemoteOptions {
-  native?: boolean;
+  /**
+   * The repository is a copy Work manages, not a person's own folder: one
+   * branch arrives, as the local `main`, with no remote of its own.
+   */
+  managed?: boolean;
   /** Directory that already holds an initialized (empty) git repo. */
   repoPath: string;
   url: string;
@@ -16,105 +25,125 @@ export interface CloneFromRemoteOptions {
   branch?: string;
 }
 
-function onAuthFor(credentials?: GitCredentials) {
-  return credentials
-    ? () => ({
-        username: credentials.username,
-        password: credentials.password,
-      })
-    : undefined;
+function authFor(opts: {
+  url: string;
+  credentials?: GitCredentials;
+}): NativeGitAuth | undefined {
+  return opts.credentials ? { ...opts.credentials, url: opts.url } : undefined;
 }
 
 /**
  * Populate a freshly-initialized repo from a network git remote (e.g. a
- * GitHub repository). The remote's history lands on the local `main` branch
- * regardless of the remote's branch name — catamorphic's internal sync
- * (`git-sync`, drafts, checkout seeding) assumes `main` throughout, so the remote
- * branch name is only remembered by the caller for push-back.
+ * GitHub repository), with the Git program: the history arrives as packs,
+ * whatever its size. A person's own folder becomes an ordinary clone on the
+ * remote's branch. A copy Work manages receives that one branch as its
+ * local `main` regardless of the remote's branch name: Work's internal sync
+ * (`git-sync`, drafts, checkout seeding) assumes `main` throughout, so the
+ * remote branch name is only remembered by the caller for push-back.
  *
  * Returns the checked-out sha and the remote's branch name.
  */
 export async function cloneFromRemote(
   opts: CloneFromRemoteOptions,
 ): Promise<{ sha: string; remoteBranch: string }> {
-  if (opts.native) {
-    const auth = opts.credentials
-      ? { ...opts.credentials, url: opts.url }
-      : undefined;
-    await nativeGit(opts.repoPath, ["remote", "add", "origin", opts.url]);
-    await nativeGit(opts.repoPath, ["fetch", "--tags", "origin"], auth);
-    const remoteBranch =
-      opts.branch ??
-      (
+  return withSpan(
+    {
+      tracer,
+      name: "git.clone",
+      attributes: { "catamorphic.git.managed": opts.managed ?? false },
+    },
+    async () => {
+      const auth = authFor(opts);
+      const transfer = { timeoutMs: TRANSFER_TIMEOUT_MS };
+      if (!opts.managed) {
+        await nativeGit(opts.repoPath, [
+          "remote",
+          "add",
+          "--end-of-options",
+          "origin",
+          opts.url,
+        ]);
         await nativeGit(
           opts.repoPath,
-          ["ls-remote", "--symref", "origin", "HEAD"],
+          ["fetch", "--tags", "origin"],
           auth,
-        )
-      ).match(/ref: refs\/heads\/(.+)\tHEAD/)?.[1];
-    if (!remoteBranch)
-      throw new Error("The repository has no default branch to check out");
-    await nativeGit(opts.repoPath, [
-      "checkout",
-      "-B",
-      remoteBranch,
-      "--track",
-      `origin/${remoteBranch}`,
-    ]);
-    await nativeGit(opts.repoPath, [
-      "symbolic-ref",
-      "refs/remotes/origin/HEAD",
-      `refs/remotes/origin/${remoteBranch}`,
-    ]);
-    return {
-      sha: (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim(),
-      remoteBranch,
-    };
-  }
-  await git.addRemote({
-    fs: nodeFs,
-    dir: opts.repoPath,
-    remote: "origin",
-    url: opts.url,
-    force: true,
-  });
-
-  const result = await git.fetch({
-    fs: nodeFs,
-    http,
-    dir: opts.repoPath,
-    remote: "origin",
-    ...(opts.branch ? { ref: opts.branch } : {}),
-    singleBranch: true,
-    tags: false,
-    onAuth: onAuthFor(opts.credentials),
-  });
-
-  const sha = result.fetchHead;
-  if (!sha) {
-    throw new Error(`Remote '${opts.url}' has no commits to clone`);
-  }
-  const remoteBranch =
-    opts.branch ??
-    (result.defaultBranch
-      ? result.defaultBranch.replace(/^refs\/heads\//, "")
-      : "main");
-
-  await git.writeRef({
-    fs: nodeFs,
-    dir: opts.repoPath,
-    ref: "refs/heads/main",
-    value: sha,
-    force: true,
-  });
-  await git.checkout({
-    fs: nodeFs,
-    dir: opts.repoPath,
-    ref: "main",
-    force: true,
-  });
-
-  return { sha, remoteBranch };
+          transfer,
+        );
+        const remoteBranch =
+          opts.branch ??
+          (
+            await nativeGit(
+              opts.repoPath,
+              ["ls-remote", "--symref", "origin", "HEAD"],
+              auth,
+            )
+          ).match(/ref: refs\/heads\/(.+)\tHEAD/)?.[1];
+        if (!remoteBranch)
+          throw new Error("The repository has no default branch to check out");
+        await nativeGit(opts.repoPath, [
+          "checkout",
+          "-B",
+          remoteBranch,
+          "--track",
+          `origin/${remoteBranch}`,
+        ]);
+        await nativeGit(opts.repoPath, [
+          "symbolic-ref",
+          "refs/remotes/origin/HEAD",
+          `refs/remotes/origin/${remoteBranch}`,
+        ]);
+        return {
+          sha: (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim(),
+          remoteBranch,
+        };
+      }
+      const remoteBranch =
+        opts.branch ??
+        (
+          await nativeGit(
+            opts.repoPath,
+            ["ls-remote", "--symref", "--end-of-options", opts.url, "HEAD"],
+            auth,
+          ).catch((error: unknown) => {
+            throw new Error(
+              `Could not reach the repository to clone it: ${gitErrorText(error)}`,
+            );
+          })
+        ).match(/ref: refs\/heads\/(.+)\tHEAD/)?.[1];
+      if (!remoteBranch || !isValidRefName(remoteBranch))
+        throw new Error(`Remote '${opts.url}' has no commits to clone`);
+      await nativeGit(
+        opts.repoPath,
+        [
+          "fetch",
+          "--quiet",
+          "--no-tags",
+          "--no-write-fetch-head",
+          // The copy is new and empty: its unborn `main` is what arrives.
+          "--update-head-ok",
+          "--end-of-options",
+          opts.url,
+          `+refs/heads/${remoteBranch}:refs/heads/main`,
+        ],
+        auth,
+        transfer,
+      ).catch((error: unknown) => {
+        throw new Error(
+          `Could not clone '${remoteBranch}' of the repository: ${gitErrorText(error)}`,
+        );
+      });
+      await nativeGit(
+        opts.repoPath,
+        ["reset", "--quiet", "--hard", "refs/heads/main"],
+        undefined,
+        transfer,
+      );
+      return {
+        sha: (await nativeGit(opts.repoPath, ["rev-parse", "HEAD"])).trim(),
+        remoteBranch,
+      };
+    },
+  );
 }
 
 /**
@@ -183,7 +212,6 @@ export function assertPushAllowed(input: {
  */
 export async function pushToRemote(opts: {
   repoPath: string;
-  native?: boolean;
   url: string;
   credentials?: GitCredentials;
   /** Who created the remote: attached remotes only accept Work's branches. */
@@ -195,7 +223,7 @@ export async function pushToRemote(opts: {
   force?: boolean;
   /**
    * Replace the branch only while it still holds `expected` (null: only
-   * while it does not exist). Native Git only.
+   * while it does not exist).
    */
   lease?: { expected: string | null };
 }): Promise<void> {
@@ -215,7 +243,7 @@ export async function pushToRemote(opts: {
   });
   if (opts.lease) {
     const expected = opts.lease.expected ?? "";
-    if (!opts.native || (expected && !/^[0-9a-f]{40,64}$/.test(expected)))
+    if (expected && !/^[0-9a-f]{40,64}$/.test(expected))
       throw new RemotePushRefusedError(
         remoteBranch,
         "a push with a lease names the commit it replaces.",
@@ -232,29 +260,20 @@ export async function pushToRemote(opts: {
     });
     return;
   }
-  if (opts.native) {
-    await nativeGit(
-      opts.repoPath,
-      [
-        "push",
-        ...(opts.force ? ["--force-with-lease"] : []),
-        opts.url,
-        `${ref}:refs/heads/${remoteBranch}`,
-      ],
-      opts.credentials ? { ...opts.credentials, url: opts.url } : undefined,
-    );
-    return;
-  }
-  await git.push({
-    fs: nodeFs,
-    http,
-    dir: opts.repoPath,
-    url: opts.url,
-    ref,
-    remoteRef: `refs/heads/${remoteBranch}`,
-    force: opts.force ?? false,
-    onAuth: onAuthFor(opts.credentials),
-  });
+  await nativeGit(
+    opts.repoPath,
+    [
+      "push",
+      "--quiet",
+      // No lease names what a plain force replaces: a remote given by its
+      // address has no tracking ref to compare with.
+      ...(opts.force ? ["--force"] : []),
+      "--end-of-options",
+      opts.url,
+      `${ref}:refs/heads/${remoteBranch}`,
+    ],
+    authFor(opts),
+  );
 }
 
 function pushWithLease(input: {
@@ -272,6 +291,7 @@ function pushWithLease(input: {
       "--porcelain",
       "--no-follow-tags",
       `--force-with-lease=${input.target}:${input.expected}`,
+      "--end-of-options",
       input.url,
       `${input.ref}:${input.target}`,
     ],
@@ -327,7 +347,7 @@ export async function pushOwnBranch(opts: {
   const target = `refs/heads/${remoteBranch}`;
   const listed = await nativeGit(
     opts.repoPath,
-    ["ls-remote", "--symref", opts.url, "HEAD", target],
+    ["ls-remote", "--symref", "--end-of-options", opts.url, "HEAD", target],
     auth,
   );
   const refs = new Map<string, string>();
@@ -426,8 +446,8 @@ function isStaleLease(error: unknown): boolean {
 }
 
 /**
- * Fetch a branch from a network remote into a tracking ref without touching
- * the working tree. Returns the fetched sha (null when the remote branch does
+ * Fetch a branch from a network remote without touching the working tree
+ * or any branch. Returns the fetched sha (null when the remote branch does
  * not exist).
  */
 export async function fetchFromRemote(opts: {
@@ -436,37 +456,41 @@ export async function fetchFromRemote(opts: {
   credentials?: GitCredentials;
   branch: string;
 }): Promise<{ sha: string | null }> {
-  // Disposable origin snapshots have no network remote/refspec. Keep this
-  // tracking namespace separate from the host's internal origin.
-  const remote = "catamorphic-network";
-  await git.addRemote({
-    fs: nodeFs,
-    dir: opts.repoPath,
-    remote,
-    url: opts.url,
-    force: true,
-  });
-  try {
-    const result = await git.fetch({
-      fs: nodeFs,
-      http,
-      dir: opts.repoPath,
-      url: opts.url,
-      remote,
-      ref: opts.branch,
-      remoteRef: opts.branch,
-      singleBranch: true,
-      tags: false,
-      onAuth: onAuthFor(opts.credentials),
-    });
-    return { sha: result.fetchHead };
-  } catch (err) {
-    if (
-      err instanceof git.Errors.NotFoundError &&
-      err.data.what === opts.branch
-    ) {
-      return { sha: null };
-    }
-    throw err;
-  }
+  if (!isValidRefName(opts.branch) || opts.branch.startsWith("-"))
+    throw new Error(`'${opts.branch}' is not a branch name`);
+  const auth = authFor(opts);
+  const listed = (
+    await nativeGit(
+      opts.repoPath,
+      ["ls-remote", "--end-of-options", opts.url, `refs/heads/${opts.branch}`],
+      auth,
+    )
+  ).trim();
+  const sha = listed.split(/\s+/)[0];
+  if (!sha || !/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(sha)) return { sha: null };
+  // Kept under a ref of Work's own, apart from the host's internal origin,
+  // so what was fetched stays reachable.
+  await nativeGit(
+    opts.repoPath,
+    [
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-write-fetch-head",
+      "--end-of-options",
+      opts.url,
+      `+refs/heads/${opts.branch}:refs/work/network/${opts.branch}`,
+    ],
+    auth,
+    { timeoutMs: TRANSFER_TIMEOUT_MS },
+  );
+  return {
+    sha: (
+      await nativeGit(opts.repoPath, [
+        "rev-parse",
+        "--verify",
+        `refs/work/network/${opts.branch}^{commit}`,
+      ])
+    ).trim(),
+  };
 }

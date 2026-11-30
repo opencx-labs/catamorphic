@@ -142,7 +142,6 @@ describe("opening a local repository", () => {
     await nativeGit(destination, ["init", "-b", "main"]);
     const cloned = await cloneFromRemote({
       repoPath: destination,
-      native: true,
       url: root,
     });
     expect(cloned.remoteBranch).toBe("feature");

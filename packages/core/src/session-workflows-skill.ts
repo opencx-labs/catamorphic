@@ -44,8 +44,10 @@ not this one), and that archiving the chat cancels it. Say it in plain words.
 Session event kinds: session.created, session.message-received, session.message-sent,
 session.turn-changed, session.state-changed, session.work-changed,
 session.authority-changed, session.result-recorded, session.workspace-changed,
-session.turn-stalled, session.request-opened, and session.workspace-setup (the
-one event a turn waits for, see "Setting a workspace up"). Config may select sessionId, agentId, statuses,
+session.turn-stalled, session.request-opened, and the two events something
+waits for: session.workspace-setup (a turn waits, see "Setting a workspace up")
+and session.result-check (an agent's submit_result call waits, see "Checking a
+result before it is recorded"). Config may select sessionId, agentId, statuses,
 workStatus, and (for results) names. Omitting sessionId observes authorized
 matching sessions in the project. Example: trigger("session.turn-changed", { sessionId: "actual-id",
 statuses: ["completed", "failed"] }). Never guess an id. Keyed chats carry their
@@ -272,15 +274,20 @@ export const closePullRequestChats = defineWorkflow(({ defineBoundary }) => ({
 ### Commands in a chat's workspace
 
 exec runs a shell command in a chat's workspace and answers { exitCode, stdout,
-stderr, durationMs, timedOut } (the last 16 000 characters of each stream, the
-chat's secret values masked), and outOfDisk when it failed while its machine
+stderr, durationMs, waitedMs, timedOut } (the last 16 000 characters of each
+stream, the chat's secret values masked; durationMs is how long the command
+ran, waitedMs how long the call waited before it started: for the workspace
+or a new sandbox, the program's copy and the workspace's network), and
+outOfDisk when it failed while its machine
 is short of disk or its output says no space was left. Name
 the chat by sessionId or key, pass command, in, idempotencyKey, and optionally
 cwd (beneath the checkout), env and timeoutSeconds (default 600, at most 14 400).
 in: "session" runs as the agent's commands do: the chat's network, grants and
 secrets, from its checkout, starting its workspace when it has none. in: "setup"
 runs as the Environment's setup does (on the setup's own network, with only the
-secrets setup.secrets names, no grants) and only from a run the chat's setup
+secrets setup.secrets names, no grants; a secret named there and not in the
+Environment's own secrets reaches setup alone, never a turn or a command in the
+session) and only from a run the chat's setup
 event started (below) while Work sets the workspace up, ending by the setup's
 own time; anywhere else it is refused. When the setup ends, whatever it started
 there is stopped. Installing new dependencies
@@ -464,6 +471,88 @@ export const prepareReview = defineWorkflow(({ defineBoundary }) => ({
 }));
 \`\`\`
 
+### Checking a result before it is recorded
+
+An agent whose definition declares results submits them with submit_result, and
+Work checks each value against its JSON Schema. A project workflow checks what
+a schema cannot say (a finding cites a file that is in the diff, a vote names
+the commit it looked at, a verdict has two confirming votes) by binding
+session.result-check in its own source: triggers:
+[trigger("session.result-check", { names: ["vote"] })], enabled as a project
+automation. No agent definition or manifest names it. Select results with
+names, an agent with agentId, or keyed chats with where on
+payload.session.key.
+
+When a value passes its schema, Work asks which project automations listen for
+it. With none, the result is recorded at once and nothing else happens. With
+some, Work records the event and the agent's submit_result call waits for
+every run it starts, at most a minute (less where the agent's client allows a
+tool call less). Input is the session event envelope: input.id,
+input.payload.sessionId (the chat that submitted, a subsession when one did),
+input.payload.session.key, and input.payload.detail { name, value (as the
+schema accepted it, so narrow it yourself), sessionId, turnId, attemptId,
+agentId, parentSessionId (the chat that started the submitting one, or null),
+input (the newest input the chat had taken in), commit (the workspace commit
+the turn began on) }. A subsession's result is its own event, so one binding
+with no sessionId checks a whole panel's.
+
+A workflow decides by an operation, never through what it returns:
+host["catamorphic.sessions"].refuseResult({ reason }) refuses the result its
+run was started to check. reason is for the agent (at most 2 000 characters):
+say what is wrong and what to send instead. It takes no sessionId: a run
+refuses only its own event's result, only when a project automation's run was
+started by that event, and only while the call still waits. Called from any
+other run, or after the wait ended, it fails. A run that ends without calling
+it lets the result through.
+
+- No run refused and every run completed: the result is recorded, and
+  session.result-recorded follows as for any result.
+- A run refused: nothing is recorded. The agent's call answers with each
+  reason and it may submit a corrected value in the same turn. Several
+  listening workflows all run, and one refusal refuses.
+- A run failed, was canceled or never started, or the minute passed (runs
+  still going are canceled): nothing is recorded, and the agent is told the
+  check did not finish and why. A broken check therefore stops results until
+  it is fixed: keep a check short (reads, no agents, no long commands), and
+  turn its automation off to let results through unchecked.
+
+A refused or unchecked result is not a result: read with include: ["results"],
+waits and parents never see it. The chat's log keeps a line saying which
+result was not recorded and why, and the event keeps the value. Every
+submission counts toward the 100 a turn may make. A member's own automation
+may bind the event too and hear it, but the call never waits for it and it
+cannot refuse. The same value submitted again while its check runs joins that
+check instead of starting another.
+
+\`\`\`typescript
+import { type BoundaryContext, defineWorkflow, type TriggerPayload, trigger } from "@catamorphic/workflow";
+
+/** @displayname Check votes */
+export const checkVotes = defineWorkflow(({ defineBoundary }) => ({
+  triggers: [trigger("session.result-check", { names: ["vote"] })],
+  steps: [
+    /** @displayname Check the commit a vote names */
+    defineBoundary({
+      run: ({ input, host }: BoundaryContext<TriggerPayload<"session.result-check">>) => {
+        const { value, commit } = input.payload.detail;
+        // The schema accepted the value; its type here is unknown.
+        const named = typeof value === "object" && value !== null && "commit" in value ? value.commit : undefined;
+        if (commit !== null && named === commit) return { refused: false };
+        return host["catamorphic.sessions"].refuseResult({
+          reason: "A vote names the commit it looked at. This workspace stands on " + (commit ?? "no commit") + ". Look at that commit and vote again with it in commit.",
+        });
+      },
+    }),
+  ],
+}));
+\`\`\`
+
+A check that needs the diff returns changedPaths from one boundary (with the
+event's detail in { state }) and refuses from the next; one that counts votes
+returns read({ sessionId: detail.parentSessionId ?? detail.sessionId, include:
+["results"], name: "vote", family: true }) and refuses a verdict with fewer
+than it needs.
+
 ### Turns that stop making progress
 
 read (and list) answer queued, the ids of the chat's turns waiting to run,
@@ -502,11 +591,15 @@ lines, kept for attempts that did not complete. Each attempt also has phases,
 how long each part of its preparation took: [{ phase, startedAt, endedAt }],
 oldest first, endedAt null while one runs, so a turn stuck preparing shows
 where. The phases, each where it applied: machine.wait (the chat waited for a
-machine), workspace.wait (another chat's turn was making or setting up the
-workspace they share), sandbox.create (its image pulled or built too),
+machine), workspace.wait (another chat's turn was changing the workspace they
+share: making its sandbox, setting it up, moving its base or changing what is
+delivered into it; a turn that finds it prepared records none),
+sandbox.create (its image pulled or built too),
 sandbox.start, workspace.checkout (the base commit), workspace.restore (the
-chat's saved work), setup.environment, setup.workflow (the time the turn
-waited for its setup event's runs), setup.personal,
+chat's saved work), setup.environment, setup.dispatch (from the setup event
+being recorded until every run it starts had begun), setup.workflow (the time
+those runs then took; each exec result of theirs says how long its command
+waited and ran), setup.personal,
 harness.start and harness.first-output (until the agent's first item). Time
 between phases is Work's own preparation. Keep the diagnostics as the evidence,
 not exec output: code the chat runs can forge what a command prints, and
@@ -698,7 +791,14 @@ sandboxes need it.
   state carries the chat's key, and through: "<messageId>" ends the
   transcript at that message, so a workflow on session.turn-changed reads
   exactly the reply the event's detail.resultMessageId names, even after
-  later turns.
+  later turns. A turn that ended without completing leaves a system line
+  after its messages saying who stopped it, or what cut it short when nobody
+  did (Work stopping, its process ending, its machine lost) and whether it
+  continued by itself: never read an unfinished turn as a person's stop
+  without that line saying so. session.turn-changed carries the same in
+  detail.ending ({ cause: "stopped", by } for someone's stop;
+  "host_stopped", "process_ended" or "machine_lost" when nobody stopped it),
+  null for a turn that completed.
 - read with include: ["results"] reads the typed values an agent submitted
   with submit_result (ADR 0323), newest first: { sessionId | key, name?,
   family?, turnId?, afterInput?, limit?, order? } (order: "oldest" reads the first submitted

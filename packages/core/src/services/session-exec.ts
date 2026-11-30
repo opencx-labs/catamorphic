@@ -54,7 +54,12 @@ import {
   SessionWorkspaceUnavailableError,
 } from "./session-workspace.js";
 import { EnvironmentCapacityError } from "./worker-capacity.js";
-import { narrowSandboxEgress } from "./workspace-setup.js";
+import {
+  endSetupProcesses,
+  narrowSandboxEgress,
+  SETUP_RUN_VARIABLE,
+  setupRunMarker,
+} from "./workspace-setup.js";
 
 const tracer = getTracer("@catamorphic/core");
 
@@ -136,7 +141,15 @@ export interface SessionExecResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  /** How long the command itself ran. */
   durationMs: number;
+  /**
+   * How long the call waited before its command started (ADR 0358): for
+   * the chat's workspace or a new sandbox (ADR 0355), the program's copy
+   * and the workspace's network. With `durationMs`, where a step's time in
+   * a workspace went.
+   */
+  waitedMs: number;
   timedOut: boolean;
   /**
    * Why it failed when the disk is to blame (ADR 0336): its machine is
@@ -584,6 +597,16 @@ export class SessionExecService {
         env: {
           ...(setup && args.in === "setup" ? setup.env : {}),
           ...(args.env ?? {}),
+          // Marked, so what it starts is found again when its setup ends
+          // (ADR 0358): nothing holding the setup's secrets runs on.
+          ...(args.in === "setup"
+            ? {
+                [SETUP_RUN_VARIABLE]: setupRunMarker({
+                  sandboxId: handle.sandboxId,
+                  part: action.id,
+                }),
+              }
+            : {}),
         },
       });
       const progress: ExecProgress = {
@@ -888,12 +911,20 @@ export class SessionExecService {
         },
       });
     }
-    if (!input.network) return;
     const sandbox = await this.deps.sessions.chatSandbox({
       projectId: input.projectId,
       sessionId: input.sessionId,
     });
     if (!sandbox) return;
+    // Nothing any part of the setup started runs on once it ended (ADR
+    // 0358): the chat's credentials and the agent arrive next. A failure
+    // fails the preparation, as a sandbox left wide does.
+    await endSetupProcesses({
+      provider: sandbox.provider,
+      sandboxId: sandbox.sandboxId,
+      projectDir: sandbox.projectDirectory,
+    });
+    if (!input.network) return;
     await this.withNetworkLock(shared.key, () =>
       narrowSandboxEgress({
         provider: sandbox.provider,
@@ -912,11 +943,23 @@ export class SessionExecService {
     action: ActionRow;
     args: SessionExecInput;
     progress: ExecProgress;
-    result: SessionExecResult;
+    result: Omit<SessionExecResult, "waitedMs">;
     /** The workspace it ran in, when it was reached. */
     handle?: SessionWorkspaceHandle;
   }): Promise<HostCallFollowOutcome> {
     const { action } = args;
+    // What a command in setup left running holds the setup's secrets in its
+    // environment (ADR 0358): ended with it, before its network narrows.
+    if (args.progress.in === "setup" && args.progress.sandboxId)
+      await this.endLeftovers({
+        action,
+        sandboxId: args.progress.sandboxId,
+      }).catch((error: unknown) =>
+        console.warn(
+          `[catamorphic] Could not end what a setup command left running in session ${action.session_id}`,
+          error,
+        ),
+      );
     if (args.progress.widening) await this.endWidening(args);
     const mask = await this.deps.sessions.chatSecretMask({
       tenantId: await this.tenantOf(action.project_id),
@@ -933,6 +976,12 @@ export class SessionExecService {
       : undefined;
     const result: SessionExecResult = {
       ...args.result,
+      // From the call to the command's start: what it waited for.
+      waitedMs: Math.max(
+        0,
+        Date.parse(args.progress.startedAt ?? args.progress.at) -
+          action.created_at.getTime(),
+      ),
       stdout: mask.text(args.result.stdout),
       stderr: mask.text(args.result.stderr),
       ...(outOfDisk ? { outOfDisk } : {}),
@@ -970,6 +1019,7 @@ export class SessionExecService {
               exitCode: result.exitCode,
               timedOut: result.timedOut,
               durationMs: result.durationMs,
+              waitedMs: result.waitedMs,
             },
           },
           causation: actor.causation,
@@ -987,6 +1037,27 @@ export class SessionExecService {
     return final.status === "completed"
       ? { status: "done", output: final.result }
       : { status: "failed", error: final.error ?? "The command failed" };
+  }
+
+  /**
+   * End what one command in setup left running in its sandbox, where the
+   * chat still works in that sandbox.
+   */
+  private async endLeftovers(input: {
+    action: ActionRow;
+    sandboxId: string;
+  }): Promise<void> {
+    const sandbox = await this.deps.sessions.chatSandbox({
+      projectId: input.action.project_id,
+      sessionId: input.action.session_id,
+    });
+    if (sandbox?.sandboxId !== input.sandboxId) return;
+    await endSetupProcesses({
+      provider: sandbox.provider,
+      sandboxId: sandbox.sandboxId,
+      projectDir: sandbox.projectDirectory,
+      part: input.action.id,
+    });
   }
 
   /**

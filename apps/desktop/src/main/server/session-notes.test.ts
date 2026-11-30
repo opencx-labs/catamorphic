@@ -43,6 +43,7 @@ function turn(id: string, ordinal: number, overrides: Partial<Turn>): Turn {
     providerThreadId: null,
     retryAt: null,
     cancellationRequested: false,
+    ending: null,
     error: null,
     outcome: null,
     checkpoint: { before: null, after: null },

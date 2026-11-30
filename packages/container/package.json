@@ -28,6 +28,7 @@
     "@catamorphic/workflow": "workspace:*"
   },
   "devDependencies": {
+    "@catamorphic/agent-protocol": "workspace:*",
     "@types/node": "^26.6.6"
   },
   "license": "Apache-2.0",

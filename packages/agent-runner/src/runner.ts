@@ -20,13 +20,19 @@ import {
   type RunnerFrame,
   SESSION_ID_ENV,
 } from "@catamorphic/agent-protocol/runner";
-import { SIGN_IN_SPECS, signInHarness, ToolGate } from "@catamorphic/sandbox";
+import {
+  localAnswerLeadMs,
+  SIGN_IN_SPECS,
+  STILL_WAITING_NOTE,
+  signInHarness,
+  ToolGate,
+} from "@catamorphic/sandbox";
 import { askUser } from "./ask-user.js";
 
-/** A frame before the runner numbers it. */
+/** A frame before the runner numbers and times it. */
 type UnsequencedFrame = RunnerFrame extends infer F
   ? F extends RunnerFrame
-    ? Omit<F, "seq">
+    ? Omit<F, "seq" | "at">
     : never
   : never;
 
@@ -46,6 +52,11 @@ export interface AttemptRunnerOptions {
    * themselves.
    */
   envFile?: (path: string) => Record<string, string> | undefined;
+  /**
+   * The runner's clock, in milliseconds, which only moves forward (ADR
+   * 0357): what frames and calls are timed on. Tests pass their own.
+   */
+  now?: () => number;
 }
 
 interface Pending<T> {
@@ -75,13 +86,16 @@ export class AttemptRunner {
   private exited = false;
   private killed = false;
   private callCounter = 0;
+  private readonly now: () => number;
   private resolveDone!: () => void;
   /** Settles after the `exit` frame was written. */
   readonly done = new Promise<void>((resolve) => {
     this.resolveDone = resolve;
   });
 
-  constructor(private readonly options: AttemptRunnerOptions) {}
+  constructor(private readonly options: AttemptRunnerOptions) {
+    this.now = options.now ?? (() => Math.round(performance.now()));
+  }
 
   /**
    * Its host is gone: no call can be answered any more. Unlike a normal
@@ -104,7 +118,9 @@ export class AttemptRunner {
   private emitFrame(frame: UnsequencedFrame): void {
     if (this.exited) return;
     this.seq += 1;
-    this.options.write(boundFrame({ ...frame, seq: this.seq } as RunnerFrame));
+    this.options.write(
+      boundFrame({ ...frame, seq: this.seq, at: this.now() } as RunnerFrame),
+    );
   }
 
   private emitEvent(event: HarnessEvent): void {
@@ -183,7 +199,7 @@ export class AttemptRunner {
           this.closeRequests(
             "The turn was interrupted before it was answered.",
           );
-          this.control?.interrupt(command.reason);
+          this.control?.interrupt({ cause: command.cause ?? "asked" });
           this.ack(frame.id);
           return;
         case "respond": {
@@ -333,7 +349,8 @@ export class AttemptRunner {
     if (this.abort.signal.aborted) return;
     this.abort.abort();
     this.closeRequests("The turn stopped.");
-    if (this.control) this.control.interrupt("stopped");
+    // Nobody asked the turn to stop: its host is letting the runner go.
+    if (this.control) this.control.interrupt({ cause: "host_stopped" });
     else this.exit();
   }
 
@@ -353,8 +370,21 @@ export class AttemptRunner {
     this.resolveDone();
   }
 
-  private call(call: HostCall): Promise<JsonValue | undefined> {
-    if (this.killed) return Promise.reject(new Error("The runner stopped"));
+  private call(
+    call: HostCall,
+    /** When the agent made it, when that was before now. */
+    calledAt?: number,
+  ): Promise<JsonValue | undefined> {
+    return this.place(call, calledAt).answer;
+  }
+
+  /** Send a host call: its answer, and its id while it waits for one. */
+  private place(
+    call: HostCall,
+    calledAt?: number,
+  ): { callId?: string; answer: Promise<JsonValue | undefined> } {
+    if (this.killed)
+      return { answer: Promise.reject(new Error("The runner stopped")) };
     // A call is never shortened (stored native state would be corrupted).
     const bytes = callLineBytes(call);
     if (bytes > RUNNER_LINE_MAX_BYTES) {
@@ -365,14 +395,52 @@ export class AttemptRunner {
         this.failAttempt(
           `${message} The conversation could not be stored, so the turn stopped.`,
         );
-      return Promise.reject(new Error(message));
+      return { answer: Promise.reject(new Error(message)) };
     }
     this.callCounter += 1;
     const callId = `c${this.callCounter}`;
-    return new Promise((resolve, reject) => {
+    const answer = new Promise<JsonValue | undefined>((resolve, reject) => {
       this.calls.set(callId, { resolve, reject });
-      this.emitFrame({ type: "call", callId, call });
+      this.emitFrame({
+        type: "call",
+        callId,
+        call,
+        calledAt: Math.min(calledAt ?? this.now(), this.now()),
+      });
     });
+    return { callId, answer };
+  }
+
+  /**
+   * A waiting tool's call (ADR 0357): its host's answer, or the runner's
+   * own just before the agent's client would give the call up, whichever
+   * comes first. The host's answer, when it arrives after, finds no call
+   * waiting and is acknowledged and dropped. Only a tool declared a wait
+   * is ever answered here: one with effects waits for its host, however
+   * long, so that nothing it did goes unreported.
+   */
+  private callWaitingTool(
+    call: Extract<HostCall, { kind: "tool" }>,
+    input: { calledAt: number; timeoutMs: number },
+  ): Promise<JsonValue | undefined> {
+    const answerAt =
+      input.calledAt + input.timeoutMs - localAnswerLeadMs(input.timeoutMs);
+    const { callId, answer } = this.place(call, input.calledAt);
+    // Refused before it was sent: nothing waits.
+    if (callId === undefined) return answer;
+    const timer = setTimeout(
+      () => {
+        const pending = this.calls.get(callId);
+        if (!pending) return;
+        this.calls.delete(callId);
+        pending.resolve({
+          content: [{ type: "text", text: STILL_WAITING_NOTE }],
+        });
+      },
+      Math.max(0, answerAt - this.now()),
+    );
+    timer.unref?.();
+    return answer.finally(() => clearTimeout(timer));
   }
 
   /** End the attempt as failed, for a reason the harness cannot recover from. */
@@ -448,14 +516,28 @@ export class AttemptRunner {
         // Work's own question tool is answered here, through the request
         // protocol, whichever harness calls it.
         if (input.name === ASK_USER_TOOL) return askUser(api, input);
-        const result = await this.call({
+        const call: Extract<HostCall, { kind: "tool" }> = {
           kind: "tool",
           name: input.name,
           input: input.input,
           ...(input.itemKey ? { itemKey: input.itemKey } : {}),
-        });
-        return toolResult(result);
+        };
+        const calledAt = Math.min(input.calledAt ?? this.now(), this.now());
+        const waits =
+          attempt.toolTimeoutMs !== undefined &&
+          attempt.hostTools.some(
+            (tool) => tool.name === input.name && tool.wait === true,
+          );
+        return toolResult(
+          waits && attempt.toolTimeoutMs !== undefined
+            ? await this.callWaitingTool(call, {
+                calledAt,
+                timeoutMs: attempt.toolTimeoutMs,
+              })
+            : await this.call(call, calledAt),
+        );
       },
+      now: () => this.now(),
       authorize: (input) =>
         gate.decide({
           server: input.server,

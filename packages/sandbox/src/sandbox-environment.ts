@@ -28,6 +28,12 @@ export const SANDBOX_CAPABILITIES = {
    */
   caches: "caches",
   /**
+   * Streams a cache generation out as an archive and in from one (ADR
+   * 0360): what lets a host's cache store keep what a trusted fill wrote
+   * and bring it back on another machine.
+   */
+  cacheArchives: "caches.archive",
+  /**
    * Runs an agent's commands in a container of their own beside the
    * agent's, sharing only the checkout (ADR 0332).
    */

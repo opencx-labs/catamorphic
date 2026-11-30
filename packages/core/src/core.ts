@@ -43,6 +43,10 @@ import { BatchExecutionHandler } from "./services/batch-execution-handler.js";
 import { BoundaryExecutionHandler } from "./services/boundary-execution-handler.js";
 import { CacheFillsService } from "./services/cache-fills.js";
 import {
+  CacheArchivesService,
+  type CacheStore,
+} from "./services/cache-store.js";
+import {
   type CapabilityProviderRuntime,
   CapabilityRegistry,
 } from "./services/capability-providers.js";
@@ -86,7 +90,10 @@ import {
 } from "./services/documents-service.js";
 import { environmentsCapability } from "./services/environments-capability.js";
 import { eventsCapability } from "./services/events-capability.js";
-import { ExecutionAllocationsService } from "./services/execution-allocations-service.js";
+import {
+  type AllocationPlacedHook,
+  ExecutionAllocationsService,
+} from "./services/execution-allocations-service.js";
 import { ExecutionEnvironmentsService } from "./services/execution-environments-service.js";
 import { ExecutionJobsService } from "./services/execution-jobs-service.js";
 import { ExecutionWorkerService } from "./services/execution-worker-service.js";
@@ -97,6 +104,7 @@ import {
   dbHttpGatewayStore,
   HttpGatewayService,
 } from "./services/http-gateway.js";
+import { MachinePreparationsService } from "./services/machine-preparations.js";
 import { MembershipsService } from "./services/memberships-service.js";
 import {
   dbModelGatewayStore,
@@ -158,6 +166,7 @@ import { SessionTerminalsService } from "./services/session-terminals-service.js
 import { SessionWaitsService } from "./services/session-waits-service.js";
 import { SessionWorkspaces } from "./services/session-workspaces.js";
 import { REQUEST_OPENED_EVENT } from "./services/sessions/request-events.js";
+import { ResultChecksService } from "./services/sessions/result-checks.js";
 import { SkillsService } from "./services/skills-service.js";
 import { TenantPoliciesService } from "./services/tenant-policies-service.js";
 import type {
@@ -197,7 +206,39 @@ export interface CatamorphicCoreConfig {
    * `retentionDays` (30 by default, as `WORK_VOLUME_RETENTION_DAYS`) is
    * evicted and never mounted again.
    */
-  caches?: { retentionDays?: number };
+  caches?: {
+    retentionDays?: number;
+    /**
+     * The host's cache store (ADR 0360): what a trusted fill wrote is saved
+     * there, and a machine that lacks a cache restores it from there before
+     * it fills from nothing. With none, every machine fills its own.
+     */
+    store?: CacheStore;
+    /**
+     * Where a machine streams one archive to or from: a URL of this host
+     * that serves `cacheArchives.receive` (PUT) and `cacheArchives.send`
+     * (GET). Required with `store`.
+     */
+    transferUrl?: (args: { transferId: string }) => string;
+    /**
+     * Whether a machine may take a project's own trusted work with no chat
+     * key (a cache fill, a preparation), as the host's placement would
+     * decide it, online or not. A fill or preparation that names a machine
+     * it does not admit is refused like one naming an unknown machine.
+     * Absent, every machine of the tenant admits every project.
+     */
+    machineAdmits?: (args: {
+      tenantId: string;
+      projectId: string;
+      machine: string;
+    }) => Promise<boolean> | boolean;
+  };
+  /**
+   * Host code run as an Allocation is placed on a machine, under the
+   * machine's row lock (ADR 0360): a host hands a spare machine to the
+   * first chat key placed on it here.
+   */
+  allocationPlaced?: AllocationPlacedHook;
   /**
    * How long this process's pollers (workflow and agent workers, event
    * delivery, live session streams) wait after a poll while no work was
@@ -500,6 +541,10 @@ export class CatamorphicCore {
   readonly executionAllocations: ExecutionAllocationsService;
   /** Environment caches and their trusted fills (ADR 0334). */
   readonly cacheFills: CacheFillsService;
+  /** The host's cache store and its transfers (ADR 0360); absent with no store. */
+  readonly cacheArchives: CacheArchivesService | undefined;
+  /** Machines prepared for an Environment before a chat needs them (ADR 0360). */
+  readonly machinePreparations: MachinePreparationsService;
   /** Work waiting for a machine (ADR 0258), the demand machine rules read. */
   readonly placementWaits: PlacementWaitsService;
   /** Moves the work of lost disposable machines (ADR 0190). */
@@ -563,6 +608,8 @@ export class CatamorphicCore {
   readonly sessionTerminals?: SessionTerminalsService;
   /** Workflows' commands in chats' workspaces (ADR 0324). */
   readonly sessionExec?: SessionExecService;
+  /** A project's checks of typed results before they are recorded (ADR 0359). */
+  readonly resultChecks?: ResultChecksService;
   /** Previews of servers running in a chat's workspace (ADR 0209). */
   readonly sessionPreviews?: SessionPreviewsService;
   readonly apps?: AppsService;
@@ -714,6 +761,18 @@ export class CatamorphicCore {
             args,
           });
         },
+        // A run refuses the result its event asks about (ADR 0359): only
+        // one that event started, while the submission waits for it.
+        refuseResult: async (context, args) => {
+          if (!this.resultChecks)
+            throw new Error("Coding agents are not configured");
+          requireAttemptTime(context);
+          return this.resultChecks.refuse({
+            projectId: context.projectId,
+            runId: context.runId,
+            args,
+          });
+        },
         deliver: async (context, args) => {
           if (!this.agentSessions) {
             throw new Error("Coding agents are not configured");
@@ -847,6 +906,7 @@ export class CatamorphicCore {
       environmentsCapability({
         // Constructed further down; resolved per call.
         cacheFills: () => this.cacheFills,
+        machinePreparations: () => this.machinePreparations,
         authorize: (context) => this.authorizeWorkflowHostCall(context),
       }),
       eventsCapability({
@@ -911,7 +971,9 @@ export class CatamorphicCore {
       this.db,
       this.projectManager,
     );
-    this.executionAllocations = new ExecutionAllocationsService(this.db);
+    this.executionAllocations = new ExecutionAllocationsService(this.db, {
+      ...(config.allocationPlaced ? { placed: config.allocationPlaced } : {}),
+    });
     this.placementWaits = new PlacementWaitsService(this.db, this.wakeups);
     this.sessionWaits = new SessionWaitsService(this.db);
     this.clientRunners = config.clientExecution
@@ -938,7 +1000,25 @@ export class CatamorphicCore {
     this.workspaceCheckouts = new WorkspaceCheckoutsService(this.db, {
       projectManager: this.projectManager,
     });
+    const cacheStore = config.caches?.store;
+    const transferUrl = config.caches?.transferUrl;
+    if (cacheStore && !transferUrl)
+      throw new Error(
+        "A cache store needs caches.transferUrl: where machines stream archives to and from this host",
+      );
+    this.cacheArchives =
+      cacheStore && transferUrl
+        ? new CacheArchivesService({
+            db: this.db,
+            store: cacheStore,
+            transferUrl,
+          })
+        : undefined;
     this.cacheFills = new CacheFillsService({
+      ...(this.cacheArchives ? { archives: this.cacheArchives } : {}),
+      ...(config.caches?.machineAdmits
+        ? { machineAdmits: config.caches.machineAdmits }
+        : {}),
       db: this.db,
       projectManager: this.projectManager,
       projectEnvironments: this.projectEnvironments,
@@ -948,6 +1028,12 @@ export class CatamorphicCore {
       secrets: () => this.secrets,
       retentionDays: config.caches?.retentionDays ?? 30,
       wakeups: this.wakeups,
+    });
+    this.machinePreparations = new MachinePreparationsService({
+      db: this.db,
+      cacheFills: this.cacheFills,
+      executionEnvironments: this.executionEnvironments,
+      executionAllocations: this.executionAllocations,
     });
     this.agentCapabilities = new AgentCapabilitiesService({
       db: this.db,
@@ -1281,6 +1367,34 @@ export class CatamorphicCore {
       // Read at call time: triggers are constructed further down.
       hostOnlyKind: (kind) => this.triggers?.isHostOnlyKind(kind) === true,
     });
+    // A machine gave room back (its cleanup destroyed a released
+    // workspace): queued runs that found no room are tried now, not at
+    // their backoff (ADR 0325). One pass at a time; a hint that comes
+    // during one asks for another, as the room it tells of may be newer
+    // than what that pass read.
+    const roomPass = { running: false, again: false };
+    const tryWaitingRuns = (): void => {
+      if (roomPass.running) {
+        roomPass.again = true;
+        return;
+      }
+      roomPass.running = true;
+      void this.runs
+        .startQueuedRuns({ roomFreed: true })
+        .catch((error: unknown) =>
+          console.warn(
+            "[catamorphic] Queued runs waiting for room were not tried at once",
+            error,
+          ),
+        )
+        .finally(() => {
+          roomPass.running = false;
+          if (!roomPass.again) return;
+          roomPass.again = false;
+          tryWaitingRuns();
+        });
+    };
+    this.wakeups.subscribe("capacity", tryWaitingRuns);
     const hostCallFollowers = new HostCallFollowers();
     hostCallFollowers.register({
       prefix: SESSION_EXEC_WAIT_PREFIX,
@@ -1437,6 +1551,7 @@ export class CatamorphicCore {
         });
       },
       wakeups: this.wakeups,
+      makeRunAvailable: (input) => executionJobs.makeRunAvailable(input),
     });
     const waitedEvents = this.waitedEvents;
     this.publishedRevisions = new PublishedRevisionsService({
@@ -1665,6 +1780,14 @@ export class CatamorphicCore {
         events: this.waitedEvents,
         end: (input) => sessionExec.endSetup(input),
       });
+      // A result an agent submits is an event project workflows bind
+      // too (ADR 0359): the call waits for the runs it starts.
+      this.resultChecks = new ResultChecksService({
+        db: this.db,
+        events: this.waitedEvents,
+        log: this.agentSessions.log,
+      });
+      this.agentSessions.setResultChecks(this.resultChecks);
       this.sessionPreviews = new SessionPreviewsService({
         db: this.db,
         sessions: this.agentSessions,
@@ -1710,14 +1833,26 @@ export class CatamorphicCore {
       console.warn("[catamorphic] Cache fills did not dispatch", error);
       return 0;
     });
+    // Machines are prepared for their Environments the same way (ADR 0360).
+    const preparing = await this.machinePreparations
+      .dispatch()
+      .catch((error: unknown) => {
+        console.warn(
+          "[catamorphic] Machine preparations did not dispatch",
+          error,
+        );
+        return 0;
+      });
     return (
       advanced +
       cleaned +
       filling +
+      preparing +
       (await new ProjectEventDispatcher(
         this.db,
         this.triggers,
         this.workflowEnablements,
+        this.wakeups,
       ).dispatch(input))
     );
   }

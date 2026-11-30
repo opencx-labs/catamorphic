@@ -35,6 +35,11 @@ export interface ExecutionWorkerOptions {
    * the host's `idlePollMs`; without either it waits `pollIntervalMs`.
    */
   idlePollIntervalMs?: number;
+  /**
+   * How often each loop runs upkeep: reclaiming expired leases, draining
+   * exhausted jobs, and the maintenance pass. Defaults to 5 seconds.
+   */
+  maintenanceSweepMs?: number;
   kinds?: readonly ExecutionJobKind[];
 }
 
@@ -186,6 +191,8 @@ export class ExecutionWorkerService {
         pollIntervalMs: options.pollIntervalMs ?? 500,
         idlePollIntervalMs:
           options.idlePollIntervalMs ?? this.pacing.idlePollMs,
+        maintenanceSweepMs:
+          options.maintenanceSweepMs ?? MAINTENANCE_SWEEP_INTERVAL_MS,
         kinds: options.kinds ?? ALL_JOB_KINDS,
       }),
     );
@@ -221,6 +228,7 @@ export class ExecutionWorkerService {
     leaseSeconds: number;
     pollIntervalMs: number;
     idlePollIntervalMs?: number;
+    maintenanceSweepMs: number;
     kinds: readonly ExecutionJobKind[];
   }): Promise<void> {
     const { signal } = args.controller;
@@ -231,6 +239,9 @@ export class ExecutionWorkerService {
       signal,
       wakeups: this.pacing.wakeups,
       topic: "execution",
+      // A job somebody is blocked on (a waited event's run, ADR 0358) is
+      // claimed at once, not at the end of a quick wait.
+      urgentTopic: "waited",
     });
     let consecutiveFailures = 0;
     while (!signal.aborted) {
@@ -276,9 +287,10 @@ export class ExecutionWorkerService {
    */
   private async sweepMaintenance(args: {
     swept: { at: number };
+    maintenanceSweepMs: number;
   }): Promise<void> {
     const now = Date.now();
-    if (now - args.swept.at >= MAINTENANCE_SWEEP_INTERVAL_MS) {
+    if (now - args.swept.at >= args.maintenanceSweepMs) {
       args.swept.at = now;
       await this.jobs.requeueExpired({ limit: 100 });
       await this.drainExhausted();
@@ -340,12 +352,16 @@ export class ExecutionWorkerService {
     claimLimit: number;
     leaseSeconds: number;
     pollIntervalMs: number;
+    maintenanceSweepMs: number;
     kinds: readonly ExecutionJobKind[];
     swept: { at: number };
     pacer: PollPacer;
   }): Promise<void> {
     const { signal } = args.controller;
-    await this.sweepMaintenance({ swept: args.swept });
+    await this.sweepMaintenance({
+      swept: args.swept,
+      maintenanceSweepMs: args.maintenanceSweepMs,
+    });
     const claimedAt = performance.now();
     const claimed = await this.jobs.claim({
       workerId: args.workerId,
@@ -394,6 +410,16 @@ export class ExecutionWorkerService {
     signal: AbortSignal;
   }): Promise<void> {
     await this.runClaimedJob(args).catch(() => undefined);
+    this.hintRunMoved();
+  }
+
+  /**
+   * Tell whoever in this process waits for a run (a waited event's
+   * emitter, ADR 0358) that one moved on: a step of it began, or a job of
+   * it was processed. A hint, never the record: the waiter reads Postgres.
+   */
+  hintRunMoved(): void {
+    this.pacing.wakeups?.notify("runs");
   }
 
   /**

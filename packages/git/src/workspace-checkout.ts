@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { nativeGit } from "./native-git.js";
+import {
+  initManagedRepository,
+  nativeGit,
+  nativeGitEnvironment,
+} from "./native-git.js";
 
 /*
  * A workspace's base as a Git remote (ADR 0353). A sandbox fetches the
@@ -60,12 +64,11 @@ export async function openCheckoutSource(opts: {
   const directory = await fs.mkdtemp(path.join(tmpdir(), "work-checkout-"));
   const dispose = () => fs.rm(directory, { recursive: true, force: true });
   try {
-    await nativeGit(directory, [
-      "init",
-      "--bare",
-      "--quiet",
-      ...(opts.commit.length === 64 ? ["--object-format=sha256"] : []),
-    ]);
+    await initManagedRepository({
+      path: directory,
+      bare: true,
+      objectFormat: opts.commit.length === 64 ? "sha256" : "sha1",
+    });
     await fs.writeFile(
       path.join(directory, "objects", "info", "alternates"),
       `${objects}\n`,
@@ -112,12 +115,16 @@ async function* uploadPack(opts: {
   request?: AsyncIterable<Uint8Array>;
   signal?: AbortSignal;
 }): AsyncGenerator<Uint8Array> {
-  const { GIT_PROTOCOL: _version, ...env } = process.env;
+  // Work's own environment for the source it made: nothing inherited, so
+  // no `GIT_PROTOCOL` either.
   const child = spawn(
     "git",
     ["upload-pack", "--stateless-rpc", ...opts.args, opts.directory],
     {
-      env: { ...env, GIT_OPTIONAL_LOCKS: "0" },
+      env: await nativeGitEnvironment({
+        cwd: opts.directory,
+        managed: true,
+      }),
       stdio: ["pipe", "pipe", "ignore"],
     },
   );

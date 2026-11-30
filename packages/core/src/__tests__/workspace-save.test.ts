@@ -7,9 +7,12 @@ import {
   currentSessionWork,
   FsBackend,
   FsRemoteBackend,
+  InMemoryObjectStore,
   nativeGit,
+  ObjectRemoteBackend,
   OriginDraftRepo,
   ProjectManager,
+  type RemoteBackend,
 } from "@catamorphic/git";
 import { LocalProcessSandboxProvider } from "@catamorphic/local-process";
 import type { SandboxProvider } from "@catamorphic/sandbox";
@@ -98,6 +101,8 @@ interface Claim {
   path: string;
   mode: "100644" | "100755" | "120000" | "000000";
   content?: string;
+  /** Name this object instead of sending `content`: one it does not hold. */
+  oid?: string;
 }
 
 /** A raw Git object a hostile sandbox writes: any type, any bytes. */
@@ -153,7 +158,9 @@ function lyingSandbox(input: {
       .trim();
   const written = input.claims.map((claim) => ({
     ...claim,
-    oid: claim.mode === "000000" ? ZERO : hash(claim.content ?? ""),
+    oid:
+      claim.oid ?? (claim.mode === "000000" ? ZERO : hash(claim.content ?? "")),
+    sent: claim.oid === undefined && claim.mode !== "000000",
   }));
   const manifest = hash(
     Buffer.concat(
@@ -179,7 +186,7 @@ function lyingSandbox(input: {
   const head = forged.at(-1) ?? null;
   const pack = git(
     ["pack-objects", "--stdout", "-q"],
-    `${[...written.flatMap((claim) => (claim.mode === "000000" ? [] : [claim.oid])), manifest, ...forged].join("\n")}\n`,
+    `${[...written.flatMap((claim) => (claim.sent ? [claim.oid] : [])), manifest, ...forged].join("\n")}\n`,
   ).toString("base64");
   const commands: string[] = [];
   const unused = () => {
@@ -1062,3 +1069,236 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     });
   });
 });
+
+/**
+ * A session's copy borrows its origin's objects (ADR 0356), so another
+ * chat's checkpoint and a member's draft can be read there by id. Reading
+ * is not owning: a save may name as new only what its own pack brings.
+ */
+describe.each([
+  ["bare repositories on disk", "disk"],
+  ["an object store", "store"],
+] as const)(
+  "a save that names what is somebody else's, on a host that keeps origins in %s",
+  (_name, kind) => {
+    const projectId = "7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d";
+    const sessionId = "5e551011-0000-4000-8000-0000000000aa";
+    const otherSession = "5e551011-0000-4000-8000-0000000000bb";
+    let dir: string;
+    let manager: ProjectManager;
+    let remote: RemoteBackend;
+    let base: string;
+    /** Another chat's checkpoint, and the file only it holds. */
+    let theirCheckpoint: string;
+    let theirBlob: string;
+    /** A member's draft commit, written to the origin and on no branch. */
+    let theirDraft: string;
+    let forges = 0;
+
+    beforeAll(async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "catamorphic-foreign-"));
+      remote =
+        kind === "disk"
+          ? new FsRemoteBackend(path.join(dir, "origins"))
+          : new ObjectRemoteBackend({
+              store: new InMemoryObjectStore(),
+              cachePath: path.join(dir, "origin-cache"),
+            });
+      manager = new ProjectManager(
+        new FsBackend(path.join(dir, "copies")),
+        remote,
+      );
+      const repo = await manager.create(TENANT, projectId, {
+        initialFiles: { "README.md": "hello\n" },
+      });
+      await repo.dispose();
+      base = await manager.mainCommit({ tenantId: TENANT, projectId });
+      for (const id of [sessionId, otherSession])
+        await manager.setSessionBase({
+          tenantId: TENANT,
+          projectId,
+          sessionId: id,
+          commit: base,
+        });
+      // The other chat saves a file of its own.
+      const theirs = await manager.openSession({
+        tenantId: TENANT,
+        projectId,
+        sessionId: otherSession,
+      });
+      await theirs.writeFile("secret.txt", "their secret\n");
+      await theirs.dispose();
+      theirCheckpoint = await manager.checkpointSession({
+        tenantId: TENANT,
+        projectId,
+        sessionId: otherSession,
+        message: "Their work",
+        author: { name: "Work", email: "system@work.software" },
+        base,
+      });
+      const peek = await manager.openSession({
+        tenantId: TENANT,
+        projectId,
+        sessionId: otherSession,
+      });
+      theirBlob = (
+        await nativeGit(peek.repoPath, ["rev-parse", "HEAD:secret.txt"])
+      ).trim();
+      await peek.dispose();
+      theirDraft = await remote.withOrigin(
+        TENANT,
+        projectId,
+        async (origin) => {
+          const blob = await origin.writeObject({
+            type: "blob",
+            data: new TextEncoder().encode("a draft nobody published\n"),
+          });
+          const tree = await origin.writeObject({
+            type: "tree",
+            data: treeEntry("100644", "draft.txt", blob),
+          });
+          return origin.writeObject({
+            type: "commit",
+            data: rawCommit(tree, [base]),
+          });
+        },
+      );
+      // This chat's copy is refreshed, as before any save: it now reads
+      // whatever its origin holds.
+      await manager.openSession({
+        tenantId: TENANT,
+        projectId,
+        sessionId,
+        refresh: true,
+      });
+    }, 60_000);
+
+    afterAll(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const save = (input: {
+      claims?: readonly Claim[];
+      history?: { objects: readonly Forged[]; branch?: string };
+      answer?: (output: string) => string;
+    }) => {
+      forges += 1;
+      const sandbox = lyingSandbox({
+        forge: path.join(dir, `forge-${forges}`),
+        claims: input.claims ?? [],
+        ...(input.history ? { history: input.history } : {}),
+        ...(input.answer ? { answer: input.answer } : {}),
+      });
+      return saveSessionWorkspace({
+        provider: sandbox.provider,
+        projectManager: manager,
+        tenantId: TENANT,
+        projectId,
+        sessionId,
+        base,
+        sandboxProviderId: "s",
+        projectDir,
+        message: "Save the workspace",
+        author: { name: "Work", email: "system@work.software" },
+      });
+    };
+    const stillOnBase = async () => {
+      const work = await manager.sessionWork({
+        tenantId: TENANT,
+        projectId,
+        sessionId,
+        base,
+      });
+      expect(work.head).toBe(base);
+    };
+
+    it("refuses a HEAD that is another chat's checkpoint or a member's draft, with or without a pack", async () => {
+      for (const foreign of [theirCheckpoint, theirDraft]) {
+        // The sandbox says its branch stands there, and sends nothing of it.
+        await expect(
+          save({
+            answer: (output) =>
+              output.replace(/\t-\t-\n/, `\t${foreign}\tfeature/x\n`),
+          }),
+          foreign,
+        ).rejects.toBeInstanceOf(SandboxSyncError);
+        // The same with no pack at all: "nothing changed, HEAD moved".
+        await expect(
+          save({
+            answer: () =>
+              `work-sync\t${EMPTY_TREE}\t-\t0\t${foreign}\tfeature/x\nchunk\t\n`,
+          }),
+          foreign,
+        ).rejects.toThrow(/did not arrive with the save/);
+      }
+      await stillOnBase();
+    });
+
+    it("refuses a commit of its own that builds on one, or whose folder names their file", async () => {
+      const tree: Forged = { type: "tree", content: () => new Uint8Array() };
+      for (const foreign of [theirCheckpoint, theirDraft])
+        await expect(
+          save({
+            history: {
+              branch: "feature/x",
+              objects: [
+                tree,
+                {
+                  type: "commit",
+                  content: ([empty = ""]) => rawCommit(empty, [foreign]),
+                },
+              ],
+            },
+          }),
+          foreign,
+        ).rejects.toThrow(/did not arrive with them/);
+      await expect(
+        save({
+          history: {
+            branch: "feature/x",
+            objects: [
+              {
+                type: "tree",
+                content: () => treeEntry("100644", "taken.txt", theirBlob),
+              },
+              {
+                type: "commit",
+                content: ([named = ""]) => rawCommit(named, [base]),
+              },
+            ],
+          },
+        }),
+      ).rejects.toThrow(/did not arrive with them/);
+      // A changed file named by their file's id, with no content sent.
+      await expect(
+        save({
+          claims: [{ path: "taken.txt", mode: "100644", oid: theirBlob }],
+        }),
+      ).rejects.toThrow(/lacks a file it names/);
+      await stillOnBase();
+    });
+
+    it("keeps a HEAD that moved back to a commit the chat already stands on", async () => {
+      const tree: Forged = { type: "tree", content: () => new Uint8Array() };
+      const forward = await save({
+        history: {
+          branch: "feature/x",
+          objects: [
+            tree,
+            {
+              type: "commit",
+              content: ([empty = ""]) => rawCommit(empty, [base]),
+            },
+          ],
+        },
+      });
+      expect(forward.work.head).not.toBe(base);
+      // Back on its base, bringing nothing.
+      const back = await save({
+        answer: () =>
+          `work-sync\t${EMPTY_TREE}\t-\t0\t${base}\tfeature/x\nchunk\t\n`,
+      });
+      expect(back.work.head).toBe(base);
+    });
+  },
+);

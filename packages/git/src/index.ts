@@ -2,18 +2,20 @@ export { CheckoutRemoteBackend } from "./checkout-remote-backend.js";
 export { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 export { FsBackend } from "./fs-backend.js";
 export { FsOriginRepo, FsRemoteBackend } from "./fs-remote-backend.js";
-export {
-  fetchRemote,
-  PushNotFastForwardError,
-  pull,
-  push,
-} from "./git-sync.js";
+export { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
+export { fetchRemote, PushNotFastForwardError, push } from "./git-sync.js";
 export { InMemoryObjectStore } from "./in-memory-object-store.js";
 export { migrateWorkflowToProject } from "./migrate-workflow.js";
 export {
+  assertNativeGit,
   discoverLocalFolder,
+  gitErrorText,
   hasLocalGit,
+  initManagedRepository,
   type LocalFolder,
+  markManagedRepository,
+  type NativeGitAuth,
+  NativeGitUnavailableError,
   nativeGit,
 } from "./native-git.js";
 export { NativeProjectRepo } from "./native-project-repo.js";
@@ -71,7 +73,6 @@ export {
   PROJECT_GITIGNORE,
   ProjectManager,
 } from "./project-manager.js";
-export { ProjectRepoImpl } from "./project-repo.js";
 export { RefMovedError } from "./ref-moved-error.js";
 export {
   assertValidRefName,
@@ -127,6 +128,7 @@ export {
   type WorkspaceBase,
 } from "./workspace-mirror.js";
 export {
+  assertHeldCommit,
   assertSavedPath,
   assertSavedTree,
   parseSavedChanges,

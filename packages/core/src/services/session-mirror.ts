@@ -22,6 +22,7 @@ import {
   admissionPolicy,
   type ExecutionEnvironmentsService,
 } from "./execution-environments-service.js";
+import { RESULT_CHECK_EVENT } from "./sessions/result-checks.js";
 import { type SessionLog, SessionLogGapError } from "./sessions/session-log.js";
 import { itemFromRow } from "./sessions/session-rows.js";
 
@@ -287,6 +288,9 @@ export async function writeSessionMirror({
         !event.kind.startsWith("session.")
       )
         throw new AccessDeniedError();
+      // A result's check is asked and answered where the agent submitted
+      // it (ADR 0359): nobody here waits for this one.
+      if (event.kind === RESULT_CHECK_EVENT) continue;
       const snapshot = event.payload.session;
       // A recorded result is announced only for an item this side accepted,
       // with that item's own fields, and as the pusher's doing.

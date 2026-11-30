@@ -76,6 +76,9 @@ and `where`, `session-workflows` keyed chats and workspaces.
 In `review`, `pool` places the chats on machines
 labeled `pool=review`. A host can plan one machine per review chat with
 `onePerChatKey` from `machines-policies`, or a shared pool for the project.
+Its `spares` option keeps machines prepared for pull requests not opened
+yet (image built, cache filled), and a host cache store lets a new machine
+restore the cache instead of filling it.
 The `machines-ec2` and `machines-hetzner` packs supply cloud operations. The image brings Git, Node, Bun, pnpm,
 and Docker; `containers` lets the agent run the change's services with
 Docker Compose inside its own sandbox. The agent's sandbox reaches only the
@@ -107,7 +110,14 @@ whichever lockfile the change has, and pulls the Compose file's images
 (one it cannot pull is left for the agent to report); replace it with the
 repository's own install, and add every host the install reaches (a
 private registry and the secret it needs in `setup.secrets`, a binary
-host such as `binaries.prisma.sh`, another image registry). A setup that
+host such as `binaries.prisma.sh`, another image registry). A secret named
+in `setup.secrets` and not in the Environment's own `secrets` reaches the
+setup alone, never the agent that reads the change. Work masks it in the
+setup's log and ends what the setup left running, and that is all it can
+do: the setup runs in a checkout of the pull request, so the change's own
+install scripts run with the secret and can write it anywhere. A setup
+with secrets must not run them: install with `--ignore-scripts`, and have
+the command delete what it wrote (`trap 'rm -f .npmrc' EXIT`). A setup that
 fails runs again before every turn, each time in a new sandbox, so a host
 missing from the list costs every turn. With a setup network the
 Environment keeps no volumes: what the pull request's install scripts write
@@ -206,6 +216,24 @@ loads, and text over 4,096 code points where a pattern applies is refused.
 The shipped ones say "not blank" as `\S`, which means what the poster's own
 check means.
 
+A rule a schema cannot say is a workflow of your own (ADR 0359): bind
+`session.result-check` in its source, with `names` selecting the results it
+checks, and turn it on as a project automation. Work then asks it before it
+records a matching result, the reviewer's and its subagents' alike, and the
+`submit_result` call waits for its run, at most a minute. Its input carries
+the value and who submitted it (`detail.sessionId`, `detail.parentSessionId`,
+`detail.commit`). It refuses with
+`host["catamorphic.sessions"].refuseResult({ reason })`, and the reviewer
+reads the reason and submits again; a run that ends without refusing lets
+the result through. A finding that cites a file outside the diff
+(`changedPaths`), a vote that names another commit than the one its turn
+began on, a verdict with too few confirming votes (`read` with `include:
+["results"]` and `family: true`) are checked this way. A check that fails or
+runs past the minute leaves the result unrecorded and tells the reviewer the
+check did not finish, so keep it short, and turn the automation off to let
+results through unchecked while it is broken. This pack ships none: the
+poster's own validation in `review-report.ts` stays what guards GitHub.
+
 Its `stall` (`{ "minutes": 20 }`) is how long a review turn may make no
 progress (nothing from its harness but log lines, no model call) before Work
 records a stall and emits `session.turn-stalled` (ADR 0333). Its subagents'
@@ -229,6 +257,15 @@ set, 100 at most. A spawn over the limit is refused, not queued: the
 reviewer is told to wait for one to finish or stop one, then start the
 next. Set it to the fan-out the doctrine asks for, such as
 `"delegation": { "maxConcurrentChildren": 6 }`.
+
+Subagents started together start together (ADR 0358). One that finds the
+workspace prepared (the same sandbox, base, setup and secrets its parent's
+turn left) waits behind nobody and makes a few calls into the sandbox for
+its own start. Read a turn's attempts to see where a slow start went: its
+`workspace.wait` phase is recorded only when a change to the workspace was
+under way (its setup, a moved base, a turn its owner did not write), and
+`setup.dispatch` and `setup.workflow` say how long the setup workflow's run
+took to start and to run.
 
 The sandbox's limits do not grow with the fan-out. Every subagent's
 commands run in the one command container, which `requirements.resources`
@@ -404,6 +441,10 @@ until someone stops it. For each stall it:
    `MAX_RESTARTS` (2) restarts of a turn it stops that turn instead
    (`interrupt` with its `turnId`), and `postReviews` marks the commit
    `action_required`: "The review turn was stopped before it finished."
+   When the turn's record says why it ended (`detail.ending` on
+   `session.turn-changed`), the line says it instead: who stopped it, or
+   what cut it short when nobody did (Work stopping, its process ending, a
+   lost machine), in which case Work continues it where it can.
    A stopped turn that had already submitted its review for the head
    publishes that review instead.
 

@@ -143,6 +143,11 @@ export interface EnvironmentProvider {
      * a requirement: a machine that reports no disk still takes it.
      */
     fill?: { storageMb: number };
+    /**
+     * The Environment's name, so a host can prefer a machine prepared for
+     * it (ADR 0360). Never a requirement.
+     */
+    environment?: string;
   }):
     | Promise<EnvironmentRuntimeBinding | undefined>
     | EnvironmentRuntimeBinding
@@ -180,7 +185,10 @@ export type NodeAccess =
  * user, or for a project's own work that one project), 2 for one shared
  * with other named users, projects or keys, 3 for a node open to anyone,
  * undefined when the node does not take the work. A member's work never
- * lands on a node opened only to projects or keys.
+ * lands on a node opened only to projects or keys. A cache fill (`fill`)
+ * is the project's own trusted work with no chat key: a node that is for
+ * one of the project's keys takes it too, since that key's sandboxes mount
+ * what it writes (ADR 0360).
  */
 export type AccessTier = 0 | 1 | 2 | 3;
 
@@ -191,6 +199,8 @@ export function accessTier(args: {
   projectId?: string;
   /** The chat key of a project's own chat. */
   chatKey?: string;
+  /** A cache fill of the project (ADR 0334). */
+  fill?: boolean;
 }): AccessTier | undefined {
   const { access, owner } = args;
   if (access.everyone) return 3;
@@ -207,7 +217,10 @@ export function accessTier(args: {
       (entry) => entry.project === args.projectId && entry.key === args.chatKey,
     );
   const project = access.projects.includes(args.projectId);
-  if (!keyed && !project) return undefined;
+  const filled =
+    args.fill === true &&
+    access.keys.some((entry) => entry.project === args.projectId);
+  if (!keyed && !project && !filled) return undefined;
   if (principals > 1) return 2;
   return keyed ? 0 : 1;
 }

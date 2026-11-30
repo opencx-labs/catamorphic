@@ -46,6 +46,7 @@ export function sessionLogFixture(db: Kysely<DB>) {
           retryAt: null,
           cancellationRequested: false,
           error: null,
+          ending: null,
           outcome: null,
           checkpoint: { before: null, after: null },
           continuationOf: null,

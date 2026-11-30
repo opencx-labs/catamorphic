@@ -127,6 +127,34 @@ it("never ends a quick wait early, so a run of hints polls no faster than its qu
   expect(await waited(wait)).toBe(50);
 });
 
+it("ends any wait at once on an urgent hint, and starts the next poll at once when one came mid-poll (ADR 0358)", async () => {
+  vi.useFakeTimers();
+  const wakeups = new WorkWakeups();
+  const pacer = new PollPacer({
+    quickMs: 1_000,
+    idleMs: 5_000,
+    signal: running(),
+    wakeups,
+    topic: "events",
+    urgentTopic: "waited",
+  });
+  // A quick wait, which an ordinary hint never ends.
+  pacer.busy();
+  const quick = pacer.wait();
+  await vi.advanceTimersByTimeAsync(100);
+  wakeups.notify("events");
+  await vi.advanceTimersByTimeAsync(100);
+  wakeups.notify("waited");
+  expect(await waited(quick)).toBe(0);
+  // The hint that ended it is spent: the next wait is an ordinary one.
+  expect(await waited(pacer.wait())).toBe(1_000);
+  // One that arrives while a poll is in flight: the poll may have missed
+  // the work, so the next wait ends at once, and only that one.
+  wakeups.notify("waited");
+  expect(await waited(pacer.wait())).toBe(0);
+  expect(await waited(pacer.wait())).toBe(1_000);
+});
+
 it("ends an idle wait when known work falls due, never sooner than a quick one", async () => {
   vi.useFakeTimers();
   const pacer = new PollPacer({

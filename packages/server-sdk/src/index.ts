@@ -169,8 +169,10 @@ export type { DB } from "@catamorphic/db";
 export { createDatabase, migrateToLatest } from "@catamorphic/db";
 export type { ProjectPathResolver } from "@catamorphic/git";
 export {
+  assertNativeGit,
   FsBackend,
   FsRemoteBackend,
+  NativeGitUnavailableError,
   ObjectRemoteBackend,
   ProjectManager,
 } from "@catamorphic/git";

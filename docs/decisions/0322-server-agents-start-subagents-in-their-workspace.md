@@ -1,6 +1,6 @@
 # 0322 — Agents on a server start subagents, which share their workspace by default
 
-- **Status:** Accepted (amends 0090, 0202, 0278; amended by [0345](0345-one-pull-request-tool.md): the pull request tool is defined once in core the same way)
+- **Status:** Accepted (amends 0090, 0202, 0278; amended by [0345](0345-one-pull-request-tool.md): the pull request tool is defined once in core the same way; by [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md): a turn that finds its workspace prepared starts without the claim, which only a change to the workspace takes)
 - **Date:** 2026-11-17
 
 ## Context

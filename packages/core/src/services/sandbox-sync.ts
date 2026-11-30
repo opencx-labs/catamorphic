@@ -1,7 +1,7 @@
 import {
+  assertHeldCommit,
   isSessionBranchName,
   NativeProjectRepo,
-  nativeGit,
   OriginDraftRepo,
   type ProjectManager,
   ReceivedPack,
@@ -133,7 +133,7 @@ export async function syncSandboxChanges(opts: {
             pack,
             // A person's own folder follows links; a copy Work manages
             // never does, so it keeps every link as it was.
-            containLinks: repo instanceof NativeProjectRepo,
+            containLinks: repo instanceof NativeProjectRepo && !repo.managed,
           });
         }
       } finally {
@@ -215,17 +215,13 @@ export async function saveSessionWorkspace(opts: {
             })
           : undefined;
         if (head !== recorded.head) {
-          await save.pack?.unpackHistory({ repoPath, head, known });
-          // A HEAD that moved to a commit already kept brings no pack.
-          await nativeGit(repoPath, [
-            "cat-file",
-            "-e",
-            `${head}^{commit}`,
-          ]).catch(() => {
-            throw new WorkspaceSaveError(
-              "the branch stands on a commit that did not arrive with the save",
-            );
-          });
+          // What the branch gained came in the pack and was checked there.
+          // A HEAD that brought nothing must be a commit the session
+          // already stands on or came from: one that merely exists in the
+          // copy may be anyone's, since the copy borrows its origin.
+          if (save.pack)
+            await save.pack.unpackHistory({ repoPath, head, known });
+          else await assertHeldCommit({ repoPath, commit: head, known });
         }
         return { work, ...(tree ? { tree } : {}) };
       } catch (error) {

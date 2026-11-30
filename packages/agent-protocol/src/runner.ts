@@ -26,7 +26,7 @@ import type {
 } from "./model.js";
 
 /** Bumped on any incompatible change to frames, commands or {@link AttemptStart}. */
-export const RUNNER_PROTOCOL_VERSION = 3;
+export const RUNNER_PROTOCOL_VERSION = 4;
 
 /**
  * The session an attempt's harness process works for, and its project, in
@@ -121,6 +121,14 @@ export interface HostToolDescriptor {
   inputSchema: JsonObject;
   /** Server key the tool is offered under (`workspace` unless set). */
   server?: string;
+  /**
+   * The tool only waits and reads, and keeps no place between calls: a
+   * call made again after its answer was lost repeats nothing and misses
+   * nothing. The runner answers such a call itself just before the
+   * agent's client would give it up (ADR 0357). Never set for a tool with
+   * effects.
+   */
+  wait?: boolean;
 }
 
 /** Per-tool permission rules for one MCP server; see `@catamorphic/sandbox`. */
@@ -253,6 +261,13 @@ export interface AttemptStart {
   >;
   mcpServers: Record<string, McpServerSpec>;
   hostTools: HostToolDescriptor[];
+  /**
+   * How long the harness's own client waits for a host tool's answer
+   * before it gives the call up, in milliseconds (ADR 0351). The runner
+   * answers a waiting tool ({@link HostToolDescriptor.wait}) itself just
+   * before then (ADR 0357). Absent: the client waits as long as it takes.
+   */
+  toolTimeoutMs?: number;
   /** Locally installed plugin directories the harness may load natively. */
   plugins: Array<{ name: string; path: string }>;
   /** Extra environment for the harness process (no credentials unless the host's own). */
@@ -297,7 +312,11 @@ export type RunnerCommand =
       kind: "steer";
       input: { itemId: string; text: string; attachments: AgentAttachment[] };
     }
-  | { kind: "interrupt"; reason?: string }
+  /**
+   * Stop the turn. `cause` says whether someone asked (ADR 0357); absent,
+   * someone did.
+   */
+  | { kind: "interrupt"; cause?: InterruptCause }
   | { kind: "respond"; requestKey: string; response: RuntimeRequestResponse }
   /**
    * End the call waiting on a request without an answer, leaving the
@@ -313,6 +332,16 @@ export type RunnerCommand =
     }
   /** End the runner: interrupt what runs, then exit. */
   | { kind: "stop" };
+
+/**
+ * Why a running turn is told to stop (ADR 0357). `asked`: a person, or
+ * work on a person's behalf, asked for it, and the harness may record it
+ * as its user's interrupt. `host_stopped`: nobody asked; Work is stopping
+ * or letting the runner go. The harness then ends the turn without
+ * writing into its own transcript that its user interrupted it, since the
+ * agent reads that transcript when the thread resumes.
+ */
+export type InterruptCause = "asked" | "host_stopped";
 
 export interface RunnerCommandFrame {
   id: string;
@@ -426,7 +455,27 @@ export type HarnessEvent =
        * through this turn names it.
        */
       ref?: NativeRef;
+      /**
+       * The harness's own process ended before the turn did and nobody
+       * had asked it to stop (ADR 0357): its exit code or signal where
+       * known. Reported with `failed`.
+       */
+      process?: { exitCode?: number; signal?: string };
     };
+
+/**
+ * A harness process's exit as `turn.completed` reports it (ADR 0357): its
+ * code or the signal that ended it, whichever is known.
+ */
+export function processExit(input: {
+  code?: number | null;
+  signal?: string | null;
+}): { exitCode?: number; signal?: string } {
+  return {
+    ...(typeof input.code === "number" ? { exitCode: input.code } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Host calls (runner → host, answered by `host_result`)
@@ -450,7 +499,13 @@ export type HostCall =
 // ---------------------------------------------------------------------------
 // Frames (runner → host)
 
-export type RunnerFrame = { seq: number } & (
+/**
+ * `at` is when the runner wrote the frame, in milliseconds on a clock of
+ * its own that only moves forward (ADR 0357): it means nothing beside
+ * another machine's clock, only beside this runner's other frames. A host
+ * tells how old a call is from the frame that reached it soonest.
+ */
+export type RunnerFrame = { seq: number; at: number } & (
   | {
       type: "hello";
       protocol: number;
@@ -459,7 +514,16 @@ export type RunnerFrame = { seq: number } & (
     }
   | { type: "ack"; commandId: string; error?: string }
   | { type: "event"; event: HarnessEvent }
-  | { type: "call"; callId: string; call: HostCall }
+  | {
+      type: "call";
+      callId: string;
+      call: HostCall;
+      /**
+       * When the agent made the call, on the clock of `at`: earlier than
+       * `at` when the runner decided the call's policy first.
+       */
+      calledAt: number;
+    }
   | {
       type: "exit";
       /** Present when the attempt ended normally; absent on a crash report. */
@@ -578,7 +642,15 @@ export interface AttemptHost {
     name: string;
     input: JsonValue;
     itemKey?: string;
+    /**
+     * When the agent made the call, from {@link AttemptHost.now}, when
+     * that was before this (the call's policy was decided first): what its
+     * client's limit counts from (ADR 0357).
+     */
+    calledAt?: number;
   }): Promise<HostToolResult>;
+  /** The runner's clock, for {@link AttemptHost.callTool}'s `calledAt`. */
+  now(): number;
   /**
    * Decide a tool call by the attempt's policy (ADR 0054): allow and deny
    * answer at once; ask opens an approval and waits for the person.
@@ -631,8 +703,12 @@ export interface AttemptControl {
     text: string;
     attachments: AgentAttachment[];
   }): Promise<boolean>;
-  /** Ask the harness to stop; it still reports `turn.completed`. */
-  interrupt(reason?: string): void;
+  /**
+   * Ask the harness to stop; it still reports `turn.completed`. When
+   * nobody asked for the stop (`host_stopped`), it ends the turn without
+   * recording a user's interrupt in its own transcript (ADR 0357).
+   */
+  interrupt(input: { cause: InterruptCause }): void;
   /** Settles once `turn.completed` was emitted and the harness has let go. */
   finished: Promise<void>;
 }

@@ -1055,9 +1055,16 @@ function gitHttpBackend(args: {
   request.pipe(child.stdin);
   let head = Buffer.alloc(0);
   let started = false;
+  // A large pack is read only as fast as the client takes it, so none of
+  // it waits in this process.
+  const send = (chunk: Buffer) => {
+    if (response.write(chunk)) return;
+    child.stdout.pause();
+    response.once("drain", () => child.stdout.resume());
+  };
   child.stdout.on("data", (chunk: Buffer) => {
     if (started) {
-      response.write(chunk);
+      send(chunk);
       return;
     }
     head = Buffer.concat([head, chunk]);
@@ -1075,7 +1082,7 @@ function gitHttpBackend(args: {
     response.writeHead(status, headers);
     started = true;
     const rest = head.subarray(end + 4);
-    if (rest.length > 0) response.write(rest);
+    if (rest.length > 0) send(rest);
   });
   child.stdout.on("end", () => {
     // A backend that printed no headers failed: answer rather than hang.

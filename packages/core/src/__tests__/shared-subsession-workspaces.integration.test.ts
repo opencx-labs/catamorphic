@@ -71,11 +71,20 @@ const git = async (cwd: string, args: string[]) =>
     ])
   ).stdout.trim();
 
+/** Every try at a replica claim, by the claim's name, as the database saw it. */
+const claimsTried: string[] = [];
 const db = new Kysely<DB>({
   dialect: new PGliteDialect({
     pglite: new PGlite({ extensions: { pgcrypto } }),
   }),
   plugins: [new WithSchemaPlugin("catamorphic_shared_subsessions")],
+  log: (event) => {
+    if (event.level !== "query") return;
+    if (!/^insert into [^ ]*"replica_claims"/.test(event.query.sql)) return;
+    for (const parameter of event.query.parameters)
+      if (typeof parameter === "string" && parameter.includes(":"))
+        claimsTried.push(parameter);
+  },
 });
 const identity: Identity = {
   tenantId: "33333333-3333-4333-8333-333333333333",
@@ -163,6 +172,20 @@ describe("subagents of a server agent (ADR 0322)", () => {
   let pullRequestHead: string;
   let sessions: AgentSessionsService;
   let machine: LocalProcessSandboxProvider;
+  /**
+   * What a test watches of the calls into one sandbox: each is counted by
+   * its method, and every call of `hold` waits at a gate until the test
+   * opens it, so the test sees who is inside a call at once.
+   */
+  let watch:
+    | {
+        sandboxId: string;
+        calls: string[];
+        hold: string;
+        held: Array<() => void>;
+        open: boolean;
+      }
+    | undefined;
   const allocations = new ExecutionAllocationsService(db);
 
   const session = (id: string) =>
@@ -186,6 +209,42 @@ describe("subagents of a server agent (ADR 0322)", () => {
         "finalizing",
       ])
       .executeTakeFirst());
+
+  /** A chat's turn is with its agent: prepared, its harness running. */
+  const atWork = async (id: string) =>
+    Boolean(
+      await db
+        .selectFrom("agent_turns")
+        .select("id")
+        .where("session_id", "=", id)
+        .where("status", "=", "running")
+        .executeTakeFirst(),
+    );
+
+  /**
+   * None of these subagents owes its parent a result. A result is told
+   * after the subagent's own turn ended, and telling it starts a turn of
+   * the parent's (or joins the one it works on): until then the subagent's
+   * delegation stays running, with nobody at work for a moment.
+   */
+  const told = async (...ids: string[]) =>
+    !(await db
+      .selectFrom("agent_delegations")
+      .select("id")
+      .where("target_session_id", "in", ids)
+      .where("status", "=", "running")
+      .executeTakeFirst());
+
+  /**
+   * These chats rest and nothing is on its way to wake one: every result
+   * among them was told, then none has a turn unfinished. Asked in that
+   * order, so the turn a result started is already there to be seen.
+   */
+  const rested = async (...ids: string[]) => {
+    if (!(await told(...ids))) return false;
+    for (const id of ids) if (!(await idle(id))) return false;
+    return true;
+  };
 
   /** The agent's replies, oldest first. */
   const replies = async (id: string) =>
@@ -322,6 +381,41 @@ describe("subagents of a server agent (ADR 0322)", () => {
     machine = ownedSandboxes.track(
       new LocalProcessSandboxProvider({ root: path.join(tmpDir, "machine") }),
     );
+    // The machine as a test watches it (`watch`): nothing changes unless a
+    // test asks.
+    const sandboxOfCall = (args: unknown[]) => {
+      const [first] = args;
+      if (typeof first === "string") return first;
+      const named: unknown =
+        typeof first === "object" && first !== null
+          ? Reflect.get(first, "sandboxId")
+          : undefined;
+      return typeof named === "string" ? named : undefined;
+    };
+    const watched = <T extends object>(target: T): T =>
+      new Proxy(target, {
+        get(inner, property, receiver) {
+          const value: unknown = Reflect.get(inner, property, receiver);
+          if (property === "processes" && value && typeof value === "object")
+            return watched(value);
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            const call = () => Reflect.apply(value, inner, args);
+            const watching = watch;
+            if (
+              !watching ||
+              typeof property !== "string" ||
+              sandboxOfCall(args) !== watching.sandboxId
+            )
+              return call();
+            watching.calls.push(property);
+            if (property !== watching.hold || watching.open) return call();
+            return new Promise<void>((resolve) => {
+              watching.held.push(resolve);
+            }).then(call);
+          };
+        },
+      });
     const binding: EnvironmentRuntimeBinding = {
       descriptor: {
         id: "machine",
@@ -333,7 +427,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
         capabilities: [],
         resources: {},
       },
-      sandboxProvider: machine,
+      sandboxProvider: watched(machine),
     };
     const projectEnvironments = new ProjectEnvironmentsService(
       db,
@@ -411,7 +505,20 @@ describe("subagents of a server agent (ADR 0322)", () => {
         ],
       },
     };
-    const agents = [agent, publisher, sealed, analyst, strict];
+    // A coordinator that starts a whole panel at once, as a pull request
+    // reviewer does.
+    const coordinator: RegisteredCodingAgent = {
+      ...agent,
+      id: "coordinator",
+      delegation: {
+        enabled: true,
+        maxConcurrentChildren: 30,
+        agents: [
+          { agent: "self", model: "any", effort: "any", delegate: false },
+        ],
+      },
+    };
+    const agents = [agent, publisher, sealed, analyst, strict, coordinator];
     sessions = new AgentSessionsService(db, {
       hostId: "shared-subsessions-host",
       // Short, so a claim another replica takes is noticed at once.
@@ -494,10 +601,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
     await until("the child's result reaches its parent", async () =>
       (await replies(parent.id)).some((reply) => reply.includes("Docs")),
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
 
     // The parent's Allocation and sandbox: nothing admitted, made or set up.
     const childRow = await session(child.session.id);
@@ -537,20 +641,18 @@ describe("subagents of a server agent (ADR 0322)", () => {
         sessions.createSubsession(identity, projectId, parent.id, {
           task: "Second look",
         }),
-        // Still working when the child reports, so its result steers in
-        // rather than starting a turn that would set up again.
+        // At work until it hears the child's result, however long that
+        // takes: the result joins this turn rather than starting one that
+        // would set up again.
         sessions.sendMessage(
           identity,
           projectId,
           parent.id,
-          "[[wait 4000]] First look",
+          "[[until-heard Second look]] First look",
         ),
       ]);
       expect(first.turn.status).toBe("completed");
-      await until(
-        "both rest",
-        async () => (await idle(parent.id)) && (await idle(child.session.id)),
-      );
+      await until("both rest", () => rested(parent.id, child.session.id));
       // One run of setup for this workspace build, not one per session.
       expect(await setupRuns()).toBe(before + 1);
       const times = (await fs.readFile(stamps, "utf8"))
@@ -632,10 +734,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       parent.id,
       { task: "First look" },
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const before = await session(parent.id);
     await allocations.release({
       identity,
@@ -657,10 +756,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       "the child's later turn ran",
       async () => (await replies(child.session.id)).length >= 2,
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const parentAfter = await session(parent.id);
     const childAfter = await session(child.session.id);
     expect(parentAfter.allocation_id).not.toBe(before.allocation_id);
@@ -712,10 +808,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       parent.id,
       { task: "First look" },
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     expect(calls).toHaveLength(1);
     const before = await session(parent.id);
     await allocations.release({
@@ -738,10 +831,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       "the child's later turn ran",
       async () => (await replies(child.session.id)).length >= 2,
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     // The setup's event was the parent's workspace's, not the child's.
     expect(calls).toHaveLength(2);
     const again = calls[1];
@@ -801,10 +891,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       parent.id,
       { task: "First look" },
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     expect(calls).toBe(1);
     const childTurn = sessions.sendMessage(
       identity,
@@ -822,21 +909,112 @@ describe("subagents of a server agent (ADR 0322)", () => {
           .executeTakeFirst(),
       ),
     );
-    // The setup is due again, as after an edit to it, while the child works.
+    // The setup is due again, as after an edit to it, while the child
+    // works: the sandbox records none, and the workspace is no longer
+    // prepared with it (ADR 0358).
     await machine.executeCommand(
       await sandboxOf(parent.id),
       "rm -f .work-session/setup.done",
       { cwd: "/workspace" },
     );
+    await db
+      .updateTable("execution_allocations")
+      .set({ workspace_prepared: null })
+      .where("id", "=", (await session(parent.id)).allocation_id ?? "")
+      .execute();
     // Its grants stay: the parent's turn sets nothing up meanwhile.
     await sessions.sendMessage(identity, projectId, parent.id, "Next");
     expect(calls).toBe(1);
     expect((await childTurn).turn.status).toBe("completed");
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     // With no other turn there, the next one runs it.
+    await sessions.sendMessage(identity, projectId, parent.id, "And now");
+    expect(calls).toBe(2);
+  }, 120_000);
+
+  it("runs no such setup beside a turn that found the workspace prepared and is about to work in it (ADR 0358)", async () => {
+    let calls = 0;
+    sessions.setSetupHooks(
+      setupHooks({
+        record: async () => {
+          calls += 1;
+        },
+      }),
+    );
+    const parent = await sessions.create(identity, projectId, {
+      workspace: { ref: "pr" },
+      environment: "prepared",
+    });
+    await sessions.sendMessage(identity, projectId, parent.id, "Look around");
+    const child = await sessions.createSubsession(
+      identity,
+      projectId,
+      parent.id,
+      { task: "First look" },
+    );
+    await until("both rest", () => rested(parent.id, child.session.id));
+    expect(calls).toBe(1);
+    // The child's next turn joins the prepared workspace and is held there,
+    // still preparing: its harness has not started.
+    const service = sessions as unknown as {
+      keepConnectionGrants(sessionId: string): Promise<void>;
+    };
+    const held: { release: () => void } = { release: () => {} };
+    const holding = new Promise<void>((resolve) => {
+      held.release = resolve;
+    });
+    const original = service.keepConnectionGrants.bind(sessions);
+    const grants = vi
+      .spyOn(service, "keepConnectionGrants")
+      .mockImplementation(async (sessionId) => {
+        if (sessionId === child.session.id) await holding;
+        return original(sessionId);
+      });
+    try {
+      const childTurn = sessions.sendMessage(
+        identity,
+        projectId,
+        child.session.id,
+        "Keep looking",
+      );
+      await until("the child's turn joined the workspace", async () =>
+        Boolean(
+          await db
+            .selectFrom("agent_turn_attempts")
+            .innerJoin(
+              "agent_turns",
+              "agent_turns.active_attempt_id",
+              "agent_turn_attempts.id",
+            )
+            .select("agent_turn_attempts.id")
+            .where("agent_turn_attempts.session_id", "=", child.session.id)
+            .where("agent_turns.status", "=", "preparing")
+            .where("agent_turn_attempts.workspace_joined_at", "is not", null)
+            .executeTakeFirst(),
+        ),
+      );
+      // The setup is due again meanwhile. It would take every grant out of
+      // the sandbox the child is about to work in: it waits for a turn with
+      // nobody beside it.
+      await machine.executeCommand(
+        await sandboxOf(parent.id),
+        "rm -f .work-session/setup.done",
+        { cwd: "/workspace" },
+      );
+      await db
+        .updateTable("execution_allocations")
+        .set({ workspace_prepared: null })
+        .where("id", "=", (await session(parent.id)).allocation_id ?? "")
+        .execute();
+      await sessions.sendMessage(identity, projectId, parent.id, "Next");
+      expect(calls).toBe(1);
+      held.release();
+      expect((await childTurn).turn.status).toBe("completed");
+    } finally {
+      held.release();
+      grants.mockRestore();
+    }
+    await until("both rest", () => rested(parent.id, child.session.id));
     await sessions.sendMessage(identity, projectId, parent.id, "And now");
     expect(calls).toBe(2);
   }, 120_000);
@@ -844,7 +1022,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
   it("delivers nothing more to a sandbox once its workspace claim could be lost", async () => {
     const service = sessions as unknown as {
       prepareSandboxGit(input: unknown): Promise<unknown>;
-      prepareSandboxSecrets(input: unknown): Promise<unknown>;
+      applySandboxSecrets(input: unknown): Promise<unknown>;
     };
     const git = vi
       .spyOn(service, "prepareSandboxGit")
@@ -870,7 +1048,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
           },
         ];
       });
-    const secrets = vi.spyOn(service, "prepareSandboxSecrets");
+    const secrets = vi.spyOn(service, "applySandboxSecrets");
     try {
       const parent = await sessions.create(identity, projectId, {
         workspace: { ref: "pr" },
@@ -892,6 +1070,71 @@ describe("subagents of a server agent (ADR 0322)", () => {
     }
   }, 120_000);
 
+  it("records nothing as prepared for a turn whose claim lapsed and whose workspace another turn has started to change (ADR 0358)", async () => {
+    const service = sessions as unknown as {
+      recordPrepared(input: { allocationId: string }): Promise<boolean>;
+      prepareSandboxGit(input: unknown): Promise<unknown>;
+    };
+    const stored = async (allocationId: string) =>
+      (
+        await db
+          .selectFrom("execution_allocations")
+          .select("workspace_prepared")
+          .where("id", "=", allocationId)
+          .executeTakeFirstOrThrow()
+      ).workspace_prepared;
+    const original = service.recordPrepared.bind(sessions);
+    const recorded: boolean[] = [];
+    const record = vi
+      .spyOn(service, "recordPrepared")
+      .mockImplementationOnce(async (input) => {
+        // Past its last check of the claim, this turn stalls. Its claim
+        // lapses, and another turn takes it and starts to change the
+        // workspace: it leaves its own mark where the record was.
+        await db
+          .updateTable("execution_allocations")
+          .set({ workspace_prepared: { changing: "another-turn" } })
+          .where("id", "=", input.allocationId)
+          .execute();
+        const written = await original(input);
+        recorded.push(written);
+        return written;
+      });
+    try {
+      const parent = await sessions.create(identity, projectId, {
+        workspace: { ref: "pr" },
+      });
+      await sessions.sendMessage(identity, projectId, parent.id, "Look around");
+      const allocationId = (await session(parent.id)).allocation_id ?? "";
+      // It recorded nothing: what the other turn does to the workspace is
+      // not what this one prepared.
+      expect(recorded).toEqual([false]);
+      expect(await stored(allocationId)).toEqual({ changing: "another-turn" });
+      // So the next turn finds nothing prepared: it takes the claim and
+      // prepares the workspace itself, then records it.
+      const git = vi.spyOn(service, "prepareSandboxGit");
+      try {
+        await sessions.sendMessage(identity, projectId, parent.id, "Again");
+        expect(git).toHaveBeenCalled();
+      } finally {
+        git.mockRestore();
+      }
+      expect(await stored(allocationId)).toMatchObject({
+        build: await sandboxOf(parent.id),
+      });
+      // And the one after that joins it as it stands.
+      const later = vi.spyOn(service, "prepareSandboxGit");
+      try {
+        await sessions.sendMessage(identity, projectId, parent.id, "Once more");
+        expect(later).not.toHaveBeenCalled();
+      } finally {
+        later.mockRestore();
+      }
+    } finally {
+      record.mockRestore();
+    }
+  }, 120_000);
+
   it("keeps a shared workspace someone uses through a subagent from being given back as idle", async () => {
     const parent = await sessions.create(identity, projectId, {
       workspace: { ref: "pr" },
@@ -903,10 +1146,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       parent.id,
       { task: "First look" },
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const allocationId = (await session(parent.id)).allocation_id ?? "";
     // The workspace sits on a remote machine and has idled for two hours,
     // no turn since.
@@ -965,16 +1205,19 @@ describe("subagents of a server agent (ADR 0322)", () => {
       workspace: { ref: "pr" },
     });
     // The child arrives first: its turn delivers the Environment's secret
-    // into the parent's workspace; the parent has run nothing yet.
+    // into the parent's workspace, and works on until the test stops it.
+    // The parent has run nothing, and nothing starts it: a child's result
+    // would (a turn of the parent's, holding the secret itself), and this
+    // child has none while it works.
     const child = await sessions.createSubsession(
       identity,
       projectId,
       parent.id,
-      { task: "First look" },
+      { task: "[[hang]] First look" },
     );
-    await until("the child rests", async () => idle(child.session.id));
-    expect((await session(parent.id)).secrets_held_at).toBeNull();
+    await until("the child works", () => atWork(child.session.id));
     expect((await session(child.session.id)).secrets_held_at).not.toBeNull();
+    expect((await session(parent.id)).secrets_held_at).toBeNull();
     const mask = await sessions.chatSecretMask({
       tenantId: identity.tenantId,
       projectId,
@@ -983,6 +1226,17 @@ describe("subagents of a server agent (ADR 0322)", () => {
     expect(mask.text("token=review-token-value")).not.toContain(
       "review-token-value",
     );
+    // All of that was of a parent no turn had reached: the child works
+    // still, and its parent stopping it tells the parent nothing.
+    expect(await atWork(child.session.id)).toBe(true);
+    expect(await idle(parent.id)).toBe(true);
+    await sessions.interruptSubsession(
+      identity,
+      projectId,
+      parent.id,
+      child.session.id,
+    );
+    await until("the child rests", () => rested(child.session.id));
     // The child's own copy of the sandbox record goes stale; its commands
     // still reach the workspace's sandbox.
     await db
@@ -1007,10 +1261,12 @@ describe("subagents of a server agent (ADR 0322)", () => {
       identity,
       projectId,
       parent.id,
-      { task: "Write the fix", workspace: "own" },
+      // It works on until the test stops it: its result would start a
+      // turn of the parent's, which makes the parent a workspace too.
+      { task: "[[hang]] Write the fix", workspace: "own" },
     );
     expect(child.workspace).toBe("own");
-    await until("the child rests", () => idle(child.session.id));
+    await until("the child works", () => atWork(child.session.id));
     const childRow = await session(child.session.id);
     expect(childRow.workspace_session_id).toBeNull();
     expect(childRow.allocation_id).not.toBe(parentRow.allocation_id);
@@ -1026,6 +1282,13 @@ describe("subagents of a server agent (ADR 0322)", () => {
       { cwd: "/workspace/project" },
     );
     expect(readme.result.trim()).toBe("pull request");
+    await sessions.interruptSubsession(
+      identity,
+      projectId,
+      parent.id,
+      child.session.id,
+    );
+    await until("the child rests", () => rested(child.session.id));
   }, 120_000);
 
   it("refuses to share a contained workspace with an agent that publishes, naming own", async () => {
@@ -1075,10 +1338,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       });
       return results.some((result) => result.sessionId === child.session.id);
     });
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const results = await sessions.results(identity, projectId, parent.id, {
       family: true,
     });
@@ -1221,7 +1481,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       identity,
       projectId,
       parent.id,
-      { task: "[[wait 20000]] Long check" },
+      { task: "[[hang]] Long check" },
     );
     // Stopped while its turn runs, not while it is still being prepared.
     await until("the child works", async () =>
@@ -1256,10 +1516,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
         reply.includes("Watch the logs"),
       ),
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const [stopped] = await sessions.listSubsessions(
       identity,
       projectId,
@@ -1280,10 +1537,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       parent.id,
       { task: "First look" },
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const author = {
       kind: "agent" as const,
       sessionId: parent.id,
@@ -1328,8 +1582,11 @@ describe("subagents of a server agent (ADR 0322)", () => {
       mode: "queue",
     });
     expect((await queuedTurn()).status).toBe("queued");
-    // The child's reports have woken the parent meanwhile.
-    await until("the parent rests", () => idle(parent.id));
+    // The child's reports wake the parent: each is told, then it rests.
+    await until(
+      "the parent rests",
+      async () => (await told(child.session.id)) && (await idle(parent.id)),
+    );
     const before = await sessions.get(identity, projectId, parent.id);
     const second = orderedTurns(sessionStateFromSnapshot(before.snapshot))[1];
     const receipt = await sessions.command(identity, projectId, parent.id, {
@@ -1363,10 +1620,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       parent.id,
       { task: "First look" },
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
     const secretsSet = async () =>
       (
         await machine.executeCommand(
@@ -1375,14 +1629,27 @@ describe("subagents of a server agent (ADR 0322)", () => {
           { cwd: "/workspace" },
         )
       ).result.includes("REVIEW_TOKEN");
-    // The owner's own turn works with the secret.
+    // The owner's own turn works with the secret, until it is told the
+    // secret went.
     const working = sessions.sendMessage(
       identity,
       projectId,
       parent.id,
-      "[[wait 8000]] Working with the token",
+      "[[until-heard took the owner's secrets]] Working with the token",
     );
     await until("the secret is set", secretsSet);
+    // The workspace was prepared with it already (ADR 0358), so the turn
+    // works with it as soon as its harness runs.
+    await until("the owner's turn works", async () =>
+      Boolean(
+        await db
+          .selectFrom("agent_turns")
+          .select("id")
+          .where("session_id", "=", parent.id)
+          .where("status", "=", "running")
+          .executeTakeFirst(),
+      ),
+    );
     // Someone else writes to the child: a turn the owner did not write.
     const other: Identity = {
       tenantId: identity.tenantId,
@@ -1409,18 +1676,27 @@ describe("subagents of a server agent (ADR 0322)", () => {
     );
     expect(await secretsSet()).toBe(false);
     await beside;
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
+    await until("both rest", () => rested(parent.id, child.session.id));
   }, 120_000);
 
   it("refuses a child past the limit, saying so, and makes nothing", async () => {
     const parent = await sessions.create(identity, projectId);
-    for (const task of ["[[wait 4000]] one", "[[wait 4000]] two"])
-      await sessions.createSubsession(identity, projectId, parent.id, {
-        task,
-      });
+    // Both work on until the test stops them, so the limit stays reached,
+    // none reports (which would start a turn of the parent's), and what
+    // their turns make is made before anything is counted.
+    const children: string[] = [];
+    for (const task of ["[[hang]] one", "[[hang]] two"])
+      children.push(
+        (
+          await sessions.createSubsession(identity, projectId, parent.id, {
+            task,
+          })
+        ).session.id,
+      );
+    await until("both children work", async () => {
+      for (const id of children) if (!(await atWork(id))) return false;
+      return true;
+    });
     const counts = async () => ({
       sessions: Number(
         (
@@ -1450,6 +1726,9 @@ describe("subagents of a server agent (ADR 0322)", () => {
       /already has 2 active subsessions, its limit/,
     );
     expect(await counts()).toEqual(before);
+    for (const id of children)
+      await sessions.interruptSubsession(identity, projectId, parent.id, id);
+    await until("the children rest", () => rested(...children));
   }, 120_000);
 
   it("brings a child's later result to its working parent, after it woke on its own", async () => {
@@ -1463,19 +1742,18 @@ describe("subagents of a server agent (ADR 0322)", () => {
     await until("the first result reaches the parent", async () =>
       (await replies(parent.id)).some((reply) => reply.includes("First pass")),
     );
-    await until(
-      "both rest",
-      async () => (await idle(parent.id)) && (await idle(child.session.id)),
-    );
-    // The parent works on; meanwhile the child's own background command
-    // finishes, its next turn settles with the result the parent waits on.
+    await until("both rest", () => rested(parent.id, child.session.id));
+    // The parent works on until it hears the verdict; meanwhile the
+    // child's own background command finishes, its next turn settles with
+    // the result the parent waits on. The parent's harness runs by then,
+    // so the result is steered into it, not carried in its prompt.
     const working = sessions.sendMessage(
       identity,
       projectId,
       parent.id,
-      "[[wait 8000]] Waiting for the verifier",
+      "[[until-heard Verdict: approve]] Waiting for the verifier",
     );
-    await until("the parent works", async () => !(await idle(parent.id)));
+    await until("the parent works", () => atWork(parent.id));
     await sessions.notify(identity, projectId, child.session.id, {
       task: {
         type: "background_command",
@@ -1494,4 +1772,113 @@ describe("subagents of a server agent (ADR 0322)", () => {
     expect(last).toContain("Steered:");
     expect(last).toContain("Verdict: approve");
   }, 120_000);
+  it("starts a panel of subagents in one prepared workspace together, none waiting behind another", async () => {
+    const PANEL = 12;
+    // What a start that joins a prepared workspace asks of its sandbox: its
+    // status, its attempt's model grant (an upload and a command), and its
+    // runner (the bundle's check, its start file, the process, its input).
+    // A start that prepares the workspace asks more than twice that.
+    // Reading the runner's output goes on for as long as it runs, and is no
+    // part of starting it.
+    const JOIN_CALLS = 7;
+    const parent = await sessions.create(identity, projectId, {
+      agentId: "coordinator",
+      workspace: { ref: "pr" },
+    });
+    await sessions.sendMessage(identity, projectId, parent.id, "Look around");
+    const watching = {
+      sandboxId: await sandboxOf(parent.id),
+      calls: [] as string[],
+      // The first thing a start asks of its sandbox.
+      hold: "getSandboxStatus",
+      held: [] as Array<() => void>,
+      open: false,
+    };
+    const open = () => {
+      watching.open = true;
+      for (const release of watching.held.splice(0)) release();
+    };
+    claimsTried.length = 0;
+    watch = watching;
+    const began = Date.now();
+    try {
+      // Each works on until the test stops it, so none reports to its
+      // parent (which would start a turn of the parent's, in this sandbox)
+      // while the starts are counted.
+      const creating = Promise.all(
+        Array.from({ length: PANEL }, (_, index) =>
+          sessions.createSubsession(identity, projectId, parent.id, {
+            task: `[[hang]] Review part ${index}`,
+          }),
+        ),
+      );
+      // The starts overlap: every one of them is inside its own start,
+      // waiting for the sandbox's answer, before any is let through. Starts
+      // that took the workspace's claim one after another never get here:
+      // the second would wait for the first, which waits at this gate.
+      await until(
+        "every subagent is inside its own start at once",
+        async () => watching.held.length === PANEL,
+        120_000,
+      );
+      expect(watching.held).toHaveLength(PANEL);
+      open();
+      const ids = (await creating).map((child) => child.session.id);
+      const attempts = () =>
+        db
+          .selectFrom("agent_turn_attempts")
+          .select(["session_id", "provider_started_at", "phases"])
+          .where("session_id", "in", ids)
+          .execute();
+      await until(
+        "every subagent's harness started",
+        async () =>
+          (await attempts()).filter((row) => row.provider_started_at).length ===
+          PANEL,
+        120_000,
+      );
+      const started = await attempts();
+      const calls = [...watching.calls];
+      const starting = calls.filter((method) => method !== "readProcessOutput");
+      const tried = claimsTried.filter((name) =>
+        name.startsWith("workspace-setup:"),
+      );
+      // A logged figure, never asserted: how long it took says nothing
+      // certain on a busy machine.
+      console.info(
+        `[workspace-start] ${PANEL} subagents started in ${
+          Math.max(
+            ...started.map((row) => row.provider_started_at?.getTime() ?? 0),
+          ) - began
+        } ms with ${calls.length} sandbox calls: ${JSON.stringify(
+          Object.fromEntries(
+            [...new Set(calls)].map((method) => [
+              method,
+              calls.filter((made) => made === method).length,
+            ]),
+          ),
+        )}`,
+      );
+      // Nothing changed in the workspace: nobody waited for it, and nobody
+      // so much as tried for its claim.
+      expect(
+        started.filter((row) =>
+          JSON.stringify(row.phases).includes("workspace.wait"),
+        ),
+      ).toEqual([]);
+      expect(tried).toEqual([]);
+      // Each start asked its sandbox for its own few things, however many
+      // started with it, and not for what preparing a workspace asks.
+      expect(calls.filter((method) => method === watching.hold)).toHaveLength(
+        PANEL,
+      );
+      expect(starting.length).toBeLessThanOrEqual(PANEL * JOIN_CALLS);
+      for (const id of ids)
+        await sessions.interruptSubsession(identity, projectId, parent.id, id);
+      await until("the panel rests", () => rested(parent.id, ...ids), 120_000);
+    } finally {
+      open();
+      watch = undefined;
+    }
+  }, 300_000);
 });

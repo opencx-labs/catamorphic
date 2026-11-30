@@ -6,6 +6,8 @@
  */
 // What a company's own server file needs (ADR 0261), from one package.
 export {
+  type CacheArchiveKey,
+  type CacheStore,
   type ConnectionActionContext,
   type ConnectionActionGuard,
   ConnectionActionRefusedError,
@@ -67,19 +69,24 @@ export {
   DEFAULT_LOST_AFTER_MINUTES,
   type DesiredMachine,
   DesiredMachineSchema,
+  handedOffKey,
   MACHINE_EVENT_KINDS,
+  type MachineConnected,
   type MachineCreateRequest,
   type MachineCreateResult,
   type MachineEvent,
   type MachineEventKind,
   type MachineFacts,
   type MachinePlanFacts,
+  type MachinePreparation,
   type MachinePrincipal,
   type MachineState,
   type MachinesHook,
   type MachineTarget,
   type MachineVerb,
   type PersonFacts,
+  preparedFor,
+  spareProject,
   type WaitingWork,
 } from "./machines/contract.js";
 export type { MachinePassSummary } from "./machines/sequencer.js";

@@ -19,6 +19,7 @@ function settled(id: string, usage: Record<string, unknown>): TimelineTurn {
     providerThreadId: null,
     retryAt: null,
     cancellationRequested: false,
+    ending: null,
     error: null,
     outcome: { changedFiles: [], usage },
     checkpoint: { before: null, after: null },

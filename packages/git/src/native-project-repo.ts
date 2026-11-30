@@ -1,3 +1,4 @@
+import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -7,18 +8,35 @@ import {
 } from "@catamorphic/workflow/project-layout";
 import ignore, { type Ignore } from "ignore";
 import { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
-import { hasLocalGit, nativeGit, nativeGitBytes } from "./native-git.js";
+import {
+  hasLocalGit,
+  nativeGit,
+  nativeGitBytes,
+  nativeGitRecords,
+} from "./native-git.js";
 import {
   ensurePersonalFilesExcluded,
   isPersonalFile,
 } from "./personal-files.js";
 import {
+  assertNoSymlinks,
   assertSafePath,
-  ProjectRepoImpl,
   WALK_SKIPPED_DIRS,
   walkDirectory,
-} from "./project-repo.js";
-import type { BranchInfo, CommitInfo, DiffEntry, RepoStatus } from "./types.js";
+} from "./project-paths.js";
+import {
+  assertNotOption,
+  assertObjectId,
+  assertResolvableRef,
+  assertValidRefName,
+} from "./ref-names.js";
+import type {
+  BranchInfo,
+  CommitInfo,
+  DiffEntry,
+  ProjectRepo,
+  RepoStatus,
+} from "./types.js";
 
 /**
  * Walks of folders without Git, by root and folder: the one running and the
@@ -147,12 +165,127 @@ function literalFolder(globs: readonly string[]): string {
   });
 }
 
-/** Local-checkout adapter. File IO stays shared; Git honors the user's repository format and tools. */
-export class NativeProjectRepo extends ProjectRepoImpl {
-  protected override readonly followsSymlinks = true;
+/** Commits a repository's log lists, newest first. */
+export async function nativeLog(input: {
+  repoPath: string;
+  ref: string;
+  maxCount: number;
+}): Promise<CommitInfo[]> {
+  const output = await nativeGit(input.repoPath, [
+    "log",
+    `--max-count=${input.maxCount}`,
+    "--format=%H%x00%an%x00%ae%x00%at%x00%B%x00",
+    "--end-of-options",
+    input.ref,
+    "--",
+  ]).catch(() => "");
+  const parts = output.split("\0");
+  const commits: CommitInfo[] = [];
+  for (let i = 0; i + 4 < parts.length; i += 5) {
+    const [sha = "", name = "", email = "", timestamp = "0", message = ""] =
+      parts.slice(i, i + 5);
+    commits.push({
+      sha: sha.trim(),
+      author: { name, email },
+      timestamp: Number(timestamp),
+      message,
+    });
+  }
+  return commits;
+}
 
-  override async readFileBytes(filePath: string): Promise<Uint8Array | null> {
+/**
+ * A repository on this machine's disk, read and written with the Git
+ * program: a person's own folder, or a copy Work manages (a session's, a
+ * member's on a host without an origin, the project's own). Git honors the
+ * repository's format, ignore rules and tools, and its memory does not grow
+ * with the repository.
+ *
+ * A managed copy never follows a symbolic link, resolves only names that
+ * are plainly a ref or a commit, and always records a commit when asked; a
+ * person's own folder may hold links of theirs and may have no Git yet.
+ */
+export class NativeProjectRepo implements ProjectRepo {
+  /** A copy Work manages, as opposed to a person's own folder. */
+  readonly managed: boolean;
+
+  constructor(
+    readonly projectId: string,
+    readonly repoPath: string,
+    private readonly releaseFn: () => Promise<void>,
+    options?: { managed?: boolean },
+  ) {
+    this.managed = options?.managed ?? false;
+  }
+
+  private get followsSymlinks(): boolean {
+    return !this.managed;
+  }
+
+  async readFile(filePath: string): Promise<string> {
     assertSafePath(filePath);
+    if (!this.followsSymlinks) await assertNoSymlinks(this.repoPath, filePath);
+    return fs.readFile(path.join(this.repoPath, filePath), "utf-8");
+  }
+
+  async writeFile(filePath: string, content: string): Promise<void> {
+    assertSafePath(filePath);
+    if (!this.followsSymlinks) await assertNoSymlinks(this.repoPath, filePath);
+    const fullPath = path.join(this.repoPath, filePath);
+    await fs.mkdir(path.dirname(fullPath), { recursive: true });
+    await fs.writeFile(fullPath, content);
+  }
+
+  async deleteFile(filePath: string): Promise<void> {
+    assertSafePath(filePath);
+    if (!this.followsSymlinks) await assertNoSymlinks(this.repoPath, filePath);
+    await fs.unlink(path.join(this.repoPath, filePath));
+  }
+
+  private async readSnapshotBytes(
+    file: string,
+    maxBytes: number,
+  ): Promise<Uint8Array> {
+    assertSafePath(file);
+    const handle = await fs.open(
+      path.join(this.repoPath, file),
+      this.followsSymlinks
+        ? nodeFs.constants.O_RDONLY
+        : nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0),
+    );
+    try {
+      const size = (await handle.stat()).size;
+      if (size > maxBytes)
+        throw new Error(
+          `Project file '${file}' exceeds the ${maxBytes}-byte snapshot limit`,
+        );
+      // A concurrent writer cannot make this read grow beyond its budget.
+      const buffer = Buffer.alloc(size + 1);
+      let bytesRead = 0;
+      while (bytesRead < buffer.length) {
+        const chunk = await handle.read(
+          buffer,
+          bytesRead,
+          buffer.length - bytesRead,
+          bytesRead,
+        );
+        if (chunk.bytesRead === 0) break;
+        bytesRead += chunk.bytesRead;
+      }
+      if (bytesRead > size)
+        throw new Error(
+          `Project file '${file}' changed during snapshot; retry the read`,
+        );
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async readFileBytes(filePath: string): Promise<Uint8Array | null> {
+    assertSafePath(filePath);
+    // A managed copy never reads a link, nor through one.
+    if (!this.followsSymlinks) await assertNoSymlinks(this.repoPath, filePath);
     const target = path.join(this.repoPath, filePath);
     const stat = await fs.lstat(target).catch((error: unknown) => {
       if (
@@ -174,7 +307,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     return this.readSnapshotBytes(filePath, 64 * 1024 * 1024);
   }
 
-  override async readAllFiles(
+  async readAllFiles(
     options: FileReadOptions = {},
   ): Promise<Record<string, string>> {
     return this.readSnapshot(await this.listFiles(), options);
@@ -201,7 +334,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     });
   }
 
-  override async listFiles(opts?: { prefix?: string }): Promise<string[]> {
+  async listFiles(opts?: { prefix?: string }): Promise<string[]> {
     if (!(await hasLocalGit({ path: this.repoPath }))) {
       if (opts?.prefix) assertSafePath(opts.prefix);
       const prefix = opts?.prefix ?? "";
@@ -209,8 +342,9 @@ export class NativeProjectRepo extends ProjectRepoImpl {
       return files.filter((file) => file.startsWith(prefix)).sort();
     }
     const pathspec = opts?.prefix ? ["--", opts.prefix] : [];
-    const [output, removed] = await Promise.all([
-      nativeGit(this.repoPath, [
+    // Streamed: a large tree's listing has no cap on its size.
+    const [listed, removed] = await Promise.all([
+      nativeGitRecords(this.repoPath, [
         "ls-files",
         "--stage",
         "--others",
@@ -218,11 +352,16 @@ export class NativeProjectRepo extends ProjectRepoImpl {
         "-z",
         ...pathspec,
       ]),
-      nativeGit(this.repoPath, ["ls-files", "--deleted", "-z", ...pathspec]),
+      nativeGitRecords(this.repoPath, [
+        "ls-files",
+        "--deleted",
+        "-z",
+        ...pathspec,
+      ]),
     ]);
-    const deleted = new Set(removed.split("\0"));
+    const deleted = new Set(removed);
     const files = new Set<string>();
-    for (const record of output.split("\0").filter(Boolean)) {
+    for (const record of listed.filter(Boolean)) {
       const tracked = /^(\d{6}) [a-f0-9]+ [0-3]\t(.*)$/s.exec(record);
       if (tracked?.[1] === "160000") continue;
       const file = tracked?.[2] ?? record;
@@ -258,7 +397,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     }
     const ref = input.ref ? await this.resolveRef(input.ref) : undefined;
     try {
-      const output = await nativeGit(this.repoPath, [
+      const found = await nativeGitRecords(this.repoPath, [
         "grep",
         "-l",
         "-I",
@@ -271,8 +410,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
         "--",
         ...input.globs,
       ]);
-      return output
-        .split("\0")
+      return found
         .filter(Boolean)
         .map((file) => (ref ? file.slice(ref.length + 1) : file))
         .filter((file) => !isPersonalFile(file));
@@ -283,7 +421,10 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     }
   }
 
-  override async resolveRef(ref = "HEAD"): Promise<string> {
+  async resolveRef(ref = "HEAD"): Promise<string> {
+    // A managed copy is asked by callers Work does not write: only a name
+    // that is plainly a ref or a commit, never a revision expression.
+    if (this.managed) assertResolvableRef(ref);
     return (
       await nativeGit(this.repoPath, [
         "rev-parse",
@@ -294,7 +435,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     ).trim();
   }
 
-  override async currentBranch(): Promise<string> {
+  async currentBranch(): Promise<string> {
     if (!(await hasLocalGit({ path: this.repoPath }))) return "main";
     return (
       (await nativeGit(this.repoPath, ["branch", "--show-current"])).trim() ||
@@ -302,7 +443,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     );
   }
 
-  override async status(): Promise<RepoStatus> {
+  async status(): Promise<RepoStatus> {
     if (!(await hasLocalGit({ path: this.repoPath }))) {
       const modifiedFiles = await this.listFiles();
       return {
@@ -315,13 +456,12 @@ export class NativeProjectRepo extends ProjectRepoImpl {
         behind: 0,
       };
     }
-    const output = await nativeGit(this.repoPath, [
+    const records = await nativeGitRecords(this.repoPath, [
       "status",
       "--porcelain=v1",
       "-z",
       "--untracked-files=all",
     ]);
-    const records = output.split("\0");
     const modifiedFiles: string[] = [];
     for (let i = 0; i < records.length; i++) {
       const record = records[i];
@@ -360,7 +500,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     };
   }
 
-  override async commit(
+  async commit(
     message: string,
     author: { name: string; email: string },
     opts?: { paths?: readonly string[]; allowEmpty?: boolean },
@@ -370,9 +510,10 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     if (paths?.length === 0) return this.resolveRef();
     if (!(await hasLocalGit({ path: this.repoPath })))
       await nativeGit(this.repoPath, ["init", "--initial-branch=main"]);
-    const allIndexed = (
-      await nativeGit(this.repoPath, ["ls-files", "-z"])
-    ).split("\0");
+    const allIndexed = await nativeGitRecords(this.repoPath, [
+      "ls-files",
+      "-z",
+    ]);
     if (allIndexed.some(isPersonalFile))
       throw new Error(
         "Personal files are tracked. Remove them from the git index before checkpointing or sharing this project.",
@@ -421,13 +562,13 @@ export class NativeProjectRepo extends ProjectRepoImpl {
       "commit",
       "-m",
       message,
-      ...(opts?.allowEmpty ? ["--allow-empty"] : []),
+      ...(opts?.allowEmpty || this.managed ? ["--allow-empty"] : []),
       ...(paths ? ["--only", "--", ...paths] : []),
     ]);
     return this.resolveRef();
   }
 
-  override async workdirDiff(): Promise<DiffEntry[]> {
+  async workdirDiff(): Promise<DiffEntry[]> {
     const status = await this.status();
     const entries: DiffEntry[] = [];
     let retainedBytes = 0;
@@ -456,7 +597,7 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     return entries;
   }
 
-  override async resetWorkingTree(): Promise<void> {
+  async resetWorkingTree(): Promise<void> {
     await nativeGit(this.repoPath, [
       "restore",
       "--source=HEAD",
@@ -478,30 +619,47 @@ export class NativeProjectRepo extends ProjectRepoImpl {
     ]);
   }
 
-  override async checkout(ref?: string): Promise<void> {
-    await nativeGit(this.repoPath, ["checkout", ref ?? "main"]);
+  async checkout(ref?: string): Promise<void> {
+    if (ref !== undefined) assertNotOption(ref);
+    await nativeGit(this.repoPath, [
+      "checkout",
+      ...(this.managed ? ["--force"] : []),
+      "--end-of-options",
+      ref ?? "main",
+    ]);
   }
-  override async createBranch(name: string, fromRef?: string): Promise<void> {
+  async createBranch(name: string, fromRef?: string): Promise<void> {
+    assertValidRefName(name);
+    if (fromRef) assertNotOption(fromRef);
     await nativeGit(this.repoPath, [
       "checkout",
       "-b",
       name,
+      "--end-of-options",
       ...(fromRef ? [fromRef] : []),
     ]);
   }
-  override async deleteBranch(name: string): Promise<void> {
-    await nativeGit(this.repoPath, ["branch", "-D", name]);
+  async deleteBranch(name: string): Promise<void> {
+    assertValidRefName(name);
+    await nativeGit(this.repoPath, ["branch", "-D", "--end-of-options", name]);
   }
-  override async hasBranch(name: string): Promise<boolean> {
+  async hasBranch(name: string): Promise<boolean> {
     return this.resolveRef(`refs/heads/${name}`).then(
       () => true,
       () => false,
     );
   }
-  override async moveBranch(name: string, sha: string): Promise<void> {
-    await nativeGit(this.repoPath, ["update-ref", `refs/heads/${name}`, sha]);
+  async moveBranch(name: string, sha: string): Promise<void> {
+    assertValidRefName(name);
+    assertObjectId(sha);
+    await nativeGit(this.repoPath, [
+      "update-ref",
+      "--end-of-options",
+      `refs/heads/${name}`,
+      sha,
+    ]);
   }
-  override async listBranches(): Promise<BranchInfo[]> {
+  async listBranches(): Promise<BranchInfo[]> {
     if (!(await hasLocalGit({ path: this.repoPath }))) return [];
     const current = await this.currentBranch();
     return (
@@ -524,61 +682,44 @@ export class NativeProjectRepo extends ProjectRepoImpl {
         };
       });
   }
-  override async log(options?: {
+  async log(options?: {
     maxCount?: number;
     ref?: string;
   }): Promise<CommitInfo[]> {
-    const output = await nativeGit(this.repoPath, [
-      "log",
-      `--max-count=${options?.maxCount ?? 50}`,
-      "--format=%H%x00%an%x00%ae%x00%at%x00%B%x00",
-      options?.ref ?? "HEAD",
-      "--",
-    ]).catch(() => "");
-    const parts = output.split("\0");
-    const commits: CommitInfo[] = [];
-    for (let i = 0; i + 4 < parts.length; i += 5) {
-      const [sha = "", name = "", email = "", timestamp = "0", message = ""] =
-        parts.slice(i, i + 5);
-      commits.push({
-        sha: sha.trim(),
-        author: { name, email },
-        timestamp: Number(timestamp),
-        message,
-      });
-    }
-    return commits;
+    if (options?.ref && this.managed) assertResolvableRef(options.ref);
+    return nativeLog({
+      repoPath: this.repoPath,
+      ref: options?.ref ?? "HEAD",
+      maxCount: options?.maxCount ?? 50,
+    });
   }
-  override async listFilesAtRef(
+  async listFilesAtRef(
     ref: string,
     opts?: { prefix?: string },
   ): Promise<string[]> {
     return (await this.listBlobsAtRef(ref, opts)).map((entry) => entry.path);
   }
-  override async listBlobsAtRef(
+  async listBlobsAtRef(
     ref: string,
     opts?: { prefix?: string },
   ): Promise<Array<{ path: string; oid: string }>> {
     const sha = await this.resolveRef(ref);
-    const output = await nativeGit(this.repoPath, [
+    const listed = await nativeGitRecords(this.repoPath, [
       "ls-tree",
       "-r",
       "-z",
       sha,
       ...(opts?.prefix ? ["--", opts.prefix] : []),
     ]);
-    return output
-      .split("\0")
-      .filter(Boolean)
-      .flatMap((entry) => {
-        const tab = entry.indexOf("\t");
-        const [, type, oid] = entry.slice(0, tab).split(" ");
-        return type === "blob" && oid && !isPersonalFile(entry.slice(tab + 1))
-          ? [{ path: entry.slice(tab + 1), oid }]
-          : [];
-      });
+    return listed.filter(Boolean).flatMap((entry) => {
+      const tab = entry.indexOf("\t");
+      const [, type, oid] = entry.slice(0, tab).split(" ");
+      return type === "blob" && oid && !isPersonalFile(entry.slice(tab + 1))
+        ? [{ path: entry.slice(tab + 1), oid }]
+        : [];
+    });
   }
-  override async readBlobAtRef(
+  async readBlobAtRef(
     ref: string,
     filePath: string,
     options?: { maxBytes?: number },
@@ -604,13 +745,13 @@ export class NativeProjectRepo extends ProjectRepoImpl {
       );
     return nativeGitBytes(this.repoPath, ["show", `${sha}:${filePath}`]);
   }
-  override async readAllFilesAtRef(
+  async readAllFilesAtRef(
     ref: string,
     options?: FileReadOptions,
   ): Promise<Record<string, string>> {
     return this.readTextSnapshotAtRef(ref, { prefix: "" }, options);
   }
-  override async readFilesAtRef(
+  async readFilesAtRef(
     ref: string,
     opts: { prefix: string },
   ): Promise<Record<string, string>> {
@@ -643,5 +784,59 @@ export class NativeProjectRepo extends ProjectRepoImpl {
         }
       },
     });
+  }
+
+  async diff(opts: { base: string; head: string }): Promise<DiffEntry[]> {
+    const baseFiles = new Map(
+      (await this.listBlobsAtRef(opts.base)).map((entry) => [
+        entry.path,
+        entry.oid,
+      ]),
+    );
+    const headFiles = new Map(
+      (await this.listBlobsAtRef(opts.head)).map((entry) => [
+        entry.path,
+        entry.oid,
+      ]),
+    );
+    const changed = [
+      ...new Set([...baseFiles.keys(), ...headFiles.keys()]),
+    ].filter((file) => baseFiles.get(file) !== headFiles.get(file));
+    const snapshots = await readFileSnapshot({
+      paths: changed.flatMap((file) => [`before/${file}`, `after/${file}`]),
+      read: async (key, maxBytes) => {
+        const before = key.startsWith("before/");
+        const file = key.slice(before ? 7 : 6);
+        if (!(before ? baseFiles : headFiles).has(file)) return "";
+        const blob = await this.readBlobAtRef(
+          before ? opts.base : opts.head,
+          file,
+          { maxBytes },
+        );
+        return blob ? new TextDecoder().decode(blob) : "";
+      },
+    });
+    const entries: DiffEntry[] = [];
+    for (const filepath of changed) {
+      const before = baseFiles.has(filepath)
+        ? (snapshots[`before/${filepath}`] ?? "")
+        : null;
+      const after = headFiles.has(filepath)
+        ? (snapshots[`after/${filepath}`] ?? "")
+        : null;
+      if (before === after) continue;
+      if (before == null && after != null) {
+        entries.push({ path: filepath, kind: "added", before: null, after });
+      } else if (before != null && after == null) {
+        entries.push({ path: filepath, kind: "deleted", before, after: null });
+      } else {
+        entries.push({ path: filepath, kind: "modified", before, after });
+      }
+    }
+    return entries;
+  }
+
+  async dispose(): Promise<void> {
+    await this.releaseFn();
   }
 }

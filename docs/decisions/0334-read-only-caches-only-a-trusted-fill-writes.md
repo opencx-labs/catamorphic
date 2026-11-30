@@ -1,6 +1,6 @@
 # 0334: Read-only caches that only a trusted fill writes
 
-- **Status:** Accepted (amends 0208, 0257)
+- **Status:** Accepted (amends 0208, 0257; amended by [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md): a host's cache store keeps what a trusted fill wrote and a machine restores it, a fill names a machine, and a machine kept for one chat key takes its project's fills)
 - **Date:** 2026-11-18
 - **Refines:** 0173, 0176, 0258, 0330, 0331
 

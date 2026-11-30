@@ -7,6 +7,8 @@
 export function isValidRefName(ref: string): boolean {
   if (!ref || ref === "@" || ref.endsWith("/") || ref.endsWith("."))
     return false;
+  // A name that starts with a dash reads as an option to every command.
+  if (ref.startsWith("-")) return false;
   if (ref.includes("..") || ref.includes("//") || ref.includes("@{"))
     return false;
   // Control characters, space, and git's reserved punctuation.
@@ -44,4 +46,32 @@ export function assertValidRefName(ref: string): void {
 export function assertResolvableRef(ref: string): void {
   if (ref === "HEAD" || /^[0-9a-f]{40}$/.test(ref)) return;
   assertValidRefName(ref);
+}
+
+const OBJECT_ID = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
+
+/** Whether a value is a full object id: 40 or 64 lower-case hex digits. */
+export function isObjectId(value: string): boolean {
+  return OBJECT_ID.test(value);
+}
+
+/**
+ * Refuse anything but a full object id where one is passed to Git: an id is
+ * never a ref name, a path, a revision expression, or an option.
+ */
+export function assertObjectId(value: string): void {
+  if (!OBJECT_ID.test(value))
+    throw new Error(`Invalid object id: ${JSON.stringify(value.slice(0, 80))}`);
+}
+
+/**
+ * Refuse a value Git would read as an option where a path, an address or a
+ * revision is meant. Commands also put `--end-of-options` before such
+ * values; this makes the refusal plain where it is not a Git error.
+ */
+export function assertNotOption(value: string): void {
+  if (value.startsWith("-") || /[\n\0]/.test(value))
+    throw new Error(
+      `${JSON.stringify(value.slice(0, 80))} cannot be passed to Git as a value`,
+    );
 }

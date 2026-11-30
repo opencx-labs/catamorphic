@@ -128,7 +128,7 @@ background access keep their normal grant lifetime. The gateway
 can pin the providers an aggregator routes to; work that needs a machine can
 wait for one. The host's machine plan can create, stop, resume, and
 destroy machines on its own infrastructure. Copyable recipes cover EC2,
-Hetzner Cloud, project workflows and worker installation. Machines manage their disk too:
+Hetzner Cloud, project workflows, warm spares, a shared cache store and worker installation. Machines manage their disk too:
 each keeps a floor of free space below which it takes no new workspace,
 reserves what an Environment's `storageMb` asks, removes the images and
 leftovers Work no longer uses, names a full disk in the failures it causes,
@@ -321,6 +321,10 @@ agent submits them with `submit_result`, Work records only a value its schema
 accepts and returns field errors to the agent in the same turn, and parents,
 workflows (`results`, `session.result-recorded`), the project MCP and REST read
 them with the chat, turn and input that produced them.
+A project can check a result before it is recorded: a workflow bound to
+`session.result-check`, turned on for the project, runs when an agent submits a
+value its schema accepts and refuses it with a reason the agent reads and
+corrects in the same turn (`refuseResult`).
 A running turn shows when it last made progress and the tool calls and
 commands it is in; an agent's definition can set a stall threshold
 (`"stall": { "minutes": 20 }`), after which Work emits
@@ -515,7 +519,7 @@ Supporting packages (consumed through the surface above, importable directly for
 | --- | --- |
 | `@catamorphic/core` | Framework-agnostic service layer: projects, workflows, runs, deployments, triggers, apps, app storage, plugins, secrets, agent sessions, agent definitions, remote sync, and the CodeHost seam. The kernel behind `server-sdk` and `fastify-plugin`. |
 | `@catamorphic/db` | Kysely + Postgres. Schema-scoped (default schema `catamorphic`), raw SQL migrations, programmatic `migrateToLatest`. |
-| `@catamorphic/git` | Git-backed project storage (`isomorphic-git`): members' drafts as refs in the project origin (ADR 0191), local folder checkouts, pluggable origin remotes (`RemoteBackend`), and the remote sync engine (`syncWithNetworkRemote`: fetch and fast-forward; merge, push, and rescue branches only for repositories Work created), with the one push guard every network push passes (`work/` branches only on attached repositories). |
+| `@catamorphic/git` | Git-backed project storage on the Git program (ADR 0356): members' drafts as refs in the project origin (ADR 0191), local folder checkouts, pluggable origin remotes (`RemoteBackend`), and the remote sync engine (`syncWithNetworkRemote`: fetch and fast-forward; merge, push, and rescue branches only for repositories Work created), with the one push guard every network push passes (`work/` branches only on attached repositories). |
 | `@catamorphic/github` | GitHub mechanics: OAuth + device-flow helpers, GitHub App auth (app JWTs, installation tokens, manifest registration), and the REST API client. The server SDK builds the `github` connection provider and code host on it. |
 | `@catamorphic/parser` | ts-morph AST → `WorkflowGraph` parser + dagre layout; also powers the seeded project `check` script. |
 | `@catamorphic/sandbox` | Vendor-neutral sandbox contracts (`SandboxProvider`, `SandboxManager`, `RunExecutor`), the stdio supervisor transport, OTel instrumentation, and plugin-doc staging and tool-policy helpers for harnesses. |
@@ -1002,7 +1006,7 @@ Linux. Windows development orchestration is not supported.
 - **React Flow**: workflow visualization; **Jotai** + **TanStack Query**: frontend state
 - **ts-morph**: TypeScript AST parsing
 - **Kysely**: type-safe SQL
-- **isomorphic-git**: portable git, no native CLI dependency (system git is a soft dependency for the desktop's read surfaces)
+- **Git**: every repository on disk is read and written with the Git program, 2.32 or newer, which the machine running Work must have (ADR 0356)
 - **OpenTelemetry**: `@opentelemetry/api` instrumentation throughout
 - **Turborepo**: build orchestration
 

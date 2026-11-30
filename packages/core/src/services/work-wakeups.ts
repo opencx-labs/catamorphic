@@ -3,8 +3,14 @@
  * events, session events a live stream may be waiting for, a change
  * lists of chats show (anything but streamed text and progress on an
  * item: a chat's fields, its attention or visibility, a turn's status or
- * activity, a step, a request, a watcher), or work that began waiting for
- * a machine.
+ * activity, a step, a request, a watcher), work that began waiting for
+ * a machine, or a machine that gave room back (a released workspace was
+ * destroyed), which queued runs that found no room wait for. Two are about
+ * work somebody is blocked on (ADR 0358): `waited`, work a waiting emitter
+ * needs moved now (a waited event was recorded, its run was queued, a
+ * parked command may go on), which ends even a quick wait of the loops
+ * that move it; and `runs`, something such an emitter looks at changed (a
+ * job of a run was processed, a run asked something of it).
  */
 export type WorkTopic =
   | "execution"
@@ -12,7 +18,10 @@ export type WorkTopic =
   | "events"
   | "sessions"
   | "chats"
-  | "placement";
+  | "placement"
+  | "capacity"
+  | "waited"
+  | "runs";
 
 /** One wait for the next hint on a key; cancelled once it no longer waits. */
 export interface Wakeup {
@@ -87,11 +96,22 @@ export const QUICK_FOR_MS = 2_000;
  *
  * Without `idleMs` (or with one no longer than `quickMs`) it waits
  * `quickMs` between polls.
+ *
+ * With `urgentTopic` it also hears hints that somebody is blocked on work
+ * this loop moves (ADR 0358): one ends the wait in progress, quick or
+ * idle, and one that arrives mid-poll makes the next wait end at once, so
+ * the work is looked for after its writer's hint however the loop stood.
+ * Each such hint costs one poll: writers send them for work an emitter
+ * waits on, never for every write.
  */
 export class PollPacer {
   private quickUntil = 0;
   /** Ends the idle wait in progress, if one is. */
   private wake: (() => void) | undefined;
+  /** Ends the wait in progress, whichever it is. */
+  private wakeNow: (() => void) | undefined;
+  /** An urgent hint came since the last wait began. */
+  private urgent = false;
 
   constructor(
     private readonly input: {
@@ -101,6 +121,8 @@ export class PollPacer {
       signal: AbortSignal;
       wakeups?: WorkWakeups;
       topic?: WorkTopic;
+      /** Hints that end any wait at once: somebody is blocked on the work. */
+      urgentTopic?: WorkTopic;
       /** The clock, for tests. */
       now?: () => number;
     },
@@ -112,6 +134,13 @@ export class PollPacer {
       this.wake?.();
     });
     signal.addEventListener("abort", unsubscribe, { once: true });
+    if (!input.urgentTopic) return;
+    const unsubscribeUrgent = wakeups.subscribe(input.urgentTopic, () => {
+      this.busy();
+      this.urgent = true;
+      this.wakeNow?.();
+    });
+    signal.addEventListener("abort", unsubscribeUrgent, { once: true });
   }
 
   /** Whether the next wait is a quick one. */
@@ -134,6 +163,12 @@ export class PollPacer {
   wait(options: { until?: number } = {}): Promise<void> {
     const { signal, quickMs } = this.input;
     if (signal.aborted) return Promise.resolve();
+    // An urgent hint came while the last poll ran: it may have missed the
+    // work, so the next one starts now.
+    if (this.urgent) {
+      this.urgent = false;
+      return Promise.resolve();
+    }
     const quick = this.quick;
     let milliseconds = quick ? quickMs : (this.input.idleMs ?? quickMs);
     if (!quick && options.until !== undefined)
@@ -146,12 +181,15 @@ export class PollPacer {
         clearTimeout(timer);
         signal.removeEventListener("abort", done);
         if (this.wake === done) this.wake = undefined;
+        if (this.wakeNow === done) this.wakeNow = undefined;
+        this.urgent = false;
         resolve();
       };
       const timer = setTimeout(done, milliseconds);
       timer.unref?.();
       signal.addEventListener("abort", done, { once: true });
       if (!quick) this.wake = done;
+      this.wakeNow = done;
     });
   }
 

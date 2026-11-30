@@ -7,6 +7,7 @@ import {
   SYSTEM_COMMIT_AUTHOR,
 } from "@catamorphic/workflow/project-layout";
 import { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
+import { ObjectTooLargeError } from "./git-objects.js";
 import { fetchRemote } from "./git-sync.js";
 import {
   DraftIgnoredPathError,
@@ -19,7 +20,7 @@ import {
   SYMLINK_MODE,
   type TreeChange,
 } from "./origin-objects.js";
-import { assertSafePath } from "./project-repo.js";
+import { assertSafePath } from "./project-paths.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { assertValidRefName } from "./ref-names.js";
 import type {
@@ -387,16 +388,18 @@ export class OriginDraftRepo {
         .entry((await objects.commit(sha)).tree, normalized)
         .catch(() => null);
       if (!entry || isTreeMode(entry.mode)) return null;
-      return objects.blob(entry.oid);
+      // Its size is asked before it is read: a file of any size may be
+      // in the project, and only what fits the limit comes into memory.
+      return objects
+        .blob(entry.oid, options?.maxBytes)
+        .catch((error: unknown) => {
+          if (error instanceof ObjectTooLargeError)
+            throw new Error(
+              `Project file '${normalized}' exceeds the ${error.maxBytes}-byte snapshot limit`,
+            );
+          throw error;
+        });
     });
-    if (
-      blob &&
-      options?.maxBytes !== undefined &&
-      blob.byteLength > options.maxBytes
-    )
-      throw new Error(
-        `Project file '${normalized}' exceeds the ${options.maxBytes}-byte snapshot limit`,
-      );
     return blob;
   }
 
@@ -432,11 +435,15 @@ export class OriginDraftRepo {
         read: async (file, maxBytes) => {
           const entry = files.get(file);
           if (!entry) return null;
-          const blob = await objects.blob(entry.oid);
-          if (blob.byteLength > maxBytes)
-            throw new Error(
-              `Project file '${file}' exceeds the ${maxBytes}-byte snapshot limit`,
-            );
+          const blob = await objects
+            .blob(entry.oid, maxBytes)
+            .catch((error: unknown) => {
+              if (error instanceof ObjectTooLargeError)
+                throw new Error(
+                  `Project file '${file}' exceeds the ${maxBytes}-byte snapshot limit`,
+                );
+              throw error;
+            });
           return new TextDecoder().decode(blob);
         },
       });

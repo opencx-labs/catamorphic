@@ -35,7 +35,12 @@ const CAPABILITIES: HarnessCapabilities = {
  * - `[[ask <question>]]` asks the person and echoes the answer
  * - `[[wait <ms>]]` works for a while (interruptible)
  * - `[[hang]]` works until interrupted
+ * - `[[until-heard <text>]]` works until its input, or something steered
+ *   in, says the text (interruptible): a turn that ends on what it hears,
+ *   however long that takes to arrive
  * - `[[fail <message>]]` fails the turn
+ * - `[[die <signal or code>]]` ends the turn as a harness whose process
+ *   ended with nobody asking does: by that signal (`SIGKILL`) or exit code
  * - `[[title <text>]]` sets the chat title
  * - `[[env <NAME>]]` says the variable as the attempt's environment has it
  * - `[[big <n>]]` says, and stores under subpath `big`, n three-byte characters
@@ -66,6 +71,8 @@ export class EchoAdapter implements HarnessAdapter {
   start(attempt: AttemptStart, host: AttemptHost): AttemptControl {
     let interrupted = false;
     let wake: (() => void) | undefined;
+    /** Ends an `[[until-heard]]` step's wait: something was steered in. */
+    let heard: (() => void) | undefined;
     const steered: string[] = [];
     /** Accepted, not taken in yet (`[[defer-steers]]`). */
     const deferred: Array<{ itemId: string; text: string }> = [];
@@ -204,6 +211,19 @@ export class EchoAdapter implements HarnessAdapter {
         } else if (name === "hang") {
           host.emit({ type: "status", text: "Working" });
           while (!interrupted) await sleep(60_000);
+        } else if (name === "until-heard") {
+          host.emit({ type: "status", text: "Working" });
+          // What a prompt carried counts as much as what was steered in:
+          // input that arrived before the attempt began is in its text.
+          const said = () =>
+            [stripDirectives(text), ...steered].some((part) =>
+              part.includes(argument),
+            );
+          while (!interrupted && !said())
+            await new Promise<void>((resolve) => {
+              wake = resolve;
+              heard = resolve;
+            });
         } else if (name === "rate-limit") {
           if (attempt.reason !== "initial") continue;
           await sleep(Number(argument) || 1_000);
@@ -216,6 +236,21 @@ export class EchoAdapter implements HarnessAdapter {
               kind: "rate_limit",
               retrySafe: true,
             },
+          });
+          return;
+        } else if (name === "die") {
+          const code = Number(argument);
+          host.emit({
+            type: "turn.completed",
+            status: "failed",
+            error: {
+              message: `The echo harness's process ended (${argument || "unknown"}).`,
+            },
+            process: Number.isInteger(code)
+              ? { exitCode: code }
+              : argument
+                ? { signal: argument }
+                : {},
           });
           return;
         } else if (name === "fail") {
@@ -335,9 +370,17 @@ export class EchoAdapter implements HarnessAdapter {
         }
         steered.push(input.text);
         host.emit({ type: "input.consumed", itemIds: [input.itemId] });
+        heard?.();
         return true;
       },
-      interrupt: () => {
+      interrupt: ({ cause }) => {
+        // What it was told, for tests: a real harness acts on it (ADR 0357).
+        if (!interrupted)
+          host.emit({
+            type: "diagnostic",
+            level: "info",
+            message: `echo: told to stop (${cause})`,
+          });
         if (readsOnStop && !interrupted) takeDeferred();
         interrupted = true;
         wake?.();

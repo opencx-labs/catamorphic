@@ -214,6 +214,7 @@ const SESSION_OPERATION_LABELS: Record<string, string> = {
   reopen: "Reopen a chat's work",
   stopWatcher: "Stop a watcher",
   exec: "Run a command in a chat's workspace",
+  refuseResult: "Refuse a result",
   stop: "Stop this automation",
   close: "Close a chat",
   setMetadata: "Set chat metadata",

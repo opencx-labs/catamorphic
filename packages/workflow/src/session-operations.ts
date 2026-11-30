@@ -197,11 +197,13 @@ export interface SessionTurnAttempt {
 export interface SessionAttemptPhase {
   /**
    * `machine.wait` (the chat waited for a machine), `workspace.wait`
-   * (another chat's turn was making or setting up the workspace they
-   * share), `sandbox.create` (its image pulled or built too),
-   * `sandbox.start`, `workspace.checkout` (the base commit),
-   * `workspace.restore` (the chat's saved work), `setup.environment`,
-   * `setup.workflow`, `setup.personal`, `harness.start`, or
+   * (another chat's turn was changing the workspace they share; a turn
+   * that finds it prepared records none), `sandbox.create` (its image
+   * pulled or built too), `sandbox.start`, `workspace.checkout` (the base
+   * commit), `workspace.restore` (the chat's saved work),
+   * `setup.environment`, `setup.dispatch` (until the runs of the
+   * workspace's setup event had started), `setup.workflow` (the time
+   * those runs then took), `setup.personal`, `harness.start`, or
    * `harness.first-output` (until the agent's first item).
    */
   phase: string;
@@ -351,7 +353,14 @@ export interface SessionExecResult {
   /** The last 16 000 characters of each stream. */
   stdout: string;
   stderr: string;
+  /** How long the command itself ran. */
   durationMs: number;
+  /**
+   * How long the call waited before the command started: for the chat's
+   * workspace or a new sandbox, the program's copy and the workspace's
+   * network.
+   */
+  waitedMs: number;
   timedOut: boolean;
   /**
    * Set when it failed and the disk is to blame (ADR 0336): its machine is
@@ -686,6 +695,19 @@ export interface SessionHostOperations {
     Target & { set: Record<string, JsonValue | null> },
     { sessionId: string; metadata: Record<string, JsonValue> }
   >;
+  /**
+   * Refuse the result this run was started to check (ADR 0359), with a
+   * reason its agent reads: what is wrong and what to send instead, at
+   * most 2 000 characters. Only a run a `session.result-check` event
+   * started for a project automation may call it, and only while the
+   * agent's `submit_result` call still waits for the check, at most a
+   * minute: the run names no chat or result, since it refuses the one its
+   * event is about. Nothing is recorded for a refused result, and the
+   * agent may submit a corrected one. A run that ends without calling it
+   * lets the result through; one that fails leaves it unrecorded too, as
+   * unchecked. Saying the same reason again changes nothing.
+   */
+  refuseResult: Call<{ reason: string }, { refused: true }>;
   /** Stop this workflow's temporary activation, retaining its source and runs. */
   stop: Call<{ idempotencyKey: string }, { stopped: boolean }>;
 }

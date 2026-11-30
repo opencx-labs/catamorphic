@@ -86,6 +86,11 @@ export async function registerWorkMachine(args: {
   placement?: {
     workers(): Promise<Map<string, ScheduledPlacement>>;
   };
+  /**
+   * This machine gave a workspace's room back: hint the queue, so a run
+   * that found no room is tried now.
+   */
+  roomFreed?: () => void;
 }) {
   const nodes = new WorkerNodesService(args.db);
   let signIns = args.signIns?.() ?? [];
@@ -153,6 +158,7 @@ export async function registerWorkMachine(args: {
       allocationBindingId,
       requirements,
       fill,
+      environment,
     }) => {
       const candidates = await nodes.list({
         tenantId,
@@ -203,14 +209,33 @@ export async function registerWorkMachine(args: {
             node.descriptor.isolation !== "process"),
       );
       const tierOf = (policy: ScheduledPlacement | undefined) =>
-        accessTier({
-          access: policy ? nodeAccess(policy.for) : { everyone: true },
-          owner,
-          ...(projectId ? { projectId } : {}),
-          ...(chatKey ? { chatKey } : {}),
-        });
+        // A spare waits for its chat key (ADR 0360): until one takes it, it
+        // takes only its project's chats that have a key, and its fills.
+        policy?.spare && !chatKey && !fill
+          ? undefined
+          : accessTier({
+              access: policy ? nodeAccess(policy.for) : { everyone: true },
+              owner,
+              ...(projectId ? { projectId } : {}),
+              ...(chatKey ? { chatKey } : {}),
+              ...(fill ? { fill: true } : {}),
+            });
+      // Among machines as narrow as each other, one prepared for the
+      // Environment first: its image and caches are already there.
+      const warm = (policy: ScheduledPlacement | undefined) =>
+        Boolean(
+          environment &&
+            policy?.prepared?.some(
+              (entry) =>
+                entry.project === projectId &&
+                entry.environment === environment,
+            ),
+        );
       const ordered = placementOrder(
-        eligible,
+        [...eligible].sort(
+          (left, right) =>
+            Number(warm(right.policy)) - Number(warm(left.policy)),
+        ),
         // Admission decided whom an Allocation's machine is for: it
         // resolves for that Allocation whatever the machine is for now.
         ({ node, policy }) =>
@@ -430,6 +455,7 @@ export async function registerWorkMachine(args: {
       db: args.db,
       workerNode: lease,
       provider: args.sandboxProvider,
+      ...(args.roomFreed ? { roomFreed: args.roomFreed } : {}),
     })
       .catch((error) =>
         console.warn("[catamorphic] Workspace cleanup deferred", error),

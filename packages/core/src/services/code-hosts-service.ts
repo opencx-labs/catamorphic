@@ -770,7 +770,6 @@ export class CodeHostsService {
         try {
           await pushToRemote({
             repoPath: dev.repoPath,
-            native: local,
             url: repository.cloneUrl,
             credentials,
             ownership: "owned",

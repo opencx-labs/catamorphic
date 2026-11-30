@@ -7,6 +7,7 @@ import {
   framePayload,
   type HarnessAdapter,
   parseFrame,
+  processExit,
   RUNNER_LINE_MAX_BYTES,
   type RunnerCommandFrame,
   type RunnerFrame,
@@ -50,6 +51,8 @@ export interface RunnerRead {
   cursor: number;
   /** The runner process is gone and everything it wrote was read. */
   exited: boolean;
+  /** How its process ended, where its sandbox says (ADR 0357). */
+  exit?: { exitCode?: number; signal?: string };
 }
 
 export interface RunnerChannel {
@@ -486,7 +489,20 @@ export function sandboxChannel(input: {
         output.status === "exited" &&
         !output.more &&
         next >= output.outputBytes;
-      return { frames, diagnostics, cursor: next, exited };
+      return {
+        frames,
+        diagnostics,
+        cursor: next,
+        exited,
+        ...(exited
+          ? {
+              exit: processExit({
+                code: output.exitCode,
+                signal: output.signal,
+              }),
+            }
+          : {}),
+      };
     },
     kill: async (options) => {
       await processes

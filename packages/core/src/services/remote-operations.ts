@@ -38,6 +38,17 @@ const signInHarnessSchema = z.enum([
   "claude-code",
   "codex",
 ]) satisfies z.ZodType<SignInHarness>;
+/** Where a machine streams a volume's archive (ADR 0360). */
+const transferSchema = z.object({
+  url: z.string().url(),
+  headers: stringMap.optional(),
+});
+
+const volumeArchiveSchema = z.object({
+  digest: z.string().regex(/^[0-9a-f]{64}$/),
+  sizeBytes: z.number().int().nonnegative(),
+});
+
 const egressSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("open") }),
   z.object({
@@ -193,6 +204,19 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
     kind: z.literal("egress.narrow"),
     sandboxId: z.string(),
     id: z.string().min(1).max(200),
+  }),
+  // A cache generation's archive (ADR 0360): sent only to executors that
+  // offer `caches.archive`. The executor streams it itself, to or from the
+  // one URL it is handed, and answers what it sent or received.
+  z.object({
+    kind: z.literal("volume.save"),
+    key: z.string().min(1).max(255),
+    to: transferSchema,
+  }),
+  z.object({
+    kind: z.literal("volume.restore"),
+    key: z.string().min(1).max(255),
+    from: transferSchema,
   }),
   // Background processes (ADR 0174): short request/response operations; a
   // follower reads again from the cursor the last read returned.
@@ -680,6 +704,13 @@ function forwardingSandboxProvider(args: {
     narrowEgress: async (args) => {
       await call({ kind: "egress.narrow", ...args });
     },
+    // Asked only of executors offering `caches.archive` (ADR 0360).
+    saveVolume: async (args) =>
+      volumeArchiveSchema.parse(await call({ kind: "volume.save", ...args })),
+    restoreVolume: async (args) =>
+      volumeArchiveSchema.parse(
+        await call({ kind: "volume.restore", ...args }),
+      ),
   };
 }
 
@@ -721,6 +752,9 @@ export interface RemoteExecutorLease {
 }
 
 const IMAGE_BUILD_TIMEOUT_MS = 35 * 60_000;
+
+/** How long a machine has to stream one cache archive (ADR 0360). */
+const VOLUME_ARCHIVE_TIMEOUT_MS = 125 * 60_000;
 
 /**
  * How long an executor keeps a key it rotated away from (ADR 0207): the
@@ -794,6 +828,9 @@ function operationTimeoutMs(operation: RemoteOperation): number {
   // that does not answer in time fails closed: the sandbox is stopped.
   if (operation.kind === "egress.widen" || operation.kind === "egress.narrow")
     return 60_000;
+  // A cache's archive is gigabytes over the network.
+  if (operation.kind === "volume.save" || operation.kind === "volume.restore")
+    return VOLUME_ARCHIVE_TIMEOUT_MS;
   // A command's own timeout plus a margin, never less than five minutes.
   const commandSeconds =
     operation.kind === "execute" ? (operation.options?.timeout ?? 0) : 0;

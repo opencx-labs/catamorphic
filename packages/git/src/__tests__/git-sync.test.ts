@@ -4,12 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
-import {
-  fetchRemote,
-  PushNotFastForwardError,
-  pull,
-  push,
-} from "../git-sync.js";
+import { fetchRemote, PushNotFastForwardError, push } from "../git-sync.js";
 import { ProjectManager } from "../project-manager.js";
 import type { ProjectRepo, RemoteBackend } from "../types.js";
 
@@ -135,85 +130,5 @@ describe("git-sync", () => {
     } finally {
       await repoB.dispose();
     }
-  });
-
-  it("pull fast-forwards when local is behind", async () => {
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    try {
-      await repoB.writeFile("src/b.ts", "b");
-      const bSha = await repoB.commit("B: add b", AUTHOR_B);
-      await push({
-        dev: repoB,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-
-      const result = await pull({
-        dev: repoA,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      expect(result.status).toBe("clean");
-      const headSha = await repoA.resolveRef("HEAD");
-      expect(headSha).toBe(bSha);
-      const content = await repoA.readFile("src/b.ts");
-      expect(content).toBe("b");
-    } finally {
-      await repoB.dispose();
-    }
-  });
-
-  it("pull returns conflict when same file diverges", async () => {
-    await repoA.writeFile("src/shared.ts", "base");
-    await repoA.commit("base", AUTHOR_A);
-    await push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT });
-
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    try {
-      await repoB.writeFile("src/shared.ts", "theirs version");
-      await repoB.commit("B: change shared", AUTHOR_B);
-      await push({
-        dev: repoB,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-
-      await repoA.writeFile("src/shared.ts", "ours version");
-      await repoA.commit("A: change shared", AUTHOR_A);
-
-      const result = await pull({
-        dev: repoA,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      expect(result.status).toBe("conflict");
-      expect(result.conflicts.map((c) => c.path)).toContain("src/shared.ts");
-      const conflict = result.conflicts.find((c) => c.path === "src/shared.ts");
-      expect(conflict?.ours).toBe("ours version");
-      expect(conflict?.theirs).toBe("theirs version");
-      expect(conflict?.base).toBe("base");
-    } finally {
-      await repoB.dispose();
-    }
-  });
-
-  it("pull is up-to-date when remote equals local", async () => {
-    const result = await pull({
-      dev: repoA,
-      remote,
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    expect(result.status).toBe("up-to-date");
   });
 });

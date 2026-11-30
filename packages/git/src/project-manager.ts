@@ -1,12 +1,14 @@
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { getTracer, withSpan } from "@catamorphic/otel";
 import {
   PROJECT_GITIGNORE_PATH,
   PROJECT_MANIFEST_PATH,
+  publishedRef,
 } from "@catamorphic/workflow/project-layout";
 import { FsBackend } from "./fs-backend.js";
-import { push } from "./git-sync.js";
+import { fetchRemote, push } from "./git-sync.js";
 import { discoverLocalFolder, nativeGit } from "./native-git.js";
 import { NativeProjectRepo } from "./native-project-repo.js";
 import { cloneFromRemote } from "./network.js";
@@ -18,7 +20,7 @@ import {
   publishFilesToOrigin,
 } from "./origin-draft.js";
 import { GitObjectCache } from "./origin-objects.js";
-import { ProjectRepoImpl } from "./project-repo.js";
+import { assertObjectId } from "./ref-names.js";
 import {
   currentSessionWork,
   type SessionWork,
@@ -37,6 +39,8 @@ import {
   type BaseMoveOutcome,
   copyFromMirror,
   moveCheckoutBase,
+  prepareMirror,
+  rebaseInProgress,
 } from "./workspace-mirror.js";
 
 /**
@@ -51,8 +55,36 @@ dist/
 .DS_Store
 `;
 
+const tracer = getTracer("@catamorphic/git");
+
 /** Stands in a copy while it is seeded; a copy still holding it is unfinished. */
 const SEEDING_MARKER = ".git/work-seeding";
+
+/**
+ * Whether a copy borrows objects from a folder that is gone (an origin's
+ * cache that was emptied, a temporary one a restart removed). Such a copy
+ * cannot be read; its origin still holds everything it published.
+ */
+async function borrowsFromMissing(
+  repoPath: string,
+  layout: "checkout" | "bare" = "checkout",
+): Promise<boolean> {
+  const objects =
+    layout === "bare"
+      ? path.join(repoPath, "objects")
+      : path.join(repoPath, ".git", "objects");
+  const listed = await fs
+    .readFile(path.join(objects, "info", "alternates"), "utf8")
+    .catch(() => "");
+  for (const line of listed.split("\n").filter(Boolean)) {
+    const exists = await fs.access(path.resolve(objects, line)).then(
+      () => true,
+      () => false,
+    );
+    if (!exists) return true;
+  }
+  return false;
+}
 
 /**
  * The identity core reads the published program as when no member reads
@@ -72,18 +104,28 @@ const SYSTEM_AUTHOR = {
  * may have been initialized with symlinks or executable bits disabled.
  */
 async function resetSessionCheckout(repoPath: string, commit: string) {
-  await nativeGit(repoPath, [
-    "-c",
-    "core.symlinks=true",
-    "-c",
-    "core.filemode=true",
-    "-c",
-    "core.autocrlf=false",
-    "reset",
-    "--hard",
-    commit,
-  ]);
+  assertObjectId(commit);
+  await nativeGit(
+    repoPath,
+    [
+      "-c",
+      "core.symlinks=true",
+      "-c",
+      "core.filemode=true",
+      "-c",
+      "core.autocrlf=false",
+      "reset",
+      "--hard",
+      "--end-of-options",
+      commit,
+    ],
+    undefined,
+    { timeoutMs: CHECKOUT_TIMEOUT_MS },
+  );
 }
+
+/** How long writing a large repository's files into a copy may take. */
+const CHECKOUT_TIMEOUT_MS = 30 * 60_000;
 
 export class ProjectManager {
   /** Origin objects this process has read; safe to lose. */
@@ -91,6 +133,8 @@ export class ProjectManager {
   private draftCheck: Promise<DraftSupport> | undefined;
   /** First-time copy preparations in flight, by tenant, project, and copy. */
   private readonly preparing = new Map<string, Promise<void>>();
+  /** Copies whose base this process is moving right now. */
+  private readonly moving = new Set<string>();
 
   constructor(
     private readonly storage: StorageBackend,
@@ -108,9 +152,11 @@ export class ProjectManager {
       projectId,
       externalUserId,
     );
-    return (await this.localPath({ tenantId, projectId }))
-      ? new NativeProjectRepo(projectId, repoPath, release)
-      : new ProjectRepoImpl(projectId, repoPath, release);
+    // A person's own folder, or a copy Work manages: both are read and
+    // written with the Git program (ADR 0356).
+    return new NativeProjectRepo(projectId, repoPath, release, {
+      managed: !(await this.localPath({ tenantId, projectId })),
+    });
   }
 
   /**
@@ -276,8 +322,22 @@ export class ProjectManager {
           () => true,
           () => false,
         );
-      if (!unfinished) return;
+      if (!unfinished) {
+        // Only a copy Work made and can make again: never a person's folder.
+        if (await this.localPath({ tenantId, projectId })) return;
+        // A folder that holds no repository (its creation or its removal
+        // stopped half way) is no copy: Git there would otherwise have
+        // nothing of its own to act on.
+        const whole = await fs.access(path.join(repoPath, ".git", "HEAD")).then(
+          () => true,
+          () => false,
+        );
+        if (whole && !(await borrowsFromMissing(repoPath))) return;
+      }
       await this.storage.deleteCopy(tenantId, projectId, externalUserId);
+      // Storage that would not remove it holds it for someone: leave it.
+      if (await this.storage.exists(tenantId, projectId, externalUserId))
+        return;
     }
     const repoPath = await this.storage.initProject(tenantId, projectId, {
       externalUserId,
@@ -290,7 +350,9 @@ export class ProjectManager {
       projectId,
       externalUserId,
     );
-    const repo = new ProjectRepoImpl(projectId, repoPath, release);
+    const repo = new NativeProjectRepo(projectId, repoPath, release, {
+      managed: true,
+    });
     try {
       await seedFromOrigin({
         remote: this.remote,
@@ -323,7 +385,9 @@ export class ProjectManager {
     try {
       const storage = new FsBackend(directory);
       const repoPath = await storage.initProject(args.tenantId, args.projectId);
-      const repo = new ProjectRepoImpl(args.projectId, repoPath, cleanup);
+      const repo = new NativeProjectRepo(args.projectId, repoPath, cleanup, {
+        managed: true,
+      });
       await seedFromOrigin({ remote: this.remote, ...args, dev: repo });
       return repo;
     } catch (error) {
@@ -347,14 +411,17 @@ export class ProjectManager {
     );
     const repo = await this.openCopy(args.tenantId, args.projectId, userId);
     try {
+      // Whoever is about to change the copy first finds it whole: a base
+      // move that stopped part way is put back on its checkpoint.
+      if (args.refresh) await this.settleInterruptedMove(repo);
       if (this.remote && (!existed || args.refresh)) {
-        const { fetchRemote } = await import("./git-sync.js");
         const fetched = await fetchRemote({
           dev: repo,
           remote: this.remote,
           tenantId: args.tenantId,
           projectId: args.projectId,
           remoteBranch: `sessions/${args.sessionId}`,
+          borrow: true,
         });
         if (fetched.sha && fetched.sha !== (await repo.resolveRef("HEAD"))) {
           if ((await repo.status()).dirty)
@@ -421,6 +488,46 @@ export class ProjectManager {
     }
   }
 
+  /**
+   * Put a copy back on its last checkpoint when a base move left it part
+   * way: a rebase still in progress, or HEAD off the session's branch (the
+   * process stopped mid-move, or the move's undo failed). Everything the
+   * copy held was checkpointed before the move began, so nothing is lost;
+   * left as it is, the half-moved files would be saved as the chat's work.
+   */
+  private async settleInterruptedMove(repo: ProjectRepo): Promise<void> {
+    if (!(repo instanceof NativeProjectRepo) || !repo.managed) return;
+    if (this.moving.has(repo.repoPath))
+      throw new Error(
+        "This workspace's base is being moved. Try again when that has finished.",
+      );
+    const gitdir = path.join(repo.repoPath, ".git");
+    const head = (
+      await fs.readFile(path.join(gitdir, "HEAD"), "utf8").catch(() => "")
+    ).trim();
+    if (
+      head === "ref: refs/heads/main" &&
+      !(await rebaseInProgress(repo.repoPath))
+    )
+      return;
+    const checkpoint = (
+      await nativeGit(repo.repoPath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "refs/heads/main^{commit}",
+      ]).catch(() => "")
+    ).trim();
+    // A copy with no checkpoint yet has nothing a move could have left.
+    if (!checkpoint) return;
+    await nativeGit(repo.repoPath, ["rebase", "--abort"]).catch(() => "");
+    for (const state of ["rebase-merge", "rebase-apply"])
+      await fs.rm(path.join(gitdir, state), { recursive: true, force: true });
+    await nativeGit(repo.repoPath, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    await resetSessionCheckout(repo.repoPath, checkpoint);
+    await repo.resetWorkingTree();
+  }
+
   private async checkpointCopy(args: {
     repo: ProjectRepo;
     sessionId: string;
@@ -433,6 +540,8 @@ export class ProjectManager {
     publish?: (head: string, previous: string) => Promise<void>;
   }): Promise<string> {
     const { repo } = args;
+    // Never a tree a base move left part way.
+    await this.settleInterruptedMove(repo);
     const recorded = await currentSessionWork({
       repoPath: repo.repoPath,
       sessionId: args.sessionId,
@@ -441,7 +550,7 @@ export class ProjectManager {
     const snapshot = await args.snapshot?.({
       repoPath: repo.repoPath,
       recorded,
-      containLinks: repo instanceof NativeProjectRepo,
+      containLinks: repo instanceof NativeProjectRepo && !repo.managed,
     });
     const saved = snapshot?.work ?? args.work;
     const pushed = args.pushed ?? recorded.pushed;
@@ -522,6 +631,41 @@ export class ProjectManager {
   }
 
   /**
+   * Let the host's mirror of the project's linked repository borrow what
+   * the project's origin already holds on this machine (ADR 0356). The
+   * history that arrived when the repository was attached is then not
+   * downloaded a second time: fetching a ref into the mirror brings only
+   * what the origin lacks. A mirror whose lender is gone is emptied; it is
+   * a cache, and the next fetch pins what a chat stands on again.
+   */
+  async lendToMirror(args: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<void> {
+    const mirrorPath = this.mirrorPath(args);
+    const remote = this.remote;
+    // A person's own folder never lends its objects.
+    if (!mirrorPath || !remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    if (await borrowsFromMissing(mirrorPath, "bare"))
+      await fs.rm(mirrorPath, { recursive: true, force: true });
+    await prepareMirror(mirrorPath);
+    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      const main = await origin.resolveRef("refs/heads/main");
+      if (!main) return;
+      await origin.send({ repoPath: mirrorPath, commit: main, borrow: true });
+      // A ref of the mirror's own at the project's main: the remote is
+      // told the mirror has that history, and a commit of it is known to
+      // be the project's. Nothing else the origin holds is.
+      await nativeGit(mirrorPath, [
+        "update-ref",
+        "refs/work/origin/main",
+        main,
+      ]);
+    });
+  }
+
+  /**
    * The commit the project's own `main` stands on: its origin's, or on a
    * host without one this machine's copy's. Where a chat starts when its
    * project has no linked repository (ADR 0344).
@@ -571,13 +715,13 @@ export class ProjectManager {
         into: "refs/work/base",
       });
     } else if (this.remote) {
-      const { fetchRemote } = await import("./git-sync.js");
       await fetchRemote({
         dev: repo,
         remote: this.remote,
         tenantId: args.tenantId,
         projectId: args.projectId,
         remoteBranch: "main",
+        borrow: true,
       });
     } else {
       const main = await this.open(args.tenantId, args.projectId);
@@ -595,11 +739,24 @@ export class ProjectManager {
         await main.dispose();
       }
     }
-    await nativeGit(repo.repoPath, [
-      "cat-file",
-      "-e",
-      `${args.commit}^{commit}`,
-    ]).catch(() => {
+    // The base must be in the history just brought, not merely somewhere
+    // in the copy: a copy Work manages borrows its origin's objects, where
+    // other chats' checkpoints and members' drafts are too (ADR 0356). A
+    // person's own folder borrows nothing, and stands where they put it.
+    const managed = repo instanceof NativeProjectRepo && repo.managed;
+    const within = args.pin
+      ? "refs/work/base"
+      : managed && this.remote
+        ? publishedRef("main")
+        : managed
+          ? "refs/work/base"
+          : undefined;
+    await nativeGit(
+      repo.repoPath,
+      within
+        ? ["merge-base", "--is-ancestor", args.commit, within]
+        : ["cat-file", "-e", `${args.commit}^{commit}`],
+    ).catch(() => {
       throw new Error(
         `The workspace's base ${args.commit.slice(0, 12)} is not in the project's history on this host`,
       );
@@ -664,6 +821,8 @@ export class ProjectManager {
       refresh: true,
     });
     try {
+      // Never a tree a base move left part way.
+      await this.settleInterruptedMove(repo);
       await this.bringBase({ ...args, repo });
       const previous = await repo.resolveRef("HEAD");
       const snapshot = (await repo.status()).dirty
@@ -754,10 +913,11 @@ export class ProjectManager {
         await git(["update-ref", "--no-deref", "HEAD", commit]);
         await git(["reset", "--quiet"]);
       };
-      await stand(start);
+      this.moving.add(repo.repoPath);
       let outcome: BaseMoveOutcome;
       let moved: { tip: string; head: string } | undefined;
       try {
+        await stand(start);
         outcome = await moveCheckoutBase({
           repoPath: repo.repoPath,
           mirrorPath,
@@ -778,10 +938,18 @@ export class ProjectManager {
             head: carried ? await git(["rev-parse", `${tip}^`]) : tip,
           };
         }
+      } catch (error) {
+        // The move stopped part way (it ran too long, or could not be
+        // undone): the copy goes back to its checkpoint, which holds
+        // everything it had, before anyone reads its files as work.
+        this.moving.delete(repo.repoPath);
+        await this.settleInterruptedMove(repo).catch(() => {});
+        throw error;
       } finally {
-        // Back on the session's checkpoints, whatever happened.
-        await git(["symbolic-ref", "HEAD", "refs/heads/main"]);
+        this.moving.delete(repo.repoPath);
       }
+      // Back on the session's checkpoints.
+      await git(["symbolic-ref", "HEAD", "refs/heads/main"]);
       if (!moved) {
         await git(["reset", "--quiet"]);
         return { ...outcome, head: work.head };
@@ -942,27 +1110,46 @@ export class ProjectManager {
     const local = await this.localPath({ tenantId, projectId });
 
     if (opts?.cloneFrom) {
-      await cloneFromRemote({
-        repoPath,
-        native: Boolean(local),
-        url: opts.cloneFrom.url,
-        credentials: opts.cloneFrom.credentials,
-        branch: opts.cloneFrom.branch,
-      });
-      const repo = local
-        ? new NativeProjectRepo(projectId, repoPath, async () => {})
-        : new ProjectRepoImpl(projectId, repoPath, async () => {});
-      if (this.remote && !local) {
-        await this.remote.initRemote(tenantId, projectId);
-        await push({
-          dev: repo,
-          remote: this.remote,
-          tenantId,
-          projectId,
-          remoteBranch: "main",
-        });
-      }
-      return repo;
+      const { cloneFrom } = opts;
+      const remote = this.remote;
+      // Attaching a repository: its history arrives as packs and is
+      // published to the origin as packs, whatever its size (ADR 0356).
+      return withSpan(
+        {
+          tracer,
+          name: "git.project.attach",
+          attributes: {
+            "catamorphic.tenant.id": tenantId,
+            "catamorphic.project.id": projectId,
+          },
+        },
+        async () => {
+          await cloneFromRemote({
+            repoPath,
+            managed: !local,
+            url: cloneFrom.url,
+            credentials: cloneFrom.credentials,
+            branch: cloneFrom.branch,
+          });
+          const repo = new NativeProjectRepo(
+            projectId,
+            repoPath,
+            async () => {},
+            { managed: !local },
+          );
+          if (remote && !local) {
+            await remote.initRemote(tenantId, projectId);
+            await push({
+              dev: repo,
+              remote,
+              tenantId,
+              projectId,
+              remoteBranch: "main",
+            });
+          }
+          return repo;
+        },
+      );
     }
 
     // No eager workspace scaffold (ADR 0043): a blank project is a git repo,
@@ -1016,9 +1203,9 @@ export class ProjectManager {
 
     // Use the path initProject returned rather than re-acquiring: when the
     // host supplies an explicit rootPath, that path is the initialized checkout.
-    const repo = local
-      ? new NativeProjectRepo(projectId, repoPath, async () => {})
-      : new ProjectRepoImpl(projectId, repoPath, async () => {});
+    const repo = new NativeProjectRepo(projectId, repoPath, async () => {}, {
+      managed: !local,
+    });
 
     const hasHead = await repo.resolveRef("HEAD").then(
       () => true,
@@ -1069,29 +1256,26 @@ async function seedFromOrigin(opts: {
   projectId: string;
   dev: ProjectRepo;
 }): Promise<void> {
-  const { fetchRemote } = await import("./git-sync.js");
+  // The copy borrows its origin's objects where they are on this machine,
+  // so a copy of a large history costs its files, not its history.
   const fetched = await fetchRemote({
     dev: opts.dev,
     remote: opts.remote,
     tenantId: opts.tenantId,
     projectId: opts.projectId,
     remoteBranch: "main",
+    borrow: true,
   });
-  if (fetched.sha) {
-    const nodeFs = (await import("node:fs")).default;
-    const git = (await import("isomorphic-git")).default;
-    await git.writeRef({
-      fs: nodeFs,
-      dir: opts.dev.repoPath,
-      ref: "refs/heads/main",
-      value: fetched.sha,
-      force: true,
-    });
-    await git.checkout({
-      fs: nodeFs,
-      dir: opts.dev.repoPath,
-      ref: "main",
-      force: true,
-    });
-  }
+  if (!fetched.sha) return;
+  await nativeGit(opts.dev.repoPath, [
+    "update-ref",
+    "refs/heads/main",
+    fetched.sha,
+  ]);
+  await nativeGit(
+    opts.dev.repoPath,
+    ["reset", "--quiet", "--hard", "refs/heads/main"],
+    undefined,
+    { timeoutMs: CHECKOUT_TIMEOUT_MS },
+  );
 }

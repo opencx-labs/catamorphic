@@ -268,6 +268,75 @@ project's enabled workflows, and `machines-install` for pinned Linux
 worker images and user data. The `@catamorphic/work-server/testing` contract
 kit runs a plan and verbs against a simulated Work server.
 
+### Warm spares
+
+A machine made when a chat arrives starts cold: the chat waits while it
+boots, its Environment's image is built and its caches are filled. Keeping
+machines ready is host code, from three pieces (ADR 0360):
+
+- `onConnected({ machine, prepare })` on the machines hook runs once a
+  machine's worker connected and it serves. Work calls it again until it
+  resolves, so make it safe to repeat.
+- `prepare({ project, environment })` prepares that machine for an
+  Environment: its image is built or pulled there and each cache it
+  declares is filled there, from a revision of `main` that went live. A
+  workflow with `caches:write` does the same with
+  `host["catamorphic.environments"].prepareMachine({ environment, machine })`.
+  Asking again joins the preparation, and starts a failed one again. It
+  names only a machine that takes its project's work (for the project, one
+  of its chat keys, or anyone): any other is refused as an unknown machine.
+- A plan entry with `spare: true` and `for: [{ project }]` is a spare. It
+  takes only that project's chats that have a key, and its cache fills. Work
+  hands it to the first such chat as it places it: `for` narrows to that
+  key under the machine's lock, so two keys never share a spare, and
+  nothing is reset. Plan it for its key from then on.
+
+Each machine's facts carry `spare` and `preparations` (`preparing`,
+`prepared` or `failed`, with the error), so a plan tells a warm spare from a
+cold one, and placement prefers a machine prepared for the chat's
+Environment. `onePerChatKey({ spares })` with `prepareSpares` from
+`machines-policies` does all of this:
+
+```ts
+const review = { prefix: "pr", project, environment: "review" };
+const machines = {
+  ...provisioner,
+  plan: compose(onePerChatKey({ ...review, spares: 2, max: 20 })),
+  onConnected: prepareSpares(review),
+} satisfies MachinesHook;
+```
+
+Size `spares` by how many new chats can start within one preparation (the
+image build plus the fills). A spare is a running machine that does no
+work, and it counts toward `max`. A machine is prepared for an Environment
+only while the caches it holds were not evicted; Work makes a sandbox of the
+image again every 8 hours, so the machine's own cleanup keeps it.
+
+### A shared cache store
+
+By default each machine fills its own copy of an Environment's caches.
+Pass `hooks.cacheStore` to share them (ADR 0360). A store has two
+functions over a stream of bytes, `save({ key, archive })` and
+`restore({ key })`, keyed by project, Environment, cache and the revision
+of `main` a trusted fill ran at. After a fill publishes a cache on a machine,
+Work saves its archive; a machine that lacks the cache restores it before
+it runs the fill command. Work records each archive's digest when it saves
+and accepts a restore only when the bytes that arrive are those, then runs
+the size and secret checks a filled cache passes. Otherwise the machine
+fills, as with no store. Only a trusted fill's cache is ever saved.
+
+Cache archives pass through the control plane: the machine streams to
+`/api/cache-archives/<transfer>` and the server streams to your store, a
+chunk at a time, holding no transaction while bytes move. Size the server's
+network for one archive per save and one per restore, each up to the cache's
+`sizeMb` (16 GiB for the review pack), and keep that route reachable from
+every worker. A transfer's token opens one stream. A save is stopped (413)
+once it passed the cache's `sizeMb`, a quarter more and 64 MiB for the
+archive's format, and a restore is cut off at the size Work recorded when it
+saved, so neither a worker nor the store can make the other side write
+without bound. The `machines-cache-store` recipe keeps archives in a
+directory every replica mounts.
+
 ### Waiting, stopping and recovery
 
 With a machines hook, chats wait when eligible capacity is unavailable.
@@ -300,7 +369,12 @@ lives in Postgres or in its configuration, so any replica can be replaced by a
 fresh one with an empty disk at any time.
 
 1. Provision the same version with its own `WORK_DATA_DIR`. It may be empty
-   and need not persist: it holds only session checkouts and sandboxes. Never
+   and need not persist: it holds only session checkouts, sandboxes, and this
+   replica's cache of large histories (`projects/.origins`, ADR 0356), which
+   Postgres refills. Size its disk for the largest attached repository's
+   history plus its chats' files; a history is downloaded again, from
+   Postgres, the first time an empty replica needs it. Delete `projects` as a whole or not at all: chats' copies borrow
+   from the cache beside them. Never
    share one data directory between two running replicas: a replica removes
    the sandboxes it finds there when it starts.
 2. Supply the deployment's `DATABASE_URL`, `WORK_SECRET`, `WORK_VAULT_KEY`,
@@ -834,10 +908,43 @@ caches (ADR 0208):
   for turns they wrote.
 - `setup.network.allow` lists the only hosts the Environment's setup
   reaches while it runs (ADR 0257), for an Environment whose `network` is
-  `gateway` or `allowlist`; `setup.secrets` names the Environment's secrets
-  it runs with: `"setup": { "command": "pnpm install --frozen-lockfile",
+  `gateway` or `allowlist`; `setup.secrets` names the project secrets it
+  runs with: `"setup": { "command": "pnpm install --frozen-lockfile",
   "network": { "allow": ["registry.npmjs.org", "npm.pkg.github.com"] },
-  "secrets": ["NPM_TOKEN"] }`. It runs in a new sandbox holding the
+  "secrets": ["NPM_TOKEN"] }`. A name listed there and not in the
+  Environment's own `secrets` is the setup's alone (ADR 0358): it is in the
+  environment of the setup command and of the commands a setup run starts
+  `in: "setup"`, and never in a turn's sandbox, the agent's process, a
+  subagent, or a command `in: "session"`. Use that for a registry token an
+  install needs and the agent that then reads untrusted code must not
+  have. The same rule decides what may be named as for the Environment's
+  own list: a secret the project declares, not a webhook signing secret,
+  not a variable Work depends on. In a member's own chat it is given only
+  to the setup of a turn the owner wrote, and only where the machine
+  isolates its owner; a setup that ran without it tells the agent. Its
+  value is masked in the setup log, both in what the agent is told and in
+  the `setup.log` that stays in the sandbox (which keeps the last 256 KiB
+  of each run), and in what a run's commands print; each delivery is
+  audited by name and fingerprint. When a setup's command ends, Work ends
+  what it left running: its process group, and any process that still
+  carries the setup's mark in its environment (`WORK_SETUP_RUN`). What Work
+  does not do: it does not look at what the setup writes. A file the setup
+  leaves with the value in it (an `.npmrc`, a cached credential, a config
+  an install script wrote) stays in the sandbox for the agent to read
+  unless the setup removes it. Pass the token by environment and have the
+  command delete what it wrote, such as `trap 'rm -f .npmrc' EXIT`. And it
+  cannot vouch for code the setup runs from the checkout. The command and
+  the list of secrets are the project's, but the checkout is the chat's
+  base: a package's install scripts run with the secret and can write it
+  anywhere the setup can, or hand it to a process that hides from Work. On
+  a base the project does not control, such as a pull request's head, a
+  setup with secrets must not run the base's scripts: install with
+  `--ignore-scripts` (`pnpm install --frozen-lockfile --ignore-scripts`,
+  `npm ci --ignore-scripts`, `bun install --ignore-scripts`), and run the
+  scripts the review needs in a later step without the secret. `setup.secrets` needs
+  `setup.network`: only that setup runs in a sandbox holding its base
+  alone, where nothing an agent ran before could read the value from the
+  setup's process. It runs in a new sandbox holding the
   workspace's base commit alone, with no grant, gateway variable or other
   secret, widened to those hosts (not even the gateway), and narrowed again
   before the session's work, grants, secrets and files arrive; a setup that
@@ -903,8 +1010,13 @@ caches (ADR 0208):
   for it and it may not run commands `in: "setup"`. A project automation
   hears a member's own chat only when it declares `sessions:write`; the
   project's own chats need nothing extra. Chats in folders on people's
-  computers record no setup event. The attempt's `setup.workflow` phase
-  (ADR 0354) is the time the turn waited for the event's runs.
+  computers record no setup event. The attempt records the wait in two
+  phases (ADRs 0354, 0358): `setup.dispatch`, from the event being recorded
+  until every run it starts had begun, and `setup.workflow`, the time those
+  runs then took. Each `exec` result says how long its command waited
+  before it started (`waitedMs`: the workspace or a new sandbox, the
+  program's copy, the network) and how long it ran (`durationMs`), so a
+  slow setup shows which of the three it was.
 - `sandbox` in that event says what Work did. `"new"`: the sandbox has not
   set up before (Work made it for this turn, or its earlier setup failed),
   and Work ran `setup.command` in it first. `"kept"`: the
@@ -975,9 +1087,14 @@ caches (ADR 0208):
   the next pass. The secret check catches a trusted fill command's
   accidents, not a hostile command. A workflow with `caches:write` asks for one with
   `host["catamorphic.environments"].fillCache({ environment, cache,
-  commit?, idempotencyKey })`, on a schedule; it cannot name a command, nor
-  any revision but one that went live (a deploy workflow runs before its own
-  revision does, so it cannot fill from it).
+  commit?, machine?, idempotencyKey })`, on a schedule; it cannot name a
+  command, nor any revision but one that went live (a deploy workflow runs
+  before its own revision does, so it cannot fill from it). It fills
+  `machine` when one is named, else every machine holding a copy or being
+  prepared for the Environment. A machine kept for one chat key takes its
+  project's fills. With a [shared cache store](#a-shared-cache-store), a
+  fill restores what a trusted fill of that revision saved instead of
+  running the command, and a first use restores the newest archive.
   Copies live on each machine as Docker volumes, one per generation. A
   machine with no copy, or one that lost it, mounts none (setup installs
   from the network as before) and Work queues a fill for it; one fill per

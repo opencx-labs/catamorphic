@@ -68,7 +68,7 @@ export interface paths {
                                 /** @enum {number} */
                                 session: 4;
                                 /** @enum {number} */
-                                runner: 3;
+                                runner: 4;
                             };
                         };
                     };
@@ -1477,7 +1477,8 @@ export interface paths {
                                     /** @enum {string} */
                                     status: "queued" | "running" | "succeeded" | "failed" | "evicted";
                                     /** @enum {string} */
-                                    reason: "requested" | "first-use";
+                                    reason: "requested" | "first-use" | "prepare";
+                                    restored: boolean;
                                     commit: string | null;
                                     generation: number | null;
                                     attempts: number;
@@ -11731,7 +11732,7 @@ export interface paths {
                         /** @enum {string} */
                         isolation?: "none" | "process" | "sandbox";
                         processes?: boolean;
-                        capabilities?: ("images" | "images.build" | "containers" | "network.policy" | "network.setup" | "volumes" | "caches" | "commands.separate")[];
+                        capabilities?: ("images" | "images.build" | "containers" | "network.policy" | "network.setup" | "volumes" | "caches" | "caches.archive" | "commands.separate")[];
                         publicKey?: string;
                     };
                 };
@@ -20840,6 +20841,26 @@ export interface components {
             providerThreadId: string | null;
             retryAt: string | null;
             cancellationRequested: boolean;
+            /** @description Why the turn ended without completing, or who asked a running turn to stop: stopped (by someone), host_stopped, process_ended or machine_lost. Only stopped is somebody's stop. */
+            ending: ({
+                /** @enum {string} */
+                cause: "stopped";
+                by: string;
+                /** @enum {string} */
+                through?: "agent" | "message" | "closing";
+                sessionId?: string;
+            } | {
+                /** @enum {string} */
+                cause: "host_stopped";
+            } | {
+                /** @enum {string} */
+                cause: "process_ended";
+                exitCode?: number;
+                signal?: string;
+            } | {
+                /** @enum {string} */
+                cause: "machine_lost";
+            }) | null;
             error: {
                 message: string;
                 /** @enum {string} */
@@ -20902,6 +20923,25 @@ export interface components {
                 kind?: "auth" | "rate_limit" | "unavailable" | "model_incompat" | "agent_missing" | "out_of_disk";
                 retrySafe?: boolean;
             } | null;
+            ending: ({
+                /** @enum {string} */
+                cause: "stopped";
+                by: string;
+                /** @enum {string} */
+                through?: "agent" | "message" | "closing";
+                sessionId?: string;
+            } | {
+                /** @enum {string} */
+                cause: "host_stopped";
+            } | {
+                /** @enum {string} */
+                cause: "process_ended";
+                exitCode?: number;
+                signal?: string;
+            } | {
+                /** @enum {string} */
+                cause: "machine_lost";
+            }) | null;
             createdAt: string;
             startedAt: string | null;
             completedAt: string | null;
@@ -21768,6 +21808,26 @@ export interface components {
             providerThreadId: string | null;
             retryAt: string | null;
             cancellationRequested: boolean;
+            /** @description Why the turn ended without completing, or who asked a running turn to stop: stopped (by someone), host_stopped, process_ended or machine_lost. Only stopped is somebody's stop. */
+            ending: ({
+                /** @enum {string} */
+                cause: "stopped";
+                by: string;
+                /** @enum {string} */
+                through?: "agent" | "message" | "closing";
+                sessionId?: string;
+            } | {
+                /** @enum {string} */
+                cause: "host_stopped";
+            } | {
+                /** @enum {string} */
+                cause: "process_ended";
+                exitCode?: number;
+                signal?: string;
+            } | {
+                /** @enum {string} */
+                cause: "machine_lost";
+            }) | null;
             error: {
                 message: string;
                 /** @enum {string} */
@@ -21830,6 +21890,25 @@ export interface components {
                 kind?: "auth" | "rate_limit" | "unavailable" | "model_incompat" | "agent_missing" | "out_of_disk";
                 retrySafe?: boolean;
             } | null;
+            ending: ({
+                /** @enum {string} */
+                cause: "stopped";
+                by: string;
+                /** @enum {string} */
+                through?: "agent" | "message" | "closing";
+                sessionId?: string;
+            } | {
+                /** @enum {string} */
+                cause: "host_stopped";
+            } | {
+                /** @enum {string} */
+                cause: "process_ended";
+                exitCode?: number;
+                signal?: string;
+            } | {
+                /** @enum {string} */
+                cause: "machine_lost";
+            }) | null;
             createdAt: string;
             startedAt: string | null;
             completedAt: string | null;

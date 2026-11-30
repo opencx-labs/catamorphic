@@ -175,9 +175,9 @@ not retain an older certificate bundle or runtime.
 ## Artifacts storage
 
 `ArtifactsClient` provisions repositories and mints short-lived Git tokens.
-`ArtifactsRemoteBackend` exposes the generic `RemoteBackend` contract and uses
-`isomorphic-git` for network Git operations. Hosts can choose it without changing
-the sandbox provider.
+`ArtifactsRemoteBackend` exposes the generic `RemoteBackend` contract and syncs
+its mirror with the Git program (ADR 0356), so the host needs Git 2.32 or
+newer. Hosts can choose it without changing the sandbox provider.
 
 Artifacts access depends on the account's current product entitlement. Provision
 an account-scoped runtime token with **Artifacts: Edit** and create the namespace

@@ -69,6 +69,16 @@ const POLICY = parseProjectEnvironmentPolicy({
       ],
     },
     ci: { workloads: ["workflow"], secrets: ["SENTRY_DSN"] },
+    // Its setup installs with a key its sessions never get (ADR 0358).
+    review: {
+      workloads: ["agent"],
+      network: { egress: "gateway" },
+      setup: {
+        command: "pnpm install --frozen-lockfile",
+        network: { allow: ["registry.npmjs.org"] },
+        secrets: ["CLICKHOUSE_API_KEY", "SIGNING_SECRET", "TYPO_KEY"],
+      },
+    },
   },
 });
 
@@ -246,7 +256,8 @@ describe("project secrets with a value per member (ADR 0206)", () => {
     expect(ch).toMatchObject({
       description: "Your ClickHouse key",
       source: "project",
-      environments: ["dev"],
+      // Where its sandboxes get it, and where its setup alone does.
+      environments: ["dev", "review"],
       shared: true,
       setBy: "mia",
       own: true,
@@ -326,6 +337,51 @@ describe("project secrets with a value per member (ADR 0206)", () => {
       }),
     ).toEqual(["SENTRY_DSN"]);
     expect(forAda.unmasked).toEqual([]);
+    // A setup's own list (ADR 0358): the same rule decides what a name
+    // resolves to, and its Environment's sessions get none of it.
+    const forSetup = await secrets.resolveForSetup({
+      identity: ada,
+      projectId,
+      environment: "review",
+      owner: null,
+    });
+    expect(forSetup.variables).toEqual({
+      CLICKHOUSE_API_KEY: "shared-ch-key-2",
+    });
+    expect(forSetup.missing).toEqual([
+      { name: "SIGNING_SECRET", reason: "webhook" },
+      { name: "TYPO_KEY", reason: "undeclared" },
+    ]);
+    expect(
+      (
+        await secrets.resolveForSetup({
+          identity: ada,
+          projectId,
+          environment: "review",
+          owner: "ada",
+        })
+      ).variables,
+    ).toEqual({ CLICKHOUSE_API_KEY: "ada-ch-key" });
+    expect(
+      (
+        await secrets.resolveForSandbox({
+          identity: ada,
+          projectId,
+          environment: "review",
+          owner: "ada",
+        })
+      ).variables,
+    ).toEqual({});
+    expect(
+      (
+        await secrets.resolveForSetup({
+          identity: ada,
+          projectId,
+          environment: "dev",
+          owner: "ada",
+        })
+      ).variables,
+    ).toEqual({});
     // What a chat that held secrets masks: its owners' and the shared
     // values, and declared defaults, never anyone else's.
     expect(

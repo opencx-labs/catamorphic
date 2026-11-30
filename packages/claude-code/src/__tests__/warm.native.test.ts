@@ -236,7 +236,7 @@ it("an interrupt withdraws the steers its turn never read, so the next turn does
           if (event.type !== "item.delta" || steeredOnce) return;
           steeredOnce = true;
           control.steer({ itemId: "item-late-steer", text: steered });
-          setTimeout(() => control.interrupt("The person stopped it"), 500);
+          setTimeout(() => control.interrupt(), 500);
         };
       })(),
     },

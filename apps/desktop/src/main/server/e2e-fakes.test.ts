@@ -52,6 +52,7 @@ function hostFor(input: {
       subpaths: async () => [],
     },
     signal: new AbortController().signal,
+    now: () => Math.round(performance.now()),
   } as unknown as AttemptHost;
   return { host, events, requests, appended };
 }
@@ -276,7 +277,7 @@ it("stops a slow turn when interrupted", async () => {
   const { host, events } = hostFor({});
   const control = new E2eFakeAdapter().start(attemptFor("slowly"), host);
   await new Promise((resolve) => setTimeout(resolve, 50));
-  control.interrupt();
+  control.interrupt({ cause: "asked" });
   await control.finished;
   expect(events.at(-1)).toEqual({
     type: "turn.completed",

@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
@@ -26,6 +27,9 @@ import {
   ReceivedPack,
   WorkspaceSaveError,
 } from "../workspace-save.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const execute = promisify(execFile);
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -582,7 +586,10 @@ describe("a session's checkpoints (ADR 0344)", () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "work-checkpoint-"));
     manager = new ProjectManager(
       new FsBackend(path.join(dir, "a")),
-      new ObjectRemoteBackend({ store: new InMemoryObjectStore() }),
+      new ObjectRemoteBackend({
+        store: new InMemoryObjectStore(),
+        cachePath: originCache(),
+      }),
     );
     const main = await manager.create(TENANT, PROJECT, {
       initialFiles: { "notes.md": "original\n" },

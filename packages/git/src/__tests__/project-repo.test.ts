@@ -1,10 +1,9 @@
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import git from "isomorphic-git";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FsBackend } from "../fs-backend.js";
+import { nativeGit } from "../native-git.js";
 import { ProjectManager } from "../project-manager.js";
 import type { ProjectRepo } from "../types.js";
 
@@ -35,13 +34,12 @@ describe("ProjectRepo", () => {
       await expect(
         repo.writeFile("nested/.git/HEAD", "ref: refs/heads/main"),
       ).rejects.toThrow(".git");
-      await fs.mkdir(path.join(repo.repoPath, "nested/.git"), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(repo.repoPath, "nested/.git/HEAD"),
-        "ref: refs/heads/main",
-      );
+      await fs.mkdir(path.join(repo.repoPath, "nested"), { recursive: true });
+      await nativeGit(path.join(repo.repoPath, "nested"), [
+        "init",
+        "--quiet",
+        "--initial-branch=main",
+      ]);
       await repo.writeFile("nested/workflows/other.ts", "other repository");
       const large = await fs.open(path.join(repo.repoPath, "archive.bin"), "w");
       await large.truncate(256 * 1024 * 1024);
@@ -51,7 +49,12 @@ describe("ProjectRepo", () => {
         excludeNestedRepositories: true,
       });
       expect(files).toEqual({ "workflows/main.ts": "export const value = 1" });
-      await expect(repo.readAllFiles()).rejects.toThrow("snapshot limit");
+      // A whole snapshot leaves out what is too large to be source, and
+      // what belongs to another repository.
+      const everything = await repo.readAllFiles();
+      expect(everything).not.toHaveProperty("archive.bin");
+      expect(everything).not.toHaveProperty("nested/workflows/other.ts");
+      expect(everything["workflows/main.ts"]).toBe("export const value = 1");
     });
 
     it("refuses paths through symbolic links and any-case .git segments", async () => {
@@ -174,67 +177,25 @@ describe("ProjectRepo", () => {
   });
 
   describe("git operations", () => {
-    it.each([1, 128, 512])(
-      "bounds index IO when committing %i files",
-      async (fileCount) => {
-        const files = Object.fromEntries(
-          Array.from({ length: fileCount }, (_, index) => [
-            `src/file-${index}.ts`,
-            `export const value = ${index};`,
-          ]),
-        );
-        await Promise.all(
-          Object.entries(files).map(([file, content]) =>
-            repo.writeFile(file, content),
-          ),
-        );
-        const indexPath = path.join(repo.repoPath, ".git", "index");
-        const contentPaths = new Set(
-          Object.keys(files).map((file) => path.join(repo.repoPath, file)),
-        );
-        const readFile = fs.readFile;
-        let activeReads = 0;
-        let peakReads = 0;
-        const reads = vi
-          .spyOn(fs, "readFile")
-          .mockImplementation(async (...args) => {
-            const isContent =
-              typeof args[0] === "string" && contentPaths.has(args[0]);
-            if (isContent) {
-              activeReads += 1;
-              peakReads = Math.max(peakReads, activeReads);
-            }
-            try {
-              return await readFile(...args);
-            } finally {
-              if (isContent) activeReads -= 1;
-            }
-          });
-        const writes = vi.spyOn(fs, "writeFile");
-        const sha = await repo.commit("Save project files", {
-          name: "Test",
-          email: "test@test.com",
-        });
-        const indexReads = reads.mock.calls.filter(
-          ([file]) => file === indexPath,
-        ).length;
-        const indexWrites = writes.mock.calls.filter(
-          ([file]) => file === indexPath,
-        ).length;
-        reads.mockRestore();
-        writes.mockRestore();
-
-        expect(await repo.readAllFilesAtRef(sha)).toMatchObject(files);
-        // Actual disk IO, not git.add call counts or a timing threshold:
-        // staging must not parse/rewrite the full index once per file.
-        expect(indexReads).toBeGreaterThan(0);
-        expect(indexReads).toBeLessThanOrEqual(4);
-        expect(indexWrites).toBeGreaterThan(0);
-        expect(indexWrites).toBeLessThanOrEqual(6);
-        expect(peakReads).toBeGreaterThan(0);
-        expect(peakReads).toBeLessThanOrEqual(128);
-      },
-    );
+    it.each([1, 128, 512])("commits %i files in one commit", async (count) => {
+      const files = Object.fromEntries(
+        Array.from({ length: count }, (_, index) => [
+          `src/file-${index}.ts`,
+          `export const value${index} = ${index};\n`,
+        ]),
+      );
+      await Promise.all(
+        Object.entries(files).map(([file, content]) =>
+          repo.writeFile(file, content),
+        ),
+      );
+      const sha = await repo.commit("Save project files", {
+        name: "Test",
+        email: "test@test.com",
+      });
+      expect(await repo.readAllFilesAtRef(sha)).toMatchObject(files);
+      expect((await repo.status()).dirty).toBe(false);
+    });
 
     it("preserves executable-bit changes even when file content is unchanged", async () => {
       const author = { name: "Test", email: "test@test.com" };
@@ -243,42 +204,34 @@ describe("ProjectRepo", () => {
       await repo.commit("Baseline", author);
       await fs.chmod(path.join(repo.repoPath, "script.sh"), 0o755);
       const sha = await repo.commit("Make executable", author);
-      const { tree } = await git.readTree({
-        fs: nodeFs,
-        dir: repo.repoPath,
-        oid: sha,
-      });
-      expect(tree.find((entry) => entry.path === "script.sh")?.mode).toBe(
-        "100755",
-      );
+      expect(
+        await nativeGit(repo.repoPath, ["ls-tree", sha, "--", "script.sh"]),
+      ).toMatch(/^100755 /);
     });
 
-    it("stages content across nested repositories without their metadata or ignored dependencies", async () => {
+    it("leaves a nested repository's files to that repository", async () => {
+      const author = ["-c", "user.name=Test", "-c", "user.email=test@test.com"];
       for (const name of ["one", "two"]) {
-        await git.init({
-          fs: nodeFs,
-          dir: path.join(repo.repoPath, name),
-          defaultBranch: "main",
-        });
-        await repo.writeFile(`${name}/.gitignore`, "cache/\n");
+        const nested = path.join(repo.repoPath, name);
+        await fs.mkdir(nested, { recursive: true });
+        await nativeGit(nested, ["init", "--quiet", "--initial-branch=main"]);
         await repo.writeFile(`${name}/src/index.ts`, name);
-        await repo.writeFile(`${name}/cache/generated.txt`, "ignored");
-        await repo.writeFile(`${name}/node_modules/dependency.js`, "ignored");
+        await nativeGit(nested, ["add", "-A"]);
+        await nativeGit(nested, [...author, "commit", "--quiet", "-m", name]);
       }
+      await repo.writeFile("src/own.ts", "own");
       const sha = await repo.commit("Save parent project", {
         name: "Test",
         email: "test@test.com",
       });
+      // Git records a nested repository as a link to its commit, never its
+      // files or its metadata.
       const files = await repo.readAllFilesAtRef(sha);
-      for (const name of ["one", "two"]) {
-        expect(files[`${name}/src/index.ts`]).toBe(name);
-        expect(files[`${name}/.gitignore`]).toBe("cache/\n");
-        expect(files).not.toHaveProperty(`${name}/cache/generated.txt`);
-        expect(files).not.toHaveProperty(`${name}/node_modules/dependency.js`);
+      expect(files["src/own.ts"]).toBe("own");
+      for (const name of ["one", "two"])
         expect(
-          Object.keys(files).some((file) => file.startsWith(`${name}/.git/`)),
+          Object.keys(files).some((file) => file.startsWith(`${name}/`)),
         ).toBe(false);
-      }
     });
 
     it("commits additions, modifications, and deletions while excluding ignored files", async () => {
@@ -297,15 +250,17 @@ describe("ProjectRepo", () => {
 
       const sha = await repo.commit("Save changes", author);
       const files = await repo.readAllFilesAtRef(sha);
+      // What Git's ignore rules leave out stays out; a folder whose name
+      // starts with a dot is content like any other.
       expect(files).toMatchObject({
         "src/changed.ts": "after",
         "src/added.ts": "new",
+        ".hidden/file.ts": "hidden",
       });
       for (const excluded of [
         "src/deleted.ts",
         "src/debug.log",
         "node_modules/dependency/index.js",
-        ".hidden/file.ts",
       ]) {
         expect(files).not.toHaveProperty(excluded);
       }
@@ -320,7 +275,7 @@ describe("ProjectRepo", () => {
       await repo.writeFile("added.ts", "new");
       await repo.writeFile("outside.ts", "unstaged");
       await repo.writeFile("staged.ts", "already staged");
-      await git.add({ fs: nodeFs, dir: repo.repoPath, filepath: "staged.ts" });
+      await nativeGit(repo.repoPath, ["add", "--", "staged.ts"]);
       await repo.deleteFile("deleted.ts");
       await repo.deleteFile("kept.ts");
 
@@ -333,9 +288,13 @@ describe("ProjectRepo", () => {
         "added.ts": "new",
         "outside.ts": "before",
         "kept.ts": "before",
-        "staged.ts": "already staged",
       });
       expect(files).not.toHaveProperty("deleted.ts");
+      // What was staged beside the requested paths stays staged, uncommitted.
+      expect(files).not.toHaveProperty("staged.ts");
+      expect(
+        await nativeGit(repo.repoPath, ["diff", "--cached", "--name-only"]),
+      ).toContain("staged.ts");
       expect(await repo.readFile("outside.ts")).toBe("unstaged");
       expect((await repo.status()).dirty).toBe(true);
     });
@@ -465,22 +424,22 @@ describe("personal workflow files", () => {
   });
 
   it("refuses indexed private files and hides private blobs from historical program reads", async () => {
-    await git.add({
-      fs: nodeFs,
-      dir: repo.repoPath,
-      filepath: privatePath,
-      force: true,
-    });
+    await nativeGit(repo.repoPath, ["add", "--force", "--", privatePath]);
     await expect(
       repo.commit("Checkpoint", { name: "Test", email: "test@example.com" }),
     ).rejects.toThrow("Personal files are tracked");
     // Simulate a pre-existing accidental commit made outside the framework.
-    const sha = await git.commit({
-      fs: nodeFs,
-      dir: repo.repoPath,
-      message: "Legacy accidental commit",
-      author: { name: "Test", email: "test@example.com" },
-    });
+    await nativeGit(repo.repoPath, [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--quiet",
+      "-m",
+      "Legacy accidental commit",
+    ]);
+    const sha = (await nativeGit(repo.repoPath, ["rev-parse", "HEAD"])).trim();
     expect(await repo.listFilesAtRef(sha)).not.toContain(privatePath);
     expect(await repo.readAllFilesAtRef(sha)).not.toHaveProperty(privatePath);
     await expect(repo.readBlobAtRef(sha, privatePath)).rejects.toThrow(

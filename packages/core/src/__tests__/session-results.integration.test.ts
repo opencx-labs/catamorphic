@@ -1197,7 +1197,13 @@ describe("typed results", () => {
         commandId: null,
         event: { type: "item.added", item },
       })),
-      projectEvents: [announce(forged), announce(valid)],
+      projectEvents: [
+        announce(forged),
+        announce(valid),
+        // The pusher's host asked its own automations before it recorded:
+        // nobody here waits for that check (ADR 0359).
+        { ...announce(valid), kind: "session.result-check" },
+      ],
     });
     const results = await sessions.results(identity, project.id, sessionId);
     expect(results.map((result) => result.value)).toEqual([
@@ -1226,5 +1232,13 @@ describe("typed results", () => {
         }),
       }),
     ]);
+    expect(
+      await db
+        .selectFrom("project_events")
+        .select("id")
+        .where("project_id", "=", project.id)
+        .where("kind", "=", "session.result-check")
+        .execute(),
+    ).toEqual([]);
   });
 });

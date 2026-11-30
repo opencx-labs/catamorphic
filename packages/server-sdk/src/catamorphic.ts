@@ -130,6 +130,8 @@ export interface CatamorphicHostConfig {
   reshapeWaitMinutes?: CatamorphicCoreConfig["reshapeWaitMinutes"];
   /** Environment caches (ADR 0334); see the core option. */
   caches?: CatamorphicCoreConfig["caches"];
+  /** Host code run as an Allocation is placed (ADR 0360); see the core option. */
+  allocationPlaced?: CatamorphicCoreConfig["allocationPlaced"];
   database: DatabaseConfig;
   storage: StorageConfig;
   /**
@@ -387,6 +389,9 @@ export class Catamorphic {
         ? { reshapeWaitMinutes: config.reshapeWaitMinutes }
         : {}),
       ...(config.caches ? { caches: config.caches } : {}),
+      ...(config.allocationPlaced
+        ? { allocationPlaced: config.allocationPlaced }
+        : {}),
       db,
       projectManager: resolveStorage(config.storage),
       sandboxProvider: config.sandboxProvider,

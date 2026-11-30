@@ -40,7 +40,10 @@ import {
   narrowStoreDocuments,
 } from "../identity.js";
 import { assertAgentSessionAccess } from "./agent-session-access.js";
-import { allocationSandboxProvider } from "./allocation-sandbox-provider.js";
+import {
+  allocationSandboxProvider,
+  retireReleasedAllocation,
+} from "./allocation-sandbox-provider.js";
 import type { AppPoliciesService } from "./app-policies-service.js";
 import {
   AccessDeniedError,
@@ -1809,10 +1812,19 @@ export class RunsService {
    * Start the next queued run of each key whose runs ahead have all settled
    * (ADR 0325). With `runId` (a run whose job just settled), its root's key,
    * and, once that root has settled, heads waiting for the room it freed;
-   * with a key, only that key; otherwise a fair page of due heads across
-   * tenants and keys, the worker's maintenance sweep. Any replica may call
-   * it: the start transaction rechecks the head under the key's lock, and
-   * the active-key index stays the authority.
+   * with a key, only that key; with `roomFreed` (a machine gave room back),
+   * every head that last found no room, due or not; otherwise a fair page
+   * of due heads across tenants and keys, the worker's maintenance sweep.
+   * Any replica may call it: the start transaction rechecks the head under
+   * the key's lock, and the active-key index stays the authority.
+   *
+   * A settled run's room comes back when its workspace is destroyed, a
+   * moment after the run settles. On a machine whose lease this process
+   * holds, that is done here, before the next in line is tried, so it finds
+   * the room. On any other machine its host's cleanup gives the room back
+   * and hints `capacity`, which calls this with `roomFreed`. Without
+   * either, a head tried in that moment waited out its backoff: 5 seconds
+   * for each time it had found no room, up to 30.
    */
   async startQueuedRuns(
     args: {
@@ -1820,9 +1832,18 @@ export class RunsService {
       projectId?: string;
       workflowName?: string;
       correlationKey?: string;
+      /** A machine gave room back: try the heads that wait for room. */
+      roomFreed?: boolean;
       limit?: number;
     } = {},
   ): Promise<void> {
+    if (args.roomFreed) {
+      await this.startQueuedHeads({
+        waitingForRoom: true,
+        ...(args.limit ? { limit: args.limit } : {}),
+      });
+      return;
+    }
     if (args.runId) {
       // A child's job can settle its root; the root's key is the one freed.
       const root = await sql<{
@@ -1831,6 +1852,7 @@ export class RunsService {
         workflow_name: string;
         correlation_key: string | null;
         status: string;
+        allocation_id: string | null;
       }>`
         WITH RECURSIVE up AS (
           SELECT id, parent_run_id, 0 AS depth FROM workflow_runs WHERE id = ${args.runId}
@@ -1840,7 +1862,7 @@ export class RunsService {
           WHERE up.depth < 64
         )
         SELECT projects.tenant_id, run.project_id, run.workflow_name,
-               run.correlation_key, run.status
+               run.correlation_key, run.status, run.allocation_id
         FROM up
         JOIN workflow_runs AS run ON run.id = up.id
         JOIN projects ON projects.id = run.project_id
@@ -1848,6 +1870,18 @@ export class RunsService {
       `.execute(this.db);
       const settled = root.rows[0];
       if (!settled) return;
+      const over = ["completed", "failed", "canceled"].includes(settled.status);
+      // Its room first, so the next in line finds it.
+      if (over && settled.allocation_id)
+        await this.giveBackRoom({
+          tenantId: settled.tenant_id,
+          allocationId: settled.allocation_id,
+        }).catch((error: unknown) =>
+          console.warn(
+            "[catamorphic] A settled run's workspace is left to its machine's cleanup",
+            error,
+          ),
+        );
       if (settled.correlation_key)
         await this.startQueuedHeads({
           key: {
@@ -1858,7 +1892,7 @@ export class RunsService {
         });
       // A settled root gave its room back: heads that waited for room
       // try now, without waiting out their backoff.
-      if (["completed", "failed", "canceled"].includes(settled.status))
+      if (over)
         await this.startQueuedHeads({
           tenantId: settled.tenant_id,
           waitingForRoom: true,
@@ -1877,6 +1911,44 @@ export class RunsService {
           }
         : {}),
       ...(args.limit ? { limit: args.limit } : {}),
+    });
+  }
+
+  /**
+   * Give back a settled run's room now, when this process holds the lease
+   * of the machine its workspace is on: the workspace is destroyed here
+   * instead of at the machine's next cleanup pass. Nothing is done for a
+   * workspace elsewhere, one that still runs something, or one already
+   * given back.
+   */
+  private async giveBackRoom(args: {
+    tenantId: string;
+    allocationId: string;
+  }): Promise<void> {
+    const allocation = await this.db
+      .selectFrom("execution_allocations")
+      .select(["id", "binding_id", "worker_node_id"])
+      .where("id", "=", args.allocationId)
+      .where("tenant_id", "=", args.tenantId)
+      .where("status", "=", "released")
+      .where("capacity_released_at", "is", null)
+      .where("worker_node_id", "is not", null)
+      .executeTakeFirst();
+    if (!allocation?.worker_node_id) return;
+    const binding = await this.deps.executionEnvironments.getRuntimeBinding({
+      identity: { tenantId: args.tenantId, externalUserId: "" },
+      bindingId: allocation.binding_id,
+      workerNodeId: allocation.worker_node_id,
+    });
+    if (!binding?.sandboxProvider || !binding.workerLeaseToken) return;
+    await retireReleasedAllocation({
+      db: this.db,
+      allocationId: allocation.id,
+      workerNode: {
+        id: allocation.worker_node_id,
+        token: binding.workerLeaseToken,
+      },
+      provider: binding.sandboxProvider,
     });
   }
 

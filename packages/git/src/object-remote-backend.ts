@@ -1,11 +1,27 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { getTracer, withSpan } from "@catamorphic/otel";
 import {
   type GitObjectType,
   parseCommit,
   unwrapObject,
   wrapObject,
 } from "./git-object-codec.js";
+import {
+  OBJECT_MAX_BYTES,
+  ObjectTooLargeError,
+  openObjectReader,
+} from "./git-objects.js";
+import {
+  borrowObjects,
+  gitErrorText,
+  nativeGit,
+  nativeGitLines,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
+import { ObjectOriginCache } from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
+import { mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
 import type {
@@ -24,7 +40,21 @@ function assertUuid(value: string): void {
   }
 }
 
+const tracer = getTracer("@catamorphic/git");
+
 const SHA_RE = /^[0-9a-f]{40}$/;
+
+/**
+ * What a save may hold and still be stored as single objects: beyond
+ * either, it is stored as one pack. Single objects need no Git and no disk
+ * to read back, which is what drafts and small saves want; a pack is the
+ * only form a large history can take.
+ */
+const SINGLE_OBJECTS_MAX = 512;
+const SINGLE_OBJECTS_MAX_BYTES = 16 * 1024 * 1024;
+
+/** Single objects written to the store at once. */
+const WRITE_CONCURRENCY = 16;
 const REF_RE = /^refs\/[A-Za-z0-9._/-]+$/;
 
 function assertRefName(ref: string): void {
@@ -89,28 +119,54 @@ export interface ObjectRemoteBackendOpts {
    * Project layout: `<keyPrefix><tenantId>/<projectId>/{repo.json,objects/,refs/}`.
    */
   keyPrefix?: string;
+  /**
+   * A folder on this machine for the packs of large histories (ADR 0356):
+   * Git reads them there, and copies on this machine borrow from it. It is
+   * a cache the store refills, never the only copy of anything, but it is
+   * the host's to place: somewhere nothing else removes files from one by
+   * one (not the system's temporary folder, which cleaners prune), and
+   * that is deleted whole or not at all. Nothing is written there until an
+   * origin holds a pack or lends its history to a copy.
+   */
+  cachePath: string;
 }
 
 /**
  * `RemoteBackend` storing each project's canonical bare repository directly
  * in a host-injected object store. S3 and Postgres backends share the same
- * immutable objects and conditional ref updates, without a local origin mirror.
+ * immutable objects and conditional ref updates.
  *
  * Git objects are immutable and content-addressed, so they map cleanly onto
- * object storage; ref updates use conditional PUTs (`If-Match` /
- * `If-None-Match`) for the compare-and-swap semantics `OriginRepo.updateRef`
- * requires. Buckets don't speak the git protocol, so `getCloneSource` is not
- * implemented and sandboxes receive file uploads (same as `FsRemoteBackend`).
- * See docs/decisions/0012.
+ * object storage: single objects for drafts and small saves, packs in parts
+ * for large histories (ADR 0356). Ref updates use conditional PUTs
+ * (`If-Match` / `If-None-Match`) for the compare-and-swap semantics
+ * `OriginRepo.updateRef` requires. Buckets don't speak the git protocol, so
+ * `getCloneSource` is not implemented and sandboxes receive file uploads
+ * (same as `FsRemoteBackend`). See docs/decisions/0012 and 0356.
  */
 export class ObjectRemoteBackend implements RemoteBackend {
   private readonly store: ObjectStore;
   private readonly keyPrefix: string;
   private draftCheck: Promise<DraftSupport> | undefined;
+  private readonly cachePath: string;
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
     this.keyPrefix = opts.keyPrefix ?? "";
+    this.cachePath = opts.cachePath;
+  }
+
+  /** Where this backend keeps its origins' packs on this machine. */
+  private cacheDirectory(tenantId: string, projectId: string): Promise<string> {
+    return Promise.resolve(path.join(this.cachePath, tenantId, projectId));
+  }
+
+  private cache(tenantId: string, projectId: string): ObjectOriginCache {
+    return new ObjectOriginCache({
+      store: this.store,
+      basePath: this.basePath(tenantId, projectId),
+      directory: () => this.cacheDirectory(tenantId, projectId),
+    });
   }
 
   private basePath(tenantId: string, projectId: string): string {
@@ -139,6 +195,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
 
   async deleteRemote(tenantId: string, projectId: string): Promise<void> {
     await this.store.deletePrefix(`${this.basePath(tenantId, projectId)}/`);
+    await this.cache(tenantId, projectId).remove();
   }
 
   async exists(tenantId: string, projectId: string): Promise<boolean> {
@@ -177,6 +234,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
       new ObjectOriginRepo({
         store: this.store,
         basePath: this.basePath(tenantId, projectId),
+        cache: this.cache(tenantId, projectId),
       }),
     );
   }
@@ -184,20 +242,31 @@ export class ObjectRemoteBackend implements RemoteBackend {
 
 /**
  * `OriginRepo` over a key prefix in an object store:
- * - `objects/<sha>` — wrapped git objects (`<type> <len>\0<content>`), so
- *   `sha1(body) == key` and every object is self-verifying.
- * - `refs/heads/<branch>` — the 40-char commit SHA as the body.
+ * - `objects/<sha>`: single git objects in wrapped form
+ *   (`<type> <len>\0<content>`), so `sha1(body) == key` and every object is
+ *   self-verifying.
+ * - `packs/<pack>.json` and `pack-parts/<pack>/<number>`: packs, which a
+ *   large history is stored as (ADR 0356). Git reads them from a cache on
+ *   this machine.
+ * - `refs/heads/<branch>`: the 40-char commit SHA as the body.
  */
 export class ObjectOriginRepo implements OriginRepo {
   private readonly store: ObjectStore;
   private readonly basePath: string;
+  private readonly cache: ObjectOriginCache;
   /** Synthetic identifier — this origin has no on-disk git directory. */
   readonly gitdir: string;
 
-  constructor(opts: { store: ObjectStore; basePath: string }) {
+  constructor(opts: {
+    store: ObjectStore;
+    basePath: string;
+    /** This origin's packs on this machine. */
+    cache: ObjectOriginCache;
+  }) {
     this.store = opts.store;
     this.basePath = opts.basePath;
     this.gitdir = `objectstore://${opts.basePath}`;
+    this.cache = opts.cache;
   }
 
   private refKey(ref: string): string {
@@ -305,18 +374,35 @@ export class ObjectOriginRepo implements OriginRepo {
   }
 
   async hasObject(sha: string): Promise<boolean> {
-    return this.store.has(this.objectKey(sha));
+    if (await this.cache.has(sha)) return true;
+    if (await this.store.has(this.objectKey(sha))) return true;
+    // Not a single object: it may be in a pack this machine lacks.
+    return (await this.cache.refreshPacks()) && this.cache.has(sha);
   }
 
-  async readObject(sha: string): Promise<{
+  async readObject(
+    sha: string,
+    options?: { maxBytes?: number },
+  ): Promise<{
     type: GitObjectType;
     data: Uint8Array;
   }> {
+    const maxBytes = options?.maxBytes ?? OBJECT_MAX_BYTES;
+    // A packed object's size is asked before it is read.
+    const held = await this.cache.read(sha, maxBytes);
+    if (held) return { type: held.type, data: held.data };
     const entry = await this.store.get(this.objectKey(sha));
-    if (!entry) {
-      throw new Error(`Object not found: ${sha}`);
+    if (entry) {
+      // A single object arrives whole: the store names no size first.
+      if (entry.data.byteLength > maxBytes + 64)
+        throw new ObjectTooLargeError(sha, null, maxBytes);
+      return unwrapObject(entry.data);
     }
-    return unwrapObject(entry.data);
+    if (await this.cache.refreshPacks()) {
+      const packed = await this.cache.read(sha, maxBytes);
+      if (packed) return { type: packed.type, data: packed.data };
+    }
+    throw new Error(`Object not found: ${sha}`);
   }
 
   async writeObject(opts: {
@@ -327,10 +413,183 @@ export class ObjectOriginRepo implements OriginRepo {
     // Objects are immutable and content-addressed; skip the PUT when the
     // object is already stored, otherwise write unconditionally (an
     // overwrite is byte-identical by construction).
-    if (!(await this.hasObject(sha))) {
+    if (!(await this.store.has(this.objectKey(sha)))) {
       await this.store.put(this.objectKey(sha), wrapped);
     }
     return sha;
+  }
+
+  /**
+   * Take `commit` and what it reaches from the repository at `repoPath`.
+   * What the origin holds is read off its refs (the one about to move, and
+   * `main`), never off single objects: a ref only ever moved to a history
+   * stored whole. A few objects are stored one by one; anything larger is
+   * one pack, built by Git and written in parts.
+   */
+  async receive(input: {
+    repoPath: string;
+    commit: string;
+    ref?: string;
+  }): Promise<void> {
+    if (!SHA_RE.test(input.commit))
+      throw new Error(`Invalid object sha: ${input.commit}`);
+    await withSpan(
+      {
+        tracer,
+        name: "git.origin.receive",
+        attributes: { "catamorphic.git.origin": "object-store" },
+      },
+      async (span) => {
+        const stored = [
+          ...new Set(
+            (
+              await Promise.all(
+                [...(input.ref ? [input.ref] : []), "refs/heads/main"].map(
+                  (ref) => this.resolveRef(ref),
+                ),
+              )
+            ).filter((sha) => sha !== null),
+          ),
+        ];
+        if (stored.includes(input.commit)) return;
+        const bases: string[] = [];
+        for (const sha of stored)
+          if (
+            await nativeGit(input.repoPath, [
+              "cat-file",
+              "-e",
+              `${sha}^{commit}`,
+            ]).then(
+              () => true,
+              () => false,
+            )
+          )
+            bases.push(sha);
+        const objects: string[] = [];
+        try {
+          for await (const line of nativeGitLines({
+            cwd: input.repoPath,
+            args: ["rev-list", "--objects", input.commit, "--not", ...bases],
+          })) {
+            objects.push(line.slice(0, 40));
+            if (objects.length > SINGLE_OBJECTS_MAX) break;
+          }
+        } catch (error) {
+          throw new Error(
+            `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+          );
+        }
+        if (objects.length === 0) return;
+        if (
+          objects.length <= SINGLE_OBJECTS_MAX &&
+          (await this.storeSingly({ repoPath: input.repoPath, objects }))
+        ) {
+          span.setAttribute("catamorphic.git.objects", objects.length);
+          return;
+        }
+        const { bytes } = await this.cache.uploadPack({
+          repoPath: input.repoPath,
+          commit: input.commit,
+          bases,
+        });
+        span.setAttribute("catamorphic.git.pack_bytes", bytes);
+      },
+    );
+  }
+
+  /**
+   * Store a few objects of the repository at `repoPath` one by one.
+   * Returns false, having stored nothing, when together they are too large
+   * for that.
+   */
+  private async storeSingly(input: {
+    repoPath: string;
+    objects: readonly string[];
+  }): Promise<boolean> {
+    const headers = await openObjectReader({
+      gitdir: input.repoPath,
+      contents: false,
+    });
+    try {
+      let bytes = 0;
+      for (const oid of input.objects) {
+        bytes += (await headers.ask(oid))?.size ?? 0;
+        if (bytes > SINGLE_OBJECTS_MAX_BYTES) return false;
+      }
+    } finally {
+      headers.stop();
+    }
+    const contents = await openObjectReader({
+      gitdir: input.repoPath,
+      contents: true,
+    });
+    try {
+      await mapLimit(input.objects, WRITE_CONCURRENCY, async (oid) => {
+        const object = await contents.ask(oid);
+        if (!object)
+          throw new Error(`Object ${oid} is missing from the copy being saved`);
+        const { wrapped, sha } = wrapObject(object);
+        await this.store.put(this.objectKey(sha), wrapped);
+      });
+    } finally {
+      contents.stop();
+    }
+    return true;
+  }
+
+  /**
+   * Make `commit` and what it reaches readable in the repository at
+   * `repoPath`. The history is first made whole in this machine's cache
+   * (packs the store keeps, and single objects gathered into one); the
+   * repository then borrows the cache's objects, or is sent what it lacks.
+   */
+  async send(input: {
+    repoPath: string;
+    commit: string;
+    borrow?: boolean;
+  }): Promise<void> {
+    if (!SHA_RE.test(input.commit))
+      throw new Error(`Invalid object sha: ${input.commit}`);
+    await withSpan(
+      {
+        tracer,
+        name: "git.origin.send",
+        attributes: {
+          "catamorphic.git.origin": "object-store",
+          "catamorphic.git.borrow": input.borrow ?? false,
+        },
+      },
+      async () => {
+        await this.cache.materialize(input.commit);
+        if (input.borrow) {
+          await borrowObjects({
+            repoPath: input.repoPath,
+            objects: await this.cache.objects(),
+          });
+          return;
+        }
+        await nativeGit(
+          input.repoPath,
+          [
+            "-c",
+            "protocol.version=2",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--end-of-options",
+            await this.cache.directory(),
+            input.commit,
+          ],
+          undefined,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ).catch((error: unknown) => {
+          throw new Error(
+            `Could not copy ${input.commit.slice(0, 12)} from the project's origin: ${gitErrorText(error)}`,
+          );
+        });
+      },
+    );
   }
 
   async log(ref: string, maxCount = 50): Promise<CommitInfo[]> {
@@ -346,10 +605,8 @@ export class ObjectOriginRepo implements OriginRepo {
       if (!sha || seen.has(sha)) continue;
       seen.add(sha);
 
-      const entry = await this.store.get(this.objectKey(sha));
-      if (!entry) break;
-      const obj = unwrapObject(entry.data);
-      if (obj.type !== "commit") break;
+      const obj = await this.readObject(sha).catch(() => null);
+      if (obj?.type !== "commit") break;
 
       const commit = parseCommit(obj.data);
       commits.push({

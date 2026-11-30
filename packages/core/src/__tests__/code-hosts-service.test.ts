@@ -1,6 +1,7 @@
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { type DB, DEFAULT_SCHEMA, migrateToLatest } from "@catamorphic/db";
 import {
   FsBackend,
@@ -21,6 +22,9 @@ import {
 } from "../services/code-hosts-service.js";
 import { MemoryCredentialVault } from "../services/credential-vault.js";
 import { fakeCodeHost, gitHttpServer } from "./code-host-fixture.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 /** ADR 0177: every code-host operation acts through one connection. */
 const database = new PGlite({ extensions: { pgcrypto } });
@@ -359,7 +363,10 @@ describe("CodeHostsService", () => {
     // A server project: no folder of its own, its program in an origin.
     const server = new ProjectManager(
       new FsBackend(path.join(temp, "server")),
-      new ObjectRemoteBackend({ store: new InMemoryObjectStore() }),
+      new ObjectRemoteBackend({
+        store: new InMemoryObjectStore(),
+        cachePath: originCache(),
+      }),
     );
     // An ephemeral checkout pushes over HTTP, as it would to a code host.
     const bare = await bareRepository("server-published", {});

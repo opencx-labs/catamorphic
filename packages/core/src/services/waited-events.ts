@@ -30,8 +30,18 @@ import {
 
 const tracer = getTracer("@catamorphic/core");
 
-/** How often a wait looks at its event's deliveries and runs. */
+/**
+ * How often a wait looks at its event's deliveries and runs when no hint
+ * reaches it: what another replica delivered or ran is seen this late. In
+ * the process that moves them, a hint ends the wait at once (ADR 0358).
+ */
 const POLL_MS = 250;
+
+/** The least time between two looks, so a run of hints cannot spin one. */
+const LOOK_FLOOR_MS = 15;
+
+/** A run that has not started: queued, or waiting for capacity. */
+const NOT_STARTED: readonly string[] = ["queued", "pending"];
 
 /**
  * Tries after which a delivery that keeps failing is given up on by the
@@ -79,6 +89,8 @@ export class WaitedEventsService {
       }) => Promise<void>;
       /** Tells this process's dispatcher an event is waiting (ADR 0229). */
       wakeups?: WorkWakeups;
+      /** Make a run's parked jobs claimable now (`ExecutionJobsService`). */
+      makeRunAvailable?: (input: { runId: string }) => Promise<unknown>;
       /** Milliseconds between looks, for tests. */
       pollMs?: number;
     },
@@ -148,7 +160,32 @@ export class WaitedEventsService {
       })
       .onConflict((conflict) => conflict.column("id").doNothing())
       .execute();
-    if (!input.atCommit) this.deps.wakeups?.notify("events");
+    if (input.atCommit) return;
+    // Somebody waits for this one: the dispatcher looks now, whatever wait
+    // it is in (ADR 0358).
+    this.deps.wakeups?.notify("events");
+    this.deps.wakeups?.notify("waited");
+  }
+
+  /**
+   * What the event's runs waited for arrived (a sandbox their commands
+   * asked for, ADR 0355): their parked jobs are claimable now, instead of
+   * at their next retry, and this process's workers look at once.
+   */
+  async hurry(input: {
+    event: Pick<PendingProjectEvent, "id" | "projectId">;
+  }): Promise<void> {
+    const makeRunAvailable = this.deps.makeRunAvailable;
+    if (!makeRunAvailable) return;
+    const runs = await this.deps.db
+      .selectFrom("workflow_runs")
+      .select("id")
+      .where("project_id", "=", input.event.projectId)
+      .where("event_id", "=", input.event.id)
+      .where("status", "not in", [...ENDED])
+      .execute();
+    for (const run of runs) await makeRunAvailable({ runId: run.id });
+    this.deps.wakeups?.notify("waited");
   }
 
   /**
@@ -180,6 +217,14 @@ export class WaitedEventsService {
    * `deadlineAt` is asked on every look, so an emitter that did work of its
    * own meanwhile (`onPoll`) can give that time back. Runs still going at
    * the end are the emitter's to cancel, with {@link cancel}.
+   *
+   * It looks again when this process says something it reads may have
+   * changed (a delivery made, a job of a run processed, a run asking the
+   * emitter for something), and every `pollMs` regardless, for what another
+   * replica did (ADR 0358). `onStarted` is called once, when no listener's
+   * run is still to start: each was delivered and began on its machine, or
+   * will start none. What came before is the wait for the runs to start;
+   * what follows is the time they take.
    */
   async settle(input: {
     event: Pick<PendingProjectEvent, "id" | "projectId" | "kind">;
@@ -189,6 +234,8 @@ export class WaitedEventsService {
     signal?: AbortSignal;
     /** The emitter's own work between looks; a throw ends the wait with it. */
     onPoll?: () => Promise<void>;
+    /** Every run that will start has started. */
+    onStarted?: () => Promise<void>;
   }): Promise<WaitedEventOutcome> {
     return withSpan(
       {
@@ -203,20 +250,36 @@ export class WaitedEventsService {
       },
       async (span) => {
         const pollMs = this.deps.pollMs ?? POLL_MS;
+        let started = false;
         for (;;) {
-          const seen = await this.look(input);
-          const outcome = (
-            status: WaitedEventOutcome["status"],
-          ): WaitedEventOutcome => {
-            span.setAttribute("catamorphic.event.wait.status", status);
-            span.setAttribute("catamorphic.event.run_count", seen.runs.length);
-            return { status, runs: seen.runs, unstarted: seen.unstarted };
-          };
-          if (!seen.pending) return outcome("settled");
-          if (input.signal?.aborted) return outcome("aborted");
-          if (Date.now() >= input.deadlineAt()) return outcome("timed-out");
-          await input.onPoll?.();
-          await pause(pollMs, input.signal);
+          // Heard from before the look, so a hint between the look and the
+          // wait is not missed (ADR 0229).
+          const hints = this.hints();
+          try {
+            const seen = await this.look(input);
+            const outcome = (
+              status: WaitedEventOutcome["status"],
+            ): WaitedEventOutcome => {
+              span.setAttribute("catamorphic.event.wait.status", status);
+              span.setAttribute(
+                "catamorphic.event.run_count",
+                seen.runs.length,
+              );
+              return { status, runs: seen.runs, unstarted: seen.unstarted };
+            };
+            if (!started && !seen.starting) {
+              started = true;
+              await input.onStarted?.();
+            }
+            if (!seen.pending) return outcome("settled");
+            if (input.signal?.aborted) return outcome("aborted");
+            if (Date.now() >= input.deadlineAt()) return outcome("timed-out");
+            await input.onPoll?.();
+            await pause(Math.min(LOOK_FLOOR_MS, pollMs), input.signal);
+            await Promise.race([hints.woken, pause(pollMs, input.signal)]);
+          } finally {
+            hints.cancel();
+          }
         }
       },
     );
@@ -254,18 +317,39 @@ export class WaitedEventsService {
     }
   }
 
+  /**
+   * The next hint that something a wait reads may have changed: a waited
+   * event's delivery (`waited`) or a run moving on (`runs`). Never the
+   * record; without wakeups it never comes, and the wait polls.
+   */
+  private hints(): { woken: Promise<void>; cancel: () => void } {
+    const wakeups = this.deps.wakeups;
+    if (!wakeups) return { woken: new Promise(() => {}), cancel: () => {} };
+    const delivered = wakeups.next("waited");
+    const moved = wakeups.next("runs");
+    return {
+      woken: Promise.race([delivered.woken, moved.woken]),
+      cancel: () => {
+        delivered.cancel();
+        moved.cancel();
+      },
+    };
+  }
+
   /** Where the event's deliveries and runs stand now. */
   private async look(input: {
     event: Pick<PendingProjectEvent, "id" | "projectId">;
     listeners: readonly ProjectListener[];
   }): Promise<{
     pending: boolean;
+    /** Some listener's run is still to be delivered or to start. */
+    starting: boolean;
     runs: WaitedRun[];
     unstarted: WaitedEventOutcome["unstarted"];
   }> {
     const { event, listeners } = input;
     if (listeners.length === 0)
-      return { pending: false, runs: [], unstarted: [] };
+      return { pending: false, starting: false, runs: [], unstarted: [] };
     const activations = listeners.map((listener) => listener.activationId);
     const receipts = await this.deps.db
       .selectFrom("project_event_deliveries")
@@ -276,7 +360,14 @@ export class WaitedEventsService {
     // Stamped by the dispatcher alone: no other run carries this event.
     const started = await this.deps.db
       .selectFrom("workflow_runs")
-      .select(["id", "workflow_name", "status", "error", "delivery_key"])
+      .select([
+        "id",
+        "workflow_name",
+        "status",
+        "error",
+        "delivery_key",
+        "started_at",
+      ])
       .where("project_id", "=", event.projectId)
       .where("event_id", "=", event.id)
       .execute();
@@ -296,6 +387,7 @@ export class WaitedEventsService {
     const runs: WaitedRun[] = [];
     const unstarted: WaitedEventOutcome["unstarted"] = [];
     let pending = false;
+    let starting = false;
     for (const listener of listeners) {
       const receipt = receipts.find(
         (row) => row.activation_id === listener.activationId,
@@ -314,6 +406,8 @@ export class WaitedEventsService {
           error: run.error,
         });
         if (!ENDED.includes(run.status)) pending = true;
+        if (run.started_at === null && NOT_STARTED.includes(run.status))
+          starting = true;
         continue;
       }
       if (receipt?.status === "completed") {
@@ -339,8 +433,9 @@ export class WaitedEventsService {
       if (!receipt && !live.some((row) => row.id === listener.activationId))
         continue;
       pending = true;
+      starting = true;
     }
-    return { pending, runs, unstarted };
+    return { pending, starting, runs, unstarted };
   }
 }
 

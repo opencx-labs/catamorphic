@@ -1,6 +1,14 @@
+import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
-import { hasLocalGit, nativeGit, nativeGitBytes } from "./native-git.js";
-import { NativeProjectRepo } from "./native-project-repo.js";
+import { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
+import {
+  hasLocalGit,
+  nativeGit,
+  nativeGitBytes,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
+import { nativeLog } from "./native-project-repo.js";
+import { assertObjectId, isObjectId, isValidRefName } from "./ref-names.js";
 import type {
   CommitInfo,
   OriginRepo,
@@ -37,21 +45,18 @@ export class CheckoutRemoteBackend implements RemoteBackend {
   ): Promise<T> {
     const root = await this.roots(tenantId, projectId);
     return root
-      ? fn(new CheckoutOrigin(root, projectId))
+      ? fn(new CheckoutOrigin(root))
       : this.shared.withOrigin(tenantId, projectId, fn);
   }
 }
 
 class CheckoutOrigin implements OriginRepo {
   readonly gitdir: string;
-  constructor(
-    private readonly root: string,
-    private readonly projectId: string,
-  ) {
+  constructor(private readonly root: string) {
     this.gitdir = root;
   }
   private publicationRef(ref: string): string {
-    if (!ref.startsWith("refs/heads/"))
+    if (!ref.startsWith("refs/heads/") || !isValidRefName(ref))
       throw new Error(`Unsupported publication ref: ${ref}`);
     return `${PUBLISHED_REF_PREFIX}/${ref.slice("refs/heads/".length)}`;
   }
@@ -87,8 +92,11 @@ class CheckoutOrigin implements OriginRepo {
     sha: string;
     expected?: string | null;
   }): Promise<void> {
+    assertObjectId(input.sha);
+    if (input.expected) assertObjectId(input.expected);
     await nativeGit(this.root, [
       "update-ref",
+      "--end-of-options",
       this.publicationRef(input.ref),
       input.sha,
       ...(input.expected !== undefined
@@ -97,14 +105,17 @@ class CheckoutOrigin implements OriginRepo {
     ]);
   }
   async deleteRef(input: { ref: string; expected?: string }): Promise<void> {
+    if (input.expected !== undefined) assertObjectId(input.expected);
     await nativeGit(this.root, [
       "update-ref",
       "-d",
+      "--end-of-options",
       this.publicationRef(input.ref),
       ...(input.expected !== undefined ? [input.expected] : []),
     ]);
   }
   async hasObject(sha: string): Promise<boolean> {
+    if (!isObjectId(sha)) return false;
     return nativeGit(this.root, ["cat-file", "-e", sha]).then(
       () => true,
       () => false,
@@ -112,7 +123,14 @@ class CheckoutOrigin implements OriginRepo {
   }
   async readObject(
     sha: string,
+    options?: { maxBytes?: number },
   ): Promise<{ type: "blob" | "tree" | "commit" | "tag"; data: Uint8Array }> {
+    assertObjectId(sha);
+    const maxBytes = options?.maxBytes ?? OBJECT_MAX_BYTES;
+    const size = Number(
+      (await nativeGit(this.root, ["cat-file", "-s", sha])).trim(),
+    );
+    if (size > maxBytes) throw new ObjectTooLargeError(sha, size, maxBytes);
     const type = (await nativeGit(this.root, ["cat-file", "-t", sha])).trim();
     if (
       type !== "blob" &&
@@ -144,11 +162,49 @@ class CheckoutOrigin implements OriginRepo {
   }
 
   async log(ref: string, maxCount?: number): Promise<CommitInfo[]> {
-    const repo = new NativeProjectRepo(
-      this.projectId,
-      this.root,
-      async () => {},
+    return nativeLog({
+      repoPath: this.root,
+      ref: this.publicationRef(ref),
+      maxCount: maxCount ?? 50,
+    });
+  }
+
+  /** The checkout is its own origin: another repository's commits are copied in. */
+  async receive(input: { repoPath: string; commit: string }): Promise<void> {
+    await this.copy({ from: input.repoPath, to: this.root, ...input });
+  }
+
+  /** A person's folder never lends its objects: what is asked for is copied. */
+  async send(input: { repoPath: string; commit: string }): Promise<void> {
+    await this.copy({ from: this.root, to: input.repoPath, ...input });
+  }
+
+  private async copy(input: {
+    from: string;
+    to: string;
+    commit: string;
+  }): Promise<void> {
+    const [from, to] = await Promise.all([
+      fs.realpath(input.from),
+      fs.realpath(input.to),
+    ]);
+    if (from === to) return;
+    assertObjectId(input.commit);
+    await nativeGit(
+      to,
+      [
+        "-c",
+        "protocol.version=2",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--end-of-options",
+        from,
+        input.commit,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
     );
-    return repo.log({ ref: this.publicationRef(ref), maxCount });
   }
 }

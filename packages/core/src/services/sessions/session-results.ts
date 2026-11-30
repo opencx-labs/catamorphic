@@ -240,6 +240,44 @@ function isCurrent(
   return input !== null && input.position >= request.position;
 }
 
+/** The commit a result of a turn is about: see {@link recordResult}'s `began`. */
+function resultCommit(input: {
+  checkpoint: string | null;
+  began?: { checkpoint: string; head: string };
+}): string | null {
+  const checkpoint = input.checkpoint?.trim();
+  return (
+    (input.began && checkpoint === input.began.checkpoint
+      ? input.began.head
+      : checkpoint) || null
+  );
+}
+
+/**
+ * What a result submitted in a turn now would be recorded with: the newest
+ * input the chat has taken in and the commit the turn began on. What a
+ * check of the result is told before anything is recorded (ADR 0359).
+ */
+export async function resultProvenance(
+  db: Executor,
+  input: {
+    sessionId: string;
+    turnId: string;
+    began?: { checkpoint: string; head: string };
+  },
+): Promise<{ input: ResultInput | null; commit: string | null }> {
+  const turn = await db
+    .selectFrom("agent_turns")
+    .select("checkpoint_before")
+    .where("id", "=", input.turnId)
+    .where("session_id", "=", input.sessionId)
+    .executeTakeFirstOrThrow();
+  return {
+    input: await consumedInput(db, input),
+    commit: resultCommit({ checkpoint: turn.checkpoint_before, ...input }),
+  };
+}
+
 /**
  * Record an accepted result as an item of the turn that submitted it. The
  * caller has validated the value against its schema.
@@ -295,10 +333,7 @@ export async function recordResult(
     name: input.name,
     value: input.value,
     input: await consumedInput(trx, input),
-    commit:
-      (input.began && turn.checkpoint_before?.trim() === input.began.checkpoint
-        ? input.began.head
-        : turn.checkpoint_before?.trim()) || null,
+    commit: resultCommit({ checkpoint: turn.checkpoint_before, ...input }),
   };
   const [stored] = await log.append(trx, {
     sessionId: input.sessionId,

@@ -105,8 +105,9 @@ or a `CodingAgentRegistry` (`packages/core/src/services/coding-agent-registry.ts
 is set; without `codingAgent`, session routes answer 503. A
 `RegisteredCodingAgent` carries `id`, `harness`, `topology`, `options`,
 `sandboxing`, `toolPolicies`, `environment`, `connectionRequirements`,
-`modelConnection`, `signIn`, `defaults`, `systemPrompt`, `delegation`, and
-`recovery`. `harness` says where the runner runs:
+`modelConnection`, `signIn`, `defaults`, `systemPrompt`, `delegation`,
+`recovery`, and `toolTimeoutMs` (how long its client waits for a tool call's
+answer; see the rules below). `harness` says where the runner runs:
 
 - `{ placement: "host", adapter }`: an adapter in this process (the desktop's
   harnesses, the built-in agent). Only a host harness takes host hooks:
@@ -164,6 +165,27 @@ Core stages plugin docs (`stagedPluginFiles` / `stagePluginDocs`) in the working
 directory and appends `buildPluginsPreamble` to the attempt's system prompt.
 
 Rules that hold across harnesses:
+
+- **Stops** (ADR 0357): `AttemptControl.interrupt({ cause })` says whether
+  anyone asked. For `asked`, use the harness's own interrupt. For
+  `host_stopped` (Work is stopping, or lets the runner go), end the harness
+  without it: an interrupt is kept in the harness's transcript as its user's,
+  and the agent reads that when the thread resumes. Report `interrupted` either
+  way. When the harness's process ends and nobody asked, report `failed` with
+  `process: { exitCode?, signal? }` (`processExit`), never `interrupted`: core
+  records why the turn ended (`Turn.ending`), continues it where the agent's
+  `recovery` is `continue` (a host's stops up to three continuations in a row,
+  a process that ended once, a lost machine's every time), and otherwise tells
+  the next turn. Quitting the host is `host_stopped`, never a recorded stop.
+- **Tool waits** (ADRs 0264, 0351, 0357): a tool that waits uses `waitUntil`
+  with its `stopWaiting` signal. For an agent with `toolTimeoutMs`, core ends
+  the wait before the client's limit, counted from when the agent made the call
+  (pass `calledAt: host.now()` taken where the call arrived when anything is
+  decided before `host.callTool`). Declare `waits: true` beside `readOnly` only
+  on a tool that reads, waits and keeps no place between calls: the runner
+  answers such a call itself just before the limit, saying to call again, and
+  drops the host's late answer. Never on a tool with effects or one that reads
+  "since the last call".
 
 - **Delegation** is first-class: agent definitions declare grants and a child
   concurrency limit; core creates ordinary child sessions (hierarchy separate
@@ -308,6 +330,9 @@ Chosen by the host through `createCatamorphic({ storage })`: `{ projectsPath,
 remotesPath }` uses `FsBackend`/`FsRemoteBackend` from `@catamorphic/git`;
 `{ projectManager }` takes custom wiring such as `ObjectRemoteBackend` with
 `S3ObjectStore` (`@catamorphic/s3`, ADR 0012), `ArtifactsRemoteBackend`
-(`@catamorphic/cloudflare`).
+(`@catamorphic/cloudflare`). Every backend reads and writes repositories with
+the Git program and moves histories as packs (ADR 0356): the host machine
+needs Git 2.32 or newer, and an `ObjectRemoteBackend` requires a `cachePath`
+for the packs of large histories.
 
 Run, session, and subsession HTTP routes are listed in `INTEGRATION.md`.

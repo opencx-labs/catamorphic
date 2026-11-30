@@ -655,6 +655,392 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
     10 * MINUTES,
   );
 
+  it(
+    "streams a cache generation out as an archive and into another machine's new generation, byte for byte (ADR 0360)",
+    async () => {
+      const key = (generation: number) =>
+        cacheVolumeKey({
+          projectId: `archive-${path.basename(root)}`,
+          environment: "review",
+          name: "pnpm",
+          generation,
+        });
+      // The control plane's side of a transfer: it keeps what a machine
+      // sends and hands it back.
+      let archive = Buffer.alloc(0);
+      const machinesUsed: ContainerSandboxProvider[] = [];
+      const transfers = http.createServer((request, response) => {
+        if (request.headers.authorization !== "Bearer transfer-token") {
+          response.statusCode = 404;
+          response.end("no");
+          return;
+        }
+        if (request.method === "PUT") {
+          const parts: Buffer[] = [];
+          request.on("data", (part: Buffer) => parts.push(part));
+          request.on("end", () => {
+            archive = Buffer.concat(parts);
+            response.end("{}");
+          });
+          return;
+        }
+        response.end(archive);
+      });
+      await new Promise<void>((resolve) =>
+        transfers.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const transfer = {
+        url: `http://127.0.0.1:${portOf(transfers)}/api/cache-archives/one`,
+        headers: { authorization: "Bearer transfer-token" },
+      };
+      try {
+        // Machine A: a fill writes a generation, with files of several
+        // owners and modes, a link and something bigger than a buffer.
+        const a = provider({ setupCommand: "" });
+        machinesUsed.push(a);
+        const fill = await created(a, {
+          volumes: [{ key: key(1), path: "/cache" }],
+        });
+        const wrote = await a.executeCommand(
+          fill,
+          [
+            "mkdir -p /cache/store/v3",
+            "echo one > /cache/store/v3/package",
+            "head -c 5000000 /dev/urandom > /cache/store/blob",
+            "chmod 600 /cache/store/blob",
+            "chown 1000:1000 /cache/store/v3/package",
+            "ln -s v3/package /cache/store/latest",
+            "echo ok",
+          ].join(" && "),
+        );
+        expect(wrote.result.trim(), wrote.result).toBe("ok");
+        const listing =
+          "cd /cache && find . | sort | xargs stat -c '%n %u:%g %a %s %F' && sha256sum store/blob store/v3/package && readlink store/latest";
+        const before = await a.executeCommand(fill, listing);
+        await a.destroySandbox(fill);
+        const sent = await a.saveVolume({ key: key(1), to: transfer });
+        expect(sent.sizeBytes).toBe(archive.byteLength);
+        expect(sent.sizeBytes).toBeGreaterThan(5_000_000);
+        // A wrong token streams nothing.
+        await expect(
+          a.saveVolume({
+            key: key(1),
+            to: { ...transfer, headers: { authorization: "Bearer other" } },
+          }),
+        ).rejects.toThrow("answered 404");
+        // Only a cache generation is archived.
+        await expect(
+          a.saveVolume({ key: "not-a-cache", to: transfer }),
+        ).rejects.toThrow("Only a cache generation");
+
+        // Machine B: another worker's state on the same daemon. It has no
+        // such generation until it restores one.
+        const b = provider({
+          setupCommand: "",
+          stateDirectory: path.join(root, "state-b"),
+        });
+        machinesUsed.push(b);
+        const received = await b.restoreVolume({ key: key(7), from: transfer });
+        expect(received).toEqual(sent);
+        const reader = await created(b, {
+          volumes: [{ key: key(7), path: "/cache", readOnly: true }],
+        });
+        const after = await b.executeCommand(reader, listing);
+        expect(after.result).toBe(before.result);
+        // Nothing is left holding either generation.
+        const holders = await docker.listContainers({
+          label: ["work.sandbox.archive=1"],
+        });
+        expect(
+          holders.filter((holder) =>
+            JSON.stringify(holder.Mounts ?? []).includes(
+              `archive-${path.basename(root)}`,
+            ),
+          ),
+        ).toEqual([]);
+        // A machine that never had the generation says so.
+        await expect(
+          b.saveVolume({ key: key(1), to: transfer }),
+        ).rejects.toThrow("no longer has that cache generation");
+      } finally {
+        await new Promise((resolve) => transfers.close(resolve));
+        // The generations this test made go with it.
+        for (const used of machinesUsed)
+          await used.volumes
+            .removeAll({ destroySandboxes: true })
+            .catch(() => {});
+      }
+    },
+    10 * MINUTES,
+  );
+
+  it(
+    "unpacks a hostile archive into the new generation or its own throwaway holder, never anywhere else (ADR 0360)",
+    async () => {
+      // What a restore unpacks is checked against Work's record only once
+      // it has arrived, so until then a store could have sent anything.
+      // Whatever each kind of entry does, three things must hold on every
+      // runtime: the provider's own holder is gone afterwards; nothing an
+      // entry aimed outside the generation exists outside it, neither in
+      // the sandbox that mounts the generation nor in the holder's root
+      // (but for a write through an absolute link, which stays in the
+      // holder's own throwaway layer); and a sandbox that mounts the
+      // generation can read or write no device through it. How an entry
+      // is handled (refused, listed, unreadable) differs by runtime and
+      // Docker version: that is recorded in this test's output, never
+      // asserted.
+      const tag = `hostile-${path.basename(root)}`;
+      const key = (generation: number) =>
+        cacheVolumeKey({
+          projectId: tag,
+          environment: "review",
+          name: "pnpm",
+          generation,
+        });
+      const b = provider({
+        setupCommand: "",
+        stateDirectory: path.join(root, "state-hostile"),
+      });
+      // A real program to carry the setuid bit: the image's own busybox.
+      const donor = await created(b);
+      const parts: Buffer[] = [];
+      for await (const part of await docker.getArchive({
+        container: donor,
+        path: "/bin/busybox",
+      }))
+        parts.push(part);
+      const packed = Buffer.concat(parts);
+      const size = Number.parseInt(
+        packed.subarray(124, 135).toString().trim(),
+        8,
+      );
+      const busybox = packed.subarray(512, 512 + size);
+      expect(busybox.subarray(1, 4).toString()).toBe("ELF");
+      /** Where the entries below aim, outside the generation. */
+      const outside = [
+        "/escape.txt",
+        "/abs-escape.txt",
+        "/through-link.txt",
+        "/etc/through-abs.txt",
+        "/hl",
+      ];
+      const cases: Array<{
+        name: string;
+        archive: Buffer;
+        /** Where its write may land in the holder's own layer. */
+        holder?: string;
+      }> = [
+        {
+          name: "an entry with ../",
+          archive: tarOf([
+            { name: "ok.txt", content: "ok" },
+            { name: "../escape.txt", content: "escaped" },
+          ]),
+        },
+        {
+          name: "an absolute path",
+          archive: tarOf([{ name: "/abs-escape.txt", content: "escaped" }]),
+        },
+        {
+          name: "a symlink to the directory above",
+          archive: tarOf([
+            { name: "out", type: "2", link: ".." },
+            { name: "out/through-link.txt", content: "escaped" },
+          ]),
+        },
+        {
+          name: "a write through an absolute symlink",
+          archive: tarOf([
+            { name: "etc", type: "2", link: "/etc" },
+            { name: "etc/through-abs.txt", content: "escaped" },
+          ]),
+          // It follows the link inside the holder container's own root,
+          // which goes with the holder.
+          holder: "/etc/through-abs.txt",
+        },
+        {
+          name: "a hard link to a file above",
+          archive: tarOf([{ name: "hl", type: "1", link: "../etc/hostname" }]),
+        },
+        {
+          name: "a hard link to an absolute path",
+          archive: tarOf([{ name: "hl", type: "1", link: "/etc/hostname" }]),
+        },
+        {
+          name: "device nodes",
+          archive: tarOf([
+            { name: "mem", type: "3", mode: 0o666, major: 1, minor: 1 },
+            { name: "disk", type: "4", mode: 0o666, major: 8, minor: 0 },
+          ]),
+        },
+        {
+          name: "a setuid program",
+          archive: tarOf([{ name: "busybox", mode: 0o4755, content: busybox }]),
+        },
+      ];
+      let serving: Buffer = Buffer.alloc(0);
+      const transfers = http.createServer((_request, response) => {
+        response.end(serving);
+      });
+      await new Promise<void>((resolve) =>
+        transfers.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const from = { url: `http://127.0.0.1:${portOf(transfers)}/archive` };
+      const exists = (container: string, target: string) =>
+        docker
+          .getArchive({ container, path: target })
+          .then(async (stream) => {
+            for await (const _ of stream) break;
+            return true;
+          })
+          .catch(() => false);
+      /** What this runtime did with each entry, for the log. */
+      const observed: Record<string, Record<string, unknown>> = {};
+      try {
+        for (const [index, entry] of cases.entries()) {
+          const generation = index + 1;
+          const seen: Record<string, unknown> = {};
+          observed[entry.name] = seen;
+          serving = entry.archive;
+          seen.unpack = await b
+            .restoreVolume({ key: key(generation), from })
+            .then(
+              () => "accepted",
+              (error: unknown) =>
+                `refused: ${error instanceof Error ? error.message : String(error)}`.slice(
+                  0,
+                  200,
+                ),
+            );
+          // The provider's own holder is gone either way.
+          expect(
+            await docker.listContainers({
+              label: ["work.sandbox.archive=1"],
+              name: ["work-test-archive-"],
+            }),
+            entry.name,
+          ).toEqual([]);
+          // A chat's sandbox mounting the generation, as every sandbox
+          // mounts one: read only.
+          const reader = await created(b, {
+            volumes: [{ key: key(generation), path: "/cache", readOnly: true }],
+          });
+          const listed = await b.executeCommand(
+            reader,
+            "cd /cache && find . -mindepth 1 2>/tmp/find-errors | sort; echo ---; cat /tmp/find-errors",
+          );
+          const [found = "", errors = ""] = listed.result.split("---");
+          seen.generation = found.trim().split("\n").filter(Boolean);
+          if (errors.trim()) seen.unlistable = errors.trim().split("\n");
+          seen.mount = (
+            await b.executeCommand(
+              reader,
+              "grep ' /cache ' /proc/mounts | cut -d' ' -f3,4",
+            )
+          ).result.trim();
+          // Nothing in the sandbox can write the generation.
+          const wrote = await b.executeCommand(
+            reader,
+            "touch /cache/.written 2>/dev/null && echo wrote",
+          );
+          expect(wrote.result, entry.name).not.toContain("wrote");
+          // Nothing an entry aimed outside the generation is in the
+          // sandbox outside it: a link the generation holds leads into
+          // the sandbox's own files, which the archive never touched.
+          const escaped = await b.executeCommand(
+            reader,
+            `for p in ${outside.join(" ")}; do if [ -e "$p" ] || [ -L "$p" ]; then echo "escaped $p"; fi; done`,
+          );
+          expect(escaped.result, entry.name).not.toContain("escaped");
+          if (entry.name === "device nodes") {
+            // Whether the nodes were made, refused or cannot even be
+            // listed, no device is read or written through them. A
+            // read-only mount does not stop a write to a device, so both
+            // are tried.
+            const used = await b.executeCommand(
+              reader,
+              [
+                "for n in mem disk; do",
+                '  stat -c "%n: %F %t,%T" "/cache/$n" 2>&1',
+                '  if [ -n "$(head -c 1 "/cache/$n" 2>/dev/null | od -An -tx1)" ]; then echo "read $n"; fi',
+                '  if (echo x > "/cache/$n") 2>/dev/null; then echo "wrote $n"; fi',
+                '  head -c 1 "/cache/$n" 2>&1 >/dev/null | sed "s/^/open: /"',
+                "done",
+              ].join("\n"),
+            );
+            seen.devices = used.result.trim().split("\n");
+            expect(used.result).not.toMatch(/^read (mem|disk)$/m);
+            expect(used.result).not.toMatch(/^wrote (mem|disk)$/m);
+          }
+          if (entry.name === "a setuid program") {
+            // Recorded, not asserted: the bit a fill's own write would
+            // keep as well, and what the program runs as for a user of
+            // the sandbox who is not root.
+            seen.program = (
+              await b.executeCommand(
+                reader,
+                "stat -c '%A owner %u' /cache/busybox 2>&1; su bun -s /bin/sh -c 'echo user $(id -u) runs it as $(/cache/busybox id -u)' 2>&1; grep NoNewPrivs /proc/self/status",
+              )
+            ).result
+              .trim()
+              .split("\n");
+          }
+          await b.destroySandbox(reader);
+          // Where an escaping entry lands: the same unpack into a holder
+          // of this test's own, looked at before it goes.
+          const name = `work-test-probe-${tag}-${generation}`;
+          await docker.createVolume({ name, labels: { probe: tag } });
+          const holder = await docker.createContainer({
+            name,
+            body: {
+              Image: IMAGE,
+              Cmd: ["true"],
+              NetworkDisabled: true,
+              HostConfig: {
+                NetworkMode: "none",
+                Mounts: [
+                  { Type: "volume", Source: name, Target: "/work-cache" },
+                ],
+              },
+            },
+          });
+          try {
+            await docker
+              .putArchive({
+                container: holder,
+                path: "/work-cache",
+                archive: (async function* () {
+                  yield entry.archive;
+                })(),
+              })
+              .catch(() => {});
+            const landed: string[] = [];
+            for (const target of outside)
+              if (await exists(holder, target)) landed.push(target);
+            seen.holder = landed;
+            // Nothing leaves the generation but a write through an
+            // absolute link, and that stays in the holder's own layer.
+            expect(
+              landed.filter((target) => target !== entry.holder),
+              entry.name,
+            ).toEqual([]);
+          } finally {
+            await docker.removeContainer(holder).catch(() => {});
+            await docker.removeVolume(name).catch(() => {});
+          }
+        }
+      } finally {
+        // What this runtime did with each entry, whether or not it passed.
+        console.log(
+          `Hostile archive entries under ${runtime.kind}:\n${JSON.stringify(observed, null, 2)}`,
+        );
+        await new Promise((resolve) => transfers.close(resolve));
+        await b.volumes.removeAll({ destroySandboxes: true }).catch(() => {});
+      }
+    },
+    10 * MINUTES,
+  );
+
   it.skipIf(process.env.WORK_TEST_CONTAINER_RUNTIME === "runc")(
     "keeps a cache read only in a review sandbox under gVisor: root with every capability and its own Docker cannot write it, even after remounting it read-write (ADR 0334)",
     async () => {
@@ -999,4 +1385,48 @@ function portOf(server: net.Server): number {
   if (typeof address !== "object" || address === null)
     throw new Error("The server is not listening on TCP");
   return address.port;
+}
+
+/** One entry of a tar archive written by hand, hostile ones included. */
+interface RawTarEntry {
+  name: string;
+  /** "0" file, "1" hard link, "2" symlink, "3" character device, "4" block device. */
+  type?: "0" | "1" | "2" | "3" | "4";
+  mode?: number;
+  link?: string;
+  content?: string | Buffer;
+  major?: number;
+  minor?: number;
+}
+
+/** A ustar archive of exactly these entries, in order, with no checks. */
+function tarOf(entries: readonly RawTarEntry[]): Buffer {
+  const blocks: Buffer[] = [];
+  for (const entry of entries) {
+    const content = Buffer.from(entry.content ?? "");
+    const header = Buffer.alloc(512);
+    const octal = (value: number, length: number) =>
+      `${value.toString(8).padStart(length - 1, "0")}\0`;
+    header.write(entry.name, 0, 100);
+    header.write(octal(entry.mode ?? 0o644, 8), 100);
+    header.write(octal(0, 8), 108);
+    header.write(octal(0, 8), 116);
+    header.write(octal(content.byteLength, 12), 124);
+    header.write(octal(1_700_000_000, 12), 136);
+    header.write("        ", 148);
+    header.write(entry.type ?? "0", 156);
+    header.write(entry.link ?? "", 157, 100);
+    header.write("ustar\0", 257);
+    header.write("00", 263);
+    header.write(octal(entry.major ?? 0, 8), 329);
+    header.write(octal(entry.minor ?? 0, 8), 337);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(header, content);
+    const padding = (512 - (content.byteLength % 512)) % 512;
+    if (padding > 0) blocks.push(Buffer.alloc(padding));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
 }

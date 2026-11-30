@@ -250,6 +250,11 @@ export class WorkWorkerRegistry {
        */
       retired?: () => void;
       /**
+       * A worker gave a workspace's room back: hint this process's queue,
+       * so a run that found no room is tried now.
+       */
+      roomFreed?: () => void;
+      /**
        * Minutes unseen that make a machine whose plan sets no limit lost
        * (default 5).
        */
@@ -1244,6 +1249,7 @@ export class WorkWorkerRegistry {
           offer: node.remote,
           label: "The worker",
         }),
+        ...(this.deps.roomFreed ? { roomFreed: this.deps.roomFreed } : {}),
       }).catch((error) =>
         this.deps.log?.(
           `Workspace cleanup on ${node.id} deferred: ${
@@ -1642,6 +1648,11 @@ export class WorkWorkerRegistry {
       .set({ status: "evicted" })
       .where("worker_node_id", "=", nodeId)
       .where("status", "=", "succeeded")
+      .execute(); // Nothing of a preparation is left either (ADR 0360): whoever wants
+    // the machine prepared for its new owners asks again.
+    await this.deps.db
+      .deleteFrom("machine_preparations")
+      .where("worker_node_id", "=", nodeId)
       .execute();
   }
 

@@ -1,3 +1,4 @@
+import { mkdtempSync } from "node:fs";
 /**
  * Integration tests against a real S3-compatible bucket (Cloudflare R2, AWS
  * S3, MinIO) using credentials from the repo root `.env`:
@@ -14,7 +15,7 @@
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path from "node:path";
+import path, { join } from "node:path";
 import {
   FsBackend,
   ObjectRemoteBackend,
@@ -24,6 +25,9 @@ import {
 } from "@catamorphic/git";
 import { afterAll, describe, expect, it } from "vitest";
 import { S3ObjectStore } from "../s3-object-store.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const BUCKET = process.env.S3_BUCKET ?? "";
 const ACCESS_KEY_ID = process.env.S3_ACCESS_KEY_ID ?? "";
@@ -85,7 +89,11 @@ describeIf("ObjectRemoteBackend (integration)", () => {
       secretAccessKey: SECRET_ACCESS_KEY,
     },
   });
-  const backend = new ObjectRemoteBackend({ store, keyPrefix: KEY_PREFIX });
+  const backend = new ObjectRemoteBackend({
+    store,
+    keyPrefix: KEY_PREFIX,
+    cachePath: originCache(),
+  });
 
   const tmpDirs: string[] = [];
   async function tmp(prefix: string): Promise<string> {

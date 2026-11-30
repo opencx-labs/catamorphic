@@ -1,20 +1,28 @@
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
   CloneSource,
   DraftSupport,
+  NativeGitAuth,
   OriginRepo,
   RemoteBackend,
 } from "@catamorphic/git";
-import { FsOriginRepo, RefMovedError } from "@catamorphic/git";
-import git, { type PushResult } from "isomorphic-git";
-import http from "isomorphic-git/http/node";
+import {
+  FsOriginRepo,
+  gitErrorText,
+  initManagedRepository,
+  markManagedRepository,
+  nativeGit,
+  RefMovedError,
+} from "@catamorphic/git";
 import {
   ArtifactsApiError,
   type ArtifactsClient,
   tokenSecret,
 } from "./artifacts-client.js";
+
+/** How long moving a whole history to or from Artifacts may take. */
+const TRANSFER_TIMEOUT_MS = 2 * 60 * 60_000;
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -175,72 +183,61 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
   private async ensureMirror(gitdir: string): Promise<void> {
     try {
       await fs.access(path.join(gitdir, "HEAD"));
+      // A mirror made before Work marked its repositories is marked now.
+      await markManagedRepository(gitdir);
     } catch {
-      await fs.mkdir(gitdir, { recursive: true });
-      await git.init({
-        fs: nodeFs,
-        dir: gitdir,
-        gitdir,
-        bare: true,
-        defaultBranch: "main",
-      });
+      await initManagedRepository({ path: gitdir, bare: true });
     }
   }
 
+  private async branches(gitdir: string): Promise<Map<string, string>> {
+    const output = await nativeGit(gitdir, [
+      "for-each-ref",
+      "--format=%(refname)%09%(objectname)",
+      "refs/heads/",
+    ]);
+    const refs = new Map<string, string>();
+    for (const line of output.split("\n")) {
+      const [ref, sha] = line.split("\t");
+      if (ref && sha) refs.set(ref, sha);
+    }
+    return refs;
+  }
+
   /**
-   * Pull every remote branch into the mirror's `refs/heads/*`. Returns the
-   * remote's ref snapshot so `pushChangedRefs` can diff after the callback.
+   * Make the mirror's `refs/heads/*` the remote's: every branch fetched,
+   * as packs, and every branch the remote no longer has removed (otherwise
+   * a later read would push it back as locally created, undoing its
+   * retirement). Returns the remote's ref snapshot so `pushChangedRefs`
+   * can diff after the callback.
    */
   private async syncMirrorFromRemote(opts: {
     gitdir: string;
     url: string;
     name: string;
   }): Promise<Map<string, string>> {
-    const onAuth = await this.onAuth(opts.name, "read");
-    const serverRefs = await git.listServerRefs({
-      http,
-      url: opts.url,
-      prefix: "refs/heads/",
-      onAuth,
+    await nativeGit(
+      opts.gitdir,
+      [
+        "-c",
+        "gc.auto=0",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--prune",
+        "--end-of-options",
+        opts.url,
+        "+refs/heads/*:refs/heads/*",
+      ],
+      await this.auth(opts.name, "read", opts.url),
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    ).catch((error: unknown) => {
+      throw new Error(
+        `Could not fetch the project's origin from Artifacts: ${gitErrorText(error)}`,
+      );
     });
-
-    const snapshot = new Map<string, string>();
-    for (const serverRef of serverRefs) {
-      snapshot.set(serverRef.ref, serverRef.oid);
-
-      const localSha = await resolveRefSafe(opts.gitdir, serverRef.ref);
-      if (localSha === serverRef.oid) continue;
-
-      const branch = serverRef.ref.replace(/^refs\/heads\//, "");
-      await git.fetch({
-        fs: nodeFs,
-        http,
-        gitdir: opts.gitdir,
-        url: opts.url,
-        ref: branch,
-        singleBranch: true,
-        tags: false,
-        onAuth,
-      });
-      await git.writeRef({
-        fs: nodeFs,
-        gitdir: opts.gitdir,
-        ref: serverRef.ref,
-        value: serverRef.oid,
-        force: true,
-      });
-    }
-    // Deleted remote refs must leave the cache too. Otherwise a later read
-    // would push them back as locally created branches, undoing retirement.
-    for (const branch of await git.listBranches({
-      fs: nodeFs,
-      gitdir: opts.gitdir,
-    })) {
-      const ref = `refs/heads/${branch}`;
-      if (!snapshot.has(ref))
-        await git.deleteRef({ fs: nodeFs, gitdir: opts.gitdir, ref });
-    }
-    return snapshot;
+    return this.branches(opts.gitdir);
   }
 
   /** Push every `refs/heads/*` ref the callback created, moved, or deleted. */
@@ -252,73 +249,47 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
     /** Refs the callback moved with a compare-and-swap. */
     conditional: ReadonlySet<string>;
   }): Promise<void> {
-    const branches = await git.listBranches({
-      fs: nodeFs,
-      gitdir: opts.gitdir,
-    });
-
-    const changed: string[] = [];
-    for (const branch of branches) {
-      const ref = `refs/heads/${branch}`;
-      const localSha = await resolveRefSafe(opts.gitdir, ref);
-      if (localSha && opts.remoteRefs.get(ref) !== localSha) {
-        changed.push(branch);
-      }
-    }
-    const currentRefs = new Set(
-      branches.map((branch) => `refs/heads/${branch}`),
+    const current = await this.branches(opts.gitdir);
+    const changed = [...current].filter(
+      ([ref, sha]) => opts.remoteRefs.get(ref) !== sha,
     );
     const deleted = [...opts.remoteRefs.keys()].filter(
-      (ref) => ref.startsWith("refs/heads/") && !currentRefs.has(ref),
+      (ref) => !current.has(ref),
     );
     if (changed.length === 0 && deleted.length === 0) return;
 
-    const onAuth = await this.onAuth(opts.name, "write");
-    for (const ref of deleted) {
-      const result = await git.push({
-        fs: nodeFs,
-        http,
-        gitdir: opts.gitdir,
-        url: opts.url,
-        ref,
-        remoteRef: ref,
-        delete: true,
-        onAuth,
+    const auth = await this.auth(opts.name, "write", opts.url);
+    const push = (args: readonly string[]) =>
+      nativeGit(opts.gitdir, ["push", "--quiet", ...args], auth, {
+        timeoutMs: TRANSFER_TIMEOUT_MS,
       });
-      assertPushSucceeded(result);
+    for (const ref of deleted) {
+      await push(["--end-of-options", opts.url, `:${ref}`]).catch(
+        (error: unknown) => {
+          throw new Error(
+            `Artifacts refused to delete ${ref}: ${gitErrorText(error)}`,
+          );
+        },
+      );
     }
-    for (const branch of changed) {
-      const ref = `refs/heads/${branch}`;
+    for (const [ref] of changed) {
       // A compare-and-swap in the mirror only holds across replicas when
-      // the push may not overwrite: every conditional update is a
-      // fast-forward of the ref it read, so the server refuses it when
+      // the push names what it replaces: the remote refuses it when
       // another replica moved the ref meanwhile. Unconditional updates
       // (a session branch whose base moved) keep forcing.
       const conditional = opts.conditional.has(ref);
-      const moved = () =>
-        new RefMovedError({
-          ref,
-          expected: opts.remoteRefs.get(ref) ?? null,
-          actual: null,
-        });
-      const result = await git
-        .push({
-          fs: nodeFs,
-          http,
-          gitdir: opts.gitdir,
-          url: opts.url,
-          ref,
-          remoteRef: ref,
-          force: !conditional,
-          onAuth,
-        })
-        .catch((error: unknown) => {
-          if (conditional && error instanceof git.Errors.PushRejectedError)
-            throw moved();
-          throw error;
-        });
-      if (conditional && !pushSucceeded(result)) throw moved();
-      assertPushSucceeded(result);
+      const expected = opts.remoteRefs.get(ref) ?? null;
+      await push([
+        conditional ? `--force-with-lease=${ref}:${expected ?? ""}` : "--force",
+        "--end-of-options",
+        opts.url,
+        `${ref}:${ref}`,
+      ]).catch((error: unknown) => {
+        const reason = gitErrorText(error);
+        if (conditional && /stale info|rejected|already exists/i.test(reason))
+          throw new RefMovedError({ ref, expected, actual: null });
+        throw new Error(`Artifacts refused the update of ${ref}: ${reason}`);
+      });
     }
   }
 
@@ -346,12 +317,12 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
     return repo.remote;
   }
 
-  private async onAuth(
+  private async auth(
     name: string,
     scope: "read" | "write",
-  ): Promise<() => { username: string; password: string }> {
-    const secret = await this.token(name, scope);
-    return () => ({ username: "x", password: secret });
+    url: string,
+  ): Promise<NativeGitAuth> {
+    return { url, username: "x", password: await this.token(name, scope) };
   }
 
   private tokenKey(name: string, scope: "read" | "write"): string {
@@ -382,10 +353,6 @@ export class ArtifactsRemoteBackend implements RemoteBackend {
   }
 }
 
-function pushSucceeded(result: PushResult): boolean {
-  return result.ok && Object.values(result.refs).every((status) => status.ok);
-}
-
 /** The mirror's origin, remembering which refs moved by compare-and-swap. */
 class MirrorOrigin extends FsOriginRepo {
   readonly conditional = new Set<string>();
@@ -397,30 +364,5 @@ class MirrorOrigin extends FsOriginRepo {
   }): Promise<void> {
     await super.updateRef(opts);
     if (opts.expected !== undefined) this.conditional.add(opts.ref);
-  }
-}
-
-function assertPushSucceeded(result: PushResult): void {
-  const rejected = Object.entries(result.refs).filter(
-    ([, status]) => !status.ok,
-  );
-  if (!pushSucceeded(result))
-    throw new Error(
-      result.error ??
-        (rejected
-          .map(([ref, status]) => `${ref}: ${status.error}`)
-          .join("; ") ||
-          "Artifacts rejected the git push"),
-    );
-}
-
-async function resolveRefSafe(
-  gitdir: string,
-  ref: string,
-): Promise<string | null> {
-  try {
-    return await git.resolveRef({ fs: nodeFs, gitdir, ref });
-  } catch {
-    return null;
   }
 }

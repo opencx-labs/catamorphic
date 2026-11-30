@@ -5,6 +5,7 @@ import {
   type ParsedCommit,
   parseCommit,
 } from "./git-object-codec.js";
+import { ObjectTooLargeError } from "./git-objects.js";
 import { isPersonalFile } from "./personal-files.js";
 import type { ConflictEntry, OriginRepo } from "./types.js";
 
@@ -266,11 +267,26 @@ export class OriginObjects {
     private readonly cache: GitObjectCache,
   ) {}
 
-  async read(oid: string): Promise<{ type: GitObjectType; data: Uint8Array }> {
+  /**
+   * One object, in memory. With `maxBytes`, one larger is refused
+   * (`ObjectTooLargeError`) before it is read wherever the origin knows
+   * its size first; without, the origin's own limit holds.
+   */
+  async read(
+    oid: string,
+    maxBytes?: number,
+  ): Promise<{ type: GitObjectType; data: Uint8Array }> {
     const key = `${this.origin.gitdir}\0${oid}`;
     const cached = this.cache.get(key);
-    if (cached) return cached;
-    const object = await this.origin.readObject(oid);
+    if (cached) {
+      if (maxBytes !== undefined && cached.data.byteLength > maxBytes)
+        throw new ObjectTooLargeError(oid, cached.data.byteLength, maxBytes);
+      return cached;
+    }
+    const object = await this.origin.readObject(
+      oid,
+      maxBytes !== undefined ? { maxBytes } : undefined,
+    );
     this.cache.set(key, object);
     return object;
   }
@@ -304,8 +320,8 @@ export class OriginObjects {
     return parseTree(object.data);
   }
 
-  async blob(oid: string): Promise<Uint8Array> {
-    const object = await this.read(oid);
+  async blob(oid: string, maxBytes?: number): Promise<Uint8Array> {
+    const object = await this.read(oid, maxBytes);
     if (object.type !== "blob") throw new Error(`${oid} is not a file`);
     return object.data;
   }

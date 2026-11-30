@@ -1,6 +1,6 @@
 # 0012 — S3-compatible object storage as a git origin backend
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by 0356: large histories are stored as packs, read from a cache on each machine)
 - **Date:** 2026-07-11
 
 ## Context

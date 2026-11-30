@@ -4,12 +4,14 @@ import path from "node:path";
 import { ACTIVE_TURN_STATUSES } from "@catamorphic/agent-protocol";
 import type { AgentCapabilityOptions } from "@catamorphic/core";
 import {
+  type CacheStore,
   type ConnectionActionGuard,
   type ConnectionProvider,
   FULL_TOKEN_SCOPE,
   hasTokenScope,
   type Identity,
   type ModelRequestRewrite,
+  projectPrincipalIdentity,
   startEventDispatcher,
   tokenScopesOf,
   WorkerNodesService,
@@ -32,6 +34,7 @@ import { gatewayHostOf, MACHINE_CAPABILITIES } from "@catamorphic/sandbox";
 import {
   aiToolCall,
   aiToolKind,
+  assertNativeGit,
   builtinModelConnectionProviders,
   type Catamorphic,
   type CreateCatamorphicConfig,
@@ -127,13 +130,20 @@ import {
 import { registerShareRoutes } from "./shares/share-routes.js";
 import { shareTools } from "./shares/share-tools.js";
 import { WorkSharesService } from "./shares/shares-service.js";
+import {
+  cacheArchiveUrl,
+  registerCacheArchiveRoutes,
+} from "./workers/cache-archive-routes.js";
 import { RUNNING_TIME_FILE, startDiskCare } from "./workers/disk-care.js";
 import { HarnessSignIns } from "./workers/harness-sign-ins.js";
 import { registerMemberMachineRoutes } from "./workers/member-machine-routes.js";
 import { MemberMachines } from "./workers/member-machines.js";
 import { signInCapabilities } from "./workers/sign-ins.js";
 import { startVolumePruning } from "./workers/volume-pruning.js";
-import { WorkWorkerRegistry } from "./workers/worker-registry.js";
+import {
+  WORKER_NODE_PREFIX,
+  WorkWorkerRegistry,
+} from "./workers/worker-registry.js";
 import { registerWorkerRoutes } from "./workers/worker-routes.js";
 
 /**
@@ -212,6 +222,16 @@ export interface WorkServerHooks {
    * registry packs. With no hook, machines are enrolled by hand.
    */
   machines?: MachinesHook;
+  /**
+   * The host's cache store (ADR 0360): where every machine's copy of an
+   * Environment cache can come from. After a trusted fill publishes a cache
+   * on one machine Work saves it there, and a machine that lacks the cache
+   * restores it from there before it fills from nothing. Two verbs, `save`
+   * and `restore`, over streams; the registry ships one for a shared
+   * directory. Archives pass through this server on their way, a cache's
+   * size at a time. With no store, every machine fills its own.
+   */
+  cacheStore?: CacheStore;
   /** Mount additional host routes on the public application. */
   routes?: (args: {
     app: FastifyInstance;
@@ -281,6 +301,11 @@ async function createWorkServerInner(
   const log = options.log ?? (() => {});
   const data = config.dataDir;
   const publicBase = config.publicBases[0] ?? "http://127.0.0.1:4700";
+  // Every project is kept with the Git program (ADR 0356): a server
+  // without one, or with one too old, says so now instead of failing its
+  // first project.
+  const git = await assertNativeGit();
+  log(`Git ${git.version}`);
   // Config is data, validated by the schemas the image's files use; only
   // the image's environment layer reads files for it (ADR 0183).
   const workAuthConfig = parseWorkAuthConfig(config.auth ?? {});
@@ -514,6 +539,9 @@ async function createWorkServerInner(
   // Work retired from a machine that is gone (ADR 0348) is admitted again
   // by the same sweep.
   let workRetired = () => {};
+  // A machine gave a workspace's room back: queued runs that found no room
+  // are tried at once, by this process's queue.
+  let roomFreed = () => {};
   // Something happened to a machine (ADR 0349): delivered once the core
   // is up, to the projects it is for and to the host's own listener.
   let machineEvent: (event: MachineEvent) => Promise<void> = async () => {};
@@ -528,6 +556,7 @@ async function createWorkServerInner(
     enrollmentSecret: authSecret,
     connected: () => workerConnected(),
     retired: () => workRetired(),
+    roomFreed: () => roomFreed(),
     event: (event) => machineEvent(event),
     log,
   });
@@ -557,6 +586,7 @@ async function createWorkServerInner(
     disk: () => diskCare.latest(),
     sandboxProvider,
     placement: { workers: () => workers.placements() },
+    roomFreed: () => roomFreed(),
   });
   disposers.push(() => machine.stop());
   let maintaining: Promise<void> | undefined;
@@ -637,6 +667,33 @@ async function createWorkServerInner(
       retentionDays: Math.round(
         execution.volumeRetentionMs / (24 * 60 * 60 * 1000),
       ),
+      // A fill or a preparation names only a machine that takes its
+      // project's work (ADR 0360).
+      machineAdmits: ({ projectId, machine }) =>
+        workers.machines.admitsProjectWork({ nodeId: machine, projectId }),
+      // Machines stream archives to and from this server (ADR 0360).
+      ...(hooks.cacheStore
+        ? {
+            store: hooks.cacheStore,
+            transferUrl: ({ transferId }) =>
+              cacheArchiveUrl({ base: publicBase, transferId }),
+          }
+        : {}),
+    },
+    // A spare is handed to the first chat key placed on it, under its
+    // machine's lock (ADR 0360).
+    allocationPlaced: async ({
+      transaction,
+      workerNodeId,
+      projectId,
+      policy,
+    }) => {
+      await workers.machines.claimSpare({
+        transaction,
+        nodeId: workerNodeId,
+        projectId,
+        chatKey: policy.chatKey,
+      });
     },
     clientExecution: true,
     database: databaseConfig,
@@ -647,6 +704,9 @@ async function createWorkServerInner(
             new ObjectRemoteBackend({
               store: objectStore,
               keyPrefix: "origins/",
+              // Large histories are stored as packs; this replica reads
+              // them here, beside the copies that borrow from them.
+              cachePath: path.join(data, "projects", ".origins"),
             }),
           ),
         }
@@ -783,6 +843,7 @@ async function createWorkServerInner(
   const core = catamorphic.core;
   workerConnected = () => core.wakeups.notify("agent");
   workRetired = () => core.wakeups.notify("agent");
+  roomFreed = () => core.wakeups.notify("capacity");
   // Any replica recovers the work of replicas that are gone for good: runs
   // move to a live machine, chats are admitted again on their next turn.
   {
@@ -968,6 +1029,32 @@ async function createWorkServerInner(
           workers,
           controlPlaneUrl: publicBase,
           people,
+          prepare: async ({ name, project, environment, commit }) => {
+            const preparation = await core.machinePreparations.request({
+              identity: projectPrincipalIdentity({
+                tenantId: SERVER_TENANT_ID,
+                projectId: project,
+                environment,
+              }),
+              projectId: project,
+              environment,
+              machine: `${WORKER_NODE_PREFIX}${name}`,
+              ...(commit !== undefined ? { commit } : {}),
+            });
+            return {
+              project,
+              environment,
+              status:
+                preparation.status === "succeeded"
+                  ? "prepared"
+                  : preparation.status === "failed"
+                    ? "failed"
+                    : "preparing",
+              commit: preparation.commit,
+              error: preparation.error,
+              since: preparation.finishedAt ?? preparation.createdAt,
+            };
+          },
           event: async (event) => {
             await machineEvent(event).catch((error: unknown) =>
               log(
@@ -1252,6 +1339,7 @@ async function createWorkServerInner(
     done(null, payload);
   });
   registerWorkerRoutes(app, workers);
+  if (core.cacheArchives) registerCacheArchiveRoutes(app, core.cacheArchives);
   // Machines: the operator on the loopback listener, and organization
   // administrators through the API (ADR 0205).
   const machineManagement = {

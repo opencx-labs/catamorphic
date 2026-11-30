@@ -1,9 +1,8 @@
-import nodeFs from "node:fs";
+import nodeFs, { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { draftRef } from "@catamorphic/workflow/project-layout";
-import git from "isomorphic-git";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { wrapObject } from "../git-object-codec.js";
 import { push } from "../git-sync.js";
@@ -26,6 +25,7 @@ import {
   RefMovedError,
   type RemoteBackend,
 } from "../index.js";
+import { nativeGit, nativeGitBytes } from "../native-git.js";
 import {
   ObjectRemoteBackend,
   probeConditionalWrites,
@@ -37,6 +37,9 @@ import {
   parseTree,
   serializeTree,
 } from "../origin-objects.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const TENANT = "11111111-1111-4111-8111-111111111111";
 const PROJECT = "22222222-2222-4222-8222-222222222222";
@@ -61,17 +64,24 @@ describe("tree serialization", () => {
     });
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tree-order-"));
     try {
-      await git.init({ fs: nodeFs, dir });
-      const theirs = await git.writeTree({
-        fs: nodeFs,
-        dir,
-        tree: entries.map((entry) => ({
-          mode: entry.mode === "40000" ? "040000" : entry.mode,
-          path: entry.name,
-          oid: entry.oid,
-          type: entry.mode === "40000" ? "tree" : "blob",
-        })),
-      });
+      await nativeGit(dir, ["init", "--quiet"]);
+      // Git sorts the entries itself: the same tree must come out.
+      const theirs = new TextDecoder()
+        .decode(
+          await nativeGitBytes(
+            dir,
+            ["mktree", "--missing"],
+            new TextEncoder().encode(
+              entries
+                .map(
+                  (entry) =>
+                    `${entry.mode === "40000" ? "040000 tree" : `${entry.mode} blob`} ${entry.oid}\t${entry.name}\n`,
+                )
+                .join(""),
+            ),
+          ),
+        )
+        .trim();
       expect(ours.sha).toBe(theirs);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
@@ -146,7 +156,7 @@ describe("store conformance probe", () => {
     expect(await inner.has("conformance/x")).toBe(false);
     const manager = new ProjectManager(
       new FsBackend(await fs.mkdtemp(path.join(os.tmpdir(), "lax-"))),
-      new ObjectRemoteBackend({ store: lax }),
+      new ObjectRemoteBackend({ store: lax, cachePath: originCache() }),
     );
     await expect(
       manager.openDraft({
@@ -173,7 +183,7 @@ describe("store conformance probe", () => {
     };
     const manager = new ProjectManager(
       new FsBackend(await fs.mkdtemp(path.join(os.tmpdir(), "flaky-"))),
-      new ObjectRemoteBackend({ store: flaky }),
+      new ObjectRemoteBackend({ store: flaky, cachePath: originCache() }),
     );
     await expect(manager.draftSupport()).rejects.toThrow("store unreachable");
     expect(await manager.draftSupport()).toEqual({ supported: true });
@@ -191,7 +201,11 @@ describe("store conformance probe", () => {
 for (const [label, makeOrigin] of [
   [
     "object store",
-    () => new ObjectRemoteBackend({ store: new InMemoryObjectStore() }),
+    () =>
+      new ObjectRemoteBackend({
+        store: new InMemoryObjectStore(),
+        cachePath: originCache(),
+      }),
   ],
   [
     "bare repository",
@@ -265,12 +279,8 @@ for (const [label, makeOrigin] of [
       });
       try {
         expect(await checkout.readAllFiles()).toEqual(files);
-        const [commit] = await git.log({
-          fs: nodeFs,
-          dir: checkout.repoPath,
-          depth: 1,
-        });
-        expect(commit?.commit.message).toBe("Edit docs\n");
+        const [commit] = await checkout.log({ maxCount: 1 });
+        expect(commit?.message).toBe("Edit docs\n");
       } finally {
         await checkout.dispose();
       }

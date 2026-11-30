@@ -1089,15 +1089,16 @@ describe("postReviews", () => {
       // A turn's status as Work records it: a queued turn waits in the
       // chat's queue until it works or ends. lateEvent changes nothing.
       let events = 0;
-      const lateEvent = (turnId, status = "completed") => ({
+      // ending: why a turn that did not complete ended, as its record says.
+      const lateEvent = (turnId, status = "completed", ending = null) => ({
         ...${JSON.stringify(turnEvent({ key: "pr-acme/web-42" }))},
         id: "event-" + (events += 1),
-        payload: { ...${JSON.stringify(turnEvent({ key: "pr-acme/web-42" }).payload)}, detail: { turnId, messageId: "input-" + turnId, status } },
+        payload: { ...${JSON.stringify(turnEvent({ key: "pr-acme/web-42" }).payload)}, detail: { turnId, messageId: "input-" + turnId, status, ending } },
       });
-      const event = (turnId, status = "completed") => {
+      const event = (turnId, status = "completed", ending = null) => {
         world.chat.queued = world.chat.queued.filter((id) => id !== turnId);
         if (status === "queued") world.chat.queued.push(turnId);
-        return lateEvent(turnId, status);
+        return lateEvent(turnId, status, ending);
       };
       const outcomes = await (async () => { ${script} })();
       console.log(JSON.stringify({
@@ -1311,6 +1312,34 @@ describe("postReviews", () => {
     ]);
     expect(result.writes).toEqual(["check:action_required"]);
   });
+
+  it.each([
+    [
+      { cause: "stopped", by: "amira" },
+      "The review turn was stopped by amira before it finished.",
+    ],
+    [
+      { cause: "host_stopped" },
+      "The review turn was cut short before it finished: Work stopped while it ran. Nobody stopped it, and Work continues it where it can.",
+    ],
+    [
+      { cause: "process_ended", signal: "SIGKILL" },
+      "The review turn was cut short before it finished: the agent's process ended. Nobody stopped it, and Work continues it where it can.",
+    ],
+    [
+      { cause: "machine_lost" },
+      "The review turn was cut short before it finished: its machine was lost. Nobody stopped it, and Work continues it where it can.",
+    ],
+  ])(
+    "says why an interrupted review turn ended, from its ending %o",
+    async (ending, problem) => {
+      const result = await publish(`
+      return [await runWorkflow(postReviews, event("t2", "interrupted", ${JSON.stringify(ending)}), world.context)];
+    `);
+      // Only a person's stop reads as one.
+      expect(result.outcomes).toMatchObject([{ posted: "missing", problem }]);
+    },
+  );
 
   it("publishes a stopped turn's review for the head, and marks one with none as unfinished", async () => {
     const result = await publish(`

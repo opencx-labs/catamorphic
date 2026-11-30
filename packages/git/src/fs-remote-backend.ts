@@ -1,10 +1,33 @@
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import git from "isomorphic-git";
+import { getTracer, withSpan } from "@catamorphic/otel";
+import type { GitObjectType } from "./git-object-codec.js";
+import {
+  closeObjectReaders,
+  objectContent,
+  objectHeader,
+  writeLooseObject,
+} from "./git-objects.js";
+import {
+  borrowObjects,
+  gitErrorText,
+  initManagedRepository,
+  markManagedRepository,
+  nativeGit,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
+import { nativeLog } from "./native-project-repo.js";
 import { RefMovedError } from "./ref-moved-error.js";
-import { assertResolvableRef, assertValidRefName } from "./ref-names.js";
+import {
+  assertNotOption,
+  assertObjectId,
+  assertResolvableRef,
+  assertValidRefName,
+  isObjectId,
+} from "./ref-names.js";
 import type { CommitInfo, OriginRepo, RemoteBackend } from "./types.js";
+
+const tracer = getTracer("@catamorphic/git");
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15,10 +38,12 @@ function assertUuid(value: string): void {
   }
 }
 
+const NO_COMMIT = "0000000000000000000000000000000000000000";
+
 /**
- * Ref updates in flight per ref. A bare repository on local disk serves one
- * process (a single-machine host), so serializing its compare-and-swap in
- * that process makes it atomic; several processes need an object origin.
+ * Ref updates in flight per ref, in this process. Git's own lock makes a
+ * compare-and-swap atomic across processes; this only keeps one process
+ * from contending with itself for that lock.
  */
 const refLocks = new Map<string, Promise<unknown>>();
 
@@ -48,17 +73,20 @@ export class FsRemoteBackend implements RemoteBackend {
 
   async initRemote(tenantId: string, projectId: string): Promise<void> {
     const barePath = this.resolveBarePath(tenantId, projectId);
-    await fs.mkdir(barePath, { recursive: true });
-    await git.init({
-      fs: nodeFs,
-      dir: barePath,
-      bare: true,
-      defaultBranch: "main",
-    });
+    if (
+      await fs.access(path.join(barePath, "HEAD")).then(
+        () => true,
+        () => false,
+      )
+    )
+      return;
+    closeObjectReaders(barePath);
+    await initManagedRepository({ path: barePath, bare: true });
   }
 
   async deleteRemote(tenantId: string, projectId: string): Promise<void> {
     const barePath = this.resolveBarePath(tenantId, projectId);
+    closeObjectReaders(barePath);
     await fs.rm(barePath, { recursive: true, force: true });
   }
 
@@ -78,49 +106,52 @@ export class FsRemoteBackend implements RemoteBackend {
     fn: (origin: OriginRepo) => Promise<T>,
   ): Promise<T> {
     const barePath = this.resolveBarePath(tenantId, projectId);
+    // An origin made before Work marked its repositories is marked now.
+    await markManagedRepository(barePath);
     const origin = new FsOriginRepo(barePath);
     return fn(origin);
   }
 }
 
 /**
- * OriginRepo over a local bare repo directory. Used directly by
- * `FsRemoteBackend` and reused by network-remote backends (e.g. Cloudflare
- * Artifacts) that maintain a local bare mirror.
+ * OriginRepo over a bare repository on this machine's disk, read and
+ * written with the Git program. Used directly by `FsRemoteBackend` and
+ * reused by network-remote backends (e.g. Cloudflare Artifacts) that
+ * maintain a local bare mirror.
  */
 export class FsOriginRepo implements OriginRepo {
-  private readonly cache = {};
   constructor(readonly gitdir: string) {}
 
   async resolveRef(ref: string): Promise<string | null> {
     assertResolvableRef(ref);
-    try {
-      return await git.resolveRef({ fs: nodeFs, gitdir: this.gitdir, ref });
-    } catch {
-      return null;
-    }
+    return nativeGit(this.gitdir, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      ref,
+    ]).then(
+      (output) => output.trim() || null,
+      () => null,
+    );
   }
 
   async listRefs(prefix: string): Promise<{ ref: string; sha: string }[]> {
     const normalized = prefix.endsWith("/") ? prefix : `${prefix}/`;
-    const stripped = normalized.replace(/\/$/, "");
-    const refs = await git.listBranches({
-      fs: nodeFs,
-      gitdir: this.gitdir,
-    });
-    const prefixMatch = stripped === "refs/heads";
-    if (!prefixMatch) return [];
-    const entries = await Promise.all(
-      refs.map(async (name) => ({
-        ref: `refs/heads/${name}`,
-        sha: await git.resolveRef({
-          fs: nodeFs,
-          gitdir: this.gitdir,
-          ref: `refs/heads/${name}`,
-        }),
-      })),
-    );
-    return entries;
+    assertValidRefName(normalized.slice(0, -1));
+    const output = await nativeGit(this.gitdir, [
+      "for-each-ref",
+      "--format=%(refname)%09%(objectname)",
+      "--end-of-options",
+      normalized,
+    ]);
+    return output
+      .split("\n")
+      .filter(Boolean)
+      .flatMap((line) => {
+        const [ref, sha] = line.split("\t");
+        return ref && sha ? [{ ref, sha }] : [];
+      });
   }
 
   async updateRef(opts: {
@@ -128,125 +159,195 @@ export class FsOriginRepo implements OriginRepo {
     sha: string;
     expected?: string | null;
   }): Promise<void> {
-    await withRefLock(`${this.gitdir}\0${opts.ref}`, () =>
-      this.writeRefChecked(opts),
-    );
-  }
-
-  private async writeRefChecked(opts: {
-    ref: string;
-    sha: string;
-    expected?: string | null;
-  }): Promise<void> {
     assertValidRefName(opts.ref);
-    if (opts.expected !== undefined) {
-      const current = await this.resolveRef(opts.ref);
-      if (current !== opts.expected) {
-        throw new RefMovedError({
-          ref: opts.ref,
-          expected: opts.expected,
-          actual: current,
-        });
-      }
-    }
-    await git.writeRef({
-      fs: nodeFs,
-      gitdir: this.gitdir,
-      ref: opts.ref,
-      value: opts.sha,
-      force: true,
+    assertObjectId(opts.sha);
+    if (opts.expected) assertObjectId(opts.expected);
+    await withRefLock(`${this.gitdir}\0${opts.ref}`, async () => {
+      await nativeGit(this.gitdir, [
+        "update-ref",
+        "--end-of-options",
+        opts.ref,
+        opts.sha,
+        ...(opts.expected !== undefined ? [opts.expected ?? NO_COMMIT] : []),
+      ]).catch(async (error: unknown) => {
+        // Git refuses a swap whose expected value no longer holds.
+        if (opts.expected !== undefined) {
+          const actual = await this.resolveRef(opts.ref);
+          if (actual !== opts.expected)
+            throw new RefMovedError({
+              ref: opts.ref,
+              expected: opts.expected,
+              actual,
+            });
+        }
+        throw new Error(
+          `Could not update ${opts.ref} in the project's origin: ${gitErrorText(error)}`,
+        );
+      });
     });
   }
 
   async deleteRef(input: { ref: string; expected?: string }): Promise<void> {
-    await withRefLock(`${this.gitdir}\0${input.ref}`, () =>
-      this.deleteRefChecked(input),
-    );
-  }
-
-  private async deleteRefChecked(input: {
-    ref: string;
-    expected?: string;
-  }): Promise<void> {
     assertValidRefName(input.ref);
-    if (input.expected !== undefined) {
-      const current = await this.resolveRef(input.ref);
-      if (current !== input.expected)
-        throw new RefMovedError({
-          ref: input.ref,
-          expected: input.expected,
-          actual: current,
-        });
-    }
-    await git.deleteRef({ fs: nodeFs, gitdir: this.gitdir, ref: input.ref });
+    if (input.expected !== undefined) assertObjectId(input.expected);
+    await withRefLock(`${this.gitdir}\0${input.ref}`, async () => {
+      await nativeGit(this.gitdir, [
+        "update-ref",
+        "-d",
+        "--end-of-options",
+        input.ref,
+        ...(input.expected !== undefined ? [input.expected] : []),
+      ]).catch(async (error: unknown) => {
+        if (input.expected !== undefined) {
+          const actual = await this.resolveRef(input.ref);
+          if (actual !== input.expected)
+            throw new RefMovedError({
+              ref: input.ref,
+              expected: input.expected,
+              actual,
+            });
+        }
+        throw new Error(
+          `Could not delete ${input.ref} in the project's origin: ${gitErrorText(error)}`,
+        );
+      });
+    });
   }
 
   async hasObject(sha: string): Promise<boolean> {
-    try {
-      await git.readObject({
-        fs: nodeFs,
-        gitdir: this.gitdir,
-        oid: sha,
-        cache: this.cache,
-      });
-      return true;
-    } catch {
-      return false;
-    }
+    // An id only: the reader would resolve a ref name or `rev:path` too.
+    if (!isObjectId(sha)) return false;
+    return (await objectHeader({ gitdir: this.gitdir, name: sha })) !== null;
   }
 
-  async readObject(sha: string): Promise<{
-    type: "blob" | "tree" | "commit" | "tag";
+  async readObject(
+    sha: string,
+    options?: { maxBytes?: number },
+  ): Promise<{
+    type: GitObjectType;
     data: Uint8Array;
   }> {
-    const obj = await git.readObject({
-      fs: nodeFs,
+    assertObjectId(sha);
+    const object = await objectContent({
       gitdir: this.gitdir,
-      oid: sha,
-      format: "content",
-      cache: this.cache,
+      name: sha,
+      ...(options?.maxBytes !== undefined
+        ? { maxBytes: options.maxBytes }
+        : {}),
     });
-    if (obj.type === "deflated" || obj.type === "wrapped") {
-      throw new Error(`Unexpected object format for ${sha}: ${obj.type}`);
-    }
-    return {
-      type: obj.type as "blob" | "tree" | "commit" | "tag",
-      data: obj.object as Uint8Array,
-    };
+    if (!object) throw new Error(`Object not found: ${sha}`);
+    return { type: object.type, data: object.data };
   }
 
   async writeObject(opts: {
-    type: "blob" | "tree" | "commit" | "tag";
+    type: GitObjectType;
     data: Uint8Array;
   }): Promise<string> {
-    return git.writeObject({
-      fs: nodeFs,
-      gitdir: this.gitdir,
+    return writeLooseObject({
+      objects: path.join(this.gitdir, "objects"),
       type: opts.type,
-      object: opts.data,
-      format: "content",
+      data: opts.data,
     });
   }
 
   async log(ref: string, maxCount = 50): Promise<CommitInfo[]> {
-    try {
-      const commits = await git.log({
-        fs: nodeFs,
-        gitdir: this.gitdir,
-        ref,
-        depth: maxCount,
-      });
-      return commits.map((c) => ({
-        sha: c.oid,
-        message: c.commit.message,
-        author: {
-          name: c.commit.author.name,
-          email: c.commit.author.email,
+    assertResolvableRef(ref);
+    return nativeLog({ repoPath: this.gitdir, ref, maxCount });
+  }
+
+  /**
+   * Take `commit` and what it reaches from the repository at `repoPath`.
+   * Git negotiates against every ref this origin holds, so only what it
+   * lacks travels, as one pack.
+   */
+  async receive(input: { repoPath: string; commit: string }): Promise<void> {
+    assertObjectId(input.commit);
+    assertNotOption(input.repoPath);
+    await withSpan(
+      {
+        tracer,
+        name: "git.origin.receive",
+        attributes: { "catamorphic.git.origin": "filesystem" },
+      },
+      async () => {
+        await nativeGit(
+          this.gitdir,
+          [
+            // Version 2 serves a commit by its id; nothing is repacked
+            // behind the copies that borrow from this origin.
+            "-c",
+            "protocol.version=2",
+            "-c",
+            "gc.auto=0",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--end-of-options",
+            input.repoPath,
+            input.commit,
+          ],
+          undefined,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ).catch((error: unknown) => {
+          throw new Error(
+            `Could not copy ${input.commit.slice(0, 12)} into the project's origin: ${gitErrorText(error)}`,
+          );
+        });
+      },
+    );
+  }
+
+  /**
+   * Make `commit` and what it reaches readable in the repository at
+   * `repoPath`: by lending it this origin's objects (`borrow`, for a copy
+   * Work manages on this machine), or by copying what it lacks as a pack.
+   */
+  async send(input: {
+    repoPath: string;
+    commit: string;
+    borrow?: boolean;
+  }): Promise<void> {
+    assertObjectId(input.commit);
+    assertNotOption(input.repoPath);
+    await withSpan(
+      {
+        tracer,
+        name: "git.origin.send",
+        attributes: {
+          "catamorphic.git.origin": "filesystem",
+          "catamorphic.git.borrow": input.borrow ?? false,
         },
-        timestamp: c.commit.author.timestamp,
-      }));
-    } catch {
-      return [];
-    }
+      },
+      async () => {
+        if (input.borrow) {
+          await borrowObjects({
+            repoPath: input.repoPath,
+            objects: path.join(await fs.realpath(this.gitdir), "objects"),
+          });
+          return;
+        }
+        await nativeGit(
+          input.repoPath,
+          [
+            "-c",
+            "protocol.version=2",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--end-of-options",
+            this.gitdir,
+            input.commit,
+          ],
+          undefined,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ).catch((error: unknown) => {
+          throw new Error(
+            `Could not copy ${input.commit.slice(0, 12)} from the project's origin: ${gitErrorText(error)}`,
+          );
+        });
+      },
+    );
   }
 }

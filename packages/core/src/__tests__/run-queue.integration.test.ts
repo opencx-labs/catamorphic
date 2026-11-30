@@ -57,6 +57,8 @@ let provider: LocalProcessSandboxProvider;
 let lease: { id: string; token: string };
 let nodes: WorkerNodesService;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
+/** The machine's lease is this process's, as a server's own machine's is. */
+let holdsLease = false;
 let renewing: Promise<void> = Promise.resolve();
 
 const files = (version: string) => ({
@@ -75,8 +77,12 @@ const files = (version: string) => ({
 export const publish = defineWorkflow(({ defineBoundary }) => ({
   concurrency: { key: "subject.id", onConflict: "queue" },
   steps: [
-    defineBoundary({ run: ({ input, pause }: BoundaryContext<{ subject?: { id: string }; n: number; fail?: boolean }>) => {
+    defineBoundary({ run: async ({ input, pause }: BoundaryContext<{ subject?: { id: string }; n: number; fail?: boolean; done?: boolean; after?: number }>) => {
+      // Long enough for the test to queue a run behind this one.
+      if (input.after) await new Promise((resolve) => setTimeout(resolve, input.after));
       if (input.fail) throw new Error("publication failed");
+      // Finishes at once, in the room it started in.
+      if (input.done) return { reason: "done", value: { n: input.n } };
       return pause({ signal: "go" });
     } }),
     defineBoundary({ run: ({ input }: BoundaryContext<{ reason: string; value: { n: number } }>) => input.value }),
@@ -125,6 +131,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
                 descriptor: binding,
                 workerNodeId: lease.id,
                 sandboxProvider: provider,
+                ...(holdsLease ? { workerLeaseToken: lease.token } : {}),
               }
             : undefined,
       };
@@ -197,8 +204,16 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
     });
 
+    /** The machine's host: its cleanup pass, hinting the queue as a server's does. */
+    const hostCleanup = () =>
+      cleanupWorkerAllocations({
+        db,
+        workerNode: lease,
+        provider,
+        roomFreed: () => core.wakeups.notify("capacity"),
+      });
     const status = async (runId: string) => {
-      await cleanupWorkerAllocations({ db, workerNode: lease, provider });
+      await hostCleanup();
       return (await core.runs.get({ identity, runId })).status;
     };
     const statusOnly = async (runId: string) =>
@@ -224,6 +239,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
       subject?: { id: string };
       n: number;
       fail?: boolean;
+      done?: boolean;
+      after?: number;
     }) =>
       core.runs.triggerProduction({
         identity,
@@ -531,6 +548,94 @@ describe.skipIf(!process.env.DATABASE_URL)(
       await release(last.id, 4);
       expect(await status(queuedThenCanceled.id)).toBe("canceled");
     }, 90_000);
+
+    describe("the next in line starts when room comes back, not at a sweep or a backoff", () => {
+      /** How long after the room is back the next may take to start. */
+      const SOON_MS = 3_000;
+      const ENDINGS = ["failed", "canceled", "completed"] as const;
+
+      afterEach(() => {
+        holdsLease = false;
+      });
+
+      /**
+       * One run ends as told with another queued behind it. Upkeep is off
+       * for the worker (its sweep comes once, at the start, then not for
+       * ten minutes), so no sweep and no backoff can start the next: only
+       * the room coming back.
+       */
+      const endWithOneQueued = async (input: {
+        ending: (typeof ENDINGS)[number];
+        key: string;
+      }) => {
+        core.runs.startWorker({
+          pollIntervalMs: 10,
+          idlePollIntervalMs: 50,
+          leaseSeconds: 30,
+          maintenanceSweepMs: 10 * 60_000,
+        });
+        // A run to be canceled waits at its pause, and is canceled once
+        // the next is queued behind it; the others end by themselves.
+        const first = await enroll({
+          subject: { id: input.key },
+          n: 1,
+          ...(input.ending === "failed" ? { fail: true, after: 500 } : {}),
+          ...(input.ending === "completed" ? { done: true, after: 500 } : {}),
+        });
+        const next = await enroll({ subject: { id: input.key }, n: 2 });
+        expect(next.status).toBe("queued");
+        if (input.ending === "canceled") {
+          await expect
+            .poll(() => statusOnly(first.id), { timeout: 20_000 })
+            .toBe("waiting");
+          await core.runs.cancel({ identity, runId: first.id });
+        }
+        await expect
+          .poll(() => statusOnly(first.id), { timeout: 20_000, interval: 20 })
+          .toBe(input.ending);
+        return next.id;
+      };
+      const startsSoon = (runId: string) =>
+        expect
+          .poll(() => statusOnly(runId), { timeout: SOON_MS, interval: 20 })
+          .toBe("waiting");
+
+      it.each(ENDINGS)(
+        "after a %s run, when the machine's host gives the room back and hints the queue",
+        async (ending) => {
+          const next = await endWithOneQueued({
+            ending,
+            key: `pr-hint-${ending}`,
+          });
+          // Every try the settle made is over, and found no room: nothing
+          // has destroyed the workspace yet.
+          await new Promise((resolve) => setTimeout(resolve, 1_500));
+          expect(await statusOnly(next)).toBe("queued");
+          expect(
+            await db
+              .selectFrom("workflow_runs")
+              .select(["queue_blocked"])
+              .where("id", "=", next)
+              .executeTakeFirst(),
+          ).toEqual({ queue_blocked: "room" });
+          await hostCleanup();
+          await startsSoon(next);
+        },
+        60_000,
+      );
+
+      it.each(ENDINGS)(
+        "after a %s run, on the machine whose lease this process holds, with no cleanup pass at all",
+        async (ending) => {
+          holdsLease = true;
+          // Nothing but the settle itself gives the room back here.
+          await startsSoon(
+            await endWithOneQueued({ ending, key: `pr-lease-${ending}` }),
+          );
+        },
+        60_000,
+      );
+    });
 
     it("a sweep starts a queued run whose turn came while nothing settled here", async () => {
       const first = await enroll({ subject: { id: "pr-sweep" }, n: 1 });

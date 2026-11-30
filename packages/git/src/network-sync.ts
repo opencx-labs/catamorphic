@@ -1,6 +1,4 @@
-import nodeFs from "node:fs";
 import { MANAGED_BRANCH_PREFIX } from "@catamorphic/workflow/project-layout";
-import git from "isomorphic-git";
 import { nativeGit } from "./native-git.js";
 import { NativeProjectRepo } from "./native-project-repo.js";
 import {
@@ -70,7 +68,9 @@ export async function syncWithNetworkRemote(opts: {
   const owned = opts.ownership === "owned";
 
   const currentBranch = await dev.currentBranch();
-  if (dev instanceof NativeProjectRepo) {
+  // A person's own folder syncs the branch it is on with its upstream; a
+  // copy Work manages syncs its `main`.
+  if (dev instanceof NativeProjectRepo && !dev.managed) {
     if (currentBranch === "HEAD")
       return { status: "no-op", localSha: null, remoteSha: null };
     const localSha = await dev.resolveRef();
@@ -90,7 +90,7 @@ export async function syncWithNetworkRemote(opts: {
     const remote = (
       await nativeGit(
         dir,
-        ["ls-remote", opts.url, `refs/heads/${target}`],
+        ["ls-remote", "--end-of-options", opts.url, `refs/heads/${target}`],
         auth,
       )
     ).trim();
@@ -99,7 +99,6 @@ export async function syncWithNetworkRemote(opts: {
       if (!owned) return { status: "ahead", localSha, remoteSha };
       await pushToRemote({
         repoPath: dir,
-        native: true,
         url: opts.url,
         credentials: opts.credentials,
         ownership: opts.ownership,
@@ -111,7 +110,11 @@ export async function syncWithNetworkRemote(opts: {
     if (!remoteSha) return push();
     if (remoteSha === localSha)
       return { status: "up-to-date", localSha, remoteSha };
-    await nativeGit(dir, ["fetch", opts.url, `refs/heads/${target}`], auth);
+    await nativeGit(
+      dir,
+      ["fetch", "--end-of-options", opts.url, `refs/heads/${target}`],
+      auth,
+    );
     if (
       await nativeGit(dir, [
         "merge-base",
@@ -175,9 +178,10 @@ export async function syncWithNetworkRemote(opts: {
   }
 
   const isDescendent = (oid: string, ancestor: string) =>
-    git
-      .isDescendent({ fs: nodeFs, dir, oid, ancestor, depth: -1 })
-      .catch(() => false);
+    nativeGit(dir, ["merge-base", "--is-ancestor", ancestor, oid]).then(
+      () => true,
+      () => false,
+    );
 
   if (await isDescendent(localSha, remoteSha)) {
     if (!owned) return { status: "ahead", localSha, remoteSha };
@@ -192,40 +196,44 @@ export async function syncWithNetworkRemote(opts: {
   if (dirty) return { status: "deferred", localSha, remoteSha };
 
   if (behind) {
-    await git.writeRef({
-      fs: nodeFs,
-      dir,
-      ref: "refs/heads/main",
-      value: remoteSha,
-      force: true,
-    });
-    await git.checkout({ fs: nodeFs, dir, ref: "main", force: true });
+    await nativeGit(dir, ["merge", "--quiet", "--ff-only", remoteSha]);
     return { status: "pulled", localSha: remoteSha, remoteSha };
   }
 
   // Diverged histories on an owned remote.
-  try {
-    const merge = await git.merge({
-      fs: nodeFs,
-      dir,
-      ours: "main",
-      theirs: remoteSha,
-      author: opts.author,
-      committer: opts.author,
-      fastForward: true,
-      abortOnConflict: true,
-      message: `Merge remote ${opts.remoteBranch} into main`,
-    });
-    await git.checkout({ fs: nodeFs, dir, ref: "main", force: true });
-    const mergedSha = merge.oid ?? (await dev.resolveRef("refs/heads/main"));
-    await push(opts.remoteBranch);
-    return { status: "merged", localSha: mergedSha, remoteSha: mergedSha };
-  } catch (err) {
-    if ((err as { code?: string })?.code !== "MergeConflictError") throw err;
+  const merged = await nativeGit(dir, [
+    "-c",
+    `user.name=${opts.author.name}`,
+    "-c",
+    `user.email=${opts.author.email}`,
+    "merge",
+    "--quiet",
+    "--no-edit",
+    "-m",
+    `Merge remote ${opts.remoteBranch} into main`,
+    remoteSha,
+  ]).then(
+    () => true,
+    async (error: unknown) => {
+      const conflicted = (
+        await nativeGit(dir, ["diff", "--name-only", "--diff-filter=U"]).catch(
+          () => "",
+        )
+      ).trim();
+      // A background sync never leaves conflict markers behind.
+      await nativeGit(dir, ["merge", "--abort"]).catch(() => "");
+      if (!conflicted) throw error;
+      return false;
+    },
+  );
+  if (!merged) {
     const rescueBranch = rescueBranchName(opts.now ?? new Date());
     await push(rescueBranch);
     return { status: "diverged", localSha, remoteSha, rescueBranch };
   }
+  const mergedSha = await dev.resolveRef("refs/heads/main");
+  await push(opts.remoteBranch);
+  return { status: "merged", localSha: mergedSha, remoteSha: mergedSha };
 }
 
 /** `work/diverged-YYYY-MM-DD_HH-mm` — groups rescue pushes on the host. */

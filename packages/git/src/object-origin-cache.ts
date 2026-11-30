@@ -1,0 +1,689 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  type GitObjectType,
+  parseCommit,
+  unwrapObject,
+} from "./git-object-codec.js";
+import {
+  closeObjectReaders,
+  type ObjectAnswer,
+  objectContent,
+  objectHeader,
+  writeWrappedObject,
+} from "./git-objects.js";
+import {
+  gitErrorText,
+  initManagedRepository,
+  nativeGit,
+  nativeGitStream,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
+import type { ObjectStore } from "./object-store.js";
+import { mapLimit, parseTree } from "./origin-objects.js";
+
+/** Bytes of a pack one stored part holds. */
+export const PACK_PART_BYTES = 8 * 1024 * 1024;
+
+/** Parts of one pack written or read at once. */
+const PART_CONCURRENCY = 4;
+
+/** Single objects read from the store at once. */
+const OBJECT_CONCURRENCY = 16;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/**
+ * A stored pack's id: when its upload began (milliseconds, base 36), then
+ * a random part. The time tells an upload still under way from one that a
+ * stopped process left behind.
+ */
+const PACK_ID =
+  /^([0-9a-z]{7,11})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * How long parts with no description, or scratch on disk, are left alone:
+ * longer than any upload or download may run, so what is removed belongs
+ * to nothing that is still working.
+ */
+const ABANDONED_AFTER_MS = 2 * TRANSFER_TIMEOUT_MS;
+
+/** Cache folders this process has already cleared of leftovers. */
+const swept = new Set<string>();
+/** Origins whose abandoned parts this process has already removed. */
+const sweptStores = new WeakMap<ObjectStore, Set<string>>();
+const OBJECT_ID = /^[0-9a-f]{40}$/;
+
+/**
+ * What a stored pack is: how many parts hold it, its size, and the commits
+ * whose histories it was built on top of. A pack holds what its tip reaches
+ * and those commits do not, so it is whole once they are.
+ */
+interface PackManifest {
+  version: 1;
+  parts: number;
+  bytes: number;
+  bases: string[];
+  /** The commit the pack was built for. */
+  tip?: string;
+}
+
+function parseManifest(data: Uint8Array): PackManifest {
+  const value: unknown = JSON.parse(new TextDecoder().decode(data));
+  if (!value || typeof value !== "object")
+    throw new Error("A stored pack's description is not readable");
+  const parts = "parts" in value ? value.parts : undefined;
+  const bytes = "bytes" in value ? value.bytes : undefined;
+  const bases = "bases" in value ? value.bases : undefined;
+  const tip = "tip" in value ? value.tip : undefined;
+  if (
+    typeof parts !== "number" ||
+    !Number.isSafeInteger(parts) ||
+    parts < 1 ||
+    typeof bytes !== "number" ||
+    !Array.isArray(bases)
+  )
+    throw new Error("A stored pack's description is not readable");
+  return {
+    version: 1,
+    parts,
+    bytes,
+    bases: bases.filter(
+      (base): base is string =>
+        typeof base === "string" && OBJECT_ID.test(base),
+    ),
+    ...(typeof tip === "string" && OBJECT_ID.test(tip) ? { tip } : {}),
+  };
+}
+
+/** What an object names: the objects a reader must also hold to use it. */
+function referencedObjects(object: {
+  type: GitObjectType;
+  data: Uint8Array;
+}): string[] {
+  if (object.type === "commit") {
+    const commit = parseCommit(object.data);
+    return [commit.tree, ...commit.parents].filter((oid) =>
+      OBJECT_ID.test(oid),
+    );
+  }
+  if (object.type === "tree")
+    return parseTree(object.data)
+      .filter((entry) => entry.mode !== "160000")
+      .map((entry) => entry.oid);
+  if (object.type === "tag") {
+    const target = /^object ([0-9a-f]{40})$/m.exec(
+      new TextDecoder().decode(object.data),
+    )?.[1];
+    return target ? [target] : [];
+  }
+  return [];
+}
+
+/** One piece of work per cache folder at a time, in this process. */
+const cacheLocks = new Map<string, Promise<unknown>>();
+
+async function withCacheLock<T>(
+  directory: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const previous = cacheLocks.get(directory) ?? Promise.resolve();
+  const next = previous.then(work, work);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  cacheLocks.set(directory, settled);
+  try {
+    return await next;
+  } finally {
+    if (cacheLocks.get(directory) === settled) cacheLocks.delete(directory);
+  }
+}
+
+/**
+ * This machine's copy of the packs an object-store origin keeps (ADR 0356):
+ * a bare repository Git reads them from, and that copies on this machine
+ * borrow from. It is a cache. Everything in it came from the store, and the
+ * store refills it; what it holds is always whole, so an object found here
+ * can be used with everything it reaches.
+ *
+ * The store keeps an origin's objects two ways: single objects under
+ * `objects/<id>` (what drafts and small saves write), and packs under
+ * `packs/<pack>.json` with their bytes in `pack-parts/<pack>/<number>`
+ * (what a large history arrives as).
+ */
+export class ObjectOriginCache {
+  private readonly store: ObjectStore;
+  private readonly basePath: string;
+  private readonly locate: () => Promise<string>;
+
+  constructor(opts: {
+    store: ObjectStore;
+    basePath: string;
+    /** The folder on this machine that holds this origin's cache. */
+    directory: () => Promise<string>;
+  }) {
+    this.store = opts.store;
+    this.basePath = opts.basePath;
+    this.locate = opts.directory;
+  }
+
+  objectKey(sha: string): string {
+    if (!OBJECT_ID.test(sha)) throw new Error(`Invalid object sha: ${sha}`);
+    return `${this.basePath}/objects/${sha}`;
+  }
+
+  private manifestKey(id: string): string {
+    return `${this.basePath}/packs/${id}.json`;
+  }
+
+  private partKey(id: string, part: number): string {
+    return `${this.basePath}/pack-parts/${id}/${String(part).padStart(6, "0")}`;
+  }
+
+  /** The folder copies borrow from; made when missing. */
+  async objects(): Promise<string> {
+    const directory = await this.ensure();
+    return path.join(await fs.realpath(directory), "objects");
+  }
+
+  async directory(): Promise<string> {
+    return this.ensure();
+  }
+
+  /** The cache's repository, named by the folder's `current`, or null. */
+  private async exists(): Promise<string | null> {
+    const folder = await this.locate();
+    const generation = (
+      await fs.readFile(path.join(folder, "current"), "utf8").catch(() => "")
+    ).trim();
+    if (!UUID.test(generation)) return null;
+    const directory = path.join(folder, `${generation}.git`);
+    return fs.access(path.join(directory, "HEAD")).then(
+      () => directory,
+      () => null,
+    );
+  }
+
+  private async ensure(): Promise<string> {
+    const existing = await this.exists();
+    if (existing) return existing;
+    const folder = await this.locate();
+    return withCacheLock(`${folder}\0create`, async () => {
+      const made = await this.exists();
+      if (made) return made;
+      // A cache made again is a new folder, never the old one refilled: a
+      // copy that borrowed from the one before finds it gone and is
+      // rebuilt, instead of reading from a cache that no longer holds
+      // what it lent.
+      const generation = randomUUID();
+      const directory = path.join(folder, `${generation}.git`);
+      await initManagedRepository({ path: directory, bare: true });
+      const staged = path.join(folder, `current-${generation}`);
+      await fs.writeFile(staged, `${generation}\n`);
+      await fs.rename(staged, path.join(folder, "current"));
+      for (const name of await fs.readdir(folder)) {
+        if (!name.endsWith(".git") || name === `${generation}.git`) continue;
+        closeObjectReaders(path.join(folder, name));
+        await fs.rm(path.join(folder, name), { recursive: true, force: true });
+      }
+      return directory;
+    });
+  }
+
+  /** An object held here, with its content, or null. Never asks the store. */
+  async read(sha: string, maxBytes?: number): Promise<ObjectAnswer | null> {
+    const directory = await this.exists();
+    return directory
+      ? objectContent({
+          gitdir: directory,
+          name: sha,
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+        })
+      : null;
+  }
+
+  /** Whether an object is held here. Never asks the store. */
+  async has(sha: string): Promise<boolean> {
+    const directory = await this.exists();
+    return directory
+      ? (await objectHeader({ gitdir: directory, name: sha })) !== null
+      : false;
+  }
+
+  /** Remove the cache; the store refills it. */
+  async remove(): Promise<void> {
+    const directory = await this.exists();
+    if (directory) closeObjectReaders(directory);
+    await fs.rm(await this.locate(), { recursive: true, force: true });
+  }
+
+  /**
+   * Bring every pack the store keeps that this machine lacks. Returns
+   * whether any arrived. A store without packs is never given a cache.
+   */
+  async refreshPacks(): Promise<boolean> {
+    const pending = await this.missingPacks(new Set());
+    if (pending.length === 0) return false;
+    const directory = await this.ensure();
+    return withCacheLock(directory, () =>
+      this.installMissing({ directory, installing: new Set() }),
+    );
+  }
+
+  /** Make `commit` and everything it reaches readable here. */
+  async materialize(commit: string): Promise<void> {
+    // The first time this process works in the cache, what a stopped one
+    // left behind goes first.
+    const present = await this.exists();
+    if (present) await this.sweepScratch(present);
+    if (await this.has(commit)) return;
+    const directory = await this.ensure();
+    await withCacheLock(directory, async () => {
+      await this.materializeLocked({
+        directory,
+        commit,
+        installing: new Set(),
+      });
+    });
+  }
+
+  /**
+   * Remove what a stopped process left in the cache, once per process:
+   * scratch folders of a transfer that never finished, and the temporary
+   * packs of a Git that was killed while indexing. Only what has not been
+   * touched for longer than any transfer runs, so nothing in use goes.
+   */
+  private async sweepScratch(directory: string): Promise<void> {
+    if (swept.has(directory)) return;
+    swept.add(directory);
+    const stale = async (file: string) => {
+      const stat = await fs.stat(file).catch(() => null);
+      return stat !== null && Date.now() - stat.mtimeMs > ABANDONED_AFTER_MS;
+    };
+    for (const name of await fs.readdir(directory).catch(() => [])) {
+      if (!/^(incoming|outgoing)-/.test(name)) continue;
+      const scratch = path.join(directory, name);
+      if (await stale(scratch))
+        await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
+    }
+    const packs = path.join(directory, "objects", "pack");
+    for (const name of await fs.readdir(packs).catch(() => [])) {
+      if (!/^(tmp_|\.tmp-)/.test(name)) continue;
+      const leftover = path.join(packs, name);
+      if (await stale(leftover))
+        await fs.rm(leftover, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * Remove from the store the parts of uploads that never got their
+   * description, once per process: a pack is listed only by it, so parts
+   * without one are read by nothing. An upload still under way is told by
+   * the time in its id and left alone.
+   */
+  private async sweepAbandonedParts(): Promise<void> {
+    const done = sweptStores.get(this.store) ?? new Set<string>();
+    sweptStores.set(this.store, done);
+    if (done.has(this.basePath)) return;
+    done.add(this.basePath);
+    const prefix = `${this.basePath}/pack-parts/`;
+    const ids = new Set(
+      (await this.store.list(prefix)).map(
+        (key) => key.slice(prefix.length).split("/")[0] ?? "",
+      ),
+    );
+    for (const id of ids) {
+      const began = Number.parseInt(PACK_ID.exec(id)?.[1] ?? "", 36);
+      // An id that names no time is from no upload this code makes.
+      if (Number.isFinite(began) && Date.now() - began < ABANDONED_AFTER_MS)
+        continue;
+      if (await this.store.has(this.manifestKey(id))) continue;
+      await this.store.deletePrefix(`${prefix}${id}/`);
+    }
+  }
+
+  /**
+   * The stored packs this cache holds. A pack counts only while its file
+   * is still there: its mark alone says it once arrived, and a pack that
+   * went missing since is brought again.
+   */
+  private async installedPacks(directory: string): Promise<Set<string>> {
+    const marks = path.join(directory, "work-packs");
+    const held = new Set<string>();
+    for (const id of await fs.readdir(marks).catch(() => [])) {
+      const name = (
+        await fs.readFile(path.join(marks, id), "utf8").catch(() => "")
+      ).trim();
+      const present =
+        /^pack-[0-9a-f]{40,64}$/.test(name) &&
+        (await fs
+          .access(path.join(directory, "objects", "pack", `${name}.pack`))
+          .then(
+            () => true,
+            () => false,
+          )) &&
+        (await fs
+          .access(path.join(directory, "objects", "pack", `${name}.idx`))
+          .then(
+            () => true,
+            () => false,
+          ));
+      if (present) held.add(id);
+    }
+    return held;
+  }
+
+  private async missingPacks(installing: ReadonlySet<string>) {
+    const keys = await this.store.list(`${this.basePath}/packs/`);
+    const ids = keys.flatMap((key) => {
+      const name = key.slice(`${this.basePath}/packs/`.length);
+      const id = name.endsWith(".json") ? name.slice(0, -5) : "";
+      return PACK_ID.test(id) ? [id] : [];
+    });
+    if (ids.length === 0) return [];
+    const directory = await this.exists();
+    const installed = directory
+      ? await this.installedPacks(directory)
+      : new Set<string>();
+    return ids.filter((id) => !installed.has(id) && !installing.has(id));
+  }
+
+  private async installMissing(input: {
+    directory: string;
+    installing: Set<string>;
+  }): Promise<boolean> {
+    const { directory, installing } = input;
+    const pending = await this.missingPacks(installing);
+    for (const id of pending) {
+      installing.add(id);
+      const entry = await this.store.get(this.manifestKey(id));
+      // A manifest is written last and never removed while its origin lives.
+      if (!entry) continue;
+      const manifest = parseManifest(entry.data);
+      // A pack is whole once the histories it was built on are: they come
+      // first, so nothing here is ever found without what it reaches.
+      for (const base of manifest.bases)
+        await this.materializeLocked({ directory, commit: base, installing });
+      const store = this.store;
+      const partKey = (part: number) => this.partKey(id, part);
+      async function* parts(): AsyncGenerator<Uint8Array> {
+        for (let part = 0; part < manifest.parts; part++) {
+          const stored = await store.get(partKey(part));
+          if (!stored)
+            throw new Error(
+              `The project's origin store has lost part ${part + 1} of ${manifest.parts} of a pack`,
+            );
+          yield stored.data;
+        }
+      }
+      const printed: string[] = [];
+      const decoder = new TextDecoder();
+      await nativeGitStream({
+        cwd: directory,
+        args: ["index-pack", "--stdin"],
+        input: parts(),
+        onOutput: (chunk) => {
+          printed.push(decoder.decode(chunk, { stream: true }));
+        },
+      }).catch((error: unknown) => {
+        throw new Error(
+          `Could not read a pack from the project's origin store: ${gitErrorText(error)}`,
+        );
+      });
+      // Git names the pack it wrote: `pack` or `keep`, then its hash.
+      const hash = /^(?:pack|keep)\t([0-9a-f]{40,64})$/m.exec(
+        printed.join(""),
+      )?.[1];
+      if (!hash) throw new Error("Git did not say which pack it indexed");
+      await this.markInstalled({
+        directory,
+        id,
+        pack: `pack-${hash}`,
+        tip: manifest.tip,
+      });
+    }
+    return pending.length > 0;
+  }
+
+  private async markInstalled(input: {
+    directory: string;
+    id: string;
+    /** The pack's file name here, without its extension. */
+    pack: string;
+    tip?: string;
+  }): Promise<void> {
+    // A ref at the history a pack brought: a repository that borrows from
+    // this cache then tells a remote it already has it, and is sent only
+    // what is new.
+    if (input.tip)
+      await nativeGit(input.directory, [
+        "update-ref",
+        `refs/work/packs/${input.id}`,
+        input.tip,
+      ]).catch(() => "");
+    const folder = path.join(input.directory, "work-packs");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, input.id), `${input.pack}\n`);
+  }
+
+  private async materializeLocked(input: {
+    directory: string;
+    commit: string;
+    installing: Set<string>;
+  }): Promise<void> {
+    const { directory, commit } = input;
+    const held = async (oid: string) =>
+      (await objectHeader({ gitdir: directory, name: oid })) !== null;
+    if (await held(commit)) return;
+    const scratch = await fs.mkdtemp(path.join(directory, "incoming-"));
+    try {
+      await initManagedRepository({ path: scratch, bare: true });
+      const objects = path.join(scratch, "objects");
+      const fetched: string[] = [];
+      const seen = new Set<string>([commit]);
+      let refreshed: Promise<boolean> | undefined;
+      let frontier = [commit];
+      while (frontier.length > 0) {
+        const found = await mapLimit(
+          frontier,
+          OBJECT_CONCURRENCY,
+          async (oid) => {
+            if (await held(oid)) return [];
+            const stored = await this.store.get(this.objectKey(oid));
+            if (!stored) {
+              // Not a single object: it is in a pack this machine lacks.
+              refreshed ??= this.installMissing({
+                directory,
+                installing: input.installing,
+              });
+              await refreshed;
+              if (await held(oid)) return [];
+              throw new Error(
+                `The project's origin store is missing object ${oid}, which ${commit.slice(0, 12)} needs`,
+              );
+            }
+            if (createHash("sha1").update(stored.data).digest("hex") !== oid)
+              throw new Error(
+                `The project's origin store returned different content for object ${oid}`,
+              );
+            await writeWrappedObject({
+              objects,
+              sha: oid,
+              wrapped: stored.data,
+            });
+            fetched.push(oid);
+            return referencedObjects(unwrapObject(stored.data));
+          },
+        );
+        frontier = [];
+        for (const oid of found.flat()) {
+          if (seen.has(oid)) continue;
+          seen.add(oid);
+          frontier.push(oid);
+        }
+      }
+      if (fetched.length === 0) return;
+      // One pack, placed whole: an object is never here without what it
+      // reaches, whatever stops this part way.
+      const pack = await writePack({
+        repoPath: scratch,
+        args: [],
+        input: `${fetched.join("\n")}\n`,
+        into: scratch,
+      });
+      await placePack({ directory, pack });
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Store what `commit` reaches beyond `bases` as one pack, built by Git in
+   * the repository at `repoPath` and written in parts, so neither side
+   * ever holds it in memory. The pack is kept here too.
+   */
+  async uploadPack(input: {
+    repoPath: string;
+    commit: string;
+    bases: readonly string[];
+  }): Promise<{ bytes: number }> {
+    const directory = await this.ensure();
+    await this.sweepScratch(directory);
+    await this.sweepAbandonedParts().catch(() => {});
+    const scratch = await fs.mkdtemp(path.join(directory, "outgoing-"));
+    const id = `${Date.now().toString(36)}-${randomUUID()}`;
+    try {
+      const pack = await writePack({
+        repoPath: input.repoPath,
+        args: ["--revs", "--delta-base-offset"],
+        input: `${[input.commit, ...input.bases.map((base) => `^${base}`)].join("\n")}\n`,
+        into: scratch,
+      });
+      const { size } = await fs.stat(pack.pack);
+      const parts = Math.max(1, Math.ceil(size / PACK_PART_BYTES));
+      const handle = await fs.open(pack.pack, "r");
+      try {
+        await mapLimit(
+          Array.from({ length: parts }, (_, part) => part),
+          PART_CONCURRENCY,
+          async (part) => {
+            const start = part * PACK_PART_BYTES;
+            const length = Math.min(PACK_PART_BYTES, size - start);
+            const buffer = new Uint8Array(length);
+            let read = 0;
+            while (read < length) {
+              const chunk = await handle.read(
+                buffer,
+                read,
+                length - read,
+                start + read,
+              );
+              if (chunk.bytesRead === 0)
+                throw new Error("The pack ended before its size");
+              read += chunk.bytesRead;
+            }
+            await this.store.put(this.partKey(id, part), buffer);
+          },
+        );
+      } finally {
+        await handle.close();
+      }
+      // The description is written last: a pack is listed only when whole.
+      const manifest: PackManifest = {
+        version: 1,
+        parts,
+        bytes: size,
+        bases: [...input.bases],
+        tip: input.commit,
+      };
+      await this.store.put(
+        this.manifestKey(id),
+        new TextEncoder().encode(JSON.stringify(manifest)),
+      );
+      await withCacheLock(directory, async () => {
+        const installing = new Set([id]);
+        for (const base of input.bases)
+          await this.materializeLocked({ directory, commit: base, installing });
+        await placePack({ directory, pack });
+        await this.markInstalled({
+          directory,
+          id,
+          pack: path.basename(pack.pack, ".pack"),
+          tip: input.commit,
+        });
+      });
+      return { bytes: size };
+    } catch (error) {
+      // Parts no description names are never read; remove what was written.
+      await this.store
+        .has(this.manifestKey(id))
+        .then((listed) =>
+          listed
+            ? undefined
+            : this.store.deletePrefix(`${this.basePath}/pack-parts/${id}/`),
+        )
+        .catch(() => {});
+      throw error;
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  }
+}
+
+interface WrittenPack {
+  pack: string;
+  index: string;
+}
+
+/** Have Git write a pack and its index into `into`; returns their paths. */
+async function writePack(input: {
+  repoPath: string;
+  args: readonly string[];
+  /** What `git pack-objects` reads: revisions, or object ids. */
+  input: string;
+  into: string;
+}): Promise<WrittenPack> {
+  const printed: string[] = [];
+  const decoder = new TextDecoder();
+  await nativeGitStream({
+    cwd: input.repoPath,
+    args: [
+      "pack-objects",
+      "--quiet",
+      ...input.args,
+      path.join(input.into, "pack"),
+    ],
+    input: input.input,
+    onOutput: (chunk) => {
+      printed.push(decoder.decode(chunk, { stream: true }));
+    },
+  }).catch((error: unknown) => {
+    throw new Error(`Git could not pack the history: ${gitErrorText(error)}`);
+  });
+  const name = printed.join("").trim();
+  if (!/^[0-9a-f]{40,64}$/.test(name))
+    throw new Error("Git did not say which pack it wrote");
+  return {
+    pack: path.join(input.into, `pack-${name}.pack`),
+    index: path.join(input.into, `pack-${name}.idx`),
+  };
+}
+
+/** Move a written pack into a repository; its index last, which lists it. */
+async function placePack(input: {
+  directory: string;
+  pack: WrittenPack;
+}): Promise<void> {
+  const folder = path.join(input.directory, "objects", "pack");
+  await fs.mkdir(folder, { recursive: true });
+  await fs.rename(
+    input.pack.pack,
+    path.join(folder, path.basename(input.pack.pack)),
+  );
+  await fs.rename(
+    input.pack.index,
+    path.join(folder, path.basename(input.pack.index)),
+  );
+}

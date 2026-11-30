@@ -1,6 +1,7 @@
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import {
   FsBackend,
   InMemoryObjectStore,
@@ -14,6 +15,9 @@ import {
   draftStoreFolder,
 } from "../services/draft-workspace.js";
 
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
+
 const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const PROJECT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const AUTHOR = { name: "Work Agent", email: "agent@work.software" };
@@ -25,7 +29,10 @@ beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), "draft-workspace-"));
   manager = new ProjectManager(
     new FsBackend(path.join(dir, "projects")),
-    new ObjectRemoteBackend({ store: new InMemoryObjectStore() }),
+    new ObjectRemoteBackend({
+      store: new InMemoryObjectStore(),
+      cachePath: originCache(),
+    }),
   );
   await (await manager.create(TENANT, PROJECT, { name: "p" })).dispose();
 });

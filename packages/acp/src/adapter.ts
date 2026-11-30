@@ -21,6 +21,7 @@ import {
   type HostToolResult,
   type McpServerSpec,
   NO_CAPABILITIES,
+  processExit,
 } from "@catamorphic/agent-protocol/runner";
 import {
   homeStartedCommand,
@@ -70,6 +71,35 @@ function definitionEnv(value: unknown): Record<string, string> {
         typeof entry[1] === "string",
     ),
   );
+}
+
+/**
+ * How long a failed turn waits to see whether its agent's process is gone:
+ * a broken connection is noticed a moment before the exit that broke it.
+ */
+const EXIT_NOTICE_MS = 250;
+
+/**
+ * How the agent's process ended, when it has, or does within
+ * {@link EXIT_NOTICE_MS}; undefined while it still runs.
+ */
+async function exitOf(
+  child: ChildProcess,
+): Promise<{ exitCode?: number; signal?: string } | undefined> {
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  if (!ended())
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, EXIT_NOTICE_MS);
+      function done() {
+        clearTimeout(timer);
+        child.off("exit", done);
+        resolve();
+      }
+      child.once("exit", done);
+    });
+  return ended()
+    ? processExit({ code: child.exitCode, signal: child.signalCode })
+    : undefined;
 }
 
 /** How long an agent gets to exit after its turn before it is killed. */
@@ -613,6 +643,10 @@ function startAttempt(
       }),
     )
     .then(async ({ outcome, error }) => {
+      // Its process ended by itself or was ended from outside, with nobody
+      // having asked (ADR 0357): seen before Work stops it below.
+      const gone =
+        outcome === "failed" && child ? await exitOf(child) : undefined;
       items.live = false;
       items.closeAll(outcome);
       tools?.close();
@@ -634,6 +668,7 @@ function startAttempt(
               error: {
                 message: error instanceof Error ? error.message : String(error),
               },
+              ...(gone ? { process: gone } : {}),
             }
           : {}),
       });
@@ -642,10 +677,13 @@ function startAttempt(
   return {
     // ponytail: ACP has no steer; core restarts the attempt with the input.
     steer: async () => false,
-    interrupt: () => {
+    interrupt: ({ cause }) => {
       interrupted = true;
       for (const ask of asks) ask.abort();
-      if (connection && sessionId)
+      // Nobody asked for this stop (ADR 0357): the agent is ended, never
+      // sent `session/cancel`, which it may keep in its session as its
+      // user's cancellation for the model to read when the session reopens.
+      if (connection && sessionId && cause === "asked")
         void connection
           .notify(acp.methods.agent.session.cancel, { sessionId })
           .catch(() => {});
@@ -956,6 +994,9 @@ async function callHostTool(input: {
     isError: true,
   });
   const server = tool.server ?? "workspace";
+  // The agent's client counts its limit from here, before the call's
+  // policy is decided (ADR 0357).
+  const calledAt = host.now();
   if (input.attempt.toolPolicies[server]) {
     const verdict = await host.authorize({
       server,
@@ -966,7 +1007,11 @@ async function callHostTool(input: {
   }
   let result: HostToolResult;
   try {
-    result = await host.callTool({ name: tool.name, input: input.arguments });
+    result = await host.callTool({
+      name: tool.name,
+      input: input.arguments,
+      calledAt,
+    });
   } catch (error) {
     return failure(error instanceof Error ? error.message : String(error));
   }

@@ -6,7 +6,9 @@ import { PollPacer } from "./services/work-wakeups.js";
  * workflows bound to them within about a second. Every host that runs
  * workflows starts one. It waits `pollEveryMs` after each delivery pass;
  * with the host's `idlePollMs` it waits that long while nothing arrives,
- * and an event recorded in this process wakes it at once (ADR 0229).
+ * and an event recorded in this process wakes it at once (ADR 0229). An
+ * event its emitter waits for (ADR 0355) ends even the wait after a
+ * delivery pass: a turn is held until its runs start (ADR 0358).
  */
 export function startEventDispatcher(input: {
   core: Pick<CatamorphicCore, "dispatchEvents"> &
@@ -21,6 +23,7 @@ export function startEventDispatcher(input: {
     signal: stop.signal,
     wakeups: input.core.wakeups,
     topic: "events",
+    urgentTopic: "waited",
   });
   const loop = async () => {
     while (!stop.signal.aborted) {

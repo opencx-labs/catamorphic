@@ -1,7 +1,7 @@
+import { mkdtempSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import git from "isomorphic-git";
+import os, { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseCommit, wrapObject } from "../git-object-codec.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
@@ -11,10 +11,13 @@ import {
   ProjectManager,
   type ProjectRepo,
   PushNotFastForwardError,
-  pull,
   push,
 } from "../index.js";
+import { nativeGitBytes } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+
+/** A folder for an object-store origin's packs on this machine. */
+const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
 const TENANT = "11111111-1111-1111-1111-111111111111";
 const PROJECT = "22222222-2222-2222-2222-222222222222";
@@ -23,10 +26,14 @@ const AUTHOR_A = { name: "Alice", email: "alice@test.dev" };
 const AUTHOR_B = { name: "Bob", email: "bob@test.dev" };
 
 describe("git object codec", () => {
-  it("computes the same oid as isomorphic-git for blobs", async () => {
+  it("computes the same oid as Git for blobs", async () => {
     const data = new TextEncoder().encode("export const v = 1;\n");
     const { sha } = wrapObject({ type: "blob", data });
-    const { oid } = await git.hashBlob({ object: data });
+    const oid = new TextDecoder()
+      .decode(
+        await nativeGitBytes(os.tmpdir(), ["hash-object", "--stdin"], data),
+      )
+      .trim();
     expect(sha).toBe(oid);
   });
 
@@ -57,6 +64,7 @@ describe("git object codec", () => {
 describe("ObjectRemoteBackend lifecycle", () => {
   it("initRemote is idempotent and exists/deleteRemote work", async () => {
     const backend = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     expect(await backend.exists(TENANT, PROJECT)).toBe(false);
@@ -69,6 +77,7 @@ describe("ObjectRemoteBackend lifecycle", () => {
 
   it("rejects non-uuid tenant/project ids", async () => {
     const backend = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     await expect(backend.initRemote("../evil", PROJECT)).rejects.toThrow(
@@ -83,6 +92,7 @@ describe("ObjectOriginRepo ref CAS", () => {
 
   async function origin() {
     const backend = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
     await backend.initRemote(TENANT, PROJECT);
@@ -162,6 +172,7 @@ describe("git-sync over ObjectRemoteBackend", () => {
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-s3-"));
     remote = new ObjectRemoteBackend({
+      cachePath: originCache(),
       store: new InMemoryObjectStore(),
       keyPrefix: "test/",
     });
@@ -260,39 +271,6 @@ describe("git-sync over ObjectRemoteBackend", () => {
       });
       expect(result.sha).toBe(bSha);
       expect(await repoA.resolveRef("refs/work/published/main")).toBe(bSha);
-    } finally {
-      await repoB.dispose();
-    }
-  });
-
-  it("pull detects conflicts when the same file diverges", async () => {
-    await repoA.writeFile("src/shared.ts", "base");
-    await repoA.commit("base", AUTHOR_A);
-    await push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT });
-
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    try {
-      await repoB.writeFile("src/shared.ts", "theirs version");
-      await repoB.commit("B: change shared", AUTHOR_B);
-      await push({ dev: repoB, remote, tenantId: TENANT, projectId: PROJECT });
-
-      await repoA.writeFile("src/shared.ts", "ours version");
-      await repoA.commit("A: change shared", AUTHOR_A);
-
-      const result = await pull({
-        dev: repoA,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      expect(result.status).toBe("conflict");
-      const conflict = result.conflicts.find((c) => c.path === "src/shared.ts");
-      expect(conflict?.ours).toBe("ours version");
-      expect(conflict?.theirs).toBe("theirs version");
-      expect(conflict?.base).toBe("base");
     } finally {
       await repoB.dispose();
     }
