@@ -238,8 +238,8 @@ describe("the sequencer (ADR 0349)", () => {
     // Idle for five minutes: stopped, disk kept. Waiting work: running.
     const { sim, cloud, settle, verbs } = setup(({ machines, work, now }) => {
       const machine = machines.find((entry) => entry.name === "desk-ada");
-      const idleMinutes = machine?.idleSince
-        ? (Date.parse(now) - Date.parse(machine.idleSince)) / 60_000
+      const idleMinutes = machine?.quietSince
+        ? (Date.parse(now) - Date.parse(machine.quietSince)) / 60_000
         : 0;
       const needed = work.some((entry) => entry.user === "ada");
       const stopped =
@@ -263,7 +263,7 @@ describe("the sequencer (ADR 0349)", () => {
     // Thirty minutes at work is not idle.
     expect(sim.machine("desk-ada")).toMatchObject({
       state: "serving",
-      idleSince: null,
+      quietSince: null,
     });
     expect(verbs("stop")).toHaveLength(0);
 

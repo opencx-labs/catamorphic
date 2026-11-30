@@ -262,7 +262,26 @@ const machines = {
 ```
 
 Copy `machines-policies` for on-demand, per-person and per-chat-key
-policies with idle and retention limits. Choose `machines-ec2` or
+policies. Each owns its machines' lifecycle, so composing them never changes
+what another's machines do (ADR 0364):
+
+```ts
+plan: compose(
+  // A person's machine stops when quiet and is never destroyed for being
+  // stopped: their sign-ins, volumes and images stay on its disk.
+  onePerPerson({ prefix: "desk", role: { project, role: "engineer" }, stopWhenQuietMinutes: 60 }),
+  // A review machine stops when quiet and is destroyed after 3 stopped days.
+  onePerChatKey({ prefix: "pr", project, stopWhenQuietMinutes: 30, destroyStoppedAfterDays: 3 }),
+  replaceNeverEnrolled({ minutes: 20 }),
+)
+```
+
+A plan entry's `project` names the project that accounts for the machine:
+its events (`machine.stopped`, `machine.disk-low` and the rest) reach that
+project's workflows as well as the projects in `for`. `onePerPerson` with
+`role` sets it, so a project hears about its people's machines. Waiting work
+with `machine` set must run on that machine: the policies start it and make
+no other. Choose `machines-ec2` or
 `machines-hetzner` for cloud verbs, `machines-workflows` to call an admin
 project's enabled workflows, and `machines-install` for pinned Linux
 worker images and user data. The `@catamorphic/work-server/testing` contract
@@ -1127,7 +1146,9 @@ most (that person may hold both), so a shared machine runs Claude Code and
 Codex on keys whatever its isolation. The sign-in lives on that machine's
 disk, so the machine has to persist: a desk the host plan keeps for the member,
 or a hand-enrolled worker whose principals name only that person, not a
-machine the host plan destroys when idle. Whether a member's use of
+machine the host plan destroys when idle. `onePerPerson` from
+`machines-policies` stops a quiet desk and never destroys it for being
+stopped. Whether a member's use of
 their plan this way is allowed under the provider's terms remains the
 operator's responsibility. Personal files follow the isolation rule:
 microsandbox, gVisor containers, a worker whose principals name only that

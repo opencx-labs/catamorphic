@@ -255,6 +255,7 @@ export {
   MACHINE_EVENT_SOURCE,
   MACHINE_TRIGGER_KINDS,
   type MachineEventKind,
+  machineEventProjects,
   machineProjectEvent,
 } from "./machine-trigger-kinds.js";
 export {

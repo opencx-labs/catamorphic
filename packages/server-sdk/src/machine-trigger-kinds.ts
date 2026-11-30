@@ -64,6 +64,8 @@ const machineEvent = z.object({
   labels: z.record(z.string(), z.string()),
   /** Whom it is for; null for anyone. */
   for: z.array(machinePrincipal).nullable(),
+  /** The project that accounts for it (ADR 0364); null for none. */
+  project: z.string().nullable(),
   /** The options it was created with. */
   options: z.record(z.string(), z.unknown()),
   reason: z.string().nullable(),
@@ -76,8 +78,8 @@ const config = z.strictObject({
 });
 
 /**
- * Machine lifecycle events, delivered to the projects a machine is for.
- * The kinds a Work server registers.
+ * Machine lifecycle events, delivered to the project a machine names and
+ * the projects it is for (ADR 0364). The kinds a Work server registers.
  */
 export const MACHINE_TRIGGER_KINDS = MACHINE_EVENT_KINDS.map((kind) =>
   defineTriggerKind({
@@ -86,7 +88,7 @@ export const MACHINE_TRIGGER_KINDS = MACHINE_EVENT_KINDS.map((kind) =>
     // Recorded by the server only; a forged one would mislead bookkeeping.
     hostOnly: true,
     display: { label: kind.slice(8), icon: "server" },
-    description: `${DESCRIPTIONS[kind]} input.payload has the machine's name, ref, labels, for, options and reason. Config labels narrows to machines carrying those labels.`,
+    description: `${DESCRIPTIONS[kind]} input.payload has the machine's name, ref, labels, for, project, options and reason. It reaches the project the machine names (a person's machine names the project whose role it serves) and the projects it is for. Config labels narrows to machines carrying those labels.`,
     payload: z.object({
       id: z.string(),
       sequence: z.number(),
@@ -106,6 +108,31 @@ export const MACHINE_TRIGGER_KINDS = MACHINE_EVENT_KINDS.map((kind) =>
       ),
   }),
 );
+
+/**
+ * The projects a machine event is recorded for (ADR 0364): the project
+ * that accounts for the machine and the projects in its principals, each
+ * once.
+ */
+export function machineEventProjects(machine: {
+  project: string | null;
+  for:
+    | readonly (
+        | { user: string }
+        | { project: string }
+        | { project: string; key: string }
+      )[]
+    | null;
+}): string[] {
+  return [
+    ...new Set([
+      ...(machine.project === null ? [] : [machine.project]),
+      ...(machine.for ?? []).flatMap((principal) =>
+        "project" in principal ? [principal.project] : [],
+      ),
+    ]),
+  ];
+}
 
 /**
  * The project event for one machine transition, ready for

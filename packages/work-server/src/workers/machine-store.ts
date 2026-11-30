@@ -170,6 +170,7 @@ export class MachineStore {
           labels: JSON.stringify(machine.labels),
           serves: machine.for === null ? null : JSON.stringify(machine.for),
           spare: machine.spare,
+          project_id: machine.project,
           trusted: machine.trusted,
           options: JSON.stringify(machine.options),
           lost_after_minutes: machine.lostAfterMinutes,
@@ -325,6 +326,8 @@ export class MachineStore {
     lostAfterMinutes: number | null;
     /** Left out: it stays what it is. */
     spare?: boolean;
+    /** Left out: it stays what it is. */
+    project?: string | null;
   }): Promise<void> {
     await this.updatePlacement(args.name, {
       labels: JSON.stringify(args.labels),
@@ -332,6 +335,7 @@ export class MachineStore {
       reason: args.reason,
       lost_after_minutes: args.lostAfterMinutes,
       ...(args.spare !== undefined ? { spare: args.spare } : {}),
+      ...(args.project !== undefined ? { project_id: args.project } : {}),
     });
   }
 
@@ -820,6 +824,7 @@ export class MachineStore {
         labels: placement.labels,
         for: placement.for,
         spare: row.spare,
+        project: row.project_id,
         preparations: preparations
           .filter((entry) => entry.worker_node_id === nodeId)
           .map(
@@ -853,7 +858,7 @@ export class MachineStore {
             ),
           ),
         },
-        idleSince:
+        quietSince:
           (state === "serving" || state === "draining") &&
           Number(load?.holding ?? 0) === 0
             ? latest([
@@ -964,6 +969,7 @@ export class MachineStore {
         pool: pool.data,
         requirements: requirements.data,
         reason: row.reason === "unavailable" ? "unavailable" : "capacity",
+        machine: null,
         waitingSince: row.waiting_since.toISOString(),
       });
     }

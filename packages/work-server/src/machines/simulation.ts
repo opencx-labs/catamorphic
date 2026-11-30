@@ -84,6 +84,7 @@ interface SimulatedMachine {
   labels: Readonly<Record<string, string>>;
   for: readonly MachinePrincipal[] | null;
   spare: boolean;
+  project: string | null;
   preparations: SimulatedPreparation[];
   /** Its worker connected and `onConnected` has not heard yet. */
   connectedPending: boolean;
@@ -226,6 +227,7 @@ export class SimulatedWork {
       pool: {},
       requirements: { resources: {}, capabilities: [] },
       reason: "unavailable",
+      machine: null,
       waitingSince: this.now,
       ...work,
     };
@@ -255,6 +257,7 @@ export class SimulatedWork {
       name: args.name,
       managed: false,
       spare: false,
+      project: null,
       for: args.for === undefined ? null : normalizePrincipals(args.for),
       labels: args.labels ?? {},
       trusted: args.trusted ?? false,
@@ -374,6 +377,7 @@ export class SimulatedWork {
     managed: boolean;
     for: readonly MachinePrincipal[] | null;
     spare: boolean;
+    project: string | null;
     labels: Readonly<Record<string, string>>;
     trusted: boolean;
     options: Readonly<Record<string, unknown>>;
@@ -546,6 +550,7 @@ export class SimulatedWork {
         managed: machine.managed,
         labels: machine.labels,
         for: machine.for,
+        project: machine.project,
         options: machine.options,
         reason: machine.reason,
       },
@@ -595,6 +600,7 @@ export class SimulatedWork {
           labels: machine.labels,
           for: machine.for,
           spare: machine.spare,
+          project: machine.project,
           preparations: this.preparationsOf(machine),
           trusted: machine.trusted,
           options: machine.options,
@@ -611,7 +617,7 @@ export class SimulatedWork {
               ),
             ),
           },
-          idleSince:
+          quietSince:
             (state === "serving" || state === "draining") &&
             machine.holding.length === 0
               ? iso(Math.max(machine.phaseSince, machine.lastReleasedAt ?? 0))
@@ -796,6 +802,7 @@ export class SimulatedWork {
           managed: true,
           for: planned.for,
           spare: planned.spare,
+          project: planned.project,
           labels: planned.labels,
           trusted: planned.trusted,
           options: planned.options,
@@ -844,6 +851,7 @@ export class SimulatedWork {
           machine.reason = settings.reason;
           machine.lostAfterMinutes = settings.lostAfterMinutes;
           machine.spare = settings.spare;
+          machine.project = settings.project;
         }),
       prepare: async ({ name, project, environment, commit }) => {
         const machine = this.require(name);

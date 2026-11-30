@@ -48,6 +48,7 @@ import {
   type GithubConnectionOptions,
   githubCodeHost,
   MACHINE_TRIGGER_KINDS,
+  machineEventProjects,
   machineProjectEvent,
   ObjectRemoteBackend,
   PostgresObjectStore,
@@ -956,15 +957,11 @@ async function createWorkServerInner(
     tenantId: SERVER_TENANT_ID,
     publicBase,
   });
-  // A machine event reaches the projects the machine is for, as a project
-  // event their workflows may trigger on, and the host's own listener.
-  // Work itself depends on neither (ADR 0349).
+  // A machine event reaches the project the machine names and the projects
+  // it is for, as a project event their workflows may trigger on, and the
+  // host's own listener. Work itself depends on neither (ADRs 0349, 0364).
   machineEvent = async (event) => {
-    const projects = new Set(
-      (event.machine.for ?? []).flatMap((principal) =>
-        "project" in principal ? [principal.project] : [],
-      ),
-    );
+    const projects = machineEventProjects(event.machine);
     const record = machineProjectEvent({
       kind: event.kind,
       at: event.at,

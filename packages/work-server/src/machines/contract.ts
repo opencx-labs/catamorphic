@@ -81,6 +81,12 @@ export interface DesiredMachine {
    * its key from then on (its facts say whose it is), or drop it.
    */
   spare?: boolean;
+  /**
+   * The project that accounts for the machine (ADR 0364): its events are
+   * recorded for that project as well as the projects in `for`, so its
+   * workflows hear about its people's machines. It grants nobody access.
+   */
+  project?: string;
   /** Labels an Environment's `pool` selects on. */
   labels?: Readonly<Record<string, string>>;
   /** Default "running". "stopped" keeps the disk. */
@@ -102,6 +108,7 @@ export const DesiredMachineSchema = z.strictObject({
   name: MachineNameSchema,
   for: z.array(MachinePrincipalSchema).max(500).optional(),
   spare: z.boolean().optional(),
+  project: z.uuid().optional(),
   labels: MachineLabelsSchema.optional(),
   state: z.enum(["running", "stopped"]).optional(),
   options: z.record(z.string(), z.json()).optional(),
@@ -199,6 +206,8 @@ export interface MachineFacts {
   for: readonly MachinePrincipal[] | null;
   /** A spare no chat key has taken yet (ADR 0360). */
   spare: boolean;
+  /** The project that accounts for it, as the plan named it (ADR 0364). */
+  project: string | null;
   /** What it was prepared for, so a plan tells a warm machine from a cold one. */
   preparations: readonly MachinePreparation[];
   trusted: boolean;
@@ -207,8 +216,11 @@ export interface MachineFacts {
   reason: string | null;
   /** Live workspaces on it, and whose they are. */
   holding: { workspaces: number; for: readonly MachinePrincipal[] };
-  /** Since when it has held no workspace while serving; null while it holds one or is not serving. */
-  idleSince: string | null;
+  /**
+   * Since when nothing on it has been in use, while it serves; null while
+   * something is, or it does not serve.
+   */
+  quietSince: string | null;
   /** When its worker last called; null before its first call. */
   lastSeenAt: string | null;
   /** What it offers, from its worker's own report; null before it first connected. */
@@ -275,6 +287,12 @@ export interface WaitingWork {
   };
   /** No machine open to it had room (`capacity`), or none was online (`unavailable`). */
   reason: "capacity" | "unavailable";
+  /**
+   * The one machine this work must run on (a sign-in made on that machine,
+   * a workspace kept stopped there); null for any machine that takes it.
+   * A plan starts that machine and makes no other for it.
+   */
+  machine: string | null;
   /** ISO 8601. */
   waitingSince: string;
 }
@@ -389,6 +407,8 @@ export interface MachineEvent {
     managed: boolean;
     labels: Readonly<Record<string, string>>;
     for: readonly MachinePrincipal[] | null;
+    /** The project that accounts for it; null for none. */
+    project: string | null;
     options: Readonly<Record<string, unknown>>;
     reason: string | null;
   };
