@@ -438,6 +438,11 @@ jobs:
           done
           docker logs work-test-postgres
           exit 1
+      - name: A workspace container's ceiling under gVisor
+        env:
+          WORK_TEST_CONTAINER: "1"
+          DATABASE_URL: postgresql://catamorphic:catamorphic@127.0.0.1:5432/catamorphic
+        run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/core --config ../../vitest.config.ts src/__tests__/workspace-limits.container.test.ts
       # The review images the end-to-end run builds, and the CA they trust,
       # kept by what decides them (the pack's Dockerfile, the test's changes
       # to it in review-images.ts, the pinned Claude Code), not by the test:

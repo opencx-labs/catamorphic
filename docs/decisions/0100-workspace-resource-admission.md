@@ -1,6 +1,6 @@
 # 0100: Workspace resource admission
 
-- **Status:** Accepted (amended by [0336](0336-disk-is-a-resource-work-manages-on-machines.md): admission also keeps a machine's disk floor and reserves `storageMb`, enforced only where the provider can)
+- **Status:** Accepted (amended by [0336](0336-disk-is-a-resource-work-manages-on-machines.md): admission also keeps a machine's disk floor and reserves `storageMb`, enforced only where the provider can; amended by [0362](0362-a-chat-reserves-what-it-needs-and-may-use-what-its-machine-has.md): a sandbox's ceiling may exceed its reservation, set by `requirements.limits` or a machine of one owner)
 - **Date:** 2026-09-07
 
 ## Context

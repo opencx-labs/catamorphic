@@ -23,6 +23,10 @@ import {
   type ConnectionRequirement,
 } from "./connection-types.js";
 import { readProgramFiles, withProgram } from "./program-reader.js";
+import {
+  ResourceLimitsSchema,
+  refineLimits,
+} from "./project-environments-service.js";
 import { requireTenantProject } from "./projects-service.js";
 
 /*
@@ -206,7 +210,10 @@ const AgentEnvironmentPolicySchema = z
             maxConcurrency: z.number().int().positive().optional(),
           })
           .optional(),
+        /** The sandbox's ceiling (ADR 0362). */
+        limits: ResourceLimitsSchema.optional(),
       })
+      .superRefine(refineLimits)
       .optional(),
   })
   .superRefine((value, ctx) => {

@@ -13,6 +13,7 @@ import {
 import type { DB } from "@catamorphic/db";
 import type {
   EnvironmentBinding,
+  EnvironmentLimits,
   EnvironmentProvider,
   MachineDisk,
   SandboxProvider,
@@ -28,6 +29,7 @@ import {
   servesOnlyThisOwner,
 } from "@catamorphic/sandbox";
 import { type Kysely, sql } from "kysely";
+import type { MachinePrincipal } from "./machines/contract.js";
 import {
   nodeAccess,
   type ScheduledPlacement,
@@ -310,10 +312,18 @@ export async function registerWorkMachine(args: {
       // (ADR 0213), or a single person's server that accepted them.
       const ownSignIns =
         servesOnlyOwner || (selected.id === lease.id && args.ownSignIns);
+      // A machine whose principals name one owner (ADR 0362): what it has
+      // is theirs anyway, so a sandbox there may use all of it, while
+      // admission still reserves only what the work asks.
+      const ceiling = ownerCeiling({
+        for: chosen.policy?.for ?? null,
+        capacity: chosen.node.capacity,
+      });
       return {
         descriptor: selected.descriptor,
         workerNodeId: selected.id,
         ...(servesOnlyOwner ? { servesOnlyOwner } : {}),
+        ...(ceiling ? { ceiling } : {}),
         ...(ownSignIns ? { ownSignIns: true } : {}),
         // This process's own machine, or a worker any replica reaches
         // through the operation queue (ADR 0192). Another replica's own
@@ -550,4 +560,23 @@ export function workPushKeys(secret: string): {
     }
   }
   throw new Error("Could not derive the deployment's notification signing key");
+}
+
+/**
+ * The ceiling a machine offers a sandbox whose Environment names no
+ * `limits` (ADR 0362): its whole budget when its principals name one
+ * owner; otherwise none, and a sandbox's ceiling is its reservation.
+ */
+export function ownerCeiling(args: {
+  for: readonly MachinePrincipal[] | null;
+  capacity: { cpuMillis?: number; memoryMb?: number } | null | undefined;
+}): EnvironmentLimits | undefined {
+  if (!servesOneOwner(args.for) || !args.capacity) return undefined;
+  const { cpuMillis, memoryMb } = args.capacity;
+  return cpuMillis === undefined && memoryMb === undefined
+    ? undefined
+    : {
+        ...(cpuMillis !== undefined ? { cpuMillis } : {}),
+        ...(memoryMb !== undefined ? { memoryMb } : {}),
+      };
 }
