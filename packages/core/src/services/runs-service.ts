@@ -42,6 +42,7 @@ import {
 import { assertAgentSessionAccess } from "./agent-session-access.js";
 import {
   allocationSandboxProvider,
+  replaceAllocationSandbox,
   retireReleasedAllocation,
 } from "./allocation-sandbox-provider.js";
 import type { AppPoliciesService } from "./app-policies-service.js";
@@ -2677,10 +2678,12 @@ export class RunsService {
     // artifact there: an allocation is one run's capacity lease, and keying
     // runtimes by it booted a fresh sandbox per call (tens of seconds each
     // time an app asked a workflow). Worker-node allocations keep their own
-    // runtimes; their sandboxes live under the allocation's lease.
-    const runtimeScope = allocation.workerNodeId
-      ? allocation.id
-      : allocation.bindingId;
+    // runtimes; their sandboxes live under the allocation's lease, and
+    // start from the machine's prepared copy of the deployment where the
+    // machine keeps them, so only its first run there installs (ADR 0365).
+    const workerNodeId = allocation.workerNodeId;
+    const runtimeScope = workerNodeId ? allocation.id : allocation.bindingId;
+    const image = allocation.policy.sandbox?.image;
     const runtime = new EnvironmentDeploymentRuntimeService(
       new KyselyDeploymentRuntimeStore(this.db, runtimeScope),
       {
@@ -2694,6 +2697,33 @@ export class RunsService {
         artifacts: this.deps.deploymentArtifacts,
         maxConcurrency: this.deps.deploymentRuntimeOptions?.maxConcurrency,
         autoStopMinutes: this.deps.deploymentRuntimeOptions?.autoStopMinutes,
+        ...(workerNodeId && baseProvider
+          ? {
+              prepared: {
+                machine: workerNodeId,
+                ...(image
+                  ? {
+                      variant:
+                        image.kind === "oci"
+                          ? `oci:${image.reference}`
+                          : `dockerfile:${image.digest}`,
+                    }
+                  : {}),
+                replaceSandbox: ({ sandboxId }) =>
+                  replaceAllocationSandbox({
+                    db: this.db,
+                    allocation,
+                    provider: baseProvider,
+                    sandboxId,
+                    ...(binding?.workerLeaseToken
+                      ? { workerLeaseToken: binding.workerLeaseToken }
+                      : {}),
+                  }),
+              },
+              // One line per start on a machine many runs share.
+              log: (line: string) => console.info(`[catamorphic] ${line}`),
+            }
+          : {}),
       },
     );
     // Runtime state and locks live in the store/provider. The allocation

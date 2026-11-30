@@ -296,6 +296,7 @@ export function allocationSandboxProvider(args: {
   };
   const runtime = provider.deploymentRuntime;
   const processes = provider.processes;
+  const prepared = provider.preparedDeployments;
   const widenEgress = provider.widenEgress?.bind(provider);
   const widening = widenEgress
     ? allocationWidening({ allocation, widenEgress })
@@ -356,6 +357,17 @@ export function allocationSandboxProvider(args: {
               guard(opts.sandboxId, () => processes.listProcesses(opts)),
             writeProcessInput: (opts) =>
               guard(opts.sandboxId, () => processes.writeProcessInput(opts)),
+          },
+        }
+      : {}),
+    // The machine's prepared deployments (ADR 0365): only the Allocation's
+    // own sandbox seals one.
+    ...(prepared
+      ? {
+          preparedDeployments: {
+            has: (opts) => prepared.has(opts),
+            seal: (opts) => guard(opts.sandboxId, () => prepared.seal(opts)),
+            remove: (opts) => prepared.remove(opts),
           },
         }
       : {}),
