@@ -217,9 +217,13 @@ the server's sandbox backend, shown as the capability `deployments.prepared`:
 
 The first run of a deployment on a machine makes two sandboxes: one installs
 and is removed once its copy is sealed, and the run starts in the second.
-Two first runs prepare once; the second waits. A preparation that fails
-leaves nothing, and the next run prepares again, as it does when the copy is
-gone after the machine's disk was replaced. The server logs one line per
+First runs that arrive together prepare once and then start together. A
+preparation that fails leaves nothing, and the next run prepares again, as
+it does when the copy is gone after the machine's disk was replaced. A copy
+belongs to what its install ran on: when an image's tag moves to another
+image, or the server's Bun is upgraded, the next run prepares again. A
+deployment without a lockfile keeps the versions its install resolved for
+as long as its copy is used on that machine, so commit a lockfile. The server logs one line per
 start, `Deployment <id> started from this machine's prepared copy in 280 ms;
 its runtime started in 21 ms`, and the span `deployment_runtime.ensure`
 carries `catamorphic.deployment.start` (`prepared`, `copy`, `installed` or

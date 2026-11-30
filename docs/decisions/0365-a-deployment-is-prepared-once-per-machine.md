@@ -1,6 +1,6 @@
 # 0365 — A deployment is prepared once per machine, and every run starts from that copy
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-30
 - **Amends:** 0047, 0204, 0336 (builds on 0334)
 
@@ -40,8 +40,9 @@ guarantee:
   preparation, writable in the preparing sandbox and mounted read only in
   every later one. Root cannot remount it under runc without privileges, and
   runsc opens it read only on the host; ADR 0334 proved both. A volume is
-  the copy only once the provider's state file names it. A machine that
-  runs privileged runc containers does not offer the capability.
+  the copy only once the provider's state file names it, and one that was
+  never sealed goes with its sandbox. A machine that runs privileged runc
+  containers does not offer the capability.
 - **Local processes**: no mount exists and mode bits do not stop root, so
   sealing moves the installed tree out of the sandbox by a rename, and each
   sandbox gets its own clone of it: copy-on-write where the filesystem has
@@ -63,20 +64,30 @@ copy, like every later run.
 
 **Identity.** The key is a digest of the artifact's id and digest (its
 files, packages, transform and runtime versions) and the Environment's
-image, since native builds belong to what boots. A sandbox holds the copy
-at the sandbox path it was installed at.
+image, since native builds belong to what boots. A reference can move, so
+each copy also records what its install ran on (the image's id in a
+container, the machine's Bun for a local process), and a sandbox that runs
+on another starts from no copy: the deployment is prepared again. A sandbox
+holds the copy at the sandbox path it was installed at. A deployment
+without a lockfile keeps the versions its install resolved on each machine
+for as long as that copy is used.
 
 **Concurrency and failure.** A replica claim per machine and key (ADR
-0193): a second first run waits, then finds the copy. A preparation that
-fails, or whose claim moved on, seals nothing; the next run prepares again.
+0193) covers the install alone: a second first run waits, then finds the
+copy, and every run makes its sandbox outside the claim, so a burst of
+first runs installs once and starts together. A preparation that fails, or
+whose claim moved on, seals nothing; the next run prepares again.
 The machine's disk is the record: a copy missing after a restart or a
 cleanup is prepared again, so there is no table.
 
 **Retention and disk** (ADR 0336). Copies live on the filesystems machines
 already measure. The machine's cleanup removes copies no sandbox started
 from for `WORK_IMAGE_RETENTION_HOURS` of the time it ran and that none
-mounts, and what an interrupted preparation left; retiring an artifact
-removes its copy on that machine at once. Nothing is reserved: a copy's
+mounts, and what an interrupted preparation left. That retention is how a
+replaced deployment's copy leaves a machine: a worker-node Allocation's
+runtime rows end with it, so nothing there retires an artifact. Where a
+host retires artifacts through the default binding's cleanup, that
+machine's copy is removed with the artifact. Nothing is reserved: a copy's
 size is unknown before its install.
 
 Considered: an Environment cache (ADR 0334) for it. A cache is declared by
