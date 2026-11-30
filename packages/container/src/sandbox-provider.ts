@@ -35,6 +35,7 @@ import {
   isAgentProcessId,
   machineSignInHome,
   parseCacheVolumeKey,
+  pendingSignInHome,
   SANDBOX_CAPABILITIES,
   SANDBOX_VOLUME_KEY_PATTERN,
   SEPARATE_AGENT_DEFAULT_RESOURCES,
@@ -800,6 +801,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
       (opts.egress ||
         opts.containers ||
         opts.signIns?.length ||
+        opts.signInLogin ||
         opts.separateCommands)
     )
       throw new Error(
@@ -2731,26 +2733,47 @@ export class ContainerSandboxProvider implements SandboxProvider {
     opts: CreateSandboxOpts,
   ): Array<{ host: string; guest: string }> {
     const requested = opts.signIns ?? [];
-    if (requested.length === 0) return [];
+    const login = opts.signInLogin;
+    if (requested.length === 0 && !login) return [];
     const root = this.config.signInRoot;
     if (!root)
       throw new Error(
         "This machine keeps no members' sign-ins, so its sandboxes cannot run on one",
       );
-    return requested.map((signIn) => {
-      const host = machineSignInHome({ root, ...signIn });
-      if (!fs.statSync(host, { throwIfNoEntry: false })?.isDirectory())
-        throw new Error(
-          `This machine has no ${signIn.harness} sign-in for ${signIn.member}. Sign in on it with: work worker sign-in ${signIn.harness} --member ${signIn.member}`,
-        );
-      return {
-        host,
-        guest: signInHomePath({
-          workspaceRoot: this.workspaceRoot,
-          harness: signIn.harness,
-        }),
-      };
-    });
+    // A login's own pending home (ADR 0363), where a turn finds the placed one.
+    const pending = login
+      ? [
+          {
+            host: pendingSignInHome({ root, name: login.pending }),
+            guest: signInHomePath({
+              workspaceRoot: this.workspaceRoot,
+              harness: login.harness,
+            }),
+          },
+        ]
+      : [];
+    if (
+      pending[0] &&
+      !fs.statSync(pending[0].host, { throwIfNoEntry: false })?.isDirectory()
+    )
+      throw new Error("This machine has no such pending sign-in");
+    return [
+      ...pending,
+      ...requested.map((signIn) => {
+        const host = machineSignInHome({ root, ...signIn });
+        if (!fs.statSync(host, { throwIfNoEntry: false })?.isDirectory())
+          throw new Error(
+            `This machine has no ${signIn.harness} sign-in for ${signIn.member}. Sign in on it with: work worker sign-in ${signIn.harness} --member ${signIn.member}`,
+          );
+        return {
+          host,
+          guest: signInHomePath({
+            workspaceRoot: this.workspaceRoot,
+            harness: signIn.harness,
+          }),
+        };
+      }),
+    ];
   }
 
   private async pruneVolumes(args: { unusedForMs: number }): Promise<string[]> {

@@ -1,11 +1,18 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import type { Readable } from "node:stream";
+import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import {
+  SANDBOX_CAPABILITIES,
+  type SandboxEgress,
+  type SandboxImage,
+  type SandboxProvider,
   SIGN_IN_SPECS,
   type SignInHarness,
   type SignInSpec,
+  signInHomePath,
+  spawnInSandbox,
 } from "@catamorphic/sandbox";
 import { z } from "zod";
 import {
@@ -24,7 +31,12 @@ import {
  * A member signs in to Claude Code or Codex on one of their machines from
  * the Work app (ADRs 0213, 0342): this machine runs the harness's own
  * unmodified login into a home of its own for them, the app shows the link
- * it printed, and the member finishes in their own browser. Codex prints a
+ * it printed, and the member finishes in their own browser. On a machine
+ * whose sandboxes run images, the login runs in a sign-in sandbox of the
+ * image a turn in the member's Environment runs, with that home mounted
+ * where turns mount it, so the CLI that signs in is the one that runs
+ * (ADR 0363). The sandbox is nobody's workspace: no checkout, no secrets,
+ * nothing but the home, and it goes when the login ends. Codex prints a
  * one-time code the member enters there (`codex login --device-auth`);
  * Claude Code's page gives the member a code, which they paste into the
  * app and this machine writes to the login as its one line of input
@@ -36,9 +48,23 @@ import {
  * nowhere else. No answer, message, log or error here carries it.
  */
 
+/**
+ * What a turn in the Environment a sign-in is for runs (ADR 0363): its
+ * image (absent: the machine's own) and its network.
+ */
+export interface SignInSandbox {
+  image?: SandboxImage;
+  egress?: SandboxEgress;
+}
+
 /** What a member does with a harness's sign-in on a machine. */
 export type HarnessSignInRequest =
-  | { action: "begin"; harness: SignInHarness; member: string }
+  | {
+      action: "begin";
+      harness: SignInHarness;
+      member: string;
+      sandbox?: SignInSandbox;
+    }
   | {
       action: "status";
       harness: SignInHarness;
@@ -98,11 +124,35 @@ const DEFAULT_CODE_MINUTES = 15;
 const EXIT_DRAIN_MS = 500;
 /** Finished attempts are remembered this long for a late status read. */
 const FINISHED_TTL_MS = 60 * 60_000;
+/**
+ * Beside a pending home whose login runs in a sandbox: the sandbox's id, so
+ * a machine that restarted removes a sandbox its earlier process left.
+ */
+const SANDBOX_NOTE = ".sandbox";
+
+/**
+ * A login running, on this machine or in its sign-in sandbox: a Node child
+ * process, or a process in a sandbox read as one.
+ */
+interface LoginProcess {
+  readonly stdin: Writable | null;
+  readonly stdout: Readable | null;
+  readonly stderr: Readable | null;
+  readonly exitCode: number | null;
+  kill(signal?: NodeJS.Signals): boolean;
+  once(
+    event: "exit",
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown;
+  once(event: "error", listener: (error: Error) => void): unknown;
+}
 
 interface Attempt {
   harness: SignInHarness;
   member: string;
-  child: ChildProcess;
+  child: LoginProcess;
+  /** Ends the login's sign-in sandbox, if it has one; safe to call again. */
+  release: () => Promise<void>;
   staging: string;
   expiresAt: number;
   state: HarnessSignInState;
@@ -247,8 +297,132 @@ export class HarnessSignIns {
        * placement now rather than at its next scan.
        */
       onChange?: () => void;
+      /**
+       * The machine's sandboxes (ADR 0363). Where they run images, every
+       * login runs in a sandbox of one: the Environment's, or the
+       * machine's own. Otherwise, and without it, a login runs on this
+       * machine with the CLI on its `PATH`.
+       */
+      provider?: SandboxProvider;
     },
   ) {}
+
+  private recovered?: Promise<void>;
+
+  /**
+   * Remove the sign-in sandboxes, and their pending homes, that an earlier
+   * process of this machine left: it forgot their logins when it stopped.
+   */
+  recover(): Promise<void> {
+    this.recovered ??= (async () => {
+      const pending = path.join(this.options.signInRoot, ".pending");
+      let names: string[];
+      try {
+        names = fs.readdirSync(pending);
+      } catch {
+        return;
+      }
+      for (const name of names) {
+        if (!name.endsWith(SANDBOX_NOTE)) continue;
+        const note = path.join(pending, name);
+        const id = fs.readFileSync(note, "utf8").trim();
+        if (id)
+          await this.options.provider
+            ?.destroySandbox(id)
+            .catch(() => undefined);
+        fs.rmSync(note.slice(0, -SANDBOX_NOTE.length), {
+          recursive: true,
+          force: true,
+        });
+        fs.rmSync(note, { force: true });
+      }
+    })();
+    return this.recovered;
+  }
+
+  /** The machine's sandboxes, where a login runs in an image of theirs. */
+  private imageSandboxes(): SandboxProvider | undefined {
+    const provider = this.options.provider;
+    return provider?.processes &&
+      provider.capabilities?.includes(SANDBOX_CAPABILITIES.images)
+      ? provider
+      : undefined;
+  }
+
+  /**
+   * Start a harness's own login into `staging`: in a sign-in sandbox of
+   * the Environment's image on a machine whose sandboxes run images, else
+   * on this machine.
+   */
+  private async startLogin(input: {
+    harness: SignInHarness;
+    staging: string;
+    sandbox?: SignInSandbox;
+  }): Promise<{ child: LoginProcess; release: () => Promise<void> }> {
+    const spec = SIGN_IN_SPECS[input.harness];
+    const provider = this.imageSandboxes();
+    if (!provider?.processes) {
+      const login = signInCommand({
+        harness: input.harness,
+        home: input.staging,
+      });
+      const child = spawn(login.command, login.args, {
+        env: signInEnvironment({
+          harness: input.harness,
+          base: this.options.env ?? process.env,
+          login: { ...login.env, NO_COLOR: "1" },
+        }),
+        // A login that waits for a pasted code reads it from a plain pipe.
+        stdio: [spec.expects ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+      return { child, release: async () => {} };
+    }
+    const processes = provider.processes;
+    let handle: { providerId: string };
+    try {
+      handle = await provider.createSandbox({
+        ...(input.sandbox?.image ? { image: input.sandbox.image } : {}),
+        ...(input.sandbox?.egress ? { egress: input.sandbox.egress } : {}),
+        signInLogin: {
+          harness: input.harness,
+          pending: path.basename(input.staging),
+        },
+        labels: { purpose: "sign-in" },
+      });
+    } catch (error) {
+      throw new HarnessSignInRefusedError(
+        `Could not make a sandbox to sign in to ${spec.name} in: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    const note = `${input.staging}${SANDBOX_NOTE}`;
+    fs.writeFileSync(note, handle.providerId, { mode: 0o600 });
+    let released: Promise<void> | undefined;
+    const release = () => {
+      released ??= provider.destroySandbox(handle.providerId).then(
+        () => fs.rmSync(note, { force: true }),
+        () => undefined,
+      );
+      return released;
+    };
+    const home = signInHomePath({
+      workspaceRoot: provider.workspaceRoot,
+      harness: input.harness,
+    });
+    const child = spawnInSandbox({
+      processes,
+      sandboxId: handle.providerId,
+      command: spec.command,
+      args: [...spec.login, ...spec.defaultArgs],
+      cwd: provider.workspaceRoot,
+      env: { [spec.homeVariable]: home, NO_COLOR: "1" },
+      name: `${spec.name} sign-in`,
+    });
+    // A login that prints nothing a person reads needs no input.
+    if (!spec.expects) child.stdin.end();
+    return { child, release };
+  }
 
   /** One request from the control plane (or this server's own routes). */
   async handle(
@@ -298,8 +472,10 @@ export class HarnessSignIns {
   async begin(input: {
     harness: SignInHarness;
     member: string;
+    sandbox?: SignInSandbox;
   }): Promise<HarnessSignInStarted> {
     this.prune();
+    await this.recover();
     const { harness, member } = input;
     const spec = SIGN_IN_SPECS[harness];
     try {
@@ -321,20 +497,18 @@ export class HarnessSignIns {
       harness,
       member,
     });
-    const login = signInCommand({
-      harness,
-      home: staging,
-      env: this.options.env,
-    });
-    const child = spawn(login.command, login.args, {
-      env: signInEnvironment({
+    let started: { child: LoginProcess; release: () => Promise<void> };
+    try {
+      started = await this.startLogin({
         harness,
-        base: this.options.env ?? process.env,
-        login: { ...login.env, NO_COLOR: "1" },
-      }),
-      // A login that waits for a pasted code reads it from a plain pipe.
-      stdio: [spec.expects ? "pipe" : "ignore", "pipe", "pipe"],
-    });
+        staging,
+        ...(input.sandbox ? { sandbox: input.sandbox } : {}),
+      });
+    } catch (error) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw error;
+    }
+    const { child, release } = started;
     // A login that ended takes no more input; writing then is no failure.
     child.stdin?.on("error", () => undefined);
     const id = randomUUID();
@@ -346,7 +520,9 @@ export class HarnessSignIns {
         settled = true;
         clearTimeout(timer);
         child.kill("SIGTERM");
-        fs.rmSync(staging, { recursive: true, force: true });
+        void release().then(() =>
+          fs.rmSync(staging, { recursive: true, force: true }),
+        );
         reject(new HarnessSignInRefusedError(message));
       };
       const timer = setTimeout(
@@ -376,6 +552,7 @@ export class HarnessSignIns {
           harness,
           member,
           child,
+          release,
           staging,
           expiresAt,
           state: "waiting",
@@ -409,7 +586,7 @@ export class HarnessSignIns {
           `Could not run ${spec.name} on this machine: ${error.message}. Install it there first`,
         ),
       );
-      const ended = (code: number | null) => {
+      const ended = async (code: number | null) => {
         if (!settled) {
           fail(
             lastWords(output) ??
@@ -419,6 +596,9 @@ export class HarnessSignIns {
         }
         const attempt = this.attempts.get(id);
         if (attempt?.state !== "waiting") return;
+        // The sandbox goes before its home takes the member's place.
+        await release();
+        if (this.attempts.get(id)?.state !== "waiting") return;
         if (code === 0 && signedIn({ harness, home: staging })) {
           try {
             // Someone else may have signed in here meanwhile.
@@ -459,6 +639,8 @@ export class HarnessSignIns {
           Promise.all([drained(child.stdout), drained(child.stderr)]),
           new Promise((resolve) => setTimeout(resolve, EXIT_DRAIN_MS)),
         ]).then(() => ended(code));
+        // The process ended: its sandbox goes, whatever happens next.
+        void release();
       });
     });
   }
@@ -563,8 +745,11 @@ export class HarnessSignIns {
     attempt.output = "";
     clearTimeout(attempt.deadline);
     if (attempt.child.exitCode === null) attempt.child.kill("SIGTERM");
-    if (state !== "signed-in")
-      fs.rmSync(attempt.staging, { recursive: true, force: true });
+    if (state === "signed-in") return;
+    const { staging } = attempt;
+    void attempt
+      .release()
+      .then(() => fs.rmSync(staging, { recursive: true, force: true }));
   }
 
   private prune(): void {

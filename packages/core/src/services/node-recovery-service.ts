@@ -802,8 +802,9 @@ export interface NodeRetirement {
 /**
  * Retire everything a machine held, because the machine is gone or its
  * sandboxes are (ADR 0348): the one place a machine's end reaches its
- * work. Every active Allocation on it is released as `node_lost` with its
- * capacity, grants and deployment runtimes, its chats' sandboxes are
+ * work. Every active or stopped (ADR 0361) Allocation on it is released
+ * as `node_lost` with its capacity, grants and deployment runtimes, its
+ * chats' sandboxes are
  * forgotten and their record says the workspace was lost, so the next turn
  * is admitted again and rebuilt from the session's last save. Released
  * Allocations that still counted against the machine stop counting, and
@@ -845,7 +846,9 @@ export async function retireNodeWork(args: {
         .selectFrom("execution_allocations")
         .selectAll()
         .where("worker_node_id", "=", args.nodeId)
-        .where("status", "=", "active")
+        // A stopped workspace goes with its machine too (ADR 0361): its
+        // chat continues from the save made when it stopped.
+        .where("status", "in", ["active", "stopped"])
         .orderBy("created_at")
         .execute();
       for (const allocation of allocations) {
@@ -945,7 +948,7 @@ export async function retireAllocationWork(args: {
         .selectFrom("execution_allocations")
         .selectAll()
         .where("id", "=", args.allocationId)
-        .where("status", "=", "active")
+        .where("status", "in", ["active", "stopped"])
         .executeTakeFirst();
       if (!allocation) return false;
       const outcome = await releaseWorkload({
@@ -1104,7 +1107,7 @@ async function lockLostAllocation(args: {
         ? eb("worker_node_id", "is", null)
         : eb("worker_node_id", "=", args.nodeId),
     )
-    .where("status", "=", "active")
+    .where("status", "in", ["active", "stopped"])
     .forUpdate()
     .$if(!args.wait, (query) => query.skipLocked())
     .executeTakeFirst();

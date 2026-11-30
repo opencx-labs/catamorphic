@@ -234,12 +234,12 @@ describe("the sequencer (ADR 0349)", () => {
     expect(verbs("destroy")).toHaveLength(0);
   });
 
-  it("stops a machine only once it holds no live work, and starts it for waiting work, which waits and then runs", async () => {
-    // Idle for five minutes: stopped, disk kept. Waiting work: running.
+  it("stops a machine only once nothing on it is in use, and starts it for waiting work, which waits and then runs", async () => {
+    // Quiet for five minutes: stopped, disk kept. Waiting work: running.
     const { sim, cloud, settle, verbs } = setup(({ machines, work, now }) => {
       const machine = machines.find((entry) => entry.name === "desk-ada");
-      const idleMinutes = machine?.idleSince
-        ? (Date.parse(now) - Date.parse(machine.idleSince)) / 60_000
+      const idleMinutes = machine?.quietSince
+        ? (Date.parse(now) - Date.parse(machine.quietSince)) / 60_000
         : 0;
       const needed = work.some((entry) => entry.user === "ada");
       const stopped =
@@ -263,7 +263,7 @@ describe("the sequencer (ADR 0349)", () => {
     // Thirty minutes at work is not idle.
     expect(sim.machine("desk-ada")).toMatchObject({
       state: "serving",
-      idleSince: null,
+      quietSince: null,
     });
     expect(verbs("stop")).toHaveLength(0);
 
@@ -315,7 +315,7 @@ describe("the sequencer (ADR 0349)", () => {
     expect(sim.machine("desk-ada")).toMatchObject({
       state: "serving",
       notice:
-        "The plan wants it stopped. It stops once its live workspace is given back.",
+        "The plan wants it stopped. It stops once its live workspace is quiet: no turn, terminal, preview or setup in use.",
     });
     expect(verbs("stop")).toHaveLength(0);
     sim.finishWork(chat.id);
@@ -324,6 +324,136 @@ describe("the sequencer (ADR 0349)", () => {
       state: "stopped",
       notice: null,
     });
+  });
+
+  it("stops a machine with its quiet workspace kept, and wakes that workspace on the same machine when its chat works again (ADR 0361)", async () => {
+    const { sim, cloud, settle, verbs } = setup(({ machines, work, now }) => {
+      const machine = machines.find((entry) => entry.name === "desk-ada");
+      const quietMinutes = machine?.quietSince
+        ? (Date.parse(now) - Date.parse(machine.quietSince)) / 60_000
+        : 0;
+      const needed = work.some((entry) => entry.machine === "desk-ada");
+      const stopped =
+        !needed &&
+        (machine?.state === "stopped" ||
+          machine?.state === "stopping" ||
+          quietMinutes >= 5);
+      return [
+        {
+          name: "desk-ada",
+          for: [{ user: "ada" }],
+          state: stopped ? "stopped" : "running",
+        },
+      ];
+    });
+    await settle();
+    const chat = sim.addWork({ project: PROJECT, user: "ada" });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    sim.advance({ minutes: 10 });
+    await sim.pass();
+    // At work: in use, whatever the time.
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "serving",
+      quietSince: null,
+      holding: { workspaces: 1, stopped: 0 },
+    });
+
+    // Its turn ended and nobody uses it: quiet since then, though it
+    // still holds the workspace.
+    sim.quietWork(chat.id);
+    const quietAt = sim.now;
+    sim.advance({ minutes: 2 });
+    await sim.pass();
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "serving",
+      quietSince: quietAt,
+      holding: { workspaces: 1, stopped: 0 },
+    });
+    expect(verbs("stop")).toHaveLength(0);
+    sim.advance({ minutes: 4 });
+    await settle();
+    // Stopped with it: the workspace is kept, its reservation too.
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "stopped",
+      holding: { workspaces: 0, stopped: 1 },
+      usage: { workspaces: 1 },
+    });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    expect(cloud.machines[0]?.state).toBe("stopped");
+
+    // Its chat works again: it waits for that machine by name, which only
+    // that machine takes, and the plan resumes it.
+    sim.workAgain(chat.id);
+    expect(sim.waiting()).toEqual([
+      expect.objectContaining({
+        id: chat.id,
+        machine: "desk-ada",
+        reason: "unavailable",
+      }),
+    ]);
+    await sim.pass();
+    expect(sim.machine("desk-ada")?.state).toBe("resuming");
+    expect(sim.startingFor(chat.id)).toEqual({
+      name: "desk-ada",
+      state: "resuming",
+    });
+    sim.advance({ seconds: 61 });
+    expect(sim.waiting()).toEqual([]);
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "serving",
+      quietSince: null,
+      holding: { workspaces: 1, stopped: 0 },
+    });
+    expect(verbs("create")).toHaveLength(1);
+  });
+
+  it("never wakes a stopped workspace on another machine; once its keeper is destroyed the work goes anywhere open to it", async () => {
+    let plan: {
+      desk: "running" | "stopped" | "gone";
+      spare: boolean;
+    } = { desk: "running", spare: false };
+    const { sim, settle } = setup(() => [
+      ...(plan.desk === "gone"
+        ? []
+        : [
+            {
+              name: "desk-ada",
+              for: [{ user: "ada" }],
+              state: plan.desk,
+            },
+          ]),
+      ...(plan.spare ? [{ name: "spare-ada", for: [{ user: "ada" }] }] : []),
+    ]);
+    await settle();
+    const chat = sim.addWork({ project: PROJECT, user: "ada" });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    sim.quietWork(chat.id);
+    plan = { desk: "stopped", spare: true };
+    await settle();
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "stopped",
+      holding: { stopped: 1 },
+    });
+    expect(sim.machine("spare-ada")?.state).toBe("serving");
+
+    // Her chat works again: another machine open to her serves, but only
+    // the one keeping its workspace takes it.
+    sim.workAgain(chat.id);
+    await sim.pass();
+    sim.advance({ minutes: 2 });
+    expect(sim.waiting()).toEqual([
+      expect.objectContaining({ id: chat.id, machine: "desk-ada" }),
+    ]);
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    expect(sim.machine("spare-ada")?.holding.workspaces).toBe(0);
+
+    // The plan destroys the desk: its stopped workspace goes with it, and
+    // the chat goes where any machine open to her takes it.
+    plan = { desk: "gone", spare: true };
+    await settle();
+    expect(sim.machine("desk-ada")).toBeUndefined();
+    expect(sim.placedOn(chat.id)).toBe("spare-ada");
+    expect(sim.waiting()).toEqual([]);
   });
 
   it("never stops a machine when the hook has no stop", async () => {

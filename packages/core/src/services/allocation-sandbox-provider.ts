@@ -12,7 +12,10 @@ import {
 } from "@catamorphic/sandbox";
 import { type Kysely, type RawBuilder, type SqlBool, sql } from "kysely";
 import { cacheMounts } from "./cache-mounts.js";
-import type { ExecutionAllocation } from "./execution-allocations-service.js";
+import {
+  type ExecutionAllocation,
+  sandboxResourcesOf,
+} from "./execution-allocations-service.js";
 import { PLACEMENT_FREE_JOB_KINDS } from "./execution-jobs-service.js";
 import { retireAllocationWork } from "./node-recovery-service.js";
 import { RemoteSandboxUnknownError } from "./remote-operations.js";
@@ -182,9 +185,12 @@ export function allocationSandboxProvider(args: {
 }): SandboxProvider {
   const { db, allocation, provider } = args;
   const limits = allocation.policy.requirements.resources;
+  // Its ceiling, which placement fixed (ADR 0362); its reservation stays
+  // on the Allocation for admission.
+  const ceiling = sandboxResourcesOf(allocation.policy);
   const resources: SandboxResources = {
-    cpuMillis: limits?.cpuMillis,
-    memoryMb: limits?.memoryMb,
+    cpuMillis: ceiling.cpuMillis,
+    memoryMb: ceiling.memoryMb,
     // A limit only where the machine enforces it (microsandbox's root
     // disk); elsewhere admission reserved it and the machine measures
     // (ADR 0336).

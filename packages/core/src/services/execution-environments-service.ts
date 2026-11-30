@@ -2,6 +2,7 @@ import { getTracer, withSpan } from "@catamorphic/otel";
 import type {
   EnvironmentBinding,
   EnvironmentIsolation,
+  EnvironmentLimits,
   EnvironmentProvider,
   EnvironmentRequirements,
   EnvironmentResourcePolicy,
@@ -249,9 +250,14 @@ export function admissionPolicy(input: {
   workflowEnablementId?: string;
 }): EnvironmentAllocationPolicy {
   const { admission } = input;
+  const limits = ceilingOf({
+    limits: admission.effectiveRequirements.limits,
+    ceiling: admission.runtime.ceiling,
+  });
+  const { limits: _named, ...requirements } = admission.effectiveRequirements;
   return {
     binding: admission.binding,
-    requirements: admission.effectiveRequirements,
+    requirements: { ...requirements, ...(limits ? { limits } : {}) },
     connections: input.connections,
     sandbox: admission.sandbox,
     ...(admission.approvals ? { approvals: admission.approvals } : {}),
@@ -260,6 +266,26 @@ export function admissionPolicy(input: {
       ? { workflowEnablementId: input.workflowEnablementId }
       : {}),
   };
+}
+
+/**
+ * The ceiling an Allocation asks of its machine (ADR 0362): each limit its
+ * Environment or agent names, else the placement's own (a machine of one
+ * owner offers its whole budget). Admission on the machine bounds it by
+ * the machine's budget and raises it to the reservation.
+ */
+function ceilingOf(input: {
+  limits: EnvironmentLimits | undefined;
+  ceiling: EnvironmentLimits | undefined;
+}): EnvironmentLimits | undefined {
+  const cpuMillis = input.limits?.cpuMillis ?? input.ceiling?.cpuMillis;
+  const memoryMb = input.limits?.memoryMb ?? input.ceiling?.memoryMb;
+  return cpuMillis === undefined && memoryMb === undefined
+    ? undefined
+    : {
+        ...(cpuMillis !== undefined ? { cpuMillis } : {}),
+        ...(memoryMb !== undefined ? { memoryMb } : {}),
+      };
 }
 
 /** The largest Dockerfile an Environment may name. */
@@ -594,6 +620,84 @@ export class ExecutionEnvironmentsService {
         return { items, ...(defaultEnvironment ? { defaultEnvironment } : {}) };
       },
     );
+  }
+
+  /**
+   * The Environments of a project a member may make a harness sign-in with
+   * (ADR 0363): ones that allow personal credentials, that the member may
+   * use, and that run on a machine rather than the member's own computer.
+   */
+  async signInEnvironments(args: {
+    identity: Identity;
+    projectId: string;
+  }): Promise<SignInEnvironment[]> {
+    if (!mayUseProject(args.identity, args.projectId))
+      throw new AccessDeniedError();
+    const policy = await this.projects.list(args);
+    if (policy.invalid)
+      throw new EnvironmentPolicyInvalidError(policy.invalid.error);
+    return Object.keys(policy.environments)
+      .sort()
+      .flatMap((name) => {
+        const definition = policy.environments[name];
+        if (
+          !definition?.personalCredentials ||
+          definition.device === "member" ||
+          !identityMayUseEnvironment(args.identity, args.projectId, name)
+        )
+          return [];
+        return [signInEnvironmentOf({ name, definition })];
+      });
+  }
+
+  /**
+   * What a sign-in sandbox for one Environment is made from (ADR 0363): the
+   * image a turn there runs and the network it reaches, nothing else of
+   * the Environment's. Throws when the member may not sign in with it.
+   */
+  async signInSandbox(args: {
+    identity: Identity;
+    projectId: string;
+    environment: string;
+  }): Promise<
+    SignInEnvironment & {
+      sandbox: Pick<EnvironmentSandbox, "image" | "egress">;
+    }
+  > {
+    if (!mayUseProject(args.identity, args.projectId))
+      throw new AccessDeniedError();
+    const policy = await this.projects.list(args);
+    if (policy.invalid)
+      throw new EnvironmentPolicyInvalidError(policy.invalid.error);
+    const name = args.environment;
+    const definition = policy.environments[name];
+    if (!definition) throw new EnvironmentNotFoundError(name);
+    if (!identityMayUseEnvironment(args.identity, args.projectId, name))
+      throw new EnvironmentAccessDeniedError(name);
+    const owner = placementOwner(args.identity.externalUserId);
+    if (!definition.personalCredentials || !owner)
+      throw new EnvironmentIncompatibleError(name, [
+        `Environment '${name}' does not allow personal credentials. Add "personalCredentials": true to it in ${PROJECT_MANIFEST_PATH}`,
+      ]);
+    if (definition.device === "member")
+      throw new EnvironmentIncompatibleError(name, [
+        `Environment '${name}' runs on your own computer, which uses the sign-in you have there`,
+      ]);
+    const sandbox = await this.sandboxFor({
+      identity: args.identity,
+      projectId: args.projectId,
+      definition,
+      owner,
+    });
+    if ("reason" in sandbox)
+      throw new EnvironmentIncompatibleError(name, [sandbox.reason]);
+    return {
+      ...signInEnvironmentOf({ name, definition }),
+      sandbox: {
+        ...(sandbox.image ? { image: sandbox.image } : {}),
+        ...(sandbox.egress ? { egress: sandbox.egress } : {}),
+      },
+    };
   }
 
   async listCompatible(args: {
@@ -1049,6 +1153,30 @@ export class ExecutionEnvironmentsService {
   }
 }
 
+/** An Environment a member may make a harness sign-in with (ADR 0363). */
+export interface SignInEnvironment {
+  name: string;
+  /** The labels a machine carries to serve it. */
+  pool: Readonly<Record<string, string>>;
+  /**
+   * The image its sandboxes run, as the project names it (a reference or a
+   * Dockerfile path); null for the machine's own.
+   */
+  image: string | null;
+}
+
+function signInEnvironmentOf(args: {
+  name: string;
+  definition: ProjectEnvironmentDefinition;
+}): SignInEnvironment {
+  const image = args.definition.image;
+  return {
+    name: args.name,
+    pool: args.definition.pool ?? {},
+    image: !image ? null : image.kind === "oci" ? image.reference : image.path,
+  };
+}
+
 /** Whose work is placed: the caller's unless named (ADR 0167). */
 function ownerOf(args: {
   identity: Identity;
@@ -1185,7 +1313,31 @@ function mergeRequirements(
       ]),
     ],
     resources: mergeResources(workload.resources, project?.resources),
+    ...mergeLimits(workload.limits, project?.limits),
   };
+}
+
+/** The larger of each ceiling an agent and its Environment name (ADR 0362). */
+function mergeLimits(
+  left: EnvironmentLimits | undefined,
+  right: EnvironmentLimits | undefined,
+): Pick<EnvironmentRequirements, "limits"> {
+  const larger = (key: keyof EnvironmentLimits) => {
+    const values = [left?.[key], right?.[key]].filter(
+      (value): value is number => value !== undefined,
+    );
+    return values.length > 0 ? Math.max(...values) : undefined;
+  };
+  const cpuMillis = larger("cpuMillis");
+  const memoryMb = larger("memoryMb");
+  return cpuMillis === undefined && memoryMb === undefined
+    ? {}
+    : {
+        limits: {
+          ...(cpuMillis !== undefined ? { cpuMillis } : {}),
+          ...(memoryMb !== undefined ? { memoryMb } : {}),
+        },
+      };
 }
 
 function maxTrust(

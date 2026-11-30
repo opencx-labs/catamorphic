@@ -85,6 +85,8 @@ export interface PlannedMachine {
   for: readonly MachinePrincipal[] | null;
   /** A spare the first chat key placed on it takes (ADR 0360). */
   spare: boolean;
+  /** The project that accounts for it (ADR 0364). */
+  project: string | null;
   labels: Readonly<Record<string, string>>;
   state: "running" | "stopped";
   options: Readonly<Record<string, unknown>>;
@@ -127,6 +129,7 @@ export interface MachineWorld {
     reason: string | null;
     lostAfterMinutes: number | null;
     spare: boolean;
+    project: string | null;
   }): Promise<void>;
   /**
    * Prepare a machine for an Environment of a project (ADR 0360): join the
@@ -171,8 +174,9 @@ export interface MachineWorld {
    */
   declareLost(args: { name: string; unseenForMs: number }): Promise<boolean>;
   /**
-   * Take no new work and become `stopping`, under its lock: only while it
-   * holds nothing. False when it holds something.
+   * Stop its quiet workspaces, then take no new work and become
+   * `stopping`, under its lock (ADR 0361): only while every workspace it
+   * holds is stopped. False while something on it is in use.
    */
   beginStop(args: { name: string; at: string }): Promise<boolean>;
   stopped(args: { name: string }): Promise<void>;
@@ -302,6 +306,7 @@ export function plannedMachine(desired: DesiredMachine): PlannedMachine {
     name: desired.name,
     for: desired.for === undefined ? null : normalizePrincipals(desired.for),
     spare: desired.spare ?? false,
+    project: desired.project ?? null,
     labels: desired.labels ?? {},
     state: desired.state ?? "running",
     options: desired.options ?? {},
@@ -395,6 +400,7 @@ export async function runMachinePass(args: {
         options: machine.options,
         labels: machine.labels,
         for: machine.for,
+        project: machine.project,
         reason: machine.reason,
         refused: null,
         failedBefore: false,
@@ -536,6 +542,7 @@ async function stepManaged(
         options: record.facts.options,
         labels: record.facts.labels,
         for: record.facts.for,
+        project: record.facts.project,
         reason: record.facts.reason,
         refused: record.refused,
         failedBefore: record.facts.lastError?.verb === "create",
@@ -551,7 +558,7 @@ async function stepManaged(
         phase = "stopping";
         phaseSince = context.now;
       } else
-        notice = `The plan wants it stopped. It stops once its ${workspaces(record)} given back.`;
+        notice = `The plan wants it stopped. It stops once its ${workspaces(record)} quiet: no turn, terminal, preview or setup in use.`;
     }
   }
   if (phase === "stopping") {
@@ -697,6 +704,8 @@ async function applySettings(
     facts.trusted !== wanted.trusted ||
     facts.reason !== wanted.reason ||
     facts.spare !== wanted.spare ||
+    // Names who accounts for it, not who may use it: no reset (ADR 0364).
+    facts.project !== wanted.project ||
     record.lostAfterMinutes !== wanted.lostAfterMinutes
   ) {
     await context.fence();
@@ -707,6 +716,7 @@ async function applySettings(
       reason: wanted.reason,
       lostAfterMinutes: wanted.lostAfterMinutes,
       spare: wanted.spare,
+      project: wanted.project,
     });
     changed = true;
   }
@@ -748,6 +758,7 @@ async function createStep(
     options: Readonly<Record<string, unknown>>;
     labels: Readonly<Record<string, string>>;
     for: readonly MachinePrincipal[] | null;
+    project: string | null;
     reason: string | null;
     refused: MachineRecord["refused"];
     failedBefore: boolean;
@@ -814,6 +825,7 @@ async function createStep(
       managed: true,
       labels: machine.labels,
       for: machine.for,
+      project: machine.project,
       options: machine.options,
       reason: machine.reason,
     },
@@ -948,13 +960,21 @@ async function annotateWaits(args: {
 
 /**
  * Whether a machine would take a piece of waiting work once it serves: its
- * labels (and `plane: worker`) satisfy the work's pool, and it is for the
- * work's owner.
+ * labels (and `plane: worker`) satisfy the work's pool, it is for the
+ * work's owner, and it is the machine the work waits for by name, if any
+ * (its stopped workspace is there, ADR 0361, or a member's sign-in was
+ * begun on it, ADR 0363).
  */
 export function machineTakes(
-  machine: Pick<MachineFacts, "labels" | "for"> & { spare?: boolean },
-  work: Pick<WaitingWork, "pool" | "project" | "user" | "key" | "kind">,
+  machine: Pick<MachineFacts, "name" | "labels" | "for"> & {
+    spare?: boolean;
+  },
+  work: Pick<
+    WaitingWork,
+    "pool" | "project" | "user" | "key" | "kind" | "machine"
+  >,
 ): boolean {
+  if (work.machine !== null && work.machine !== machine.name) return false;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   return (
     Object.entries(work.pool).every(([key, value]) => labels[key] === value) &&
@@ -991,6 +1011,7 @@ async function emit(
       managed: facts.managed,
       labels: facts.labels,
       for: facts.for,
+      project: facts.project,
       options: facts.options,
       reason: facts.reason,
     },

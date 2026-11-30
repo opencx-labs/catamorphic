@@ -45,6 +45,12 @@ export const WORKSPACE_NOT_RUNNING_MESSAGE =
 export const WORKSPACE_USE_INTERVAL_SECONDS = 60;
 
 /**
+ * A person used a workspace this recently: they are using it now. Idle
+ * release, a reshape and a machine's stop (ADR 0361) all read it.
+ */
+export const WORKSPACE_IN_USE_SECONDS = 2 * WORKSPACE_USE_INTERVAL_SECONDS;
+
+/**
  * A person used the chat's workspace (ADR 0209): typed in or read a
  * terminal, or requested a preview. Idle release counts it as it counts a
  * turn. Written at most once a minute per chat, so following a terminal's

@@ -1,6 +1,6 @@
 # 0360 — Warm spares and a shared cache store are host code
 
-- **Status:** Proposed
+- **Status:** Proposed (amended by [0364](0364-machine-policies-own-their-lifecycle-and-a-machine-names-its-project.md): each policy of the pack owns its machines' lifecycle)
 - **Date:** 2026-11-29
 - **Amends:** 0349, 0334 (and 0336, 0208 in what they say of caches per machine)
 

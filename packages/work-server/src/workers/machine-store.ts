@@ -1,8 +1,10 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { ACTIVE_TURN_STATUSES } from "@catamorphic/agent-protocol";
 import {
   isProjectPrincipal,
   PLACEMENT_FREE_JOB_KINDS,
   PLACEMENT_WAIT_FRESH_SECONDS,
+  WORKSPACE_IN_USE_SECONDS,
   type WorkerNode,
   type WorkerNodesService,
 } from "@catamorphic/core";
@@ -39,6 +41,7 @@ import {
   storedPlacement,
   type WorkerPlacement,
 } from "./placement.js";
+import { SignInStore } from "./sign-in-store.js";
 
 export const WORKER_NODE_PREFIX = "worker.";
 
@@ -105,7 +108,12 @@ export class MachineStore {
       /** Minutes unseen that make a machine lost when its plan gives none. */
       lostMinutes?: number;
     },
-  ) {}
+  ) {
+    this.signIns = new SignInStore(deps);
+  }
+
+  /** Members' sign-ins waiting for their machine, and how each was made (ADR 0363). */
+  readonly signIns: SignInStore;
 
   get defaultLostMinutes(): number {
     return this.deps.lostMinutes ?? DEFAULT_LOST_AFTER_MINUTES;
@@ -170,6 +178,7 @@ export class MachineStore {
           labels: JSON.stringify(machine.labels),
           serves: machine.for === null ? null : JSON.stringify(machine.for),
           spare: machine.spare,
+          project_id: machine.project,
           trusted: machine.trusted,
           options: JSON.stringify(machine.options),
           lost_after_minutes: machine.lostAfterMinutes,
@@ -325,6 +334,8 @@ export class MachineStore {
     lostAfterMinutes: number | null;
     /** Left out: it stays what it is. */
     spare?: boolean;
+    /** Left out: it stays what it is. */
+    project?: string | null;
   }): Promise<void> {
     await this.updatePlacement(args.name, {
       labels: JSON.stringify(args.labels),
@@ -332,6 +343,7 @@ export class MachineStore {
       reason: args.reason,
       lost_after_minutes: args.lostAfterMinutes,
       ...(args.spare !== undefined ? { spare: args.spare } : {}),
+      ...(args.project !== undefined ? { project_id: args.project } : {}),
     });
   }
 
@@ -743,11 +755,61 @@ export class MachineStore {
           .select([
             "allocation.worker_node_id",
             "allocation.project_id",
+            "allocation.status",
+            "allocation.workload_kind",
+            "allocation.created_at",
+            "allocation.sandbox_creation_started",
+            "allocation.sandbox_provider_id",
             "session.external_user_id",
             "session.chat_key",
           ])
+          // What keeps a workspace in use (ADR 0361): a turn queued, held
+          // or at work in any session working there, and its latest turn
+          // and use, across them all (ADR 0322).
+          .select((eb) => [
+            eb
+              .exists(
+                eb
+                  .selectFrom("agent_turns")
+                  .innerJoin(
+                    "agent_sessions as sharer",
+                    "sharer.id",
+                    "agent_turns.session_id",
+                  )
+                  .select("agent_turns.id")
+                  .whereRef("sharer.allocation_id", "=", "allocation.id")
+                  .where("agent_turns.status", "in", [
+                    "queued",
+                    "held",
+                    ...ACTIVE_TURN_STATUSES,
+                  ]),
+              )
+              .as("turning"),
+            eb
+              .selectFrom("agent_turns")
+              .innerJoin(
+                "agent_sessions as sharer",
+                "sharer.id",
+                "agent_turns.session_id",
+              )
+              .select((turn) => turn.fn.max("agent_turns.updated_at").as("at"))
+              .whereRef("sharer.allocation_id", "=", "allocation.id")
+              .as("last_turn_at"),
+            eb
+              .selectFrom("session_workspace_use")
+              .innerJoin(
+                "agent_sessions as user",
+                "user.id",
+                "session_workspace_use.session_id",
+              )
+              .select((use) =>
+                use.fn.max("session_workspace_use.used_at").as("at"),
+              )
+              .whereRef("user.allocation_id", "=", "allocation.id")
+              .as("last_used_at"),
+          ])
           .where("allocation.tenant_id", "=", tenantId)
-          .where("allocation.status", "=", "active")
+          .where("allocation.status", "in", ["active", "stopped"])
           .where("allocation.worker_node_id", "like", `${WORKER_NODE_PREFIX}%`)
           .execute(),
         db
@@ -790,7 +852,30 @@ export class MachineStore {
       const worker = workerOf.get(row.name);
       const node = nodeOf.get(nodeId);
       const load = loadOf.get(nodeId);
-      const held = holdings.filter((entry) => entry.worker_node_id === nodeId);
+      const kept = holdings.filter((entry) => entry.worker_node_id === nodeId);
+      const held = kept.filter((entry) => entry.status === "active");
+      const stopped = kept.length - held.length;
+      // Quiet (ADR 0361): nothing waits to be given back, no preparation
+      // runs, and every live workspace is a chat's with no turn and nobody
+      // in it now.
+      const quiet =
+        Number(load?.holding ?? 0) === kept.length &&
+        !preparations.some(
+          (entry) =>
+            entry.worker_node_id === nodeId &&
+            (entry.status === "queued" || entry.status === "running"),
+        ) &&
+        held.every(
+          (entry) =>
+            entry.workload_kind === "agent" &&
+            !entry.turning &&
+            !usedWithin({
+              at: dateOf(entry.last_used_at),
+              now,
+              seconds: WORKSPACE_IN_USE_SECONDS,
+            }) &&
+            !(entry.sandbox_creation_started && !entry.sandbox_provider_id),
+        );
       const phase = phaseOf(row.phase);
       const seen =
         worker?.last_seen_at ?? worker?.enrolled_at ?? row.phase_since;
@@ -820,6 +905,7 @@ export class MachineStore {
         labels: placement.labels,
         for: placement.for,
         spare: row.spare,
+        project: row.project_id,
         preparations: preparations
           .filter((entry) => entry.worker_node_id === nodeId)
           .map(
@@ -842,6 +928,7 @@ export class MachineStore {
         reason: row.reason,
         holding: {
           workspaces: held.length,
+          stopped,
           for: normalizePrincipals(
             held.map((entry) =>
               entry.external_user_id &&
@@ -853,13 +940,17 @@ export class MachineStore {
             ),
           ),
         },
-        idleSince:
-          (state === "serving" || state === "draining") &&
-          Number(load?.holding ?? 0) === 0
+        quietSince:
+          (state === "serving" || state === "draining") && quiet
             ? latest([
                 row.phase_since,
                 load?.last_released ?? null,
                 worker?.enrolled_at ?? null,
+                ...held.flatMap((entry) => [
+                  entry.created_at,
+                  dateOf(entry.last_turn_at),
+                  dateOf(entry.last_used_at),
+                ]),
               ]).toISOString()
             : null,
         lastSeenAt: worker?.last_seen_at?.toISOString() ?? null,
@@ -934,6 +1025,7 @@ export class MachineStore {
         "placement_waits.requirements",
         "placement_waits.reason",
         "placement_waits.waiting_since",
+        "placement_waits.worker_node_id",
         "work_accounts.disabled_at",
         sql<boolean>`EXISTS (SELECT 1 FROM environment_cache_fills WHERE id = placement_waits.root_workload_id)`.as(
           "fill",
@@ -964,10 +1056,15 @@ export class MachineStore {
         pool: pool.data,
         requirements: requirements.data,
         reason: row.reason === "unavailable" ? "unavailable" : "capacity",
+        // Only the machine keeping its stopped workspace takes it (ADR 0361).
+        machine: row.worker_node_id?.startsWith(WORKER_NODE_PREFIX)
+          ? row.worker_node_id.slice(WORKER_NODE_PREFIX.length)
+          : null,
         waitingSince: row.waiting_since.toISOString(),
       });
     }
-    return work;
+    // A sign-in begun on a stopped machine waits for that machine (ADR 0363).
+    return [...work, ...(await this.signIns.waiting())];
   }
 
   /**
@@ -992,7 +1089,7 @@ export class MachineStore {
         eb
           .selectFrom("execution_allocations")
           .select(
-            sql<string>`count(*) FILTER (WHERE capacity_released_at IS NULL)::text || '/' || coalesce(max(capacity_released_at)::text, '')`.as(
+            sql<string>`count(*) FILTER (WHERE capacity_released_at IS NULL)::text || '/' || count(*) FILTER (WHERE status = 'stopped')::text || '/' || coalesce(max(capacity_released_at)::text, '')`.as(
               "work",
             ),
           )
@@ -1034,6 +1131,7 @@ export class MachineStore {
             ),
           )
           .as("roles"),
+        this.signIns.signature().as("signIns"),
       ])
       .executeTakeFirst();
     const reach = [...(await this.reach())]
@@ -1046,6 +1144,7 @@ export class MachineStore {
       row?.preparations ?? "",
       row?.accounts ?? "",
       row?.roles ?? "",
+      row?.signIns ?? "",
       reach,
     ].join("|");
   }
@@ -1136,6 +1235,23 @@ function principalsJson(
     : JSON.stringify(normalizePrincipals(principals));
 }
 
+/** A timestamp a subquery answered: a Date from Postgres, or a string from PGlite. */
+function dateOf(value: Date | string | null): Date | null {
+  return value === null ? null : new Date(value);
+}
+
+/** Whether a person used a workspace within `seconds` of `now`. */
+function usedWithin(args: {
+  at: Date | null;
+  now: Date;
+  seconds: number;
+}): boolean {
+  return (
+    args.at !== null &&
+    args.now.getTime() - args.at.getTime() < args.seconds * 1000
+  );
+}
+
 function latest(dates: readonly (Date | null)[]): Date {
   return dates.reduce<Date>(
     (best, date) => (date && date > best ? date : best),
@@ -1223,7 +1339,10 @@ function queuedPlacementWait(db: Kysely<DB>) {
     .select("id")
     .where("id", "=", sql<string>`placement_waits.root_workload_id`)
     .where("status", "=", "queued");
-  return sql<boolean>`((placement_waits.workload_kind = 'agent' AND EXISTS (${turns})) OR
+  // Work for a stopped workspace (ADR 0361) is demand while it is tried:
+  // a turn, or a person at a terminal or preview asking again.
+  return sql<boolean>`(placement_waits.worker_node_id IS NOT NULL OR
+    (placement_waits.workload_kind = 'agent' AND EXISTS (${turns})) OR
     (placement_waits.workload_kind = 'workflow' AND EXISTS (${jobs})) OR
     EXISTS (${fills}))`;
 }

@@ -95,7 +95,7 @@ jobs:
             name="Claude Code"; sdk_name="Claude Agent SDK"; package=packages/claude-code/package.json; manifests="$package"
             note="Work runs a person's installed Claude Code when it is $CLI or newer, and downloads this pinned copy otherwise."
           else
-            name="Codex"; sdk_name="Codex SDK"; package=packages/codex/package.json; manifests="$package packages/work-server/package.json"
+            name="Codex"; sdk_name="Codex SDK"; package=packages/codex/package.json; manifests="$package"
             note="Work always runs this pinned Codex: its client uses Codex's experimental app-server API."
           fi
           git config user.name "github-actions[bot]"

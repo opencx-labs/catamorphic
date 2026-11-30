@@ -10,7 +10,10 @@ import {
 import type { DB } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import type { Kysely } from "kysely";
-import type { WorkWorkerRegistry } from "../workers/worker-registry.js";
+import {
+  WORKER_NODE_PREFIX,
+  type WorkWorkerRegistry,
+} from "../workers/worker-registry.js";
 import type {
   MachineEvent,
   MachinePreparation,
@@ -53,6 +56,14 @@ export function workMachineWorld(deps: {
     environment: string;
     commit?: string;
   }) => Promise<MachinePreparation>;
+  /**
+   * Stop a machine's quiet workspaces before it stops (ADR 0361): core's
+   * `stopQuietWorkspaces`. Without it, a machine stops only once it holds
+   * no workspace at all.
+   */
+  stopQuietWorkspaces?: (args: {
+    workerNodeId: string;
+  }) => Promise<{ stopped: number; busy: number }>;
   resetWaitMs?: number;
 }): MachineWorld {
   const { workers } = deps;
@@ -83,7 +94,12 @@ export function workMachineWorld(deps: {
     undrop: ({ name }) => machines.setDropped({ name, dropped: false }),
     retire: (args) => workers.retireMachine(args),
     declareLost: (args) => workers.declareLost(args),
-    beginStop: (args) => workers.beginStop(args),
+    beginStop: async (args) => {
+      await deps.stopQuietWorkspaces?.({
+        workerNodeId: `${WORKER_NODE_PREFIX}${args.name}`,
+      });
+      return workers.beginStop(args);
+    },
     stopped: async ({ name }) => {
       await machines.setPhase({ name, phase: "stopped", from: ["stopping"] });
     },
