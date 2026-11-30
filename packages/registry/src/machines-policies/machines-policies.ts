@@ -82,8 +82,8 @@ export function nameOf(value: string, limit = 40): string {
 /**
  * Whether a machine with these labels and principals would take this work.
  * A spare takes only its project's chats that have a key, and its fills.
- * Work waiting for one machine by name (its stopped workspace is there)
- * is taken only by that machine.
+ * Work waiting for one machine by name (its stopped workspace is there,
+ * or a member's sign-in, ADR 0363) is taken only by that machine.
  */
 export function takes(
   machine: {

@@ -2754,11 +2754,20 @@ export function registerIpcHandlers(
   );
   ipcMain.handle(
     "catamorphic:remote-harness-sign-in",
-    (event, input: { projectId: string; machineId: string; harness: string }) =>
+    (
+      event,
+      input: {
+        projectId: string;
+        machineId: string;
+        harness: string;
+        environment: string;
+      },
+    ) =>
       beginHarnessSignIn({
         request: machinesRequest(event, input.projectId),
         machineId: input.machineId,
         harness: signInHarness(input.harness),
+        environment: String(input.environment),
       }),
   );
   ipcMain.handle(

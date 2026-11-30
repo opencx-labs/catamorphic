@@ -367,3 +367,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md) | Warm spares and a shared cache store are host code | Proposed (amends 0349, 0334, 0336, 0208) |
 | [0361](0361-a-machine-stops-with-its-quiet-workspaces.md) | A machine stops with its quiet workspaces | Proposed (amends 0173, 0258, 0349, 0350) |
 | [0362](0362-a-chat-reserves-what-it-needs-and-may-use-what-its-machine-has.md) | A chat reserves what it needs and may use what its machine has | Proposed (amends 0100, 0332) |
+| [0363](0363-a-sign-in-is-made-by-the-image-that-uses-it.md) | A sign-in is made by the image that uses it | Proposed (amends 0199, 0213, 0342, 0350) |

@@ -950,8 +950,9 @@ async function annotateWaits(args: {
 /**
  * Whether a machine would take a piece of waiting work once it serves: the
  * machine it waits for by name, if any (its stopped workspace is there,
- * ADR 0361); otherwise its labels (and `plane: worker`) satisfy the work's
- * pool, and it is for the work's owner.
+ * ADR 0361, or a member's sign-in was begun on it, ADR 0363); otherwise
+ * its labels (and `plane: worker`) satisfy the work's pool, and it is for
+ * the work's owner.
  */
 export function machineTakes(
   machine: Pick<MachineFacts, "name" | "labels" | "for"> & {

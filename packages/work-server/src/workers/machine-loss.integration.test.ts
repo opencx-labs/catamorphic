@@ -21,9 +21,11 @@ import {
 import {
   createTestDatabase,
   enqueue as enqueueMessage,
+  oauthAccessToken,
   testExecutionSettings,
   testServerOptions,
 } from "../test-support.js";
+import { SignInStore } from "./sign-in-store.js";
 import { startWorkWorker } from "./worker-runtime.js";
 
 /*
@@ -152,6 +154,11 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
                 ...environment({ class: "desk" }),
                 setup: { command: "echo set up" },
               },
+              // Where a member's own sign-in may be made (ADR 0363).
+              own: {
+                ...environment({ class: "desk" }),
+                personalCredentials: true,
+              },
             },
             defaultEnvironment: "desk",
           }),
@@ -159,7 +166,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
             version: 1,
             name: "Member",
             agents: ["*"],
-            environments: ["desk", "burst", "bench", "kept"],
+            environments: ["desk", "burst", "bench", "kept", "own"],
           }),
         },
       },
@@ -199,6 +206,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
 
     await run({
       root,
+      server: live,
       db,
       platform,
       projectId: project.id,
@@ -208,7 +216,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
         await operator("POST", "/machines/plan");
       },
       operator,
-      worker: async ({ name, code, dir }) => {
+      worker: async ({ name, code, dir, path: searchPath }) => {
         const state = { down: false };
         const log: string[] = [];
         const fetchThrough: Fetch = async (input, init) => {
@@ -221,7 +229,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
           dataDir,
           ...(code ? { enrollmentCode: code } : {}),
           execution: testExecutionSettings({
-            PATH: process.env.PATH,
+            PATH: searchPath ?? process.env.PATH,
             WORK_MAX_WORKSPACES: "4",
           }),
           fetch: fetchThrough,
@@ -392,6 +400,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
 
 interface Fleet {
   root: string;
+  server: WorkServer;
   db: WorkServer["catamorphic"]["core"]["db"];
   /** Every call the platform received, in order. */
   platform: PlatformEvent[];
@@ -406,7 +415,13 @@ interface Fleet {
     payload?: unknown,
   ): Promise<Record<string, unknown>>;
   /** Start a worker process and wait until it serves. */
-  worker(args: { name: string; code?: string; dir?: string }): Promise<{
+  worker(args: {
+    name: string;
+    code?: string;
+    dir?: string;
+    /** The machine's own `PATH`, where its CLIs are. */
+    path?: string;
+  }): Promise<{
     dataDir: string;
     log: string[];
     unplug(): void;
@@ -1191,4 +1206,154 @@ it.skipIf(!process.env.DATABASE_URL)(
       expect(record.words).not.toContain(SANDBOX_UNKNOWN_ERROR);
     }),
   300_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a sign-in begun on a member's stopped machine starts it, and begins there once it serves (ADR 0363)",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const desk = {
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "desk" },
+      };
+      // The host's plan: the desk runs while its owner has waiting work.
+      await fleet.plan(({ work }) => [
+        {
+          ...desk,
+          state:
+            work.length === 0 ||
+            work.some((entry) => entry.user === fleet.userId)
+              ? "running"
+              : "stopped",
+        },
+      ]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      // The machine's own Codex: a login there runs it (no image).
+      const bin = path.join(fleet.root, "bin");
+      await fs.mkdir(bin, { recursive: true });
+      await fs.copyFile(
+        path.join(import.meta.dirname, "fake-codex-cli.ts"),
+        path.join(bin, "codex"),
+      );
+      await fs.chmod(path.join(bin, "codex"), 0o755);
+      const searchPath = `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
+      const worker = await fleet.worker({
+        name,
+        code: create.code,
+        path: searchPath,
+      });
+
+      // Nothing waits for it: it stops.
+      await fleet.plan(({ work }) => [
+        {
+          ...desk,
+          state: work.some((entry) => entry.user === fleet.userId)
+            ? "running"
+            : "stopped",
+        },
+      ]);
+      await expect
+        .poll(async () => (await workerRow(fleet, name))?.state, {
+          timeout: 30_000,
+        })
+        .toBe("stopped");
+      await worker.stop();
+
+      const token = await oauthAccessToken({
+        app: fleet.server.app,
+        username: "ada",
+        password: "correct horse battery staple",
+      });
+      const begin = () =>
+        fleet.server.app.inject({
+          method: "POST",
+          url: `/api/work/me/machines/worker.${name}/codex/sign-in`,
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          payload: JSON.stringify({
+            project: fleet.projectId,
+            environment: "own",
+          }),
+        });
+      const listed = await fleet.server.app.inject({
+        method: "GET",
+        url: `/api/work/me/machines?project=${fleet.projectId}`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(listed.json().machines).toEqual([
+        expect.objectContaining({
+          id: `worker.${name}`,
+          state: "stopped",
+          environments: [{ name: "own", image: null }],
+        }),
+      ]);
+
+      // Stopped: the sign-in waits for exactly this machine, which starts.
+      const starting = await begin();
+      expect(starting.statusCode, starting.body).toBe(202);
+      expect(starting.json()).toEqual({ state: "starting" });
+      const waits = await fleet.db
+        .selectFrom("sign_in_waits")
+        .select([
+          "machine",
+          "member",
+          "harness",
+          "environment_name",
+          sql<boolean>`expires_at > now() + interval '9 minutes' AND expires_at <= now() + interval '10 minutes'`.as(
+            "ten_minutes",
+          ),
+        ])
+        .execute();
+      expect(waits).toEqual([
+        {
+          machine: name,
+          member: fleet.userId,
+          harness: "codex",
+          environment_name: "own",
+          ten_minutes: true,
+        },
+      ]);
+      // As the plan reads it: work for exactly that machine.
+      const waiting = await new SignInStore({
+        db: fleet.db,
+        tenantId: SERVER_TENANT_ID,
+      }).waiting();
+      expect(waiting).toEqual([
+        expect.objectContaining({
+          kind: "sign-in",
+          machine: name,
+          user: fleet.userId,
+          project: fleet.projectId,
+          environment: "own",
+        }),
+      ]);
+      await fleet.operator("POST", "/machines/plan");
+      await expect
+        .poll(
+          () => fleet.platform.filter((event) => event.kind === "start").length,
+          { timeout: 30_000 },
+        )
+        .toBe(1);
+
+      // Serving again: the app begins once more, and the machine signs in.
+      await fleet.worker({ name, dir: worker.dataDir, path: searchPath });
+      const started = await begin();
+      expect(started.statusCode, started.body).toBe(201);
+      expect(started.json()).toMatchObject({ userCode: "TEST-12345" });
+      expect(
+        await fleet.db.selectFrom("sign_in_waits").select("id").execute(),
+      ).toEqual([]);
+      const cancelled = await fleet.server.app.inject({
+        method: "DELETE",
+        url: `/api/work/me/machines/worker.${name}/codex/sign-in/${started.json().attempt}`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(cancelled.statusCode).toBe(200);
+    }),
+  150_000,
 );

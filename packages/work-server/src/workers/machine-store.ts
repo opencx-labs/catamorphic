@@ -41,6 +41,7 @@ import {
   storedPlacement,
   type WorkerPlacement,
 } from "./placement.js";
+import { SignInStore } from "./sign-in-store.js";
 
 export const WORKER_NODE_PREFIX = "worker.";
 
@@ -107,7 +108,12 @@ export class MachineStore {
       /** Minutes unseen that make a machine lost when its plan gives none. */
       lostMinutes?: number;
     },
-  ) {}
+  ) {
+    this.signIns = new SignInStore(deps);
+  }
+
+  /** Members' sign-ins waiting for their machine, and how each was made (ADR 0363). */
+  readonly signIns: SignInStore;
 
   get defaultLostMinutes(): number {
     return this.deps.lostMinutes ?? DEFAULT_LOST_AFTER_MINUTES;
@@ -1052,7 +1058,8 @@ export class MachineStore {
         waitingSince: row.waiting_since.toISOString(),
       });
     }
-    return work;
+    // A sign-in begun on a stopped machine waits for that machine (ADR 0363).
+    return [...work, ...(await this.signIns.waiting())];
   }
 
   /**
@@ -1119,6 +1126,7 @@ export class MachineStore {
             ),
           )
           .as("roles"),
+        this.signIns.signature().as("signIns"),
       ])
       .executeTakeFirst();
     const reach = [...(await this.reach())]
@@ -1131,6 +1139,7 @@ export class MachineStore {
       row?.preparations ?? "",
       row?.accounts ?? "",
       row?.roles ?? "",
+      row?.signIns ?? "",
       reach,
     ].join("|");
   }

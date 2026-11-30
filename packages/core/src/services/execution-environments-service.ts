@@ -622,6 +622,84 @@ export class ExecutionEnvironmentsService {
     );
   }
 
+  /**
+   * The Environments of a project a member may make a harness sign-in with
+   * (ADR 0363): ones that allow personal credentials, that the member may
+   * use, and that run on a machine rather than the member's own computer.
+   */
+  async signInEnvironments(args: {
+    identity: Identity;
+    projectId: string;
+  }): Promise<SignInEnvironment[]> {
+    if (!mayUseProject(args.identity, args.projectId))
+      throw new AccessDeniedError();
+    const policy = await this.projects.list(args);
+    if (policy.invalid)
+      throw new EnvironmentPolicyInvalidError(policy.invalid.error);
+    return Object.keys(policy.environments)
+      .sort()
+      .flatMap((name) => {
+        const definition = policy.environments[name];
+        if (
+          !definition?.personalCredentials ||
+          definition.device === "member" ||
+          !identityMayUseEnvironment(args.identity, args.projectId, name)
+        )
+          return [];
+        return [signInEnvironmentOf({ name, definition })];
+      });
+  }
+
+  /**
+   * What a sign-in sandbox for one Environment is made from (ADR 0363): the
+   * image a turn there runs and the network it reaches, nothing else of
+   * the Environment's. Throws when the member may not sign in with it.
+   */
+  async signInSandbox(args: {
+    identity: Identity;
+    projectId: string;
+    environment: string;
+  }): Promise<
+    SignInEnvironment & {
+      sandbox: Pick<EnvironmentSandbox, "image" | "egress">;
+    }
+  > {
+    if (!mayUseProject(args.identity, args.projectId))
+      throw new AccessDeniedError();
+    const policy = await this.projects.list(args);
+    if (policy.invalid)
+      throw new EnvironmentPolicyInvalidError(policy.invalid.error);
+    const name = args.environment;
+    const definition = policy.environments[name];
+    if (!definition) throw new EnvironmentNotFoundError(name);
+    if (!identityMayUseEnvironment(args.identity, args.projectId, name))
+      throw new EnvironmentAccessDeniedError(name);
+    const owner = placementOwner(args.identity.externalUserId);
+    if (!definition.personalCredentials || !owner)
+      throw new EnvironmentIncompatibleError(name, [
+        `Environment '${name}' does not allow personal credentials. Add "personalCredentials": true to it in ${PROJECT_MANIFEST_PATH}`,
+      ]);
+    if (definition.device === "member")
+      throw new EnvironmentIncompatibleError(name, [
+        `Environment '${name}' runs on your own computer, which uses the sign-in you have there`,
+      ]);
+    const sandbox = await this.sandboxFor({
+      identity: args.identity,
+      projectId: args.projectId,
+      definition,
+      owner,
+    });
+    if ("reason" in sandbox)
+      throw new EnvironmentIncompatibleError(name, [sandbox.reason]);
+    return {
+      ...signInEnvironmentOf({ name, definition }),
+      sandbox: {
+        ...(sandbox.image ? { image: sandbox.image } : {}),
+        ...(sandbox.egress ? { egress: sandbox.egress } : {}),
+      },
+    };
+  }
+
   async listCompatible(args: {
     identity: Identity;
     projectId: string;
@@ -1073,6 +1151,30 @@ export class ExecutionEnvironmentsService {
       },
     };
   }
+}
+
+/** An Environment a member may make a harness sign-in with (ADR 0363). */
+export interface SignInEnvironment {
+  name: string;
+  /** The labels a machine carries to serve it. */
+  pool: Readonly<Record<string, string>>;
+  /**
+   * The image its sandboxes run, as the project names it (a reference or a
+   * Dockerfile path); null for the machine's own.
+   */
+  image: string | null;
+}
+
+function signInEnvironmentOf(args: {
+  name: string;
+  definition: ProjectEnvironmentDefinition;
+}): SignInEnvironment {
+  const image = args.definition.image;
+  return {
+    name: args.name,
+    pool: args.definition.pool ?? {},
+    image: !image ? null : image.kind === "oci" ? image.reference : image.path,
+  };
 }
 
 /** Whose work is placed: the caller's unless named (ADR 0167). */

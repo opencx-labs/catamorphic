@@ -12,6 +12,7 @@ import type {
   PersonalEnvironmentView,
 } from "../../shared/personal-environment.js";
 import {
+  machineTakesSignIn,
   REMOTE_MACHINE_STATE_LABELS,
   type RemoteMachine,
   type RemoteSignInState,
@@ -98,16 +99,25 @@ export function RemoteEnvironmentModal({
     machineId: string;
     harness: SignInHarness;
     state: RemoteSignInState;
+    /** The Environment a new sign-in was made with. */
+    environment?: string | undefined;
   }) => {
     setMachines((current) =>
-      current?.map((machine) =>
-        machine.id === input.machineId
-          ? {
-              ...machine,
-              signIns: { ...machine.signIns, [input.harness]: input.state },
-            }
-          : machine,
-      ),
+      current?.map((machine) => {
+        if (machine.id !== input.machineId) return machine;
+        const { [input.harness]: _gone, ...made } = machine.made;
+        const environment = machine.environments.find(
+          (entry) => entry.name === input.environment,
+        );
+        return {
+          ...machine,
+          signIns: { ...machine.signIns, [input.harness]: input.state },
+          made:
+            input.state === "signed-in" && environment
+              ? { ...made, [input.harness]: environment }
+              : made,
+        };
+      }),
     );
     // The harness in a new chat's agent list follows at once.
     refreshRemoteAgentCatalog(projectId);
@@ -273,11 +283,12 @@ export function RemoteEnvironmentModal({
                           busy === `sign-out:${machine.id}:${harness}`
                         }
                         disabled={busy !== null}
-                        onSignIn={(harness) =>
+                        onSignIn={(harness, environment) =>
                           harnessSignIn.start({
                             id: machine.id,
                             name: machine.name,
                             harness,
+                            environment,
                           })
                         }
                         onSignOut={(harness) => void signOut(machine, harness)}
@@ -446,7 +457,9 @@ export function RemoteEnvironmentModal({
 
 /**
  * One of the member's machines: whether it is online, and a row for each
- * harness they can sign in to there.
+ * harness they can sign in to there. A sign-in is made with the image of a
+ * project Environment that runs on the machine (ADR 0363): the only one
+ * without asking, else the one the member chooses here.
  */
 function MachineCard({
   machine,
@@ -458,9 +471,15 @@ function MachineCard({
   machine: RemoteMachine;
   pending: (harness: SignInHarness) => boolean;
   disabled: boolean;
-  onSignIn: (harness: SignInHarness) => void;
+  onSignIn: (harness: SignInHarness, environment: string) => void;
   onSignOut: (harness: SignInHarness) => void;
 }) {
+  const [chosen, setChosen] = useState<string | null>(null);
+  const environment =
+    machine.environments.find((entry) => entry.name === chosen)?.name ??
+    machine.environments[0]?.name ??
+    null;
+  const selectId = useId();
   return (
     <article
       className="flex flex-col rounded-xl border border-border"
@@ -479,14 +498,43 @@ function MachineCard({
               : "Offline"}
         </p>
       </header>
+      {machine.environments.length > 1 && (
+        <div className="flex items-center gap-3 px-3 pb-2">
+          <label htmlFor={selectId} className="text-xs text-fg-muted">
+            Sign in with
+          </label>
+          <select
+            id={selectId}
+            value={environment ?? ""}
+            onChange={(event) => setChosen(event.target.value)}
+            data-testid="remote-machine-environment"
+            className="field h-7 min-w-0 flex-1 px-2 text-xs text-fg"
+          >
+            {machine.environments.map((entry) => (
+              <option key={entry.name} value={entry.name}>
+                {entry.image ? `${entry.name} (${entry.image})` : entry.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      {machine.environments.length === 0 && (
+        <p className="px-3 pb-2 text-xs leading-5 text-fg-faint">
+          No Environment of this project that allows your own sign-in runs on
+          this machine.
+        </p>
+      )}
       {SIGN_IN_HARNESSES.map((harness) => (
         <SignInRow
           key={harness}
           machine={machine}
           harness={harness}
+          environment={environment}
           pending={pending(harness)}
           disabled={disabled}
-          onSignIn={() => onSignIn(harness)}
+          onSignIn={() => {
+            if (environment) onSignIn(harness, environment);
+          }}
           onSignOut={() => onSignOut(harness)}
         />
       ))}
@@ -501,6 +549,7 @@ function MachineCard({
 function SignInRow({
   machine,
   harness,
+  environment,
   pending,
   disabled,
   onSignIn,
@@ -508,6 +557,8 @@ function SignInRow({
 }: {
   machine: RemoteMachine;
   harness: SignInHarness;
+  /** The Environment a sign-in here is made with; null when none applies. */
+  environment: string | null;
   pending: boolean;
   disabled: boolean;
   onSignIn: () => void;
@@ -515,6 +566,9 @@ function SignInRow({
 }) {
   const { name } = SIGN_IN_HARNESS_NAMES[harness];
   const signedIn = machine.signIns[harness] === "signed-in";
+  const made = machine.made[harness];
+  // A stopped machine starts for a sign-in (ADR 0363).
+  const takesSignIn = machineTakesSignIn(machine);
   const [confirming, setConfirming] = useState(false);
   useEffect(() => {
     if (!signedIn) setConfirming(false);
@@ -584,8 +638,14 @@ function SignInRow({
         </>
       ) : (
         <>
-          <p className="min-w-0 flex-1 truncate text-xs text-fg-muted">
+          <p
+            className="min-w-0 flex-1 truncate text-xs text-fg-muted"
+            title={made?.image ?? undefined}
+          >
             {name} {signedIn ? "signed in" : "not signed in"}
+            {signedIn && made ? (
+              <span className="text-fg-faint"> with {made.name}</span>
+            ) : null}
           </p>
           {signedIn ? (
             <button
@@ -602,11 +662,13 @@ function SignInRow({
           ) : (
             <button
               type="button"
-              disabled={disabled || !machine.available}
+              disabled={disabled || !takesSignIn || !environment}
               data-disabled-reason={
-                machine.available
-                  ? waitReason
-                  : `This machine is ${machine.state ?? "offline"}`
+                !takesSignIn
+                  ? `This machine is ${machine.state ?? "offline"}`
+                  : !environment
+                    ? "No Environment of this project allows your own sign-in on this machine"
+                    : waitReason
               }
               data-row-action=""
               onClick={onSignIn}

@@ -421,6 +421,7 @@ export {
   type PlacementReason,
   personalCredentialsDecision,
   placementIsolatesOwner,
+  type SignInEnvironment,
   signInPlacementDecision,
 } from "./services/execution-environments-service.js";
 export {

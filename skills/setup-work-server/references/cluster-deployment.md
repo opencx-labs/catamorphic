@@ -1165,7 +1165,15 @@ most (that person may hold both), so a shared machine runs Claude Code and
 Codex on keys whatever its isolation. The sign-in lives on that machine's
 disk, so the machine has to persist: a desk the host plan keeps for the member,
 or a hand-enrolled worker whose principals name only that person, not a
-machine the host plan destroys when idle. Whether a member's use of
+machine the host plan destroys when idle. A sign-in names the Environment it
+is made with (ADR 0363): on a machine whose sandboxes run images, the worker
+runs the login in a short-lived sandbox of that Environment's image, so the
+CLI that signs in is the one the chats run, and the worker image needs no
+`claude` or `codex`; on local processes the login runs the machine's own
+CLI. A sign-in begun while the member's machine is stopped is waiting work
+of kind `sign-in` with `machine` set to that machine, so a plan that starts
+a machine for its owner's waiting work (`stopWhenIdle`) starts it; it waits
+10 minutes at most. Whether a member's use of
 their plan this way is allowed under the provider's terms remains the
 operator's responsibility. Personal files follow the isolation rule:
 microsandbox, gVisor containers, a worker whose principals name only that

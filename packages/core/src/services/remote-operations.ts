@@ -56,6 +56,16 @@ const egressSchema = z.discriminatedUnion("mode", [
     allow: z.array(z.string()).readonly(),
   }),
 ]);
+const imageSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("oci"), reference: z.string() }),
+  z.object({
+    kind: z.literal("dockerfile"),
+    path: z.string(),
+    content: z.string().max(64 * 1024),
+    digest: z.string(),
+  }),
+]);
+
 export const RemoteOperationSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("create"),
@@ -69,17 +79,7 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
         })
         .optional(),
       snapshotName: z.string().optional(),
-      image: z
-        .discriminatedUnion("kind", [
-          z.object({ kind: z.literal("oci"), reference: z.string() }),
-          z.object({
-            kind: z.literal("dockerfile"),
-            path: z.string(),
-            content: z.string().max(64 * 1024),
-            digest: z.string(),
-          }),
-        ])
-        .optional(),
+      image: imageSchema.optional(),
       containers: z.boolean().optional(),
       egress: egressSchema.optional(),
       language: z.string().optional(),
@@ -270,6 +270,15 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
         action: z.literal("begin"),
         harness: signInHarnessSchema,
         member: z.string().min(1),
+        // What a turn in the Environment the sign-in is for runs (ADR
+        // 0363): a machine whose sandboxes run images makes the login in
+        // a sandbox of this image, with this network.
+        sandbox: z
+          .object({
+            image: imageSchema.optional(),
+            egress: egressSchema.optional(),
+          })
+          .optional(),
       }),
       z.object({
         action: z.literal("status"),
@@ -821,8 +830,14 @@ function operationTimeoutMs(operation: RemoteOperation): number {
     return IMAGE_BUILD_TIMEOUT_MS;
   // Destroying every sandbox and deleting large volumes.
   if (operation.kind === "machine.reset") return 15 * 60_000;
-  // A login prints its sign-in link within seconds, or not at all.
-  if (operation.kind === "machine.harnessSignIn") return 60_000;
+  // A login prints its sign-in link within seconds, or not at all; one in
+  // an Environment's image may first build or pull that image there.
+  if (operation.kind === "machine.harnessSignIn")
+    return operation.request.action !== "begin"
+      ? 60_000
+      : operation.request.sandbox?.image?.kind === "dockerfile"
+        ? IMAGE_BUILD_TIMEOUT_MS
+        : 10 * 60_000;
   // A switch only swaps the policy and closes connections. A widening
   // abandoned here is ended by the narrowing that follows it; narrowing
   // that does not answer in time fails closed: the sandbox is stopped.

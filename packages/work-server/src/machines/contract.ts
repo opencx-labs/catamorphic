@@ -267,12 +267,22 @@ export type MachineVerb =
   | "describe"
   | "onConnected";
 
+/**
+ * Minutes a sign-in begun on a stopped machine waits for it (ADR 0363):
+ * after this it is no reason for the machine to start.
+ */
+export const SIGN_IN_WAIT_MINUTES = 10;
+
 /** Work that has no machine yet. */
 export interface WaitingWork {
-  /** The chat's or run's id. */
+  /** The chat's, run's or sign-in's id. */
   id: string;
-  /** A chat, a workflow run, or a cache fill. */
-  kind: "chat" | "run" | "fill";
+  /**
+   * A chat, a workflow run, a cache fill, or a member's sign-in begun on a
+   * stopped machine of their own (ADR 0363), which needs that machine
+   * running and no workspace on it.
+   */
+  kind: "chat" | "run" | "fill" | "sign-in";
   project: string;
   /** The member whose work it is; null for the project's own. */
   user: string | null;
@@ -294,9 +304,10 @@ export interface WaitingWork {
   /** No machine open to it had room (`capacity`), or none was online (`unavailable`). */
   reason: "capacity" | "unavailable";
   /**
-   * The one machine it waits for, by name (ADR 0361): the machine keeping
-   * the chat's stopped workspace, which only that machine takes. Null for
-   * work any machine open to it takes.
+   * The one machine it waits for, by name, which only that machine takes:
+   * the machine keeping the chat's stopped workspace (ADR 0361), or the
+   * member's machine a sign-in was begun on (ADR 0363). Null for work any
+   * machine open to it takes.
    */
   machine: string | null;
   /** ISO 8601. */
@@ -657,6 +668,11 @@ export function principalsTake(args: {
 }): boolean {
   if (args.for === null) return true;
   const { work } = args;
+  // A sign-in is for the member's own machine, which takes no one else's.
+  if (work.kind === "sign-in")
+    return args.for.some(
+      (principal) => "user" in principal && principal.user === work.user,
+    );
   if (args.spare && work.kind !== "fill" && work.key === null) return false;
   return args.for.some((principal) => {
     if ("user" in principal) return work.user === principal.user;

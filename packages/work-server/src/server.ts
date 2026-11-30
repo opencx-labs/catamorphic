@@ -1407,6 +1407,8 @@ async function createWorkServerInner(
         dataDir: data,
         env: { ...process.env, PATH: config.execution.path },
         onChange: () => machine.refreshSignIns(),
+        // Where its sandboxes run images, a login runs in one (ADR 0363).
+        provider: sandboxProvider,
       })
     : undefined;
   if (ownSignIns) disposers.push(async () => ownSignIns.stop());
@@ -1422,6 +1424,8 @@ async function createWorkServerInner(
         ? { ownMachine: { nodeId: machine.lease.id, signIns: ownSignIns } }
         : {}),
       worker: (args) => workers.harnessSignIn(args),
+      environments: core.executionEnvironments,
+      signIns: workers.machines.signIns,
     }),
   });
   registerWorkAdmissionRoutes(app, {

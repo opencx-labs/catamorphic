@@ -723,6 +723,19 @@ export interface MachinePreparations {
   worker_node_id: string;
 }
 
+export interface MachineSignIns {
+  attempt: string;
+  begun_at: Generated<Timestamp>;
+  environment_name: string;
+  harness: string;
+  image: string | null;
+  member: string;
+  node_id: string;
+  project_id: string | null;
+  signed_in_at: Timestamp | null;
+  tenant_id: string;
+}
+
 export interface MemberConnectionAttachments {
   alias: string;
   connection_id: string;
@@ -1177,6 +1190,18 @@ export interface SessionWaits {
 export interface SessionWorkspaceUse {
   session_id: string;
   used_at: Generated<Timestamp>;
+}
+
+export interface SignInWaits {
+  environment_name: string;
+  expires_at: Timestamp;
+  harness: string;
+  id: Generated<string>;
+  machine: string;
+  member: string;
+  project_id: string;
+  tenant_id: string;
+  waiting_since: Generated<Timestamp>;
 }
 
 export interface StoredObjects {
@@ -1794,6 +1819,7 @@ export interface DB {
   execution_jobs: ExecutionJobs;
   executor_keys: ExecutorKeys;
   machine_preparations: MachinePreparations;
+  machine_sign_ins: MachineSignIns;
   member_connection_attachments: MemberConnectionAttachments;
   memberships: Memberships;
   model_usage: ModelUsage;
@@ -1827,6 +1853,7 @@ export interface DB {
   session_terminals: SessionTerminals;
   session_waits: SessionWaits;
   session_workspace_use: SessionWorkspaceUse;
+  sign_in_waits: SignInWaits;
   store_document_versions: StoreDocumentVersions;
   store_documents: StoreDocuments;
   stored_objects: StoredObjects;

@@ -259,6 +259,7 @@ export {
   machineSignInHome,
   parseSandboxPaths,
   parseSignInCapability,
+  pendingSignInHome,
   refuseSignIns,
   remapPaths,
   SANDBOX_PATHS_ENV,
