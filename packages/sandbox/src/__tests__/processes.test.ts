@@ -399,17 +399,19 @@ describe("stdio processes in a sandbox (ADR 0180)", () => {
   }, 90_000);
 
   it("takes a write that arrives before the process made its pipes, and makes them all the same", async () => {
-    // A sandbox whose processes start slowly: each has its session and
-    // group at once, and runs its first line a second later, so a write
-    // reaches its folder first. On a busy machine that order happens by
-    // itself.
+    // A sandbox whose processes start late: each has its session and
+    // group at once, and runs its first line only when the test lets it
+    // (a file the test makes, no sleep to outrun), so a write reaches its
+    // folder first. On a busy machine that order happens by itself.
     const bin = path.join(root, `late-bin-${randomUUID()}`);
     fs.mkdirSync(bin);
+    const gate = path.join(bin, "go");
     fs.writeFileSync(
       path.join(bin, "setsid"),
       [
         "#!/bin/bash",
-        'exec perl -MPOSIX -e \'POSIX::setsid() or die "setsid: $!"; exec "/bin/bash", "-c", q(sleep 1; exec "$@"), "--", @ARGV or die "exec: $!"\' -- "$@"',
+        `export LATE_START_GATE='${gate}'`,
+        'exec perl -MPOSIX -e \'POSIX::setsid() or die "setsid: $!"; exec "/bin/bash", "-c", q(while [ ! -e "$LATE_START_GATE" ]; do sleep 0.05; done; exec "$@"), "--", @ARGV or die "exec: $!"\' -- "$@"',
       ].join("\n"),
       { mode: 0o755 },
     );
@@ -436,6 +438,7 @@ describe("stdio processes in a sandbox (ADR 0180)", () => {
     // The write left nothing where the wake pipe goes: a plain file there
     // would make the process fail to create it.
     expect(fs.existsSync(path.join(folder, "stdin.wake"))).toBe(false);
+    fs.writeFileSync(gate, "");
     const first = await followProcess({
       processes: late,
       sandboxId,
