@@ -737,6 +737,11 @@ describe("an unpacked extension", () => {
   });
 
   it("adds its items to the page's menu, after Work's own", async () => {
+    // The test before this one leaves a popup closing. Its page is torn
+    // down a moment after the popup leaves the window, and until the
+    // window has drawn without it a press on the page goes to the window:
+    // no menu opens, though the pointer was on the page a moment before.
+    await app.frameGone(`${extensionId}/popup.html`);
     // As in the page-menu suite, a window must be key before right-clicking.
     await focusWindow(app);
     await inPage(
@@ -759,7 +764,7 @@ describe("an unpacked extension", () => {
         const note=event=>window.__extensionMenuEvents.push({type:event.type,
           target:event.target===window?'window':event.target?.tagName,
           focused:document.hasFocus()});
-        const types=['blur','focusin','pointerdown','keydown','scroll'];
+        const types=['blur','focusin','pointerdown','contextmenu','keydown','scroll'];
         for(const type of types)addEventListener(type,note,true);
         window.__stopExtensionMenuTrace=()=>{
           for(const type of types)removeEventListener(type,note,true);
@@ -803,7 +808,9 @@ describe("an unpacked extension", () => {
         `[...${menu}.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Work Test: one').click(); true`,
       );
     } catch (cause) {
-      const [host, guest] = await Promise.allSettled([
+      // A press the window took (a pointerdown or contextmenu on the
+      // WEBVIEW) never reached the page: `frames` are the pages there were.
+      const [host, guest, frames] = await Promise.allSettled([
         app.eval(`(async () => ({
           events:window.__extensionMenuEvents,
           focused:document.hasFocus(),
@@ -813,13 +820,14 @@ describe("an unpacked extension", () => {
         inPage(
           "({events:window.__extensionContextEvents,focused:document.hasFocus(),selection:String(getSelection())})",
         ),
+        app.frames(),
       ]);
       const describe = (result: PromiseSettledResult<unknown>) =>
         result.status === "fulfilled"
           ? result.value
           : { diagnosticError: String(result.reason) };
       throw new Error(
-        `Extension page-menu input: ${JSON.stringify({ host: describe(host), guest: describe(guest) })}`,
+        `Extension page-menu input: ${JSON.stringify({ host: describe(host), guest: describe(guest), frames: describe(frames) })}`,
         { cause },
       );
     } finally {
