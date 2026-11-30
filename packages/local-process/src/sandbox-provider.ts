@@ -224,8 +224,14 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       this.prepared.remove(deploymentArtifactId),
   };
   private readonly prepared: LocalPreparedDeployments;
-  /** The sandboxes made to prepare a deployment, until they seal it. */
-  private readonly preparing = new Map<string, PreparedDeploymentMount>();
+  /**
+   * The sandboxes made to prepare a deployment, until they seal it, with
+   * the Bun each installs with.
+   */
+  private readonly preparing = new Map<
+    string,
+    { mount: PreparedDeploymentMount; environment: string }
+  >();
 
   constructor(config?: LocalProcessProviderConfig) {
     this.projectDataDirectory = config?.projectDataDirectory;
@@ -304,11 +310,16 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       // A deployment prepared on this machine (ADR 0365): the sandbox that
       // prepares fills its own directory, which sealing moves out; one
       // that starts gets its own clone of the sealed tree.
-      if (prepared?.mode === "prepare") this.preparing.set(id, prepared);
+      if (prepared?.mode === "prepare")
+        this.preparing.set(id, {
+          mount: prepared,
+          environment: await this.bunVersion(),
+        });
       if (prepared?.mode === "start")
         started = (await this.prepared.clone({
           key: prepared.key,
           destination: this.resolvePath(id, prepared.path),
+          environment: () => this.bunVersion(),
         }))
           ? "started"
           : "absent";
@@ -357,18 +368,35 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
     sandboxId: string;
     deploymentArtifactId: string;
   }): Promise<void> {
-    const mount = this.preparing.get(args.sandboxId);
-    if (!mount)
+    const preparing = this.preparing.get(args.sandboxId);
+    if (!preparing)
       throw new Error(
         `Sandbox '${args.sandboxId}' was not made to prepare a deployment`,
       );
     await this.stopSandbox(args.sandboxId);
     await this.prepared.seal({
-      key: mount.key,
-      source: this.resolvePath(args.sandboxId, mount.path),
+      key: preparing.mount.key,
+      source: this.resolvePath(args.sandboxId, preparing.mount.path),
       deploymentArtifactId: args.deploymentArtifactId,
+      environment: preparing.environment,
     });
     this.preparing.delete(args.sandboxId);
+  }
+
+  /**
+   * The Bun this machine's sandboxes run, read each time: an install's
+   * native builds belong to it, so a copy installed with another is
+   * prepared again (ADR 0365).
+   */
+  private async bunVersion(): Promise<string> {
+    const child = spawn("bun", ["--version"], {
+      env: this.baseEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const answered = await this.collect(child, 10_000).catch(() => undefined);
+    return answered?.exitCode === 0
+      ? `bun ${answered.result.trim()}`
+      : "bun unknown";
   }
 
   async startSandbox(sandboxId: string): Promise<void> {

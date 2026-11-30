@@ -434,6 +434,84 @@ describe("prepared deployments on a local-process machine (ADR 0365)", () => {
     ]);
   });
 
+  it("seals a directory only: a link an install left at the prepared path is refused", async () => {
+    const preparing = await machine.createSandbox({
+      preparedDeployment: { key: KEY, path: PROJECT, mode: "prepare" },
+    });
+    // An install script swaps the project directory for a link to a
+    // directory elsewhere on the machine.
+    const elsewhere = path.join(root, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.writeFileSync(path.join(elsewhere, "host-file"), "the machine's own");
+    const swapped = await machine.executeCommand(
+      preparing.id,
+      `rm -rf project && ln -s '${elsewhere}' project`,
+      { cwd: path.posix.dirname(PROJECT) },
+    );
+    expect(swapped.exitCode, swapped.result).toBe(0);
+
+    await expect(
+      machine.preparedDeployments.seal({
+        sandboxId: preparing.id,
+        deploymentArtifactId: "artifact-1",
+      }),
+    ).rejects.toThrow("must be a directory, not a link to one");
+    expect(await machine.preparedDeployments.has({ key: KEY })).toBe(false);
+    // What the link led to is where it was, untouched.
+    expect(fs.readdirSync(elsewhere)).toEqual(["host-file"]);
+    expect(fs.existsSync(path.join(root, ".prepared", KEY))).toBe(false);
+  });
+
+  it("starts nothing from a copy installed with another Bun: it is prepared again", async () => {
+    // A machine whose Bun says what a file says, in front of the real one.
+    const real = (process.env.PATH ?? "")
+      .split(path.delimiter)
+      .map((entry) => path.join(entry, "bun"))
+      .find((candidate) => fs.existsSync(candidate));
+    const shim = path.join(root, "bun-shim");
+    const version = path.join(shim, "version");
+    fs.mkdirSync(shim);
+    fs.writeFileSync(version, "1.0.0\n");
+    fs.writeFileSync(
+      path.join(shim, "bun"),
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then cat '${version}'; exit 0; fi\nexec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    );
+    const upgraded = owned.track(
+      new LocalProcessSandboxProvider({
+        root: path.join(root, "machine"),
+        env: { PATH: `${shim}${path.delimiter}${process.env.PATH}` },
+      }),
+    );
+    const startOn = () =>
+      upgraded.createSandbox({
+        preparedDeployment: { key: KEY, path: PROJECT, mode: "start" },
+      });
+    const prepareOn = async () => {
+      const sandbox = await upgraded.createSandbox({
+        preparedDeployment: { key: KEY, path: PROJECT, mode: "prepare" },
+      });
+      await upgraded.executeCommand(sandbox.id, INSTALL, { cwd: PROJECT });
+      await upgraded.preparedDeployments.seal({
+        sandboxId: sandbox.id,
+        deploymentArtifactId: "artifact-1",
+      });
+      await upgraded.destroySandbox(sandbox.id);
+    };
+
+    await prepareOn();
+    expect((await startOn()).preparedDeployment).toBe("started");
+
+    // The machine's Bun is upgraded: native builds made with the old one
+    // are not the new one's.
+    fs.writeFileSync(version, "2.0.0\n");
+    expect((await startOn()).preparedDeployment).toBe("absent");
+    expect(await upgraded.preparedDeployments.has({ key: KEY })).toBe(false);
+
+    await prepareOn();
+    expect((await startOn()).preparedDeployment).toBe("started");
+  });
+
   it("refuses a key or a path that is not a prepared deployment's", async () => {
     await expect(
       machine.createSandbox({

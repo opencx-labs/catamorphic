@@ -60,11 +60,15 @@ export class LocalPreparedDeployments {
     key: string;
     source: string;
     deploymentArtifactId: string;
+    /** What the install ran on; see {@link clone}. */
+    environment: string;
   }): Promise<void> {
-    const stat = fs.statSync(args.source, { throwIfNoEntry: false });
+    // The directory itself, never what a link at its path leads to: an
+    // install script could leave one in its place.
+    const stat = fs.lstatSync(args.source, { throwIfNoEntry: false });
     if (!stat?.isDirectory())
       throw new Error(
-        "The sandbox left no deployment to seal at its prepared path",
+        "The sandbox left no deployment to seal at its prepared path: it must be a directory, not a link to one",
       );
     // While it is still the stopped sandbox's own: note the folders the
     // install left read only, and let their owner remove them.
@@ -89,6 +93,7 @@ export class LocalPreparedDeployments {
       key: args.key,
       deploymentArtifactId: args.deploymentArtifactId,
       location: args.key,
+      environment: args.environment,
       sealedAt: now,
       usedAt: now,
     });
@@ -97,14 +102,33 @@ export class LocalPreparedDeployments {
 
   /**
    * Give a sandbox its own clone of the sealed tree at `destination`, which
-   * must not exist. False when this machine holds no sealed copy. Cleanup
+   * must not exist. False when this machine holds no sealed copy for what
+   * the sandbox runs on. Cleanup
    * and removal leave a copy alone while a clone of it is being made.
    */
-  async clone(args: { key: string; destination: string }): Promise<boolean> {
+  async clone(args: {
+    key: string;
+    destination: string;
+    /**
+     * What this sandbox runs on (the machine's Bun): a copy installed on
+     * another holds native builds that are not this one's, so it is
+     * forgotten and the deployment is prepared again.
+     */
+    environment: () => Promise<string>;
+  }): Promise<boolean> {
     if (!this.has(args.key)) return false;
-    this.log.touch(args.key);
+    // Counted before anything is awaited: from here cleanup leaves it.
     this.cloning.set(args.key, (this.cloning.get(args.key) ?? 0) + 1);
     try {
+      if (this.log.get(args.key)?.environment !== (await args.environment())) {
+        // Unless another sandbox is being given its clone of it.
+        if (this.cloning.get(args.key) === 1) {
+          this.log.forget([args.key]);
+          await this.discard(args.key);
+        }
+        return false;
+      }
+      this.log.touch({ key: args.key });
       const copy = this.copyOf(args.key);
       fs.mkdirSync(path.dirname(args.destination), { recursive: true });
       await this.copyTree({
