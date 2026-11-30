@@ -278,9 +278,16 @@ it("returns a large retained chat from a browser tab without a history load or e
   expect(hidden.visibility).toBe("hidden");
   expect(hidden.contentVisibility).toBe("visible");
   expect(hidden.height).toBeGreaterThan(0);
+  // The chat's tab, by the name it carries. Not by its words: a tab that
+  // has shown a badge holds the badges' marks in its text ("?Large
+  // retained review" once its draft showed), and the chat's row in the
+  // sidebar says "Working" in its text until the list hears the turn
+  // ended. A button whose whole text was the title was the row, and on a
+  // run where the list had not heard yet, it was nothing.
   await app.eval(`(()=>{
-    const row=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Large retained review');
-    if(!row)throw new Error('No retained chat tab');
+    const title='Large retained review';
+    const row=[...document.querySelectorAll('[data-workspace-visible="true"] [data-tab-orientation] [data-point-key^="chat:"] button[aria-label]')].find(b=>b.getAttribute('aria-label')===title);
+    if(!row)throw new Error('No retained chat tab: '+JSON.stringify([...document.querySelectorAll('button')].filter(b=>(b.textContent+' '+(b.getAttribute('aria-label')??'')).includes(title)).map(b=>({text:b.textContent,label:b.getAttribute('aria-label'),in:b.closest('[data-point-key]')?.getAttribute('data-point-key')??null}))));
     const kept=window.__retained;
     window.__returnFrames=[];
     window.__returnSampled=false;
