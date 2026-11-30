@@ -25,6 +25,7 @@ import {
   machineSignInHome,
   pendingSignInHome,
   refuseCacheVolumes,
+  refusePreparedDeployment,
   refuseSeparateCommands,
   SANDBOX_CAPABILITIES,
   shellSandboxProcesses,
@@ -263,6 +264,12 @@ export class MicrosandboxSandboxProvider implements SandboxProvider {
       throw new Error("This machine keeps no volumes for its sandboxes");
     // Its volume mounts are writable (ADR 0334).
     refuseCacheVolumes(opts.volumes, "Microsandbox", opts.internal);
+    // Nothing here proves a VM's root cannot write a read-only mount, so
+    // each run's sandbox installs its own deployment (ADR 0365).
+    refusePreparedDeployment({
+      preparedDeployment: opts.preparedDeployment,
+      backend: "Microsandbox",
+    });
     assertSandboxVolumes(opts.volumes);
     const signIns = this.signInMounts(opts);
     const image = await this.imageFor(opts);

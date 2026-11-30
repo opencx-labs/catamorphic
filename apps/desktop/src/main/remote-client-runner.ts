@@ -1,7 +1,10 @@
 import { createPrivateKey } from "node:crypto";
 import { createApiClient } from "@catamorphic/api-client";
 import { clientExecutor, RemoteOperationResultSchema } from "@catamorphic/core";
-import type { SandboxProvider } from "@catamorphic/sandbox";
+import {
+  offeredCapabilities,
+  type SandboxProvider,
+} from "@catamorphic/sandbox";
 import {
   ReceiptRefusedError,
   ResultRejectedError,
@@ -151,7 +154,7 @@ export class RemoteClientRunners {
                 resourceLimits: [...(this.provider.resourceLimits ?? [])],
                 isolation: this.provider.isolation ?? "none",
                 processes: Boolean(this.provider.processes),
-                capabilities: [...(this.provider.capabilities ?? [])],
+                capabilities: offeredCapabilities(this.provider.capabilities),
                 publicKey: keys.publicKey,
               },
             });

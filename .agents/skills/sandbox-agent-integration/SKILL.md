@@ -69,6 +69,15 @@ createCatamorphic({ sandboxProvider, environmentProvider, /* ... */ });
   snapshot (ADR 0142), installs its workspace dependencies, and applies the
   parser transform to that copy only. Plugin payloads land under
   `node_modules/<packageName>/` via `uploadPluginPayloads`.
+- A run on a worker-node Allocation has its own sandbox. Where the
+  provider lists `deployments.prepared`, that materialization happens once
+  per machine: the first run's sandbox installs and is sealed
+  (`preparedDeployments.seal`), and every run's sandbox is created with
+  `preparedDeployment: { mode: "start" }` and never installs (ADR 0365).
+  Nothing a sandbox does at that path may reach the sealed copy; a provider
+  that cannot guarantee it omits the capability. Never write a deployment's
+  directory after it is sealed, and keep what the runtime writes beside it
+  (`../runtime`, `../runs`).
 - Runs are queued in Postgres. The host starts
   `catamorphic.startExecutionWorker(...)` explicitly. Postgres stays
   authoritative for retries, pauses, child Runs, batch items, cancellation,

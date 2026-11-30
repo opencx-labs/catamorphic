@@ -8,6 +8,7 @@ import type {
   ExecOpts,
   ExecResult,
   GitCloneOpts,
+  PreparedDeploymentProvider,
   SandboxCapability,
   SandboxDiskProvider,
   SandboxEgress,
@@ -69,6 +70,7 @@ import {
   hostPathResolver,
   ownContainerId,
 } from "./host-paths.js";
+import { ContainerPreparedDeployments } from "./prepared-deployments.js";
 import type { ContainerRuntime } from "./support.js";
 import { tarArchive } from "./tar.js";
 
@@ -449,6 +451,13 @@ export class ContainerSandboxProvider implements SandboxProvider {
     clean: (args) => this.cleanDisk(args),
   };
 
+  /**
+   * Prepared deployments (ADR 0365), on a machine whose sandboxes cannot
+   * remount a read-only volume: present with `deployments.prepared`.
+   */
+  readonly preparedDeployments?: PreparedDeploymentProvider;
+  private readonly prepared: ContainerPreparedDeployments;
+
   private readonly docker: DockerClient;
   private readonly config: ContainerProviderConfig;
   private readonly usage: VolumeUsageLog;
@@ -501,7 +510,28 @@ export class ContainerSandboxProvider implements SandboxProvider {
       .update(path.resolve(config.stateDirectory))
       .digest("hex")
       .slice(0, 16);
+    this.prepared = new ContainerPreparedDeployments({
+      docker: this.docker,
+      owner: { label: OWNER_LABEL, value: this.owner },
+      stateDirectory: config.stateDirectory,
+      lock: (key) => this.lockCaches([key]),
+    });
     const runtime = config.runtime;
+    // A privileged runc container's root could remount a read-only volume.
+    const readOnlyHolds = !(
+      runtime.kind === "runc" && config.privilegedContainers
+    );
+    if (readOnlyHolds)
+      this.preparedDeployments = {
+        has: ({ key }) => this.prepared.has(key),
+        seal: (args) =>
+          this.prepared.seal({
+            ...args,
+            stop: () => this.stopSandbox(args.sandboxId),
+          }),
+        remove: ({ deploymentArtifactId }) =>
+          this.prepared.remove(deploymentArtifactId),
+      };
     this.isolation = runtime.kind === "runsc" ? "sandbox" : "process";
     // A privileged runc container can leave its network namespace.
     this.hostSockets =
@@ -564,9 +594,13 @@ export class ContainerSandboxProvider implements SandboxProvider {
       // Read-only mounts the sandbox's root cannot remount (ADR 0334). A
       // machine that runs privileged runc containers could, so it offers
       // none, and createSandbox refuses them in such a sandbox anyway.
-      ...(runtime.kind === "runc" && config.privilegedContainers
-        ? []
-        : [SANDBOX_CAPABILITIES.caches, SANDBOX_CAPABILITIES.cacheArchives]),
+      ...(readOnlyHolds
+        ? [
+            SANDBOX_CAPABILITIES.caches,
+            SANDBOX_CAPABILITIES.cacheArchives,
+            SANDBOX_CAPABILITIES.preparedDeployments,
+          ]
+        : []),
     ];
     this.deploymentRuntime = new StdioDeploymentRuntimeProvider({
       uploadFiles: (sandboxId, files, basePath) =>
@@ -788,6 +822,10 @@ export class ContainerSandboxProvider implements SandboxProvider {
       throw new Error(
         "This machine runs containers in sandboxes as privileged runc containers, which could remount a read-only cache writable; run gVisor (runsc) to give such an Environment caches",
       );
+    if (opts.preparedDeployment && !this.preparedDeployments)
+      throw new Error(
+        "This machine runs privileged runc containers, which could remount a prepared deployment writable; it installs each run's deployment in the run's own sandbox",
+      );
     const signIns = this.signInMounts(opts);
     await this.reclaimed;
     const image = await this.imageFor(opts);
@@ -798,11 +836,14 @@ export class ContainerSandboxProvider implements SandboxProvider {
     // Each cache's generations are checked, mounted and retired one
     // sandbox at a time on this machine (ADR 0334): a generation found here
     // cannot be removed before the container holding it exists.
-    const releaseCaches = await this.lockCaches(
-      (opts.volumes ?? []).flatMap(
+    const releaseCaches = await this.lockCaches([
+      ...(opts.volumes ?? []).flatMap(
         (volume) => parseCacheVolumeKey(volume.key)?.family ?? [],
       ),
-    );
+      // A prepared deployment likewise (ADR 0365): found and mounted
+      // before cleanup may remove it.
+      ...(opts.preparedDeployment ? [opts.preparedDeployment.key] : []),
+    ]);
     // A cache generation this machine no longer has (pruned, or the
     // machine was reset) is not mounted, never created: an empty one would
     // read as a cache. Only a fill, which mounts it writable, makes one.
@@ -832,6 +873,12 @@ export class ContainerSandboxProvider implements SandboxProvider {
       assertSandboxVolumes(
         volumes.map((volume) => ({ ...volume, path: volume.target })),
       );
+      // By the image's id: a tag may move between two sandboxes.
+      const preparedMount = opts.preparedDeployment
+        ? await this.prepared.mountFor(opts.preparedDeployment, {
+            image: typeof inspected?.Id === "string" ? inspected.Id : image,
+          })
+        : undefined;
       const separate = this.separateOf(opts);
       const hostPathOf = await this.hostPathOf();
       if (!restricted && !internal) await this.ensureNetwork();
@@ -928,6 +975,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
           : []),
         ...(proxy ? [proxyMount(id)] : []),
         ...resolverMounts,
+        ...(preparedMount?.mount ? [preparedMount.mount] : []),
       ];
       const cpuMillis =
         opts.resources?.cpuMillis ??
@@ -989,6 +1037,11 @@ export class ContainerSandboxProvider implements SandboxProvider {
       // Recorded before the container exists: a process that dies before it
       // hands the sandbox over leaves a record the next one reclaims.
       this.creations.begin(id);
+      // The volume a preparing sandbox fills is this sandbox's from here,
+      // where everything that fails ends in its destruction, which
+      // removes the volume (ADR 0365). Still under its copy's lock, and
+      // before its container exists.
+      preparedMount?.preparing(id);
       try {
         if (proxy) await this.ensureProxy(id, proxy);
         for (const volume of shared)
@@ -1102,6 +1155,9 @@ export class ContainerSandboxProvider implements SandboxProvider {
         sandboxType: "execution",
         status: "started",
         ...(absent.size > 0 ? { skippedVolumes: [...absent] } : {}),
+        ...(preparedMount?.status
+          ? { preparedDeployment: preparedMount.status }
+          : {}),
       };
     } finally {
       releaseCaches();
@@ -1362,6 +1418,8 @@ export class ContainerSandboxProvider implements SandboxProvider {
     if (pair) return this.destroySandbox(pair);
     this.endedWidenings.delete(sandboxId);
     await this.removePair(sandboxId);
+    // The volume it was preparing, unless sealed (ADR 0365).
+    await this.prepared.released(sandboxId);
     this.creations.end(sandboxId);
     await this.deploymentRuntime.releaseSandbox?.({ sandboxId });
   }
@@ -1683,7 +1741,12 @@ export class ContainerSandboxProvider implements SandboxProvider {
           'u="$1"; shift; for d in "$@"; do chown "$u" "$d" 2>/dev/null; done; exit 0',
           "work-own",
           user,
-          ...new Set([...volumes, ...parentsWithin(home, volumes)]),
+          ...new Set([
+            ...volumes,
+            ...parentsWithin(home, volumes),
+            // A prepared deployment sits below the workspace (ADR 0365).
+            ...parentsWithin(this.workspaceRoot, volumes),
+          ]),
         ],
         user: "0",
       });
@@ -2636,6 +2699,8 @@ export class ContainerSandboxProvider implements SandboxProvider {
       done.push(
         `Pruned dangling images and build cache in ${pruned} sandbox${pruned === 1 ? "" : "es"} with containers`,
       );
+    // Prepared deployments nothing started from for as long (ADR 0365).
+    done.push(...(await this.prepared.clean(args)));
     return done;
   }
 

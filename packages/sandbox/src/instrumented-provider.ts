@@ -1,4 +1,5 @@
 import { getTracer, markSpanError, withSpan } from "@catamorphic/otel";
+import type { PreparedDeploymentProvider } from "./prepared-deployments.js";
 import type { SandboxProcess, SandboxProcessProvider } from "./processes.js";
 import type {
   CancelRuntimeInvocationArgs,
@@ -61,6 +62,12 @@ export function instrumentSandboxProvider(
     processes: provider.processes
       ? instrumentProcessProvider({
           provider: provider.processes,
+          providerName,
+        })
+      : undefined,
+    preparedDeployments: provider.preparedDeployments
+      ? instrumentPreparedDeployments({
+          provider: provider.preparedDeployments,
           providerName,
         })
       : undefined,
@@ -279,6 +286,43 @@ export function instrumentSandboxProvider(
   }
 
   return instrumented;
+}
+
+/** Spans for sealing and removing a machine's prepared copies (ADR 0365). */
+function instrumentPreparedDeployments(args: {
+  provider: PreparedDeploymentProvider;
+  providerName: string;
+}): PreparedDeploymentProvider {
+  const base = { "catamorphic.sandbox.provider": args.providerName };
+  return {
+    // A read of local state on every run's start: no span of its own.
+    has: (input) => args.provider.has(input),
+    seal: (input) =>
+      withSpan(
+        {
+          tracer,
+          name: "sandbox.seal_prepared_deployment",
+          attributes: {
+            ...base,
+            "catamorphic.sandbox.id": input.sandboxId,
+            "catamorphic.deployment_artifact.id": input.deploymentArtifactId,
+          },
+        },
+        () => args.provider.seal(input),
+      ),
+    remove: (input) =>
+      withSpan(
+        {
+          tracer,
+          name: "sandbox.remove_prepared_deployment",
+          attributes: {
+            ...base,
+            "catamorphic.deployment_artifact.id": input.deploymentArtifactId,
+          },
+        },
+        () => args.provider.remove(input),
+      ),
+  };
 }
 
 function instrumentProcessProvider(args: {

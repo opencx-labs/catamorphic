@@ -7,6 +7,7 @@ import {
   type ExecResult,
   type GitCloneOpts,
   gitCloneFailure,
+  refusePreparedDeployment,
   refuseSeparateCommands,
   refuseSignIns,
   type SandboxHandle,
@@ -81,6 +82,10 @@ export class CloudflareSandboxProvider implements SandboxProvider {
       signIns: opts.signIns,
       signInLogin: opts.signInLogin,
       provider: "Cloudflare",
+    });
+    refusePreparedDeployment({
+      preparedDeployment: opts.preparedDeployment,
+      backend: "Cloudflare",
     });
     const response = await this.request("POST", "/v1/sandbox");
     const body = (await response.json()) as { id: string };

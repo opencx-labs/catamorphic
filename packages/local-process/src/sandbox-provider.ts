@@ -8,6 +8,8 @@ import type {
   ExecOpts,
   ExecResult,
   GitCloneOpts,
+  PreparedDeploymentMount,
+  PreparedDeploymentProvider,
   ProcessOutput,
   ReadProcessOutputArgs,
   SandboxCapability,
@@ -26,6 +28,7 @@ import type {
   WriteProcessInputArgs,
 } from "@catamorphic/sandbox";
 import {
+  assertPreparedDeploymentMount,
   assertProcessId,
   assertSandboxResources,
   assertSandboxVolumes,
@@ -54,6 +57,10 @@ import {
   removeDockerResources,
   startDockerProxy,
 } from "./docker-proxy.js";
+import {
+  LocalPreparedDeployments,
+  PREPARED_DIRECTORY,
+} from "./prepared-deployments.js";
 
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
@@ -197,10 +204,34 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
     prune: (args) => this.pruneVolumes(args),
     removeAll: (args) => this.removeAllVolumes(args),
   };
-  /** Its sandboxes and volumes live under its root (ADR 0336). */
+  /**
+   * Its sandboxes, volumes and prepared deployments live under its root
+   * (ADR 0336); the prepared deployments nothing started from for long are
+   * its to remove (ADR 0365).
+   */
   readonly disk: SandboxDiskProvider = {
     paths: async () => [this.root],
+    clean: (args) => this.prepared.clean(args),
   };
+  /**
+   * Prepared deployments (ADR 0365): a sealed tree beside the sandboxes,
+   * and a clone of it in each sandbox that starts from it.
+   */
+  readonly preparedDeployments: PreparedDeploymentProvider = {
+    has: async ({ key }) => this.prepared.has(key),
+    seal: (args) => this.sealPreparedDeployment(args),
+    remove: ({ deploymentArtifactId }) =>
+      this.prepared.remove(deploymentArtifactId),
+  };
+  private readonly prepared: LocalPreparedDeployments;
+  /**
+   * The sandboxes made to prepare a deployment, until they seal it, with
+   * the Bun each installs with.
+   */
+  private readonly preparing = new Map<
+    string,
+    { mount: PreparedDeploymentMount; environment: string }
+  >();
 
   constructor(config?: LocalProcessProviderConfig) {
     this.projectDataDirectory = config?.projectDataDirectory;
@@ -213,10 +244,12 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
         ? [SANDBOX_CAPABILITIES.egressPolicy, SANDBOX_CAPABILITIES.setupNetwork]
         : []),
       SANDBOX_CAPABILITIES.volumes,
+      SANDBOX_CAPABILITIES.preparedDeployments,
     ];
     this.root =
       config?.root ?? path.join(os.tmpdir(), "catamorphic-local-process");
     fs.mkdirSync(this.root, { recursive: true });
+    this.prepared = new LocalPreparedDeployments(this.root);
     this.volumeRoot = path.join(this.root, VOLUME_DIRECTORY);
     this.volumeUsage = new VolumeUsageLog(
       path.join(this.volumeRoot, "usage.json"),
@@ -258,7 +291,10 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       );
     const signIns = this.signInHomes(opts);
     const volumes = homeVolumes(opts.volumes);
+    const prepared = opts.preparedDeployment;
+    if (prepared) assertPreparedDeploymentMount(prepared);
     const id = `local-${crypto.randomUUID().slice(0, 12)}`;
+    let started: SandboxHandle["preparedDeployment"];
     try {
       for (const dir of ["workspace", "home", "tmp"]) {
         fs.mkdirSync(path.join(this.root, id, dir), { recursive: true });
@@ -271,6 +307,22 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
         fs.symlinkSync(signIn.host, link, "dir");
       }
       this.linkVolumes(id, volumes);
+      // A deployment prepared on this machine (ADR 0365): the sandbox that
+      // prepares fills its own directory, which sealing moves out; one
+      // that starts gets its own clone of the sealed tree.
+      if (prepared?.mode === "prepare")
+        this.preparing.set(id, {
+          mount: prepared,
+          environment: await this.bunVersion(),
+        });
+      if (prepared?.mode === "start")
+        started = (await this.prepared.clone({
+          key: prepared.key,
+          destination: this.resolvePath(id, prepared.path),
+          environment: () => this.bunVersion(),
+        }))
+          ? "started"
+          : "absent";
       if (opts.containers) {
         fs.writeFileSync(path.join(this.root, id, CONTAINERS_MARKER), "");
         const plugins = this.docker?.cliPlugins;
@@ -298,7 +350,53 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       await this.destroySandbox(id).catch(() => {});
       throw error;
     }
-    return { id, providerId: id, sandboxType: "execution", status: "started" };
+    return {
+      id,
+      providerId: id,
+      sandboxType: "execution",
+      status: "started",
+      ...(started ? { preparedDeployment: started } : {}),
+    };
+  }
+
+  /**
+   * Seal what a preparing sandbox installed (ADR 0365). Its processes end
+   * first, so nothing an install script left running writes the tree as it
+   * moves, or after.
+   */
+  private async sealPreparedDeployment(args: {
+    sandboxId: string;
+    deploymentArtifactId: string;
+  }): Promise<void> {
+    const preparing = this.preparing.get(args.sandboxId);
+    if (!preparing)
+      throw new Error(
+        `Sandbox '${args.sandboxId}' was not made to prepare a deployment`,
+      );
+    await this.stopSandbox(args.sandboxId);
+    await this.prepared.seal({
+      key: preparing.mount.key,
+      source: this.resolvePath(args.sandboxId, preparing.mount.path),
+      deploymentArtifactId: args.deploymentArtifactId,
+      environment: preparing.environment,
+    });
+    this.preparing.delete(args.sandboxId);
+  }
+
+  /**
+   * The Bun this machine's sandboxes run, read each time: an install's
+   * native builds belong to it, so a copy installed with another is
+   * prepared again (ADR 0365).
+   */
+  private async bunVersion(): Promise<string> {
+    const child = spawn("bun", ["--version"], {
+      env: this.baseEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const answered = await this.collect(child, 10_000).catch(() => undefined);
+    return answered?.exitCode === 0
+      ? `bun ${answered.result.trim()}`
+      : "bun unknown";
   }
 
   async startSandbox(sandboxId: string): Promise<void> {
@@ -355,7 +453,11 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
   private volumesInUse(): Set<string> {
     const keys = new Set<string>();
     for (const entry of fs.readdirSync(this.root, { withFileTypes: true }))
-      if (entry.isDirectory() && entry.name !== VOLUME_DIRECTORY)
+      if (
+        entry.isDirectory() &&
+        entry.name !== VOLUME_DIRECTORY &&
+        entry.name !== PREPARED_DIRECTORY
+      )
         for (const key of this.mountedVolumes(entry.name)) keys.add(key);
     return keys;
   }
@@ -411,6 +513,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
         if (
           entry.isDirectory() &&
           entry.name !== VOLUME_DIRECTORY &&
+          entry.name !== PREPARED_DIRECTORY &&
           this.mountedVolumes(entry.name).length > 0
         )
           await this.destroySandbox(entry.name);
@@ -478,6 +581,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
     }
     fs.rmSync(directory, { recursive: true, force: true });
     this.sandboxes.delete(sandboxId);
+    this.preparing.delete(sandboxId);
     this.stopped.delete(sandboxId);
     this.children.delete(sandboxId);
     this.background.delete(sandboxId);

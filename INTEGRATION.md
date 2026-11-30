@@ -1438,6 +1438,25 @@ enforces egress with a deny-by-default network policy.
 confines, and removes what the sandbox starts. It cannot enforce egress
 unless the host sets `acceptUnenforcedEgress` knowingly.
 
+**Prepared deployments (ADR 0365).** A workflow run on a worker-node
+Allocation has a sandbox of its own. Where the machine's provider lists
+`deployments.prepared`, the deployment is installed once per machine and
+every run's sandbox starts from that copy. The contract is three pieces of
+`SandboxProvider`: `createSandbox({ preparedDeployment: { key, path, mode } })`
+(`prepare` gives one sandbox an empty directory to install into; `start`
+gives a sandbox the sealed copy at the same path, and its handle says
+`absent` when the machine holds none), `preparedDeployments.seal` (ends the
+preparing sandbox and fixes what it installed, whole or not at all), and
+`preparedDeployments.has` / `remove`. Nothing a sandbox does at `path` may
+reach the copy: the container backend mounts a volume read only, and
+`LocalProcessSandboxProvider` gives each sandbox its own clone of the tree.
+A provider that cannot keep that promise omits the capability, and each run
+installs in its own sandbox: `MicrosandboxSandboxProvider`,
+`CloudflareSandboxProvider`, a container machine that runs privileged runc
+containers, and any machine driven through a queue. A custom provider's
+`disk.clean` removes the copies nothing started from for its grace. Runs on
+a static binding share one runtime, which installs once, and do not use it.
+
 ### Managed workspace resources
 
 Hosts that enroll multiple workers can import `WorkerNodesService`,

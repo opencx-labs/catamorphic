@@ -397,7 +397,13 @@ it.skipIf(!process.env.DATABASE_URL)(
       const firstNode: string = health.json().machine.id;
       expect(firstNode).toMatch(/^node\.[0-9a-f-]{36}$/);
       // Nothing durable on disk: no machine identity, database, or origins.
-      expect((await fs.readdir(dir)).sort()).toEqual(["projects", "sandboxes"]);
+      // Only how long this disk's machine ran, which its cleanup counts
+      // before it removes a deployment's prepared copy (ADRs 0336, 0365).
+      expect((await fs.readdir(dir)).sort()).toEqual([
+        "projects",
+        "running-time.json",
+        "sandboxes",
+      ]);
       expect(await fs.readdir(path.join(dir, "sandboxes"))).toEqual([]);
       const node = (id: string) =>
         (servers.at(-1) ?? first).catamorphic.core.db
