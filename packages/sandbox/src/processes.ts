@@ -497,9 +497,10 @@ export function shellSandboxProcesses(args: {
       });
       // Input, when kept open, is a file the writes append to. A relay
       // copies what they append into the process's input pipe; each write
-      // wakes it (a second's poll covers a missed wake). Once the input is
-      // closed it copies the rest and exits, and only then does the process
-      // read end of file, so the last write always arrives.
+      // wakes it (a second's poll covers a missed wake, and a write that
+      // came before the pipes were made, which wakes nothing). Once the
+      // input is closed it copies the rest and exits, and only then does
+      // the process read end of file, so the last write always arrives.
       const input = start.stdin
         ? [
             'mkfifo "$D/stdin.pipe" "$D/stdin.wake"',
@@ -665,9 +666,13 @@ export function shellSandboxProcesses(args: {
                     ]
                   : []),
                 ...(last && write.end ? [': > "$dir/input.closed"'] : []),
-                // Opening the wake pipe read-write never blocks, even
-                // once the relay is gone.
-                'printf x 1<> "$dir/stdin.wake" 2>/dev/null || true',
+                // Only where the process has made its wake pipe: opening
+                // the path would otherwise create a plain file there, and
+                // the process, getting to it later, could no longer make
+                // its pipe. A write that came first is not lost: the relay
+                // reads the input from its start. Opening the pipe
+                // read-write never blocks, even once the relay is gone.
+                'if [ -p "$dir/stdin.wake" ]; then printf x 1<> "$dir/stdin.wake" 2>/dev/null || true; fi',
               ].join("\n"),
             );
           }

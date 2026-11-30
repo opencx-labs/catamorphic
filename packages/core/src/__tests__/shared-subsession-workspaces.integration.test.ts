@@ -71,11 +71,20 @@ const git = async (cwd: string, args: string[]) =>
     ])
   ).stdout.trim();
 
+/** Every try at a replica claim, by the claim's name, as the database saw it. */
+const claimsTried: string[] = [];
 const db = new Kysely<DB>({
   dialect: new PGliteDialect({
     pglite: new PGlite({ extensions: { pgcrypto } }),
   }),
   plugins: [new WithSchemaPlugin("catamorphic_shared_subsessions")],
+  log: (event) => {
+    if (event.level !== "query") return;
+    if (!/^insert into [^ ]*"replica_claims"/.test(event.query.sql)) return;
+    for (const parameter of event.query.parameters)
+      if (typeof parameter === "string" && parameter.includes(":"))
+        claimsTried.push(parameter);
+  },
 });
 const identity: Identity = {
   tenantId: "33333333-3333-4333-8333-333333333333",
@@ -163,10 +172,20 @@ describe("subagents of a server agent (ADR 0322)", () => {
   let pullRequestHead: string;
   let sessions: AgentSessionsService;
   let machine: LocalProcessSandboxProvider;
-  /** Milliseconds each call into a sandbox takes on top of its own. */
-  let sandboxCallMs = 0;
-  /** The calls made into sandboxes while they were slowed, by method. */
-  const sandboxCalls: string[] = [];
+  /**
+   * What a test watches of the calls into one sandbox: each is counted by
+   * its method, and every call of `hold` waits at a gate until the test
+   * opens it, so the test sees who is inside a call at once.
+   */
+  let watch:
+    | {
+        sandboxId: string;
+        calls: string[];
+        hold: string;
+        held: Array<() => void>;
+        open: boolean;
+      }
+    | undefined;
   const allocations = new ExecutionAllocationsService(db);
 
   const session = (id: string) =>
@@ -326,23 +345,38 @@ describe("subagents of a server agent (ADR 0322)", () => {
     machine = ownedSandboxes.track(
       new LocalProcessSandboxProvider({ root: path.join(tmpDir, "machine") }),
     );
-    // The same machine as a worker far away answers: every call into a
-    // sandbox takes `sandboxCallMs` longer. Zero unless a test sets it.
-    const slowed = <T extends object>(target: T): T =>
+    // The machine as a test watches it (`watch`): nothing changes unless a
+    // test asks.
+    const sandboxOfCall = (args: unknown[]) => {
+      const [first] = args;
+      if (typeof first === "string") return first;
+      const named: unknown =
+        typeof first === "object" && first !== null
+          ? Reflect.get(first, "sandboxId")
+          : undefined;
+      return typeof named === "string" ? named : undefined;
+    };
+    const watched = <T extends object>(target: T): T =>
       new Proxy(target, {
         get(inner, property, receiver) {
           const value: unknown = Reflect.get(inner, property, receiver);
           if (property === "processes" && value && typeof value === "object")
-            return slowed(value);
+            return watched(value);
           if (typeof value !== "function") return value;
           return (...args: unknown[]) => {
             const call = () => Reflect.apply(value, inner, args);
-            if (sandboxCallMs === 0 || typeof property !== "string")
+            const watching = watch;
+            if (
+              !watching ||
+              typeof property !== "string" ||
+              sandboxOfCall(args) !== watching.sandboxId
+            )
               return call();
-            sandboxCalls.push(property);
-            return new Promise((resolve) =>
-              setTimeout(resolve, sandboxCallMs),
-            ).then(call);
+            watching.calls.push(property);
+            if (property !== watching.hold || watching.open) return call();
+            return new Promise<void>((resolve) => {
+              watching.held.push(resolve);
+            }).then(call);
           };
         },
       });
@@ -357,7 +391,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
         capabilities: [],
         resources: {},
       },
-      sandboxProvider: slowed(machine),
+      sandboxProvider: watched(machine),
     };
     const projectEnvironments = new ProjectEnvironmentsService(
       db,
@@ -1709,84 +1743,117 @@ describe("subagents of a server agent (ADR 0322)", () => {
     expect(last).toContain("Verdict: approve");
   }, 120_000);
   it("starts a panel of subagents in one prepared workspace together, none waiting behind another", async () => {
+    const PANEL = 12;
+    // What a start that joins a prepared workspace asks of its sandbox: its
+    // status, its attempt's model grant (an upload and a command), and its
+    // runner (the bundle's check, its start file, the process, its input).
+    // A start that prepares the workspace asks more than twice that.
+    // Reading the runner's output goes on for as long as it runs, and is no
+    // part of starting it.
+    const JOIN_CALLS = 7;
     const parent = await sessions.create(identity, projectId, {
       agentId: "coordinator",
       workspace: { ref: "pr" },
     });
     await sessions.sendMessage(identity, projectId, parent.id, "Look around");
-    const CALL_MS = 150;
-    /** Start `count` subagents at once; how long until all of them ran. */
-    const startPanel = async (count: number) => {
-      sandboxCalls.length = 0;
-      sandboxCallMs = CALL_MS;
-      const began = Date.now();
-      try {
-        const children = await Promise.all(
-          Array.from({ length: count }, (_, index) =>
-            sessions.createSubsession(identity, projectId, parent.id, {
-              task: `Review part ${index}`,
-            }),
-          ),
-        );
-        const ids = children.map((child) => child.session.id);
-        const attempts = () =>
-          db
-            .selectFrom("agent_turn_attempts")
-            .select(["session_id", "provider_started_at", "phases"])
-            .where("session_id", "in", ids)
-            .execute();
-        await until(
-          "every subagent's harness started",
-          async () =>
-            (await attempts()).filter((row) => row.provider_started_at)
-              .length === count,
-          120_000,
-        );
-        const started = await attempts();
-        const elapsed =
+    const watching = {
+      sandboxId: await sandboxOf(parent.id),
+      calls: [] as string[],
+      // The first thing a start asks of its sandbox.
+      hold: "getSandboxStatus",
+      held: [] as Array<() => void>,
+      open: false,
+    };
+    const open = () => {
+      watching.open = true;
+      for (const release of watching.held.splice(0)) release();
+    };
+    claimsTried.length = 0;
+    watch = watching;
+    const began = Date.now();
+    try {
+      // Each works for a while, so none reports to its parent (which would
+      // start a turn of the parent's) while the starts are counted.
+      const creating = Promise.all(
+        Array.from({ length: PANEL }, (_, index) =>
+          sessions.createSubsession(identity, projectId, parent.id, {
+            task: `[[wait 3000]] Review part ${index}`,
+          }),
+        ),
+      );
+      // The starts overlap: every one of them is inside its own start,
+      // waiting for the sandbox's answer, before any is let through. Starts
+      // that took the workspace's claim one after another never get here:
+      // the second would wait for the first, which waits at this gate.
+      await until(
+        "every subagent is inside its own start at once",
+        async () => watching.held.length === PANEL,
+        120_000,
+      );
+      expect(watching.held).toHaveLength(PANEL);
+      open();
+      const ids = (await creating).map((child) => child.session.id);
+      const attempts = () =>
+        db
+          .selectFrom("agent_turn_attempts")
+          .select(["session_id", "provider_started_at", "phases"])
+          .where("session_id", "in", ids)
+          .execute();
+      await until(
+        "every subagent's harness started",
+        async () =>
+          (await attempts()).filter((row) => row.provider_started_at).length ===
+          PANEL,
+        120_000,
+      );
+      const started = await attempts();
+      const calls = [...watching.calls];
+      const starting = calls.filter((method) => method !== "readProcessOutput");
+      const tried = claimsTried.filter((name) =>
+        name.startsWith("workspace-setup:"),
+      );
+      // A logged figure, never asserted: how long it took says nothing
+      // certain on a busy machine.
+      console.info(
+        `[workspace-start] ${PANEL} subagents started in ${
           Math.max(
             ...started.map((row) => row.provider_started_at?.getTime() ?? 0),
-          ) - began;
-        const calls = sandboxCalls.length;
-        const methods: Record<string, number> = {};
-        for (const method of sandboxCalls)
-          methods[method] = (methods[method] ?? 0) + 1;
-        sandboxCallMs = 0;
-        await until(
-          "the panel rests",
-          async () => {
-            for (const id of [parent.id, ...ids])
-              if (!(await idle(id))) return false;
-            return true;
-          },
-          120_000,
-        );
-        const waited = started.filter((row) =>
-          JSON.stringify(row.phases).includes("workspace.wait"),
-        ).length;
-        return { elapsed, waited, calls, methods };
-      } finally {
-        sandboxCallMs = 0;
-      }
-    };
-    const few = await startPanel(2);
-    const many = await startPanel(12);
-    console.info(
-      `[workspace-start] 2 subagents: ${few.elapsed} ms, ${few.calls} sandbox calls, ${few.waited} waited; 12 subagents: ${many.elapsed} ms, ${many.calls} sandbox calls, ${many.waited} waited`,
-    );
-    if (process.env.WORK_FANOUT_NUMBERS)
-      await fs.writeFile(
-        process.env.WORK_FANOUT_NUMBERS,
-        JSON.stringify({ few, many }),
+          ) - began
+        } ms with ${calls.length} sandbox calls: ${JSON.stringify(
+          Object.fromEntries(
+            [...new Set(calls)].map((method) => [
+              method,
+              calls.filter((made) => made === method).length,
+            ]),
+          ),
+        )}`,
       );
-    // Nothing changed in the workspace, so nobody waited for it.
-    expect(few.waited).toBe(0);
-    expect(many.waited).toBe(0);
-    // Each start makes its own few calls into the sandbox beside the
-    // others': together they took less than half of what those calls take
-    // one after another, as they ran while every start held the claim.
-    expect(many.elapsed).toBeLessThan((many.calls * CALL_MS) / 2);
-    // And a start costs the same few calls however many start with it.
-    expect(many.calls / 12).toBeLessThanOrEqual(few.calls / 2 + 1);
+      // Nothing changed in the workspace: nobody waited for it, and nobody
+      // so much as tried for its claim.
+      expect(
+        started.filter((row) =>
+          JSON.stringify(row.phases).includes("workspace.wait"),
+        ),
+      ).toEqual([]);
+      expect(tried).toEqual([]);
+      // Each start asked its sandbox for its own few things, however many
+      // started with it, and not for what preparing a workspace asks.
+      expect(calls.filter((method) => method === watching.hold)).toHaveLength(
+        PANEL,
+      );
+      expect(starting.length).toBeLessThanOrEqual(PANEL * JOIN_CALLS);
+      await until(
+        "the panel rests",
+        async () => {
+          for (const id of [parent.id, ...ids])
+            if (!(await idle(id))) return false;
+          return true;
+        },
+        120_000,
+      );
+    } finally {
+      open();
+      watch = undefined;
+    }
   }, 300_000);
 });
