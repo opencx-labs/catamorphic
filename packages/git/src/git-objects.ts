@@ -302,11 +302,20 @@ export async function objectContent(input: {
   return (await reader(input.gitdir, true)).ask(input.name);
 }
 
-/** Stop the Git processes reading a repository that is about to be removed. */
-export function closeObjectReaders(gitdir: string): void {
-  const resolved = path.resolve(gitdir);
-  for (const [key, entry] of readers)
-    if (key.endsWith(`\0${resolved}`)) entry.stop();
+/**
+ * Stop the Git processes reading the repository at `folder`, and any under
+ * it, when the folder is about to be removed. Whoever is waiting for an
+ * answer from one is told it was closed, so this is never for a holder
+ * that is merely done with a repository others may be reading: readers are
+ * shared by everyone who reads a folder, and an idle one stops by itself.
+ */
+export function closeObjectReaders(folder: string): void {
+  const resolved = path.resolve(folder);
+  for (const [key, entry] of readers) {
+    const read = key.slice(key.indexOf("\0") + 1);
+    if (read === resolved || read.startsWith(`${resolved}${path.sep}`))
+      entry.stop();
+  }
 }
 
 /**

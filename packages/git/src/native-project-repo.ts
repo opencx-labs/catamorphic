@@ -8,11 +8,7 @@ import {
 } from "@catamorphic/workflow/project-layout";
 import ignore, { type Ignore } from "ignore";
 import { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
-import {
-  closeObjectReaders,
-  objectContent,
-  objectHeader,
-} from "./git-objects.js";
+import { objectContent, objectHeader } from "./git-objects.js";
 import { hasLocalGit, nativeGit, nativeGitRecords } from "./native-git.js";
 import {
   ensurePersonalFilesExcluded,
@@ -866,8 +862,9 @@ export class NativeProjectRepo implements ProjectRepo {
   }
 
   async dispose(): Promise<void> {
-    // Its reader goes with it: a copy's folder may be removed next.
-    closeObjectReaders(this.repoPath);
+    // The folder's reader is not this holder's to close: every holder of
+    // the folder reads through it, and another may be waiting on it now.
+    // Whoever removes the folder closes it.
     await this.releaseFn();
   }
 }

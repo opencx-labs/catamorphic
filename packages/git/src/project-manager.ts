@@ -8,6 +8,7 @@ import {
   publishedRef,
 } from "@catamorphic/workflow/project-layout";
 import { FsBackend } from "./fs-backend.js";
+import { closeObjectReaders } from "./git-objects.js";
 import { fetchRemote, push } from "./git-sync.js";
 import { discoverLocalFolder, nativeGit } from "./native-git.js";
 import { NativeProjectRepo } from "./native-project-repo.js";
@@ -381,7 +382,11 @@ export class ProjectManager {
     const directory = await fs.mkdtemp(
       path.join(tmpdir(), "catamorphic-checkout-"),
     );
-    const cleanup = () => fs.rm(directory, { recursive: true, force: true });
+    const cleanup = async () => {
+      // Only this checkout reads the folder: its reader goes with it.
+      closeObjectReaders(directory);
+      await fs.rm(directory, { recursive: true, force: true });
+    };
     try {
       const storage = new FsBackend(directory);
       const repoPath = await storage.initProject(args.tenantId, args.projectId);

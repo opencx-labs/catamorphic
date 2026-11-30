@@ -168,6 +168,71 @@ describe("the files of a commit", () => {
     expect(starts).toBeLessThanOrEqual(6);
   });
 
+  it("are still read by one holder of the folder when another is done with it", async () => {
+    // Two requests at once open the same project folder, as two chats
+    // created together do. Both read through the folder's one reader.
+    const other = new NativeProjectRepo("project", repoPath, async () => {});
+    const names = [...contents.keys()];
+    // The reader is running, so each read below is asked of it at once.
+    await repo.readBlobAtRef(first, names[0] ?? "");
+    const reading = Promise.all(
+      names.map((name) => repo.readBlobAtRef(first, name)),
+    );
+    // Every read has been asked and none answered: answers need the event
+    // loop, and these turns never leave the current one.
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+    await other.dispose();
+    const read = await reading;
+    expect(
+      read.map((bytes) => new TextDecoder().decode(bytes ?? undefined)),
+    ).toEqual([...contents.values()]);
+    // And after it, without a reader that was closed under the folder.
+    expect(await repo.readAllFilesAtRef(first)).toEqual(
+      Object.fromEntries(contents),
+    );
+  });
+
+  it("are read by many holders of the folder at once, each done as it finishes", async () => {
+    const rounds = Array.from({ length: 30 }, async (_, index) => {
+      const holder = new NativeProjectRepo("project", repoPath, async () => {});
+      try {
+        const name = `src/group-${index % 4}/file-${index}.ts`;
+        const [one, all] = await Promise.all([
+          holder.readBlobAtRef(first, name),
+          holder.readAllFilesAtRef(second),
+        ]);
+        return [
+          new TextDecoder().decode(one ?? undefined),
+          Object.keys(all).length,
+        ];
+      } finally {
+        await holder.dispose();
+      }
+    });
+    expect(await Promise.all(rounds)).toEqual(
+      Array.from({ length: 30 }, (_, index) => [
+        `// ${index}\n`,
+        ORDINARY + ODD_NAMES.length,
+      ]),
+    );
+  });
+
+  it("stop being read from a folder that is removed, and from any under it", async () => {
+    await repo.readBlobAtRef(first, "src/group-0/file-0.ts");
+    const reading = repo.readBlobAtRef(first, "src/group-1/file-1.ts");
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+    // The folder above the repository is going: its readers are closed.
+    closeObjectReaders(directory);
+    await expect(reading).rejects.toThrow("The object reader was closed");
+    // A folder beside it with a longer name is another folder.
+    await repo.readBlobAtRef(first, "src/group-0/file-0.ts");
+    const kept = repo.readBlobAtRef(first, "src/group-1/file-1.ts");
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+    closeObjectReaders(`${repoPath}-other`);
+    closeObjectReaders(path.join(repoPath, "src"));
+    expect(new TextDecoder().decode((await kept) ?? undefined)).toBe("// 1\n");
+  });
+
   it("a name that reads like an answer is not taken for one by the reader", async () => {
     const reader = await openObjectReader({ gitdir: repoPath, contents: true });
     try {
