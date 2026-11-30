@@ -205,7 +205,9 @@ the server's sandbox backend, shown as the capability `deployments.prepared`:
   lives (measured on ext4: about 15 ms for a 6 MB tree of a thousand files,
   about half a second for 467 MB of 23,000 files).
   The tree runs at another absolute path than it was installed at, so a
-  dependency whose install bakes its own path in will not find it.
+  dependency whose install bakes its own path in will not find it. The
+  prepared trees are under `sandboxes/.prepared` in the data folder, and
+  that folder can be removed with an ordinary recursive remove.
 - **Containers** (gVisor, or runc without privileged containers): the copy is
   a Docker volume mounted read only in every run's sandbox. Nothing is
   copied, and no run can write it, whatever it runs as.

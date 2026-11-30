@@ -57,7 +57,7 @@ describe("prepared deployments on a local-process machine (ADR 0365)", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const sealedTree = () => path.join(root, ".prepared", KEY);
+  const sealedTree = () => path.join(root, ".prepared", KEY, "tree");
   const prepare = async (artifactId = "artifact-1") => {
     const sandbox = await machine.createSandbox({
       preparedDeployment: { key: KEY, path: PROJECT, mode: "prepare" },
@@ -242,8 +242,7 @@ describe("prepared deployments on a local-process machine (ADR 0365)", () => {
 
   it("counts a copy only while its tree is on the disk: a lost one is prepared again", async () => {
     await prepare();
-    // The machine's disk was replaced; a new process finds its record gone.
-    fs.chmodSync(sealedTree(), 0o700);
+    // The machine's disk lost the tree; its record still names it.
     fs.renameSync(sealedTree(), path.join(root, "lost"));
     const restarted = owned.track(new LocalProcessSandboxProvider({ root }));
 
@@ -375,6 +374,65 @@ describe("prepared deployments on a local-process machine (ADR 0365)", () => {
     expect(from).toContain(path.join(sandbox.id, "workspace"));
     expect(from).not.toContain(preparing.id);
   }, 60_000);
+
+  it("leaves a machine's data folder removable with a copy in it, and gives each clone the install's modes back", async () => {
+    await prepare();
+    const sandbox = await start();
+
+    // The sealed tree's files are read only, as the install left them, and
+    // its folders are their owner's to remove.
+    const modeOf = (file: string) => fs.statSync(file).mode & 0o777;
+    expect(
+      modeOf(path.join(sealedTree(), ".work/workflows/review.ts")) & 0o222,
+    ).toBe(0);
+    expect(modeOf(path.join(sealedTree(), ".work/node_modules")) & 0o700).toBe(
+      0o700,
+    );
+    // The clone has the folders' own modes again: nothing there is
+    // writable, by anyone, as in the sandbox that installed.
+    const clone = path.join(
+      root,
+      sandbox.id,
+      "workspace/deployments/artifact-1/project",
+    );
+    for (const folder of ["", ".work", ".work/node_modules/left-pad"])
+      expect(modeOf(path.join(clone, folder)) & 0o222).toBe(0);
+    expect(
+      modeOf(path.join(clone, ".work/node_modules/left-pad/index.js")) & 0o222,
+    ).toBe(0);
+
+    // An operator removes the data folder, or a test its temporary one,
+    // with a plain recursive remove once its sandboxes are gone.
+    await machine.destroySandbox(sandbox.id);
+    expect(await machine.preparedDeployments.has({ key: KEY })).toBe(true);
+    fs.rmSync(root, { recursive: true });
+    expect(fs.existsSync(root)).toBe(false);
+    fs.mkdirSync(root);
+  });
+
+  it("never removes a copy while a sandbox is being given its clone", async () => {
+    await prepare();
+
+    // The clone has begun; cleanup and retirement arrive before it ends.
+    const starting = start();
+    const cleaned = machine.disk.clean?.({ graceMs: 0 });
+    const removed = machine.preparedDeployments.remove({
+      deploymentArtifactId: "artifact-1",
+    });
+
+    expect(await cleaned).toEqual([]);
+    expect(await removed).toEqual([]);
+    const sandbox = await starting;
+    expect(sandbox.preparedDeployment).toBe("started");
+    expect(await exec(sandbox.id, "cat .work/workflows/review.ts")).toEqual({
+      exitCode: 0,
+      output: "export const review = 1;",
+    });
+    // Once no clone is being made, the unused copy goes.
+    expect(await machine.disk.clean?.({ graceMs: 0 })).toEqual([
+      `Removed 1 unused prepared deployment: ${KEY}`,
+    ]);
+  });
 
   it("refuses a key or a path that is not a prepared deployment's", async () => {
     await expect(

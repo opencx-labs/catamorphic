@@ -47,6 +47,9 @@ guarantee:
   sandbox gets its own clone of it: copy-on-write where the filesystem has
   it (APFS, Btrfs, XFS), a plain copy otherwise. A run that writes its
   project directory, `node_modules`, or through a link writes its clone.
+  The sealed tree keeps its files read only and its folders removable by
+  their owner, so removing a data folder never fails on a copy; each clone
+  gets the folders' modes back.
   As ADR 0047 says, a local process can still write any file of the
   server's user if it goes looking.
 - **Microsandbox, Cloudflare, machines driven from afar**: not offered.

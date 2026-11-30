@@ -211,7 +211,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
    */
   readonly disk: SandboxDiskProvider = {
     paths: async () => [this.root],
-    clean: async (args) => this.prepared.clean(args),
+    clean: (args) => this.prepared.clean(args),
   };
   /**
    * Prepared deployments (ADR 0365): a sealed tree beside the sandboxes,
@@ -220,7 +220,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
   readonly preparedDeployments: PreparedDeploymentProvider = {
     has: async ({ key }) => this.prepared.has(key),
     seal: (args) => this.sealPreparedDeployment(args),
-    remove: async ({ deploymentArtifactId }) =>
+    remove: ({ deploymentArtifactId }) =>
       this.prepared.remove(deploymentArtifactId),
   };
   private readonly prepared: LocalPreparedDeployments;
@@ -363,7 +363,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
         `Sandbox '${args.sandboxId}' was not made to prepare a deployment`,
       );
     await this.stopSandbox(args.sandboxId);
-    this.prepared.seal({
+    await this.prepared.seal({
       key: mount.key,
       source: this.resolvePath(args.sandboxId, mount.path),
       deploymentArtifactId: args.deploymentArtifactId,
