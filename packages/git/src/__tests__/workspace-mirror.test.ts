@@ -152,6 +152,8 @@ describe("workspace refs (ADR 0178)", () => {
   });
 
   it("rebases a session's checkpoints onto a new base, and undoes a conflicting rebase", async () => {
+    // A name Git would quote and escape where it prints names in lines.
+    const readme = 'read "me" \uFFFD.md';
     await nativeGit(work, ["checkout", "-q", "-b", "feature"]);
     const first = await commit({ "app.ts": "two\n" }, "First push");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
@@ -188,7 +190,7 @@ describe("workspace refs (ADR 0178)", () => {
       author: { name: "Agent", email: "agent@example.test" },
     });
 
-    const second = await commit({ "readme.md": "hello again\n" }, "Second");
+    const second = await commit({ [readme]: "hello again\n" }, "Second");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
     await fetchIntoMirror({
       mirrorPath,
@@ -208,8 +210,8 @@ describe("workspace refs (ADR 0178)", () => {
     expect(rebased).toEqual({ status: "moved", head: second });
     const moved = await manager.openSession(args);
     expect(await moved.readFile("notes.md")).toBe("review notes\n");
-    expect(await moved.readFile("readme.md")).toBe("hello again\n");
-    await moved.writeFile("readme.md", "session edit\n");
+    expect(await moved.readFile(readme)).toBe("hello again\n");
+    await moved.writeFile(readme, "session edit\n");
     await moved.dispose();
     await manager.checkpointSession({
       ...args,
@@ -218,7 +220,7 @@ describe("workspace refs (ADR 0178)", () => {
       author: { name: "Agent", email: "agent@example.test" },
     });
 
-    const third = await commit({ "readme.md": "upstream edit\n" }, "Third");
+    const third = await commit({ [readme]: "upstream edit\n" }, "Third");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
     await fetchIntoMirror({
       mirrorPath,
@@ -241,13 +243,13 @@ describe("workspace refs (ADR 0178)", () => {
     expect(conflict).toEqual({
       status: "conflict",
       head: second,
-      files: ["readme.md"],
+      files: [readme],
     });
     const unchanged = await manager.openSession(args);
     expect(await unchanged.resolveRef("HEAD")).toBe(headBefore);
     await unchanged.dispose();
     const kept = await manager.openSession(args);
-    expect(await kept.readFile("readme.md")).toBe("session edit\n");
+    expect(await kept.readFile(readme)).toBe("session edit\n");
     expect((await kept.status()).dirty).toBe(false);
     await kept.dispose();
   });
