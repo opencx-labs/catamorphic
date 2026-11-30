@@ -9,11 +9,11 @@ import {
 import ignore, { type Ignore } from "ignore";
 import { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 import {
-  hasLocalGit,
-  nativeGit,
-  nativeGitBytes,
-  nativeGitRecords,
-} from "./native-git.js";
+  closeObjectReaders,
+  objectContent,
+  objectHeader,
+} from "./git-objects.js";
+import { hasLocalGit, nativeGit, nativeGitRecords } from "./native-git.js";
 import {
   ensurePersonalFilesExcluded,
   isPersonalFile,
@@ -29,6 +29,7 @@ import {
   assertObjectId,
   assertResolvableRef,
   assertValidRefName,
+  isObjectId,
 } from "./ref-names.js";
 import type {
   BranchInfo,
@@ -702,20 +703,27 @@ export class NativeProjectRepo implements ProjectRepo {
   async listBlobsAtRef(
     ref: string,
     opts?: { prefix?: string },
-  ): Promise<Array<{ path: string; oid: string }>> {
+  ): Promise<Array<{ path: string; oid: string; size: number }>> {
     const sha = await this.resolveRef(ref);
+    // One listing names every file, its object and its size: nothing
+    // below starts a Git of its own for a file.
     const listed = await nativeGitRecords(this.repoPath, [
       "ls-tree",
       "-r",
       "-z",
+      "-l",
       sha,
       ...(opts?.prefix ? ["--", opts.prefix] : []),
     ]);
     return listed.filter(Boolean).flatMap((entry) => {
+      // `<mode> <type> <id> <size, padded>`, a tab, then the path as it is.
       const tab = entry.indexOf("\t");
-      const [, type, oid] = entry.slice(0, tab).split(" ");
-      return type === "blob" && oid && !isPersonalFile(entry.slice(tab + 1))
-        ? [{ path: entry.slice(tab + 1), oid }]
+      const [, type, oid, size] = entry.slice(0, tab).split(/ +/);
+      return type === "blob" &&
+        oid &&
+        /^\d+$/.test(size ?? "") &&
+        !isPersonalFile(entry.slice(tab + 1))
+        ? [{ path: entry.slice(tab + 1), oid, size: Number(size) }]
         : [];
     });
   }
@@ -725,25 +733,49 @@ export class NativeProjectRepo implements ProjectRepo {
     options?: { maxBytes?: number },
   ): Promise<Uint8Array | null> {
     assertSafePath(filePath);
-    const sha = await this.resolveRef(ref);
-    const size = await nativeGit(this.repoPath, [
-      "cat-file",
-      "-s",
-      `${sha}:${filePath}`,
-    ]).then(
-      (value) => Number(value.trim()),
-      () => null,
-    );
-    if (size === null) return null;
-    if (options?.maxBytes !== undefined && size > options.maxBytes)
+    // A full id names its commit already; anything else is resolved once.
+    // No file's name holds a NUL: Git could not be asked for one.
+    if (filePath.includes("\0")) return null;
+    const sha = isObjectId(ref) ? ref : await this.resolveRef(ref);
+    // Asked of the repository's long-lived reader: a caller that reads
+    // many files starts no Git for each. The reader takes one name a
+    // line, so a path with a line break in it is turned into its id first.
+    const name = filePath.includes("\n")
+      ? await nativeGit(this.repoPath, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "--end-of-options",
+          `${sha}:${filePath}`,
+        ]).then(
+          (id) => id.trim(),
+          () => null,
+        )
+      : `${sha}:${filePath}`;
+    if (!name) return null;
+    const found = await objectHeader({ gitdir: this.repoPath, name });
+    // A folder or a nested repository at that path is not a file.
+    if (found?.type !== "blob") return null;
+    if (options?.maxBytes !== undefined && found.size > options.maxBytes)
       throw new Error(
         `Project file '${filePath}' exceeds the ${options.maxBytes}-byte snapshot limit`,
       );
-    if (size > 64 * 1024 * 1024)
+    if (found.size > 64 * 1024 * 1024)
       throw new Error(
         "This file exceeds the 64 MB document limit. Open it from its folder.",
       );
-    return nativeGitBytes(this.repoPath, ["show", `${sha}:${filePath}`]);
+    return this.blob(found.oid, found.size);
+  }
+
+  /** A blob's bytes by id, from the repository's long-lived reader. */
+  private async blob(oid: string, size: number): Promise<Uint8Array | null> {
+    const object = await objectContent({
+      gitdir: this.repoPath,
+      name: oid,
+      size,
+      maxBytes: Math.max(size, 1),
+    });
+    return object?.type === "blob" ? object.data : null;
   }
   async readAllFilesAtRef(
     ref: string,
@@ -764,18 +796,15 @@ export class NativeProjectRepo implements ProjectRepo {
   ): Promise<Record<string, string>> {
     const sha = await this.resolveRef(ref);
     const blobs = await this.listBlobsAtRef(sha, opts);
-    const byPath = new Map(blobs.map((entry) => [entry.path, entry.oid]));
+    const byPath = new Map(blobs.map((entry) => [entry.path, entry]));
     return readFileSnapshot({
       paths: blobs.map((entry) => entry.path),
       options: { maxFileBytes: 2 * 1024 * 1024, ...options },
       read: async (file, maxBytes) => {
-        const oid = byPath.get(file);
-        if (!oid) return null;
-        const size = Number(
-          (await nativeGit(this.repoPath, ["cat-file", "-s", oid])).trim(),
-        );
-        if (size > maxBytes) return null;
-        const bytes = await this.readBlobAtRef(sha, file, { maxBytes });
+        const entry = byPath.get(file);
+        if (!entry || entry.size > maxBytes) return null;
+        // By the id the listing gave, whatever the file is called.
+        const bytes = await this.blob(entry.oid, entry.size);
         if (!bytes || bytes.includes(0)) return null;
         try {
           return new TextDecoder("utf8", { fatal: true }).decode(bytes);
@@ -837,6 +866,8 @@ export class NativeProjectRepo implements ProjectRepo {
   }
 
   async dispose(): Promise<void> {
+    // Its reader goes with it: a copy's folder may be removed next.
+    closeObjectReaders(this.repoPath);
     await this.releaseFn();
   }
 }

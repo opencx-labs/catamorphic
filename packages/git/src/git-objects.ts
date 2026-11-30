@@ -15,6 +15,9 @@ function isObjectType(value: string): value is GitObjectType {
   return OBJECT_TYPES.includes(value);
 }
 
+/** The first line of an answer that holds an object: its id, type and size. */
+const ANSWER = /^([0-9a-f]{40}|[0-9a-f]{64}) (blob|tree|commit|tag) (\d+)$/;
+
 /** What one `git cat-file --batch` answer says about an object. */
 export interface ObjectAnswer {
   oid: string;
@@ -186,9 +189,13 @@ class ObjectReader {
       const line = this.take(end + 1)
         .subarray(0, end)
         .toString("utf8");
-      const [oid = "", type = "", size = ""] = line.split(" ");
+      // An answer is exactly `<id> <type> <size>`. Anything else says the
+      // name is not one object (`<name> missing`, `ambiguous`, a
+      // submodule), and nothing follows it. The name is the asker's: one
+      // such as `<commit>:notes/a blob 12` must never be read as a header
+      // whose content is then waited for.
+      const [, oid = "", type = "", size = ""] = ANSWER.exec(line) ?? [];
       if (!isObjectType(type)) {
-        // `<name> missing`, or a name Git could not read as one object.
         this.settle(null);
         return true;
       }
@@ -274,18 +281,24 @@ export async function objectHeader(input: {
 /**
  * An object's content in the repository at `gitdir`, or null when absent.
  * Its size is asked first: one over `maxBytes` (see
- * {@link OBJECT_MAX_BYTES}) is refused before a byte of it is read.
+ * {@link OBJECT_MAX_BYTES}) is refused before a byte of it is read. A
+ * caller that already has the size from Git (a tree's listing) passes it
+ * as `size`, and it is not asked again.
  */
 export async function objectContent(input: {
   gitdir: string;
   name: string;
   maxBytes?: number;
+  size?: number;
 }): Promise<ObjectAnswer | null> {
   const maxBytes = input.maxBytes ?? OBJECT_MAX_BYTES;
-  const header = await objectHeader(input);
-  if (!header) return null;
-  if (header.size > maxBytes)
-    throw new ObjectTooLargeError(header.oid, header.size, maxBytes);
+  if (input.size === undefined) {
+    const header = await objectHeader(input);
+    if (!header) return null;
+    if (header.size > maxBytes)
+      throw new ObjectTooLargeError(header.oid, header.size, maxBytes);
+  } else if (input.size > maxBytes)
+    throw new ObjectTooLargeError(input.name, input.size, maxBytes);
   return (await reader(input.gitdir, true)).ask(input.name);
 }
 
