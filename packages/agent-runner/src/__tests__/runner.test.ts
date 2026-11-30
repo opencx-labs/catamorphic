@@ -313,6 +313,69 @@ describe("attempt runner", () => {
     expect(JSON.stringify(events())).toContain("Steered: also this");
   });
 
+  it("works until it hears what its step waits for, steered in or in its input", async () => {
+    const { runner, until, events, answerCalls } = harness();
+    runner.send({
+      id: "start",
+      command: {
+        kind: "start",
+        attempt: attempt("[[until-heard the verdict]] waiting"),
+      },
+    });
+    await until(() => {
+      answerCalls();
+      return events().some((event) => event.type === "status");
+    });
+    const completed = () =>
+      events().some((event) => event.type === "turn.completed");
+    // Something else steered in is taken, and the step waits on.
+    runner.send({
+      id: "steer:1",
+      command: {
+        kind: "steer",
+        input: { itemId: "other", text: "something else", attachments: [] },
+      },
+    });
+    await until(() => {
+      answerCalls();
+      return events().some((event) => event.type === "input.consumed");
+    });
+    expect(completed()).toBe(false);
+    runner.send({
+      id: "steer:2",
+      command: {
+        kind: "steer",
+        input: { itemId: "said", text: "here is the verdict", attachments: [] },
+      },
+    });
+    await until(() => {
+      answerCalls();
+      return completed();
+    });
+    expect(
+      events().find((event) => event.type === "turn.completed"),
+    ).toMatchObject({ status: "completed" });
+    expect(JSON.stringify(events())).toContain("Steered: here is the verdict");
+
+    // Its own input saying it already: the step does not wait. The step's
+    // own words are no part of what the input says.
+    const carried = harness();
+    carried.runner.send({
+      id: "start",
+      command: {
+        kind: "start",
+        attempt: attempt("[[until-heard the verdict]] the verdict came first"),
+      },
+    });
+    await carried.until(() => {
+      carried.answerCalls();
+      return carried.events().some((event) => event.type === "turn.completed");
+    });
+    expect(
+      carried.events().find((event) => event.type === "turn.completed"),
+    ).toMatchObject({ status: "completed" });
+  });
+
   it("refuses a steer when no turn is running", async () => {
     const { runner, frames, until } = harness();
     runner.send({
