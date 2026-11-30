@@ -20,6 +20,7 @@ import {
   removeE2eDirectory,
 } from "./harness.js";
 import { electronLaunchArgs } from "./harness-args.js";
+import { describeNativePointer } from "./native-pointer.js";
 import { addSidebarSections } from "./sidebar-config.js";
 
 const requireFromTest = createRequire(import.meta.url);
@@ -409,10 +410,31 @@ it("renders an interactive project app without exposing the shell bridge or broa
   // the app never hears it (twice in CI, the probe left at "Ready"): the
   // window is made key first.
   await focusWindow(handle);
+  // What each side saw of the pointer, for a press that is never let go:
+  // the app's document, the window around its frame, and (below) the OS.
+  const record = (subject: string) => `
+    const since = performance.now();
+    const seen = [];
+    for (const type of ['pointerover', 'pointerout', 'pointermove', 'pointerdown', 'pointerup'])
+      addEventListener(type, (event) => {
+        const target = ${subject};
+        const entry = Math.round(performance.now() - since) + 'ms ' + type + ' ' + target + ' ' + Math.round(event.clientX) + ',' + Math.round(event.clientY);
+        // One line for a run of moves over the same thing.
+        if (type === 'pointermove' && seen.at(-1)?.includes(' pointermove ' + target + ' ')) seen.pop();
+        seen.push(entry);
+        if (seen.length > 12) seen.shift();
+      }, true);`;
   await guest.eval(`(() => { window.__probeUnderPointer = false;
     const button = document.querySelector('#probe-button');
     for (const type of ['pointerover', 'pointermove'])
       button.addEventListener(type, () => { window.__probeUnderPointer = true; });
+    ${record("event.target === button ? 'the probe button' : (event.target?.tagName ?? String(event.target)).toLowerCase()")}
+    window.__probeSeen = seen;
+    return true; })()`);
+  await handle.eval(`(() => {
+    const frame = () => document.querySelector('iframe[src^="work-guest:"]');
+    ${record("event.target === frame() ? 'the app frame' : (event.target?.tagName ?? String(event.target)).toLowerCase()")}
+    window.__probeWindowSeen = seen;
     return true; })()`);
   const point = await guest.waitFor<{ x: number; y: number }>(
     `(() => { const button=document.querySelector('#probe-button'); const r=button.getBoundingClientRect();
@@ -438,19 +460,51 @@ it("renders an interactive project app without exposing the shell bridge or broa
   // when the pointer is already at its target (an earlier test on the same
   // display can leave it there), and the app would never hear it arrive.
   await handle.movePointer({ x: offset.x + 4, y: offset.y + 4 });
+  const target = { x: point.x + offset.x, y: point.y + offset.y };
+  const pointerRecord = async () => ({
+    aimedAt: target,
+    app: await guest
+      .eval(`(() => { const button = document.querySelector('#probe-button'); const r = button.getBoundingClientRect();
+        return { seen: window.__probeSeen, hovered: button.matches(':hover'), button: [r.x, r.y, r.width, r.height].map(Math.round).join(' '),
+          focused: document.hasFocus(), visibility: document.visibilityState }; })()`)
+      .catch(String),
+    window: await handle
+      .eval(`(async () => { const frame = document.querySelector('iframe[src^="work-guest:"]'); const r = frame?.getBoundingClientRect();
+        const under = document.elementFromPoint(${target.x}, ${target.y});
+        return { seen: window.__probeWindowSeen, under: under === frame ? 'the app frame' : (under?.tagName ?? String(under)).toLowerCase(),
+          frame: r ? [r.x, r.y, r.width, r.height].map(Math.round).join(' ') : null,
+          focused: document.hasFocus(), visibility: document.visibilityState,
+          native: await window.catamorphicDesktop.devWindow('get').then(({ focused, visible, contentBounds }) => ({ focused, visible, contentBounds })) }; })()`)
+      .catch(String),
+    // Its coordinates are the screen's: the window's content starts at
+    // `native.contentBounds`.
+    screen: await describeNativePointer().then(
+      (text): unknown => {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return text;
+        }
+      },
+      (error: unknown) => String(error),
+    ),
+  });
   // Pressed only once the app has seen the OS pointer arrive over the
   // button, so the press goes where the move went.
-  await handle.clickPointer(
-    { x: point.x + offset.x, y: point.y + offset.y },
-    {
-      beforePress: async () => {
-        await guest.waitFor(
+  await handle.clickPointer(target, {
+    beforePress: async () => {
+      await guest
+        .waitFor(
           "window.__probeUnderPointer === true || document.querySelector('#probe-button').matches(':hover')",
           { label: "the app sees the OS pointer over the probe button" },
-        );
-      },
+        )
+        .catch(async (error: unknown) => {
+          throw new Error(
+            `${error instanceof Error ? error.message : String(error)}; ${JSON.stringify(await pointerRecord())}`,
+          );
+        });
     },
-  );
+  });
   await guest.waitFor(
     "document.querySelector('#probe-result')?.textContent === 'The isolated app is interactive'",
   );
@@ -460,6 +514,12 @@ it("renders an interactive project app without exposing the shell bridge or broa
     ),
   ).toEqual({ clicks: "1", trusted: "true" });
   const artifacts = process.env.CATAMORPHIC_E2E_ARTIFACTS_DIR ?? directory;
+  // Kept on every run: what a press that lands looks like from each side,
+  // beside the next one that does not.
+  fs.writeFileSync(
+    path.join(artifacts, "electron-security-pointer.json"),
+    JSON.stringify(await pointerRecord(), null, 2),
+  );
   await handle.screenshot(path.join(artifacts, "electron-security-app.png"));
 });
 
