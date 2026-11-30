@@ -826,4 +826,56 @@ describe("session operations", () => {
       }),
     ).rejects.toThrow("Unknown cursor");
   }, 60_000);
+
+  it("answers a turn that settled between a wait's last look and its answer", async () => {
+    const quiet = await settle(await start("quiet"));
+    const slow = await start("[[wait 2000]] slow");
+    expect(slow.state).toBe("working");
+    const sessionIds = [quiet.sessionId, slow.sessionId];
+    // The wait's time runs out while the turn works: its last look finds
+    // no chat. Its read of the states is held until the turn has settled.
+    const states = sessions.states.bind(sessions);
+    const waitFor = sessions.waitFor.bind(sessions);
+    const looked: Array<string | null> = [];
+    const look = vi
+      .spyOn(sessions, "waitFor")
+      .mockImplementationOnce(async (who, input) => {
+        const hit = await waitFor(who, input);
+        looked.push(hit);
+        return hit;
+      });
+    const read = vi
+      .spyOn(sessions, "states")
+      .mockImplementationOnce(async (who, input) => {
+        await waitFor(who, {
+          sessions: [{ projectId, sessionId: slow.sessionId }],
+          timeoutMs: 30_000,
+        });
+        return states(who, input);
+      });
+    const answer = await run<
+      SessionState & { others?: Array<{ sessionId: string }> }
+    >("session_wait", {
+      sessionIds,
+      cursor: `${quiet.sessionId}:${quiet.cursor},${slow.sessionId}:${slow.cursor}`,
+      timeoutSeconds: 1,
+    });
+    look.mockRestore();
+    read.mockRestore();
+    expect(looked).toEqual([null]);
+    // The answer agrees with the state it carries: the chat settled past
+    // the caller's cursor, so it is the one answered and it changed. Said
+    // unchanged, its newest cursor would never be moved past again.
+    expect(answer).toMatchObject({
+      sessionId: slow.sessionId,
+      state: "idle",
+      changed: true,
+      others: [{ sessionId: quiet.sessionId, state: "idle" }],
+    });
+    expect(answer.reply).toContain("slow");
+    const newest = await run("session_read", { sessionId: slow.sessionId });
+    expect(answer.cursor).toBe(
+      `${quiet.sessionId}:${quiet.cursor},${slow.sessionId}:${newest.cursor}`,
+    );
+  }, 60_000);
 });

@@ -1071,7 +1071,7 @@ export class SessionOperationsService {
         ...(cursor !== undefined ? { after: cursor } : {}),
       });
     }
-    const hit = await this.sessions.waitFor(input.identity, {
+    const named = await this.sessions.waitFor(input.identity, {
       sessions,
       timeoutMs: (args.timeoutSeconds ?? SESSION_WAIT_DEFAULT_SECONDS) * 1_000,
       ...(input.signal ? { signal: input.signal } : {}),
@@ -1080,12 +1080,25 @@ export class SessionOperationsService {
       sessions,
       detail: true,
     });
-    const first = states.find((state) => state.sessionId === hit) ?? states[0];
+    // The answer agrees with the states it carries: a turn that settles
+    // between the wait's last look and this read needs its caller by the
+    // wait's own rule (no longer working, past the position the caller
+    // saw). Said unchanged, its newest cursor would never be moved past.
+    const hit =
+      states.find((state) => state.sessionId === named) ??
+      states.find((state) => {
+        const seen = after.get(state.sessionId);
+        return (
+          state.state !== "working" &&
+          (seen === undefined || Number(state.cursor) > seen)
+        );
+      });
+    const first = hit ?? states[0];
     if (!first) throw new AgentSessionNotFoundError(args.sessionIds[0] ?? "");
     const others = states.filter((state) => state !== first);
     return json({
       ...first,
-      changed: hit !== null,
+      changed: hit !== undefined,
       // One cursor covers every watched chat: pass it back as it is.
       cursor:
         states.length === 1
