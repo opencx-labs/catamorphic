@@ -638,10 +638,7 @@ function SignInRow({
         </>
       ) : (
         <>
-          <p
-            className="min-w-0 flex-1 truncate text-xs text-fg-muted"
-            title={made?.image ?? undefined}
-          >
+          <p className="min-w-0 flex-1 truncate text-xs text-fg-muted">
             {name} {signedIn ? "signed in" : "not signed in"}
             {signedIn && made ? (
               <span className="text-fg-faint"> with {made.name}</span>

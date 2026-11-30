@@ -617,8 +617,9 @@ describe("RemoteEnvironmentModal: your machines", () => {
     expect(signInRow("codex")?.textContent).toContain(
       "Codex signed in with dev",
     );
-    expect(signInRow("codex")?.querySelector("p")?.getAttribute("title")).toBe(
-      "ghcr.io/acme/dev:1",
+    // No native tooltip (the design lint): the Environment's name says it.
+    expect(signInRow("codex")?.querySelector("p")?.hasAttribute("title")).toBe(
+      false,
     );
   });
 
