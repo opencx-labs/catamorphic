@@ -1,8 +1,13 @@
-import type { Identity, WorkerNode } from "@catamorphic/core";
+import type {
+  Identity,
+  SignInEnvironment,
+  WorkerNode,
+} from "@catamorphic/core";
 import {
   accessTier,
   MACHINE_CAPABILITIES,
   parseSignInCapability,
+  SIGN_IN_HARNESSES,
   type SignInHarness,
   signInCapability,
 } from "@catamorphic/sandbox";
@@ -18,9 +23,11 @@ import {
   type HarnessSignInStatus,
   HarnessSignInStatusSchema,
   type HarnessSignIns,
+  type SignInSandbox,
 } from "./harness-sign-ins.js";
 import { WORKER_NODE_PREFIX } from "./machine-store.js";
 import { nodeAccess } from "./placement.js";
+import type { SignInMade, SignInStore } from "./sign-in-store.js";
 
 /*
  * A member's own machines, as the app shows them for Claude Code and Codex
@@ -49,7 +56,34 @@ export interface MemberMachine {
   reason: string | null;
   /** Whether the member is signed in to each harness on this machine. */
   signIns: Record<SignInHarness, MemberSignInState>;
+  /**
+   * How each sign-in there was made (ADR 0363): the Environment and image
+   * it was begun with. A turn in any Environment on the machine uses it.
+   */
+  made: Partial<Record<SignInHarness, SignInMade>>;
+  /**
+   * The project's Environments a sign-in here may be made with, when the
+   * list was asked for a project: ones that allow personal credentials,
+   * that the member may use, and that this machine serves.
+   */
+  environments?: Array<{ name: string; image: string | null }>;
 }
+
+/** A sign-in begun on a machine that was stopped: it is starting (ADR 0363). */
+export interface MachineStarting {
+  state: "starting";
+}
+
+/**
+ * Where a machine of the member's own does not serve yet, so a sign-in
+ * there waits for it to start instead of failing (ADR 0363).
+ */
+const NOT_YET_SERVING: ReadonlySet<MachineState> = new Set([
+  "starting",
+  "stopping",
+  "stopped",
+  "resuming",
+]);
 
 /** The machine is not one the member may sign in on. */
 export class NotYourMachineError extends Error {
@@ -82,17 +116,51 @@ export class MemberMachines {
         nodeId: string;
         request: HarnessSignInRequest;
       }) => Promise<unknown>;
+      /** A project's Environments as a sign-in reads them (ADR 0363). */
+      environments: {
+        signInEnvironments(args: {
+          identity: Identity;
+          projectId: string;
+        }): Promise<SignInEnvironment[]>;
+        signInSandbox(args: {
+          identity: Identity;
+          projectId: string;
+          environment: string;
+        }): Promise<SignInEnvironment & { sandbox: SignInSandbox }>;
+      };
+      /** Sign-ins waiting for their machine, and how each was made. */
+      signIns: Pick<
+        SignInStore,
+        "wait" | "began" | "begun" | "signedIn" | "signedOut" | "made"
+      >;
     },
   ) {}
 
-  async list(identity: Identity): Promise<MemberMachine[]> {
+  async list(
+    identity: Identity,
+    options: { projectId?: string } = {},
+  ): Promise<MemberMachine[]> {
     const own = await this.own(identity);
     const nodes = new Map(
       (await this.deps.nodes()).map((node) => [node.id, node]),
     );
     const member = identity.externalUserId;
+    const made = await this.deps.signIns.made({ member });
+    const environments = options.projectId
+      ? await this.deps.environments.signInEnvironments({
+          identity,
+          projectId: options.projectId,
+        })
+      : undefined;
     return [...own].map(([id, machine]) => {
       const node = nodes.get(id);
+      const signIns = signInStates((harness) =>
+        node?.descriptor.capabilities.includes(
+          signInCapability({ harness, member }),
+        )
+          ? "signed-in"
+          : "signed-out",
+      );
       return {
         id,
         name: machine?.name ?? node?.descriptor.label ?? id,
@@ -101,30 +169,87 @@ export class MemberMachines {
           : Boolean(node?.available),
         state: machine?.state ?? "serving",
         reason: machine?.reason ?? null,
-        signIns: signInStates((harness) =>
-          node?.descriptor.capabilities.includes(
-            signInCapability({ harness, member }),
-          )
-            ? "signed-in"
-            : "signed-out",
+        signIns,
+        // Only for a sign-in the machine still holds.
+        made: Object.fromEntries(
+          SIGN_IN_HARNESSES.flatMap((harness) => {
+            const entry = made.get(id)?.[harness];
+            return entry && signIns[harness] === "signed-in"
+              ? [[harness, entry]]
+              : [];
+          }),
         ),
+        ...(environments
+          ? {
+              environments: environments
+                .filter((environment) => serves(machine, environment))
+                .map(({ name, image }) => ({ name, image })),
+            }
+          : {}),
       };
     });
   }
 
-  /** Throws {@link HarnessSignInRefusedError} with the machine's reason. */
-  async begin(args: Target): Promise<HarnessSignInStarted> {
+  /**
+   * Begin a harness's sign-in on one of the member's machines, made with
+   * the image of the Environment named (ADR 0363). On a machine that is
+   * stopped or on its way, the sign-in waits for it and the plan starts it:
+   * the answer is {@link MachineStarting}, and the app begins again once
+   * the machine serves. Throws {@link HarnessSignInRefusedError} with the
+   * machine's reason.
+   */
+  async begin(
+    args: Target & { projectId: string; environment: string },
+  ): Promise<HarnessSignInStarted | MachineStarting> {
+    const own = await this.own(args.identity);
+    if (!own.has(args.machineId)) throw new NotYourMachineError();
+    const machine = own.get(args.machineId);
+    const resolved = await this.deps.environments.signInSandbox({
+      identity: args.identity,
+      projectId: args.projectId,
+      environment: args.environment,
+    });
+    if (!serves(machine, resolved))
+      throw new HarnessSignInRefusedError(
+        `Environment '${args.environment}' does not run on this machine. Choose one that does`,
+      );
+    const member = args.identity.externalUserId;
+    if (machine && NOT_YET_SERVING.has(machine.state)) {
+      await this.deps.signIns.wait({
+        machine: machine.name,
+        member,
+        harness: args.harness,
+        project: args.projectId,
+        environment: args.environment,
+      });
+      return { state: "starting" };
+    }
     const answer = z
       .union([HarnessSignInStartedSchema, HarnessSignInRefusedSchema])
       .parse(
         await this.send(args, {
           action: "begin",
           harness: args.harness,
-          member: args.identity.externalUserId,
+          member,
+          sandbox: resolved.sandbox,
         }),
       );
+    // It reached the machine: it waits for it no more, begun or refused.
+    if (machine)
+      await this.deps.signIns.began({ machine: machine.name, member });
     if ("refused" in answer)
       throw new HarnessSignInRefusedError(answer.refused);
+    await this.deps.signIns.begun({
+      attempt: answer.attempt,
+      nodeId: args.machineId,
+      member,
+      harness: args.harness,
+      made: {
+        project: args.projectId,
+        environment: resolved.name,
+        image: resolved.image,
+      },
+    });
     return answer;
   }
 
@@ -182,18 +307,24 @@ export class MemberMachines {
   }
 
   async signOut(args: Target): Promise<{ signedOut: boolean }> {
-    return HarnessSignedOutSchema.parse(
+    const answer = HarnessSignedOutSchema.parse(
       await this.send(args, {
         action: "signOut",
         harness: args.harness,
         member: args.identity.externalUserId,
       }),
     );
+    await this.deps.signIns.signedOut({
+      nodeId: args.machineId,
+      member: args.identity.externalUserId,
+      harness: args.harness,
+    });
+    return answer;
   }
 
   /** A machine's "signed in" counts once placement sees the sign-in too. */
   private async usable(
-    args: Target,
+    args: Target & { attempt: string },
     status: HarnessSignInStatus,
   ): Promise<HarnessSignInStatus> {
     if (status.state !== "signed-in") return status;
@@ -206,7 +337,14 @@ export class MemberMachines {
         member: args.identity.externalUserId,
       }),
     );
-    return reported ? status : { state: "waiting" };
+    if (!reported) return { state: "waiting" };
+    await this.deps.signIns.signedIn({
+      attempt: args.attempt,
+      nodeId: args.machineId,
+      member: args.identity.externalUserId,
+      harness: args.harness,
+    });
+    return status;
   }
 
   /** The member's own machine gets the request, and only then. */
@@ -257,6 +395,21 @@ export class MemberMachines {
     }
     return own;
   }
+}
+
+/**
+ * Whether a machine serves an Environment: it carries the Environment's
+ * pool labels. A single server's own machine serves every one.
+ */
+function serves(
+  machine: MachineFacts | undefined,
+  environment: Pick<SignInEnvironment, "pool">,
+): boolean {
+  if (!machine) return true;
+  const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
+  return Object.entries(environment.pool).every(
+    ([key, value]) => labels[key] === value,
+  );
 }
 
 /** One state per harness a member signs in to. */

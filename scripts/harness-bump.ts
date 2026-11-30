@@ -28,8 +28,6 @@ export interface HarnessPins {
   sdk: string;
   /** The workspace package that depends on it. */
   packageJson: string;
-  /** Workspace packages that pin the CLI release itself, by package name. */
-  cliPackageJsons?: readonly { packageJson: string; name: string }[];
   /** harness-components.ts constants: the SDK and the CLI version. */
   sdkConstant?: string;
   cliConstant: string;
@@ -71,13 +69,6 @@ export const HARNESSES: Record<HarnessName, HarnessPins> = {
     displayName: "Codex",
     sdk: "@openai/codex-sdk",
     packageJson: "packages/codex/package.json",
-    // The Work server signs members in with the Codex the harness speaks.
-    cliPackageJsons: [
-      {
-        packageJson: "packages/work-server/package.json",
-        name: "@openai/codex",
-      },
-    ],
     cliConstant: "CODEX_VERSION",
     integrityKey: "codexIntegrity",
     cliVersionOf: (manifest) => manifest.dependencies?.["@openai/codex"],
@@ -259,17 +250,6 @@ if (import.meta.main) {
     const writes = [
       { file: packageJsonPath, source: next.packageJson },
       { file: COMPONENTS, source: next.components },
-      ...(harness.cliPackageJsons ?? []).map((pin) => {
-        const file = path.join(ROOT, pin.packageJson);
-        return {
-          file,
-          source: pinDependency(
-            readFileSync(file, "utf8"),
-            pin.name,
-            release.cliVersion,
-          ),
-        };
-      }),
     ];
     for (const { file, source } of writes) writeFileSync(file, source);
     console.log(

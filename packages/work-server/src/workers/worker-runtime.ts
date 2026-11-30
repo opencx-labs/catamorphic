@@ -368,7 +368,10 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
     // The machine's own PATH, where its sandboxes find their tools too.
     env: { ...process.env, PATH: options.execution.path },
     onChange: () => offerSignIns.now(),
+    // Where its sandboxes run images, a login runs in one (ADR 0363).
+    provider,
   });
+  void harnessSignIns.recover();
   // One reset at a time: the control plane asks again when it stopped
   // waiting for a long one (ADR 0205), and the next one starts after it.
   const resets = { last: Promise.resolve() };

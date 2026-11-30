@@ -15,10 +15,14 @@ type Call = Parameters<RemoteMachinesRequest>[0];
 /** A server answering every request the same way, recording each one. */
 function server(status: number, body: unknown = null) {
   const calls: Call[] = [];
-  const request: RemoteMachinesRequest = async (call) => {
-    calls.push(call);
-    return { status, body };
-  };
+  const request: RemoteMachinesRequest = Object.assign(
+    async (call: Call) => {
+      calls.push(call);
+      return { status, body };
+    },
+    // The project's id on its server.
+    { project: "remote-project" },
+  );
   return { request, calls };
 }
 
@@ -43,6 +47,18 @@ describe("listRemoteMachines", () => {
           name: "ada-devbox",
           available: true,
           signIns: { "claude-code": "signed-out", codex: "signed-in" },
+          environments: [
+            { name: "dev", image: "ghcr.io/acme/dev:1" },
+            { name: "plain", image: null },
+            { image: "nameless" },
+          ],
+          made: {
+            codex: {
+              project: "remote-project",
+              environment: "dev",
+              image: "ghcr.io/acme/dev:1",
+            },
+          },
         },
         {
           id: "m-2",
@@ -57,23 +73,43 @@ describe("listRemoteMachines", () => {
       ],
     });
     const signedOut = { "claude-code": "signed-out", codex: "signed-out" };
+    const none = { environments: [], made: {} };
     expect(await listRemoteMachines({ request })).toEqual([
       {
         id: "m-1",
         name: "ada-devbox",
         available: true,
         signIns: { "claude-code": "signed-out", codex: "signed-in" },
+        environments: [
+          { name: "dev", image: "ghcr.io/acme/dev:1" },
+          { name: "plain", image: null },
+        ],
+        made: { codex: { name: "dev", image: "ghcr.io/acme/dev:1" } },
       },
       {
         id: "m-2",
         name: "ada-gpu",
         available: false,
         signIns: { "claude-code": "signed-in", codex: "signed-out" },
+        ...none,
       },
-      { id: "m-3", name: "ada-old", available: true, signIns: signedOut },
-      { id: "m-4", name: "ada-older", available: true, signIns: signedOut },
+      {
+        id: "m-3",
+        name: "ada-old",
+        available: true,
+        signIns: signedOut,
+        ...none,
+      },
+      {
+        id: "m-4",
+        name: "ada-older",
+        available: true,
+        signIns: signedOut,
+        ...none,
+      },
     ]);
-    expect(calls).toEqual([{ method: "GET", path: "" }]);
+    // It asks for this project's Environments, by the project's id there.
+    expect(calls).toEqual([{ method: "GET", path: "?project=remote-project" }]);
   });
 
   it("is not available on a server without the route", async () => {
@@ -138,9 +174,54 @@ describe("Codex sign-in", () => {
     };
     const { request, calls } = server(201, signIn);
     expect(
-      await beginHarnessSignIn({ request, machineId: "m/1", harness: "codex" }),
+      await beginHarnessSignIn({
+        request,
+        machineId: "m/1",
+        harness: "codex",
+        environment: "dev",
+      }),
     ).toEqual(signIn);
-    expect(calls).toEqual([{ method: "POST", path: "/m%2F1/codex/sign-in" }]);
+    expect(calls).toEqual([
+      {
+        method: "POST",
+        path: "/m%2F1/codex/sign-in",
+        body: { project: "remote-project", environment: "dev" },
+      },
+    ]);
+  });
+
+  it("answers that a stopped machine is starting, and needs a linked project", async () => {
+    expect(
+      await beginHarnessSignIn({
+        request: server(202, { state: "starting" }).request,
+        machineId: "m-1",
+        harness: "codex",
+        environment: "dev",
+      }),
+    ).toEqual({ state: "starting" });
+    const unlinked = await rejection(
+      beginHarnessSignIn({
+        request: async () => ({ status: 201, body: null }),
+        machineId: "m-1",
+        harness: "codex",
+        environment: "dev",
+      }),
+    );
+    expect(unlinked.message).toBe(
+      "This project is no longer linked to its server.",
+    );
+    expect(
+      (
+        await rejection(
+          beginHarnessSignIn({
+            request: server(409, { code: "environment_refused" }).request,
+            machineId: "m-1",
+            harness: "codex",
+            environment: "dev",
+          }),
+        )
+      ).message,
+    ).toBe("That Environment cannot make a Codex sign-in.");
   });
 
   it("passes on why a sign-in could not start", async () => {
@@ -182,6 +263,7 @@ describe("Codex sign-in", () => {
           request: server(status, body).request,
           machineId: "m-1",
           harness: "codex",
+          environment: "dev",
         }),
       );
       expect(String(error)).toBe(`Error: ${message}`);
@@ -194,6 +276,7 @@ describe("Codex sign-in", () => {
         request: server(201, { attempt: "att-1" }).request,
         machineId: "m-1",
         harness: "codex",
+        environment: "dev",
       }),
     );
     expect(error.message).toBe(
@@ -368,10 +451,15 @@ describe("Claude Code sign-in", () => {
         request,
         machineId: "m/1",
         harness: "claude-code",
+        environment: "dev",
       }),
     ).toEqual(signIn);
     expect(calls).toEqual([
-      { method: "POST", path: "/m%2F1/claude-code/sign-in" },
+      {
+        method: "POST",
+        path: "/m%2F1/claude-code/sign-in",
+        body: { project: "remote-project", environment: "dev" },
+      },
     ]);
     // Neither a code to enter nor one to bring back is no sign-in.
     expect(
@@ -385,6 +473,7 @@ describe("Claude Code sign-in", () => {
             }).request,
             machineId: "m-1",
             harness: "claude-code",
+            environment: "dev",
           }),
         )
       ).message,
@@ -412,6 +501,7 @@ describe("Claude Code sign-in", () => {
           request: server(status, body).request,
           machineId: "m-1",
           harness: "claude-code",
+          environment: "dev",
         }),
       );
       expect(String(error)).toBe(`Error: ${message}`);

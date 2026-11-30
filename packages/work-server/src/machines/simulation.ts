@@ -10,6 +10,7 @@ import {
   normalizePrincipals,
   type PersonFacts,
   preparedFor,
+  SIGN_IN_WAIT_MINUTES,
   type WaitingWork,
 } from "./contract.js";
 import {
@@ -227,6 +228,7 @@ export class SimulatedWork {
       requirements: { resources: {}, capabilities: [] },
       reason: "unavailable",
       waitingSince: this.now,
+      machine: null,
       ...work,
     };
     this.waitingWork.push(added);
@@ -289,6 +291,27 @@ export class SimulatedWork {
   /** An operator disables or enables a machine. */
   setDisabled(name: string, disabled: boolean): void {
     this.require(name).disabledAt = disabled ? this.clock : null;
+  }
+
+  /**
+   * A member begins a sign-in on a stopped machine of their own (ADR
+   * 0363): work for exactly that machine, which it takes once it serves
+   * (the app begins the sign-in again there). It holds no workspace, and
+   * after {@link SIGN_IN_WAIT_MINUTES} it waits no more.
+   */
+  beginSignIn(args: {
+    machine: string;
+    member: string;
+    project: string;
+    environment?: string;
+  }): WaitingWork {
+    return this.addWork({
+      kind: "sign-in",
+      machine: args.machine,
+      user: args.member,
+      project: args.project,
+      ...(args.environment ? { environment: args.environment } : {}),
+    });
   }
 
   /**
@@ -474,7 +497,32 @@ export class SimulatedWork {
   private place(): void {
     const capacity = this.options.workspacesPerMachine ?? 4;
     const isolation = this.options.isolation ?? "sandbox";
+    // A sign-in that waited its time is no reason for a machine.
+    this.waitingWork = this.waitingWork.filter(
+      (work) =>
+        work.kind !== "sign-in" ||
+        this.clock - Date.parse(work.waitingSince) <
+          SIGN_IN_WAIT_MINUTES * 60_000,
+    );
     this.waitingWork = this.waitingWork.filter((work) => {
+      // A sign-in needs its machine serving, and no workspace there.
+      if (work.kind === "sign-in") {
+        const machine = work.machine ? this.machines.get(work.machine) : null;
+        if (
+          machine?.phase !== "running" ||
+          !this.live(machine) ||
+          !machineTakes(machine, work)
+        )
+          return true;
+        this.starts.set(work.id, {
+          machine: machine.name,
+          at: this.now,
+          imageBuilt: false,
+          cachesFilled: false,
+        });
+        this.waitingFor.delete(work.id);
+        return false;
+      }
       const takers = [...this.machines.values()]
         .filter(
           (machine) =>

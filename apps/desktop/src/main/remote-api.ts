@@ -112,21 +112,28 @@ export function remoteTerminalRequest(args: {
 
 /**
  * JSON requests to the member's own machines on a linked project's server
- * (ADRs 0213, 0342). A project without a server answers 404, as an older server
- * without the routes does.
+ * (ADRs 0213, 0342), carrying the project's id there, which names its
+ * Environments (ADR 0363). A project without a server answers 404, as an
+ * older server without the routes does.
  */
 export function remoteMachinesRequest(args: {
   profiles: RemoteProjectProfiles;
   projectId: string;
 }): RemoteMachinesRequest {
-  return (request) =>
-    remoteJson({
-      profiles: args.profiles,
-      projectId: args.projectId,
-      apiPath: `/work/me/machines${request.path}`,
-      method: request.method,
-      ...(request.body === undefined ? {} : { body: request.body }),
-    });
+  const project = args.profiles
+    .forProject(args.projectId)
+    .remoteProjects.inspect(args.projectId)?.link.remoteProjectId;
+  return Object.assign(
+    (request: Parameters<RemoteMachinesRequest>[0]) =>
+      remoteJson({
+        profiles: args.profiles,
+        projectId: args.projectId,
+        apiPath: `/work/me/machines${request.path}`,
+        method: request.method,
+        ...(request.body === undefined ? {} : { body: request.body }),
+      }),
+    project ? { project } : {},
+  );
 }
 
 /** One JSON request to a linked project's server as its member. */

@@ -1,7 +1,6 @@
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import {
   MACHINE_CAPABILITIES,
@@ -104,38 +103,16 @@ export function signInCapabilities(root: string): string[] {
   ];
 }
 
-/** Whether an executable of this name is on a search path. */
-function onPath(command: string, env: NodeJS.ProcessEnv): boolean {
-  return (env.PATH ?? "").split(path.delimiter).some((directory) => {
-    if (!directory) return false;
-    try {
-      fs.accessSync(path.join(directory, command), fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-}
-
 /**
- * The CLI to sign in with: the machine's own on `PATH`. For Codex, else
- * the one this package carries (the version Work's Codex harness speaks),
- * run with this process's runtime: the image has no `codex` on its `PATH`.
- * Claude Code is always the machine's own unmodified `claude`.
+ * The CLI a login on this machine runs: the machine's own on its `PATH`.
+ * A machine whose sandboxes run images signs members in inside one instead
+ * (ADR 0363), with the CLI the image has.
  */
-export function harnessCommand(
-  harness: SignInHarness,
-  env: NodeJS.ProcessEnv = process.env,
-): { command: string; args: string[] } {
-  const { command } = SIGN_IN_SPECS[harness];
-  if (harness === "codex" && !onPath(command, env))
-    return {
-      command: process.execPath,
-      args: [
-        createRequire(import.meta.url).resolve("@openai/codex/bin/codex.js"),
-      ],
-    };
-  return { command, args: [] };
+export function harnessCommand(harness: SignInHarness): {
+  command: string;
+  args: string[];
+} {
+  return { command: SIGN_IN_SPECS[harness].command, args: [] };
 }
 
 /** The harness's own login, pointed at one home. */
@@ -144,10 +121,9 @@ export function signInCommand(input: {
   home: string;
   /** Instead of the harness's default login arguments. */
   args?: readonly string[];
-  env?: NodeJS.ProcessEnv;
 }): { command: string; args: string[]; env: Record<string, string> } {
   const spec = SIGN_IN_SPECS[input.harness];
-  const cli = harnessCommand(input.harness, input.env);
+  const cli = harnessCommand(input.harness);
   return {
     command: cli.command,
     args: [...cli.args, ...spec.login, ...(input.args ?? spec.defaultArgs)],

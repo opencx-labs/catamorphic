@@ -349,7 +349,11 @@ Codex on **their own ChatGPT subscription** in their own chats, and bring
 files the repository never tracks (`.env`, `apps/api/.env.local`). A
 sign-in stays on the machine it was made on (ADRs 0199, 0213, 0342): the
 harness's own unmodified login runs on a machine of the member's own, into
-a home for them on that machine's disk. Work never reads, copies, uploads,
+a home for them on that machine's disk. The CLI that signs in is the one
+that runs the member's chats (ADR 0363): on a machine whose sandboxes run
+images (containers, microsandbox), the login runs inside a short-lived
+sandbox of the image of the Environment the sign-in is for, with that home
+mounted where chats mount it. Work never reads, copies, uploads,
 stores or forwards it; the machine reports only that the member is signed
 in (`sign-in:claude-code:<member id>`, `sign-in:codex:<member id>`).
 
@@ -365,8 +369,8 @@ where a platform hosts Claude Code, when the binary is unmodified with none
 of its authentication methods removed, disabled or restricted, each person
 authenticates with their own credentials and is billed directly, nobody
 pays for, resells or intermediates usage, and plan limits assume ordinary,
-individual usage. Work is built to those conditions: the machine's own
-`claude` runs its own login, the member finishes Anthropic's own browser
+individual usage. Work is built to those conditions: the unmodified
+`claude` that runs the member's chats runs its own login, the member finishes Anthropic's own browser
 flow themselves, and Claude Code talks to Anthropic directly. This is our
 reading of that page, not an approval by Anthropic. Enforcement is at
 Anthropic's discretion, and whether a given use is allowed under its terms
@@ -400,12 +404,33 @@ To allow sign-ins, an administrator needs both of these:
 
 1. An Environment that allows them:
    `"environments": { "mine": { "pool": { "owner": "ada" }, "workloads": ["agent"], "personalCredentials": true } }`.
-   The implicit `default` Environment does not.
+   The implicit `default` Environment does not. On a machine that runs
+   images, its `image` must have the harness's CLI, as it must for chats.
 2. A machine of the member's own, as above.
+
+**Who runs the login, and what the machine needs.**
+
+| Machine | The login runs | Needs |
+| --- | --- | --- |
+| Containers or microsandbox | in a sign-in sandbox of the Environment's image (no workspace, checkout, secrets or personal files; the Environment's network) | `claude` or `codex` in that image; the worker image needs neither |
+| Local processes (a single server with `WORK_PERSONAL_CREDENTIALS=accept`, or a process worker) | on the machine | `claude` or `codex` on the machine's `PATH` |
+
+With an `allowlist` egress, list the provider's hosts there (the egress
+list below) so both the login and the chats reach them. The sign-in
+sandbox goes when the login ends, is cancelled or expires. A sign-in made
+with one Environment's image is used by chats in every Environment on that
+machine; the app shows which Environment made it.
 
 **Members sign in from the app.** In the Work app, a connected project's
 Remote environment lists the member's own machines under Sign-ins, with a
-row for each harness. A pending, denied, cancelled, expired or failed login
+row for each harness. A sign-in names the project Environment it is made
+with: the only one that allows personal credentials and runs on that
+machine, or the one the member chooses there. On a machine that is stopped
+(ADR 0350), **Sign in** stays available: the app shows "Starting your
+machine", the server records the sign-in as waiting work for exactly that
+machine (kind `sign-in`) so the host's plan starts it, and the sign-in
+continues once the machine serves. A sign-in nobody continues stops
+counting after 10 minutes. A pending, denied, cancelled, expired or failed login
 never replaces the member's sign-in, and a machine that restarts forgets
 pending logins. **Sign out** deletes that harness's home from that machine.
 
@@ -414,7 +439,7 @@ pending logins. **Sign out** deletes that harness's home from that machine.
   their own browser, signs in to Claude there, and pastes the code the page
   gives them into the app, which the machine hands to the login. The code
   travels sealed to the machine (ADR 0207) and is never logged, stored or
-  shown again. The machine needs `claude` on its `PATH`.
+  shown again.
 - **Sign in to Codex** makes the machine run `codex login --device-auth`.
   The app shows Codex's link and one-time code, and the member enters the
   code in their own browser and approves. Device-code sign-in must be on
@@ -440,8 +465,9 @@ same. It runs `claude auth login` with `CLAUDE_CONFIG_DIR`, or `codex login
 --device-auth` with `CODEX_HOME`, at
 `<WORK_DATA_DIR>/sign-ins/<harness>/<member id>`; login arguments after
 `--` replace the default ones, so every sign-in method the CLI has stays
-available. Claude Code is the machine's own `claude`; Codex is the
-machine's own `codex` or the one the image carries. `<member id>` is the
+available. A terminal sign-in always runs the machine's own `claude` or
+`codex` on its `PATH`, so on a worker image without them, sign in from the
+app instead. `<member id>` is the
 member's Work user id (`GET /api/me` as them). A running worker reports a
 new or removed sign-in within seconds; the server's own machine does too.
 Claude Code on macOS keeps its sign-in in the Keychain rather than its
@@ -497,8 +523,9 @@ What the machines need:
 - Egress to the providers: `api.anthropic.com`, `claude.ai`, `claude.com`,
   `platform.claude.com` and `console.anthropic.com` for Claude Code;
   `chatgpt.com` and `api.openai.com` (and `auth.openai.com`) for Codex. With
-  `network.egress: "allowlist"`, list them. The machine itself needs the
-  same hosts for the login.
+  `network.egress: "allowlist"`, list them. The login reaches the same
+  hosts: from its sign-in sandbox on a machine that runs images, from the
+  machine itself otherwise.
 
 ## Limits
 

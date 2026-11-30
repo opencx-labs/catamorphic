@@ -82,15 +82,18 @@ export function nameOf(value: string, limit = 40): string {
 /**
  * Whether a machine with these labels and principals would take this work.
  * A spare takes only its project's chats that have a key, and its fills.
+ * Work for one machine (a member's sign-in, ADR 0363) wants that one alone.
  */
 export function takes(
   machine: {
+    name?: string;
     labels?: Readonly<Record<string, string>>;
     for?: readonly MachinePrincipal[] | null;
     spare?: boolean;
   },
   work: WaitingWork,
 ): boolean {
+  if (work.machine !== null && work.machine !== machine.name) return false;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   if (!Object.entries(work.pool).every(([key, value]) => labels[key] === value))
     return false;

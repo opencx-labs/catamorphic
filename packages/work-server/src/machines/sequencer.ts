@@ -949,12 +949,16 @@ async function annotateWaits(args: {
 /**
  * Whether a machine would take a piece of waiting work once it serves: its
  * labels (and `plane: worker`) satisfy the work's pool, and it is for the
- * work's owner.
+ * work's owner. Work for one machine is taken by that machine alone.
  */
 export function machineTakes(
-  machine: Pick<MachineFacts, "labels" | "for"> & { spare?: boolean },
-  work: Pick<WaitingWork, "pool" | "project" | "user" | "key" | "kind">,
+  machine: Pick<MachineFacts, "name" | "labels" | "for"> & { spare?: boolean },
+  work: Pick<
+    WaitingWork,
+    "pool" | "project" | "user" | "key" | "kind" | "machine"
+  >,
 ): boolean {
+  if (work.machine !== null && work.machine !== machine.name) return false;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   return (
     Object.entries(work.pool).every(([key, value]) => labels[key] === value) &&

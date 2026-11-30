@@ -424,6 +424,10 @@ jobs:
         env:
           WORK_TEST_CONTAINER: "1"
         run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/core --config ../../vitest.config.ts src/__tests__/workspace-save.container.test.ts
+      - name: A sign-in made in the Environment's image under gVisor
+        env:
+          WORK_TEST_CONTAINER: "1"
+        run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/work-server --config ../../vitest.config.ts --pool=forks src/workers/sign-in-image.container.test.ts
       # After Docker's restart above, which would stop a service container.
       # The image `bun run test` pins (scripts/test-postgres.ts).
       - name: Disposable Postgres
