@@ -60,8 +60,8 @@ copy, like every later run.
 
 **Identity.** The key is a digest of the artifact's id and digest (its
 files, packages, transform and runtime versions) and the Environment's
-image, since native builds belong to what boots. The copy is mounted where
-it was installed.
+image, since native builds belong to what boots. A sandbox holds the copy
+at the sandbox path it was installed at.
 
 **Concurrency and failure.** A replica claim per machine and key (ADR
 0193): a second first run waits, then finds the copy. A preparation that
