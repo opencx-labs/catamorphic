@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { closeObjectReaders } from "./git-objects.js";
 import {
   initManagedRepository,
   markManagedRepository,
@@ -201,6 +202,7 @@ export class FsBackend implements StorageBackend {
     // Only internal storage is removed. Explicitly-rooted folders belong to
     // the user; the host decides separately whether to trash them.
     const projectRoot = path.join(this.basePath, tenantId, projectId);
+    closeObjectReaders(projectRoot);
     await fs.rm(projectRoot, { recursive: true, force: true });
     await fs.rm(this.mirrorPath(tenantId, projectId), {
       recursive: true,
@@ -220,10 +222,9 @@ export class FsBackend implements StorageBackend {
       this.initializedRoots.has(`${tenantId}:${projectId}`)
     )
       return;
-    await fs.rm(this.resolveInternalPath(tenantId, projectId, externalUserId), {
-      recursive: true,
-      force: true,
-    });
+    const copy = this.resolveInternalPath(tenantId, projectId, externalUserId);
+    closeObjectReaders(copy);
+    await fs.rm(copy, { recursive: true, force: true });
   }
 
   async exists(

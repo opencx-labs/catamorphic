@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
-import { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
+import { objectContent, objectHeader } from "./git-objects.js";
 import {
   hasLocalGit,
   nativeGit,
@@ -115,34 +115,26 @@ class CheckoutOrigin implements OriginRepo {
     ]);
   }
   async hasObject(sha: string): Promise<boolean> {
+    // An id only: the reader would resolve a ref name or `rev:path` too.
     if (!isObjectId(sha)) return false;
-    return nativeGit(this.root, ["cat-file", "-e", sha]).then(
-      () => true,
-      () => false,
-    );
+    return (await objectHeader({ gitdir: this.root, name: sha })) !== null;
   }
   async readObject(
     sha: string,
     options?: { maxBytes?: number },
   ): Promise<{ type: "blob" | "tree" | "commit" | "tag"; data: Uint8Array }> {
     assertObjectId(sha);
-    const maxBytes = options?.maxBytes ?? OBJECT_MAX_BYTES;
-    const size = Number(
-      (await nativeGit(this.root, ["cat-file", "-s", sha])).trim(),
-    );
-    if (size > maxBytes) throw new ObjectTooLargeError(sha, size, maxBytes);
-    const type = (await nativeGit(this.root, ["cat-file", "-t", sha])).trim();
-    if (
-      type !== "blob" &&
-      type !== "tree" &&
-      type !== "commit" &&
-      type !== "tag"
-    )
-      throw new Error(`Unsupported Git object: ${type}`);
-    return {
-      type,
-      data: await nativeGitBytes(this.root, ["cat-file", type, sha]),
-    };
+    // From the folder's long-lived reader: a caller walking a tree starts
+    // no Git for each object it reads.
+    const object = await objectContent({
+      gitdir: this.root,
+      name: sha,
+      ...(options?.maxBytes !== undefined
+        ? { maxBytes: options.maxBytes }
+        : {}),
+    });
+    if (!object) throw new Error(`Object not found: ${sha}`);
+    return { type: object.type, data: object.data };
   }
   async writeObject(input: {
     type: "blob" | "tree" | "commit" | "tag";

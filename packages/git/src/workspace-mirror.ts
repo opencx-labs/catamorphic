@@ -385,14 +385,16 @@ export async function moveCheckoutBase(opts: {
     );
     return { status: "moved", head: await head() };
   } catch (error) {
+    // NUL-separated: Git prints a name as it is, never quoted or escaped.
     const files = (
       await nativeGit(opts.repoPath, [
         "diff",
         "--name-only",
+        "-z",
         "--diff-filter=U",
       ]).catch(() => "")
     )
-      .split("\n")
+      .split("\0")
       .filter(Boolean);
     const undone = await nativeGit(opts.repoPath, ["rebase", "--abort"]).then(
       () => true,
