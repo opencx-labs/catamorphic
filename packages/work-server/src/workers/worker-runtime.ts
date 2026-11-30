@@ -6,6 +6,7 @@ import {
   executorPublicKey,
   generateExecutorKeyPair,
   MACHINE_CAPABILITIES,
+  offeredCapabilities,
   type SandboxProvider,
 } from "@catamorphic/sandbox";
 import {
@@ -250,7 +251,7 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
       workspaceRoot: provider.workspaceRoot ?? "/workspace",
       processes: Boolean(provider.processes),
       capabilities: [
-        ...(provider.capabilities ?? []),
+        ...offeredCapabilities(provider.capabilities),
         ...execution.machineCapabilities,
         ...(disk ? [MACHINE_CAPABILITIES.disk] : []),
         ...signInCapabilities(execution.signInRoot),

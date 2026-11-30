@@ -191,6 +191,38 @@ For developer and review agents use an isolating backend on workers:
 microsandbox, or the container backend under gVisor, which `auto` picks where
 they can run (see capacity below).
 
+Each workflow run has a sandbox of its own on the control plane's machine. A
+deployment's dependencies are installed there once per machine, by its first
+run, and every later run starts from that prepared copy without installing
+and without the registry (ADR 0365). How the copy is handed over depends on
+the server's sandbox backend, shown as the capability `deployments.prepared`:
+
+- **Local processes** (the default): each run's sandbox gets its own clone of
+  the prepared tree, so what a run writes under its project directory stays
+  its own. Where the data folder's filesystem has copy-on-write (APFS, Btrfs,
+  XFS with reflinks) the clone shares the tree's blocks; on ext4 it is a plain
+  copy of the installed tree for every run, in time and in disk while the run
+  lives (measured on ext4: about 15 ms for a 6 MB tree of a thousand files,
+  about half a second for 467 MB of 23,000 files).
+  The tree runs at another absolute path than it was installed at, so a
+  dependency whose install bakes its own path in will not find it.
+- **Containers** (gVisor, or runc without privileged containers): the copy is
+  a Docker volume mounted read only in every run's sandbox. Nothing is
+  copied, and no run can write it, whatever it runs as.
+- **Microsandbox**, and a container machine that runs privileged runc
+  containers (`WORK_CONTAINER_PRIVILEGED=1`): not offered. Each run installs
+  in its own sandbox, as before.
+
+The first run of a deployment on a machine makes two sandboxes: one installs
+and is removed once its copy is sealed, and the run starts in the second.
+Two first runs prepare once; the second waits. A preparation that fails
+leaves nothing, and the next run prepares again, as it does when the copy is
+gone after the machine's disk was replaced. The server logs one line per
+start, `Deployment <id> started from this machine's prepared copy in 280 ms;
+its runtime started in 21 ms`, and the span `deployment_runtime.ensure`
+carries `catamorphic.deployment.start` (`prepared`, `copy`, `installed` or
+`runtime`).
+
 ## Keep agent code away from the control plane
 
 A company deployment should run agents on workers, not beside the control
@@ -661,7 +693,7 @@ Work's own leftovers stay:
 ```dotenv
 WORK_DISK_FLOOR_MB=10240         # kept free on each filesystem; 0 keeps none
 WORK_DISK_CRITICAL_MB=1024       # workflow runs start down to this; 0 keeps none
-WORK_IMAGE_RETENTION_HOURS=24    # unused images and sandboxes' Docker data
+WORK_IMAGE_RETENTION_HOURS=24    # unused images, prepared deployments, sandboxes' Docker data
 ```
 
 Without `WORK_DISK_FLOOR_MB` the floor is 10% of the filesystem, at most 10
@@ -699,7 +731,13 @@ program commit it ran; a copy goes once no `exec` there used it for a day,
 none used it since the workspace's oldest active turn began (at most a week
 back), and none
 starting or running uses it, and each `exec`'s output files go once its
-result is recorded. Volumes and caches keep their own retention. A failed turn,
+result is recorded. A deployment's prepared copy goes the same way as an
+image: once no run's sandbox started from it for
+`WORK_IMAGE_RETENTION_HOURS` and none mounts it, along with whatever an
+interrupted preparation left; the next run of that deployment prepares it
+again. A copy is on the disk the machine measures and is not reserved, since
+its size is unknown before its install. Volumes and caches keep their own
+retention. A failed turn,
 run, `exec` or cache fill on a machine under its floor says so with the
 machine's numbers (the turn's error kind is `out_of_disk`, and its attempt's
 diagnostics keep the line); output that says `ENOSPC` gets the same

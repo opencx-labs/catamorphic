@@ -596,3 +596,83 @@ export async function enrollMachine(input: {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
+
+/**
+ * A `bun` in front of the machine's own that notes each `bun install` it is
+ * asked for, so a test counts installs instead of timing them. Put `path`
+ * first on the `PATH` the server under test is given.
+ */
+export function countingBun(args: { directory: string }): {
+  path: string;
+  /** Where each install of a deployment ran, in order. */
+  deploymentInstalls(): string[];
+} {
+  const real = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .map((entry) => path.join(entry, "bun"))
+    .find((candidate) => fs.existsSync(candidate));
+  if (!real) throw new Error("bun is not on PATH");
+  fs.mkdirSync(args.directory, { recursive: true });
+  const log = path.join(args.directory, "installs.log");
+  fs.writeFileSync(
+    path.join(args.directory, "bun"),
+    `#!/bin/sh\nif [ "$1" = "install" ]; then printf '%s\\n' "$PWD" >> '${log}'; fi\nexec '${real}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  return {
+    path: args.directory,
+    deploymentInstalls: () =>
+      fs.existsSync(log)
+        ? fs
+            .readFileSync(log, "utf8")
+            .split("\n")
+            .filter((line) => line.includes("/deployments/"))
+        : [],
+  };
+}
+
+/**
+ * How long each of a project's runs took to get through its first boundary:
+ * from the run's row to its first attempt completing, in milliseconds,
+ * oldest first. That span holds the wait for a sandbox, the deployment's
+ * install or its prepared copy, the runtime's start and the boundary's own
+ * work. A report for a person to read, never something a test asserts.
+ */
+export async function runStarts(args: {
+  server: WorkServer;
+  projectId: string;
+}): Promise<Array<{ workflow: string; firstBoundaryMs: number }>> {
+  const rows = await args.server.catamorphic.core.db
+    .selectFrom("workflow_runs")
+    .innerJoin(
+      "workflow_step_attempts",
+      "workflow_step_attempts.run_id",
+      "workflow_runs.id",
+    )
+    .select(({ fn }) => [
+      "workflow_runs.id",
+      "workflow_runs.workflow_name",
+      "workflow_runs.created_at",
+      fn.min("workflow_step_attempts.completed_at").as("first_completed_at"),
+    ])
+    .where("workflow_runs.project_id", "=", args.projectId)
+    .groupBy([
+      "workflow_runs.id",
+      "workflow_runs.workflow_name",
+      "workflow_runs.created_at",
+    ])
+    .orderBy("workflow_runs.created_at", "asc")
+    .execute();
+  return rows.flatMap((row) =>
+    row.first_completed_at
+      ? [
+          {
+            workflow: row.workflow_name,
+            firstBoundaryMs:
+              new Date(row.first_completed_at).getTime() -
+              new Date(row.created_at).getTime(),
+          },
+        ]
+      : [],
+  );
+}

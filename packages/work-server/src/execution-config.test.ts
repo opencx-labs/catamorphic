@@ -276,6 +276,8 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "caches",
     // A cache generation out as an archive and in from one (ADR 0360).
     "caches.archive",
+    // One prepared copy of each deployment for every run (ADR 0365).
+    "deployments.prepared",
   ]);
   expect(gvisor.isolation).toBe("sandbox");
   expect(gvisor.backend).toMatchObject({ kind: "container", runtime: "runsc" });
@@ -296,6 +298,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "volumes",
     "caches",
     "caches.archive",
+    "deployments.prepared",
   ]);
   expect(runc.isolation).toBe("process");
   const localSettings = await resolveExecutionSettings({
@@ -307,8 +310,15 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
   });
   expect(
     workExecution({ settings: localSettings, dataDir }).provider.capabilities,
-  ).toEqual(["containers", "network.policy", "network.setup", "volumes"]);
-  // A plain local-process machine offers only volumes under ~.
+  ).toEqual([
+    "containers",
+    "network.policy",
+    "network.setup",
+    "volumes",
+    "deployments.prepared",
+  ]);
+  // A plain local-process machine offers volumes under ~, and a prepared
+  // copy of each deployment its workflow runs start from (ADR 0365).
   expect(
     workExecution({
       settings: await resolveExecutionSettings({
@@ -316,7 +326,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
       }),
       dataDir,
     }).provider.capabilities,
-  ).toEqual(["volumes"]);
+  ).toEqual(["volumes", "deployments.prepared"]);
   for (const [env, message] of [
     [
       { ...local, WORK_IMAGE_BUILDER: "docker" },

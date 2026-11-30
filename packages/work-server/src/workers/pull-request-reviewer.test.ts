@@ -16,7 +16,13 @@ import {
   SERVER_TENANT_ID,
   type WorkServer,
 } from "../server.js";
-import { gitHttpServer, replyOf, testServerOptions } from "../test-support.js";
+import {
+  countingBun,
+  gitHttpServer,
+  replyOf,
+  runStarts,
+  testServerOptions,
+} from "../test-support.js";
 import { startWorkWorker } from "./worker-runtime.js";
 
 const execute = promisify(execFile);
@@ -66,6 +72,7 @@ const PULL = "refs/pull/7/head";
 
 let root: string;
 let server: WorkServer;
+let bun: ReturnType<typeof countingBun>;
 let base: string;
 let projectId: string;
 let upstream: http.Server;
@@ -422,6 +429,7 @@ beforeAll(async () => {
   );
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
+  bun = countingBun({ directory: path.join(root, "counting-bun") });
   server = await createWorkServer(
     testServerOptions({
       dataDir: path.join(root, "control-plane"),
@@ -430,7 +438,7 @@ beforeAll(async () => {
         WORK_FAKE_AGENT: "1",
         WORK_CONTROL_PLANE_WORKLOADS: "workflow",
         WORK_GATEWAY_CONFIG: gatewayFile,
-        PATH: process.env.PATH,
+        PATH: `${bun.path}${path.delimiter}${process.env.PATH}`,
       },
     }),
   );
@@ -615,6 +623,10 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
+  if (server && projectId)
+    console.info(
+      `run starts (ms from the run's row to its first boundary completing): ${JSON.stringify(await runStarts({ server, projectId }))}; deployment installs: ${bun.deploymentInstalls().length}`,
+    );
   await Promise.all(workers.map((running) => running.stop()));
   await server?.shutdown();
   upstream?.closeAllConnections();
@@ -1250,4 +1262,16 @@ describe("a pull request reviewer on Work, end to end", () => {
         .filter((line) => line.includes('"title":"naming"')),
     ).toHaveLength(1);
   }, 180_000);
+
+  it("installed the deployment once for all of its runs (ADR 0365)", async () => {
+    const runs = await server.catamorphic.core.db
+      .selectFrom("workflow_runs")
+      .select("id")
+      .where("project_id", "=", projectId)
+      .where("started_at", "is not", null)
+      .execute();
+    // Every run had a sandbox of its own; only the first one installed.
+    expect(runs.length).toBeGreaterThan(5);
+    expect(bun.deploymentInstalls()).toHaveLength(1);
+  });
 });
