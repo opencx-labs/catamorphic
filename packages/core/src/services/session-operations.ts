@@ -335,7 +335,7 @@ export const SESSION_OPERATIONS = {
   session_start: define("session_start", {
     title: "Start a chat",
     description:
-      "Use this to give a coding agent on the server a task. It starts a new chat with one of the project's agents and delivers your message as its first turn. It returns at once, before the agent has done anything: the chat's sessionId, state working and a cursor. Next: keep doing your own work, then call session_wait with that sessionId and cursor. With key, the project's open chat for that key is reused instead of starting another.",
+      "Use this to give a coding agent on the server a task. It starts a new chat with one of the project's agents and delivers your message as its first turn. It returns at once, without waiting for the agent: the chat's sessionId, its state and a cursor. Next: while state is working, keep doing your own work, then call session_wait with that sessionId and cursor. Any other state is the answer already, as when a call repeated with its idempotencyKey finds the turn finished. With key, the project's open chat for that key is reused instead of starting another.",
     input: z.strictObject({
       project: target.project.describe(
         "Project id (project_list lists yours); needed only on a server-wide connection",

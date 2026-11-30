@@ -143,21 +143,32 @@ async function start(client: Client, message: string) {
   return started;
 }
 
-/** Loop `session_wait` with the returned cursor, as a client does. */
+/**
+ * The state in which the chat needs its caller, as a client reaches it. A
+ * state other than `working` is the answer already, whichever call handed
+ * it over: a start that arrives once its turn settled answers the settled
+ * chat, and no wait moves past that cursor. A working chat is waited on
+ * with the returned cursor. One that stays working fails here, within the
+ * test's own time, saying so.
+ */
 async function waitFor(client: Client, state: State): Promise<State> {
-  let cursor = state.cursor;
-  for (let round = 0; round < 30; round += 1) {
-    const next = (
+  const seconds = 5;
+  const rounds = 12;
+  let latest = state;
+  for (let round = 0; latest.state === "working"; round += 1) {
+    if (round === rounds)
+      throw new Error(
+        `The chat is still working after ${rounds * seconds} seconds, its turn never settled: ${JSON.stringify(latest)}`,
+      );
+    latest = (
       await call(client, "session_wait", {
         sessionIds: [state.sessionId],
-        cursor,
-        timeoutSeconds: 5,
+        cursor: latest.cursor,
+        timeoutSeconds: seconds,
       })
     ).state;
-    if (next.changed) return next;
-    cursor = next.cursor;
   }
-  throw new Error("The chat never needed its caller");
+  return latest;
 }
 
 /** One raw request, for what the client library has no method for. */
