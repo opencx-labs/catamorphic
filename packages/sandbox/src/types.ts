@@ -623,9 +623,11 @@ export interface SandboxDiskProvider {
   /**
    * Remove what the provider left that nothing has used for `graceMs`:
    * images it built or pulled, build cache, dangling images and build
-   * cache inside sandboxes with containers. Never anything a sandbox
-   * still uses, a volume, or a tagged image inside a sandbox. Answers what
-   * went, in words, for the machine's log.
+   * cache inside sandboxes with containers, and the prepared deployments
+   * no sandbox started from for as long, with what an interrupted
+   * preparation left (ADR 0365). Never anything a sandbox still uses, an
+   * Environment's volume or cache, or a tagged image inside a sandbox.
+   * Answers what went, in words, for the machine's log.
    */
   clean?(args: { graceMs: number }): Promise<string[]>;
 }

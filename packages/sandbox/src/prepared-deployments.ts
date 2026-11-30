@@ -124,6 +124,12 @@ export interface PreparedDeploymentRecord {
   deploymentArtifactId: string;
   /** Where the provider keeps it: a directory or a volume, by name. */
   location: string;
+  /**
+   * What the sandbox that installed it ran on, as the provider names it (an
+   * image's id, a runtime's version): an install's native builds belong to
+   * it, so a sandbox that would run on another starts from no copy.
+   */
+  environment?: string;
   sealedAt: number;
   /** When a sandbox last started from it. */
   usedAt: number;
@@ -160,10 +166,11 @@ export class PreparedDeploymentLog {
   }
 
   /** Record that a sandbox started from the copy at `at` (now by default). */
-  touch(key: string, at: number = Date.now()): void {
+  touch(args: { key: string; at?: number }): void {
+    const at = args.at ?? Date.now();
     this.write(
       this.all().map((record) =>
-        record.key === key
+        record.key === args.key
           ? { ...record, usedAt: Math.max(record.usedAt, at) }
           : record,
       ),
@@ -193,12 +200,22 @@ function readRecord(value: unknown): PreparedDeploymentRecord[] {
   const location: unknown = Reflect.get(value, "location");
   const sealedAt: unknown = Reflect.get(value, "sealedAt");
   const usedAt: unknown = Reflect.get(value, "usedAt");
+  const environment: unknown = Reflect.get(value, "environment");
   return typeof key === "string" &&
     PREPARED_DEPLOYMENT_KEY_PATTERN.test(key) &&
     typeof deploymentArtifactId === "string" &&
     typeof location === "string" &&
     typeof sealedAt === "number" &&
     typeof usedAt === "number"
-    ? [{ key, deploymentArtifactId, location, sealedAt, usedAt }]
+    ? [
+        {
+          key,
+          deploymentArtifactId,
+          location,
+          sealedAt,
+          usedAt,
+          ...(typeof environment === "string" ? { environment } : {}),
+        },
+      ]
     : [];
 }

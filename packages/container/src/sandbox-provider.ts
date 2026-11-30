@@ -871,13 +871,20 @@ export class ContainerSandboxProvider implements SandboxProvider {
       assertSandboxVolumes(
         volumes.map((volume) => ({ ...volume, path: volume.target })),
       );
+      // By the image's id: a tag may move between two sandboxes.
       const preparedMount = opts.preparedDeployment
-        ? await this.prepared.mountFor(opts.preparedDeployment)
+        ? await this.prepared.mountFor(opts.preparedDeployment, {
+            image: typeof inspected?.Id === "string" ? inspected.Id : image,
+          })
         : undefined;
       const separate = this.separateOf(opts);
       const hostPathOf = await this.hostPathOf();
       if (!restricted && !internal) await this.ensureNetwork();
       const id = `${this.config.namePrefix ?? "work"}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      // The volume a preparing sandbox fills is this sandbox's from now:
+      // cleanup leaves it alone, and destroying a sandbox that could not
+      // be made removes it (ADR 0365).
+      preparedMount?.preparing(id);
       // Nested containers under gVisor have no route but the proxy, so an
       // open sandbox that runs containers gets one that admits anything.
       const proxy: EgressPolicy | undefined =
@@ -1138,7 +1145,6 @@ export class ContainerSandboxProvider implements SandboxProvider {
         throw error;
       }
       this.creations.end(id);
-      preparedMount?.preparing(id);
       await this.retireCacheGenerations(volumes);
       return {
         id,
@@ -1408,8 +1414,9 @@ export class ContainerSandboxProvider implements SandboxProvider {
     const pair = (await this.record(sandboxId).catch(() => undefined))?.agentOf;
     if (pair) return this.destroySandbox(pair);
     this.endedWidenings.delete(sandboxId);
-    this.prepared.forget(sandboxId);
     await this.removePair(sandboxId);
+    // The volume it was preparing, unless sealed (ADR 0365).
+    await this.prepared.released(sandboxId);
     this.creations.end(sandboxId);
     await this.deploymentRuntime.releaseSandbox?.({ sandboxId });
   }

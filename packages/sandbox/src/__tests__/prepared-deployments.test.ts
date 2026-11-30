@@ -103,9 +103,9 @@ describe("a machine's record of its sealed copies (ADR 0365)", () => {
       sealedAt: 1_000,
       usedAt: 1_000,
     });
-    log.touch(key, 5_000);
+    log.touch({ key, at: 5_000 });
     // Never backwards: an older start does not hide a newer one.
-    log.touch(key, 2_000);
+    log.touch({ key, at: 2_000 });
 
     const reopened = new PreparedDeploymentLog(file);
     expect(reopened.get(key)).toEqual({
@@ -115,15 +115,17 @@ describe("a machine's record of its sealed copies (ADR 0365)", () => {
       sealedAt: 1_000,
       usedAt: 5_000,
     });
-    // Sealing a key again replaces its record.
+    // Sealing a key again replaces its record; what it ran on is kept.
     reopened.seal({
       key,
       deploymentArtifactId: "artifact-1",
       location: "volume-2",
+      environment: "sha256:image",
       sealedAt: 6_000,
       usedAt: 6_000,
     });
     expect(log.all().map((record) => record.location)).toEqual(["volume-2"]);
+    expect(log.get(key)?.environment).toBe("sha256:image");
     log.forget([key]);
     expect(reopened.all()).toEqual([]);
   });

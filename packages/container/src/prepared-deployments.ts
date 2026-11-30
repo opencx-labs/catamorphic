@@ -35,8 +35,14 @@ export interface PreparedContainerMount {
  */
 export class ContainerPreparedDeployments {
   private readonly log: PreparedDeploymentLog;
-  /** The sandboxes made to prepare, and the volume each fills. */
-  private readonly filling = new Map<string, { key: string; volume: string }>();
+  /**
+   * The sandboxes made to prepare, with the volume each fills and the
+   * image it booted, until each is destroyed.
+   */
+  private readonly filling = new Map<
+    string,
+    { key: string; volume: string; image: string }
+  >();
 
   constructor(
     private readonly args: {
@@ -61,18 +67,29 @@ export class ContainerPreparedDeployments {
   }
 
   /**
-   * The mount for one sandbox. The caller holds the key's lock from here
+   * The mount for one sandbox that boots `image` (the image's id, not a
+   * reference that may move). The caller holds the key's lock from here
    * until the container exists, so a copy found is not removed before
    * Docker keeps it for that container.
    */
   async mountFor(
     mount: PreparedDeploymentMount,
+    sandbox: { image: string },
   ): Promise<PreparedContainerMount> {
     assertPreparedDeploymentMount(mount);
     if (mount.mode === "start") {
+      const record = this.log.get(mount.key);
       const volume = await this.sealedVolume(mount.key);
-      if (!volume) return { status: "absent", preparing: () => {} };
-      this.log.touch(mount.key);
+      if (!record || !volume) return { status: "absent", preparing: () => {} };
+      // Installed on another image (a tag that moved, a new default): its
+      // native builds are that image's. The copy is forgotten, so it is
+      // prepared again here, and its volume goes once nothing mounts it.
+      if (record.environment !== sandbox.image) {
+        this.log.forget([mount.key]);
+        await this.args.docker.removeVolume(volume).catch(() => false);
+        return { status: "absent", preparing: () => {} };
+      }
+      this.log.touch({ key: mount.key });
       return {
         mount: {
           Type: "volume",
@@ -95,7 +112,11 @@ export class ContainerPreparedDeployments {
     return {
       mount: { Type: "volume", Source: volume, Target: mount.path },
       preparing: (sandboxId) =>
-        this.filling.set(sandboxId, { key: mount.key, volume }),
+        this.filling.set(sandboxId, {
+          key: mount.key,
+          volume,
+          image: sandbox.image,
+        }),
     };
   }
 
@@ -115,22 +136,31 @@ export class ContainerPreparedDeployments {
         `Sandbox '${args.sandboxId}' was not made to prepare a deployment`,
       );
     await args.stop();
-    this.filling.delete(args.sandboxId);
     // Another preparation sealed first: its copy stays, and this volume
-    // goes with the next cleanup.
+    // goes when its sandbox is destroyed.
     if (await this.sealedVolume(filling.key)) return;
     const now = Date.now();
     this.log.seal({
       key: filling.key,
       deploymentArtifactId: args.deploymentArtifactId,
       location: filling.volume,
+      environment: filling.image,
       sealedAt: now,
       usedAt: now,
     });
   }
 
-  forget(sandboxId: string): void {
+  /**
+   * A sandbox's container is gone. The volume it was filling goes with it
+   * unless it was sealed as the machine's copy: a preparation that failed,
+   * or lost to another's seal, leaves nothing.
+   */
+  async released(sandboxId: string): Promise<void> {
+    const filling = this.filling.get(sandboxId);
+    if (!filling) return;
     this.filling.delete(sandboxId);
+    if (this.log.get(filling.key)?.location === filling.volume) return;
+    await this.args.docker.removeVolume(filling.volume).catch(() => false);
   }
 
   /** Remove an artifact's copies; one a sandbox still mounts is kept. */
@@ -159,16 +189,22 @@ export class ContainerPreparedDeployments {
         (await this.removeSealed(record, { unusedSince: now - args.graceMs }))
       )
         unused.push(record.key);
-    const named = new Set(this.log.all().map((record) => record.location));
-    const filling = new Set(
-      [...this.filling.values()].map((entry) => entry.volume),
-    );
     let leftovers = 0;
     for (const volume of await this.volumes()) {
-      if (named.has(volume.name) || filling.has(volume.name)) continue;
-      if (unused.includes(volume.key)) continue;
-      if (await this.args.docker.removeVolume(volume.name).catch(() => false))
-        leftovers += 1;
+      if (this.kept(volume.name)) continue;
+      // Under its copy's lock, as a sealed one: a sandbox that prepares
+      // holds it from making its volume until its container exists, and
+      // from then on Docker refuses the removal. Without it Docker would
+      // make a removed volume again with the container, unlabelled, and
+      // the seal would record a volume nothing can list.
+      const release = await this.args.lock(volume.key);
+      try {
+        if (this.kept(volume.name)) continue;
+        if (await this.args.docker.removeVolume(volume.name).catch(() => false))
+          leftovers += 1;
+      } finally {
+        release();
+      }
     }
     return [
       ...(unused.length > 0
@@ -209,6 +245,14 @@ export class ContainerPreparedDeployments {
     } finally {
       release();
     }
+  }
+
+  /** Whether a record names the volume, or a sandbox here is filling it. */
+  private kept(volume: string): boolean {
+    return (
+      this.log.all().some((record) => record.location === volume) ||
+      [...this.filling.values()].some((entry) => entry.volume === volume)
+    );
   }
 
   /** The volume recorded for `key`, when the daemon still has it. */

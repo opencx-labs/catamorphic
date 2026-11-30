@@ -218,9 +218,10 @@ describe.skipIf(!enabled)(
     );
 
     it(
-      "makes no empty copy, starts nothing from a preparation that never sealed, and removes what it left",
+      "makes no empty copy, and leaves nothing of a preparation that never sealed, with its sandbox or by cleanup",
       async () => {
-        const provider = machine();
+        const state = path.join(root, "state-unsealed");
+        const provider = machine({ stateDirectory: state });
         const copy = key("never-sealed");
 
         const absent = await start(provider, copy);
@@ -231,15 +232,27 @@ describe.skipIf(!enabled)(
         ).not.toBe(0);
         expect(await volumesOf(copy)).toBe(0);
 
-        // An install cut short: its sandbox is destroyed, never sealed.
+        // An install that failed: its sandbox is destroyed, never sealed,
+        // and the volume it was filling goes with it.
         await prepare(provider, copy, false);
-        expect(await volumesOf(copy)).toBe(1);
+        expect(await volumesOf(copy)).toBe(0);
         expect(await provider.preparedDeployments?.has({ key: copy })).toBe(
           false,
         );
         expect((await start(provider, copy)).preparedDeployment).toBe("absent");
 
-        expect(await provider.disk.clean({ graceMs: 60 * MINUTES })).toContain(
+        // A preparation a restart cut: the new process does not know what
+        // the sandbox was filling, so cleanup removes what it left.
+        const cut = await created(provider, {
+          preparedDeployment: { key: copy, path: PROJECT, mode: "prepare" },
+        });
+        const restarted = machine({ stateDirectory: state });
+        await restarted.destroySandbox(cut.id);
+        expect(await volumesOf(copy)).toBe(1);
+        expect((await start(restarted, copy)).preparedDeployment).toBe(
+          "absent",
+        );
+        expect(await restarted.disk.clean({ graceMs: 60 * MINUTES })).toContain(
           "Removed what 1 interrupted deployment preparation left",
         );
         expect(await volumesOf(copy)).toBe(0);
