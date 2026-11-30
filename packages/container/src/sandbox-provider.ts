@@ -881,10 +881,6 @@ export class ContainerSandboxProvider implements SandboxProvider {
       const hostPathOf = await this.hostPathOf();
       if (!restricted && !internal) await this.ensureNetwork();
       const id = `${this.config.namePrefix ?? "work"}-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      // The volume a preparing sandbox fills is this sandbox's from now:
-      // cleanup leaves it alone, and destroying a sandbox that could not
-      // be made removes it (ADR 0365).
-      preparedMount?.preparing(id);
       // Nested containers under gVisor have no route but the proxy, so an
       // open sandbox that runs containers gets one that admits anything.
       const proxy: EgressPolicy | undefined =
@@ -1039,6 +1035,11 @@ export class ContainerSandboxProvider implements SandboxProvider {
       // Recorded before the container exists: a process that dies before it
       // hands the sandbox over leaves a record the next one reclaims.
       this.creations.begin(id);
+      // The volume a preparing sandbox fills is this sandbox's from here,
+      // where everything that fails ends in its destruction, which
+      // removes the volume (ADR 0365). Still under its copy's lock, and
+      // before its container exists.
+      preparedMount?.preparing(id);
       try {
         if (proxy) await this.ensureProxy(id, proxy);
         for (const volume of shared)

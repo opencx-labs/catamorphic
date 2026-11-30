@@ -431,10 +431,13 @@ export class DeploymentRuntimeService {
     // make theirs together, not one after another. A copy that went
     // between its preparation and a start's sandbox is prepared again.
     let prepared = false;
-    for (let round = 0; round < PREPARATION_ROUNDS; round += 1) {
+    for (let round = 1; ; round += 1) {
       const sandboxId = await start();
       if (sandboxId)
         return { sandboxId, start: prepared ? "prepared" : "copy" };
+      // The last look found nothing either: no install that no start
+      // would follow.
+      if (round === START_ROUNDS) break;
       const preparedNow = await this.store.withPreparationLock({
         machine: scope.machine,
         key,
@@ -849,7 +852,7 @@ export class DeploymentRuntimeService {
  * How often one start looks for the copy, preparing it between looks: a
  * copy that keeps vanishing is a machine's fault a run reports.
  */
-const PREPARATION_ROUNDS = 3;
+const START_ROUNDS = 3;
 
 const START_WORDS: Record<DeploymentStart, string> = {
   runtime: "found its runtime",

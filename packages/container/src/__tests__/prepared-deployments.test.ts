@@ -169,6 +169,31 @@ describe("prepared deployments on the container backend (ADR 0365)", () => {
     expect(prepared()).toEqual([]);
   });
 
+  it("leaves cleanup the volume of a sandbox that failed before its creation was guarded", async () => {
+    const { machine, prepared } = await setup({
+      // Fails after the volume is made and before the sandbox is one that
+      // destroying would remove.
+      projectDataDirectory: async () => {
+        throw new Error("the project's data folder is gone");
+      },
+    });
+    const provider = machine();
+
+    await expect(
+      provider.createSandbox({
+        labels: { purpose: "deployment-runtime", projectId: "project-1" },
+        preparedDeployment: { key: KEY, path: PROJECT, mode: "prepare" },
+      }),
+    ).rejects.toThrow("the project's data folder is gone");
+
+    // No sandbox of this process holds the volume, so cleanup takes it.
+    expect(prepared()).toHaveLength(1);
+    expect(await provider.disk.clean({ graceMs: 60 * 60_000 })).toEqual([
+      "Removed what 1 interrupted deployment preparation left",
+    ]);
+    expect(prepared()).toEqual([]);
+  });
+
   it("never mounts what a preparation cut by a restart left, and cleanup removes it", async () => {
     const { machine, mountOf, prepared } = await setup();
     const cut = await machine().createSandbox({

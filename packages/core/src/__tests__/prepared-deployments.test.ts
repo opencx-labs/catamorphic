@@ -86,6 +86,8 @@ class Machine implements SandboxProvider {
   failNextInstall = false;
   /** Lose the copy just as the next sandbox would start from it. */
   loseCopyAtNextStart = false;
+  /** Lose it at every start: a machine that cannot keep a copy. */
+  loseCopyAtEveryStart = false;
   /** Sandboxes that start from a copy wait here when a test sets one. */
   startGate: { opened: Promise<void> } | undefined;
   /** How many sandboxes are being made from a copy right now. */
@@ -106,7 +108,7 @@ class Machine implements SandboxProvider {
     if (!mount) return handle;
     sandbox.mount = mount;
     if (mount.mode === "prepare") return handle;
-    if (this.loseCopyAtNextStart) {
+    if (this.loseCopyAtNextStart || this.loseCopyAtEveryStart) {
       this.loseCopyAtNextStart = false;
       this.sealed.delete(mount.key);
     }
@@ -632,6 +634,20 @@ describe("a deployment prepared once per machine (ADR 0365)", () => {
     ]);
     expect(machine.destroyed).toEqual(["sandbox-1", "sandbox-3", "sandbox-4"]);
     expect(machine.made.at(-1)?.id).toBe(runtime.sandboxId);
+  });
+
+  it("gives up on a machine that keeps losing its copy, without a last install nothing would start from", async () => {
+    const { machine, run } = cluster();
+    machine.loseCopyAtEveryStart = true;
+
+    await expect(run()).rejects.toBeInstanceOf(DeploymentPreparationError);
+
+    // Three looks with a preparation between them: two installs, never a
+    // third that no start would follow.
+    expect(machine.installs).toBe(2);
+    expect(modes(machine)).toEqual(["prepare", "start", "prepare", "start"]);
+    // Every sandbox it made is gone.
+    expect(machine.sandboxes.size).toBe(0);
   });
 
   it("keeps a copy per image: an install's native builds belong to what boots", async () => {
