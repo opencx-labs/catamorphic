@@ -46,7 +46,7 @@ const AssignmentSchema = z.object({
   environment: z.string(),
   bindingId: z.string(),
   workerNodeId: z.string().nullable(),
-  status: z.enum(["active", "released"]),
+  status: z.enum(["active", "stopped", "released"]),
   resources: ResourceSchema,
 });
 const EnvironmentPageSchema = z.object({

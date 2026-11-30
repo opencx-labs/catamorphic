@@ -1017,6 +1017,7 @@ async function createWorkServerInner(
       }))
       .sort((left, right) => left.id.localeCompare(right.id));
   };
+  const machineSessions = core.agentSessions;
   const workMachines = hooks.machines
     ? new WorkMachines({
         db: core.db,
@@ -1029,6 +1030,13 @@ async function createWorkServerInner(
           workers,
           controlPlaneUrl: publicBase,
           people,
+          // A machine stops with its quiet workspaces kept (ADR 0361).
+          ...(machineSessions
+            ? {
+                stopQuietWorkspaces: (args: { workerNodeId: string }) =>
+                  machineSessions.stopQuietWorkspaces(args),
+              }
+            : {}),
           prepare: async ({ name, project, environment, commit }) => {
             const preparation = await core.machinePreparations.request({
               identity: projectPrincipalIdentity({

@@ -147,6 +147,11 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
               desk: environment({ class: "desk" }),
               burst: environment({ class: "burst" }),
               bench: environment({ pool: "bench" }),
+              // A desk whose workspaces have a setup to run (ADR 0361).
+              kept: {
+                ...environment({ class: "desk" }),
+                setup: { command: "echo set up" },
+              },
             },
             defaultEnvironment: "desk",
           }),
@@ -154,7 +159,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
             version: 1,
             name: "Member",
             agents: ["*"],
-            environments: ["desk", "burst", "bench"],
+            environments: ["desk", "burst", "bench", "kept"],
           }),
         },
       },
@@ -316,6 +321,28 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
         sessions.releaseIdleWorkspaces({
           now: new Date(Date.now() + 60 * 60_000),
         }),
+      close: async (sessionId) => {
+        await sessions.close(member, project.id, sessionId);
+      },
+      phases: async (turnId) => {
+        const attempts = await db
+          .selectFrom("agent_turn_attempts")
+          .select("phases")
+          .where("turn_id", "=", turnId)
+          .execute();
+        return attempts.flatMap((attempt) =>
+          Array.isArray(attempt.phases)
+            ? attempt.phases.flatMap((entry: unknown) =>
+                typeof entry === "object" &&
+                entry !== null &&
+                "phase" in entry &&
+                typeof entry.phase === "string"
+                  ? [entry.phase]
+                  : [],
+              )
+            : [],
+        );
+      },
       allocations: (sessionId) =>
         db
           .selectFrom("execution_allocations")
@@ -396,6 +423,10 @@ interface Fleet {
     timeout?: number,
   ): Promise<{ status: string; content: string }>;
   releaseIdle(): Promise<number>;
+  /** The member closes the chat. */
+  close(sessionId: string): Promise<void>;
+  /** The phases every attempt of a turn recorded (ADR 0354). */
+  phases(turnId: string): Promise<string[]>;
   allocations(sessionId: string): Promise<
     Array<{
       id: string;
@@ -434,8 +465,11 @@ async function workerRow(fleet: Fleet, name: string) {
   );
 }
 
+/** A chat's workspace Allocations, newest last, as the database has them. */
+type AllocationRow = Awaited<ReturnType<Fleet["allocations"]>>[number];
+
 it.skipIf(!process.env.DATABASE_URL)(
-  "stops only after saving a live chat, then resumes the same worker for the waiting turn",
+  "stops with a quiet chat's workspace saved and kept, and the next turn wakes it on the same machine and sandbox without checkout or setup",
   () =>
     fleet(async (fleet) => {
       const name = "desk-ada";
@@ -444,73 +478,254 @@ it.skipIf(!process.env.DATABASE_URL)(
         for: [{ user: fleet.userId }],
         labels: { class: "desk" },
       };
+      const seen: { work: MachinePlanFacts["work"] } = { work: [] };
       await fleet.plan(() => [desk]);
       const [create] = creates(fleet.platform);
       if (!create?.code) throw new Error("No worker enrollment");
       const worker = await fleet.worker({ name, code: create.code });
-      const original = await fleet.db
-        .selectFrom("worker_nodes")
-        .select("lease_token")
-        .where("id", "=", `worker.${name}`)
-        .executeTakeFirstOrThrow();
       const credential = await fs.readFile(
         path.join(worker.dataDir, "worker-credential"),
       );
-      const chat = await fleet.chat("desk");
-      const saved = await fleet.settled(
-        await fleet.send(chat, "write-file note.txt saved-before-stop"),
+      const chat = await fleet.chat("kept");
+      const first = await fleet.send(chat, "write-file note.txt kept-at-stop");
+      expect((await fleet.settled(first)).status).toBe("completed");
+      // A new workspace: made, checked out, set up.
+      expect(await fleet.phases(first)).toEqual(
+        expect.arrayContaining([
+          "sandbox.create",
+          "workspace.checkout",
+          "setup.environment",
+        ]),
       );
-      expect(saved.status, saved.content).toBe("completed");
+      const [placed] = await fleet.allocations(chat);
+      if (!placed?.sandbox_provider_id) throw new Error("No sandbox");
 
-      await fleet.plan(({ work }) => [
-        {
-          ...desk,
-          state: work.some((entry) => entry.user === fleet.userId)
-            ? "running"
-            : "stopped",
-        },
-      ]);
-      expect(fleet.platform.some((event) => event.kind === "stop")).toBe(false);
-      expect(await fleet.releaseIdle()).toBe(1);
-      await expect
-        .poll(async () => (await workerRow(fleet, name))?.state, {
-          timeout: 30_000,
-        })
-        .toBe("stopped");
-      await worker.stop();
-
-      const waiting = await fleet.send(chat, "run cat note.txt");
+      // A turn at work keeps the machine running, whatever the plan wants.
+      const busy = await fleet.send(chat, "run sleep 6");
       await expect
         .poll(
           async () =>
             (
               await fleet.db
-                .selectFrom("placement_waits")
-                .select("machine")
-                .where("root_workload_id", "=", chat)
-                .executeTakeFirst()
-            )?.machine,
+                .selectFrom("agent_turns")
+                .select("status")
+                .where("id", "=", busy)
+                .executeTakeFirstOrThrow()
+            ).status,
+          { timeout: 30_000, interval: 100 },
+        )
+        .toBe("running");
+      await fleet.plan((facts) => {
+        seen.work = facts.work;
+        return [
+          {
+            ...desk,
+            state: facts.work.some((entry) => entry.user === fleet.userId)
+              ? "running"
+              : "stopped",
+          },
+        ];
+      });
+      expect(await workerRow(fleet, name)).toMatchObject({
+        state: "serving",
+        quietSince: null,
+        holding: { workspaces: 1, stopped: 0 },
+        notice: expect.stringContaining("quiet"),
+      });
+      expect(fleet.platform.some((event) => event.kind === "stop")).toBe(false);
+      expect((await fleet.settled(busy)).status).toBe("completed");
+
+      // Quiet now: the machine stops with the workspace saved and kept.
+      // Idle release is not what gave anything back.
+      await expect
+        .poll(async () => (await workerRow(fleet, name))?.state, {
+          timeout: 60_000,
+        })
+        .toBe("stopped");
+      expect(fleet.platform.filter((event) => event.kind === "stop")).toEqual([
+        { kind: "stop", name },
+      ]);
+      expect(await fleet.allocations(chat)).toEqual([
+        expect.objectContaining<Partial<AllocationRow>>({
+          id: placed.id,
+          status: "stopped",
+          sandbox_provider_id: placed.sandbox_provider_id,
+          freed: false,
+        }),
+      ]);
+      expect(await workerRow(fleet, name)).toMatchObject({
+        holding: { workspaces: 0, stopped: 1 },
+        notice: null,
+      });
+      expect(await fleet.releaseIdle()).toBe(0);
+      await worker.stop();
+
+      // The next message waits for that machine by name, and the plan
+      // resumes it.
+      const waiting = await fleet.send(chat, "run cat note.txt");
+      await expect
+        .poll(
+          async () =>
+            await fleet.db
+              .selectFrom("placement_waits")
+              .select(["machine", "worker_node_id", "reason"])
+              .where("root_workload_id", "=", chat)
+              .executeTakeFirst(),
           { timeout: 30_000 },
         )
-        .toEqual({ name, state: "resuming" });
+        .toEqual({
+          machine: { name, state: "resuming" },
+          worker_node_id: `worker.${name}`,
+          reason: "unavailable",
+        });
+      expect(seen.work).toEqual([
+        expect.objectContaining({
+          id: chat,
+          machine: name,
+          reason: "unavailable",
+          user: fleet.userId,
+        }),
+      ]);
 
       const resumed = await fleet.worker({ name, dir: worker.dataDir });
       expect(
         await fs.readFile(path.join(resumed.dataDir, "worker-credential")),
       ).toEqual(credential);
-      const next = await fleet.db
-        .selectFrom("worker_nodes")
-        .select("lease_token")
-        .where("id", "=", `worker.${name}`)
-        .executeTakeFirstOrThrow();
-      expect(next.lease_token).not.toBe(original.lease_token);
       expect(await fleet.settled(waiting)).toEqual({
         status: "completed",
-        content: expect.stringContaining("saved-before-stop"),
+        content: expect.stringContaining("kept-at-stop"),
       });
+      // The same workspace, woken: no new Allocation or sandbox, no
+      // checkout, no restore, no setup.
+      expect(await fleet.allocations(chat)).toEqual([
+        expect.objectContaining<Partial<AllocationRow>>({
+          id: placed.id,
+          status: "active",
+          sandbox_provider_id: placed.sandbox_provider_id,
+        }),
+      ]);
+      const phases = await fleet.phases(waiting);
+      for (const phase of [
+        "sandbox.create",
+        "workspace.checkout",
+        "workspace.restore",
+        "setup.environment",
+      ])
+        expect(phases).not.toContain(phase);
       expect(creates(fleet.platform)).toHaveLength(1);
+      expect(
+        await fleet.db
+          .selectFrom("placement_waits")
+          .select("root_workload_id")
+          .where("root_workload_id", "=", chat)
+          .executeTakeFirst(),
+      ).toBeUndefined();
     }),
-  150_000,
+  180_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a stopped workspace is released when its chat closes and retired with its machine, and its chat continues from the save made at the stop",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const plan: { desk: "running" | "stopped" | "gone" } = {
+        desk: "running",
+      };
+      const machines = () => [
+        ...(plan.desk === "gone"
+          ? []
+          : [
+              {
+                name,
+                for: [{ user: fleet.userId }],
+                labels: { class: "desk" },
+                state: plan.desk,
+              },
+            ]),
+        ...(plan.desk === "gone"
+          ? [
+              {
+                name: "desk-ada-next",
+                for: [{ user: fleet.userId }],
+                labels: { class: "desk" },
+              },
+            ]
+          : []),
+      ];
+      await fleet.plan(machines);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      const worker = await fleet.worker({ name, code: create.code });
+      const closing = await fleet.chat("desk");
+      const kept = await fleet.chat("desk");
+      for (const [chat, text] of [
+        [closing, "write-file a.txt closing"],
+        [kept, "write-file b.txt saved-at-stop"],
+      ] as const)
+        expect((await fleet.settled(await fleet.send(chat, text))).status).toBe(
+          "completed",
+        );
+
+      plan.desk = "stopped";
+      await fleet.plan(machines);
+      await expect
+        .poll(async () => (await workerRow(fleet, name))?.state, {
+          timeout: 60_000,
+        })
+        .toBe("stopped");
+      await worker.stop();
+      for (const chat of [closing, kept])
+        expect(await fleet.allocations(chat)).toEqual([
+          expect.objectContaining({ status: "stopped", freed: false }),
+        ]);
+      // Idle release leaves stopped workspaces alone.
+      expect(await fleet.releaseIdle()).toBe(0);
+
+      // Closing a chat releases its stopped workspace; its machine
+      // destroys the sandbox when it serves again, or goes with it.
+      await fleet.close(closing);
+      expect(await fleet.allocations(closing)).toEqual([
+        expect.objectContaining({ status: "released", freed: false }),
+      ]);
+
+      // The plan destroys the stopped machine: what it kept is retired.
+      plan.desk = "gone";
+      await fleet.plan(machines);
+      await expect
+        .poll(
+          async () =>
+            fleet.platform.some(
+              (event) => event.kind === "destroy" && event.name === name,
+            ),
+          { timeout: 60_000 },
+        )
+        .toBe(true);
+      expect(await fleet.allocations(kept)).toEqual([
+        expect.objectContaining({
+          status: "released",
+          release_reason: "node_lost",
+          freed: true,
+        }),
+      ]);
+      expect(await fleet.allocations(closing)).toEqual([
+        expect.objectContaining({ status: "released", freed: true }),
+      ]);
+
+      // Its chat continues from the save made when the machine stopped.
+      const next = creates(fleet.platform).find(
+        (event) => event.name === "desk-ada-next",
+      );
+      if (!next?.code) throw new Error("No replacement enrollment");
+      await fleet.worker({ name: "desk-ada-next", code: next.code });
+      expect(
+        await fleet.settled(await fleet.send(kept, "run cat b.txt")),
+      ).toEqual({
+        status: "completed",
+        content: expect.stringContaining("saved-at-stop"),
+      });
+    }),
+  180_000,
 );
 
 it.skipIf(!process.env.DATABASE_URL)(

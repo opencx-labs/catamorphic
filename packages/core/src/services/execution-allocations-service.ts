@@ -257,7 +257,12 @@ export interface ExecutionAllocation {
   rootWorkloadId: string;
   workerNodeId: string | null;
   policy: EnvironmentAllocationPolicy;
-  status: "active" | "released";
+  /**
+   * `stopped`: its machine stopped while it was quiet (ADR 0361). Its
+   * sandbox is stopped and kept, saved first, and its reservation stays;
+   * its chat's next work makes it `active` once the machine serves.
+   */
+  status: ExecutionAllocationStatus;
   /** Why it was released; see {@link AllocationReleaseReason}. */
   releaseReason: AllocationReleaseReason | null;
   createdAt: string;
@@ -286,6 +291,8 @@ export type AllocationReleaseReason =
    * harness runs in the sandbox, which was made with no container for it.
    */
   | "replaced";
+
+export type ExecutionAllocationStatus = "active" | "stopped" | "released";
 
 export class ExecutionAllocationConflictError extends Error {
   constructor(readonly rootWorkloadId: string) {
@@ -585,11 +592,17 @@ export class ExecutionAllocationsService {
       })
       .where("tenant_id", "=", args.identity.tenantId)
       .where("id", "=", args.allocationId)
-      .where("status", "=", "active")
+      // A stopped workspace is the chat's too (ADR 0361): its machine
+      // destroys the sandbox once it serves again.
+      .where("status", "in", ["active", "stopped"])
       .returningAll()
       .executeTakeFirst();
     return row ? mapAllocation(row) : undefined;
   }
+}
+
+function allocationStatus(value: string): ExecutionAllocationStatus {
+  return value === "stopped" || value === "released" ? value : "active";
 }
 
 function releaseReason(value: string | null): AllocationReleaseReason | null {
@@ -615,7 +628,7 @@ function mapAllocation(
     rootWorkloadId: row.root_workload_id,
     workerNodeId: row.worker_node_id,
     policy,
-    status: row.status as "active" | "released",
+    status: allocationStatus(row.status),
     releaseReason: releaseReason(row.release_reason),
     createdAt: row.created_at.toISOString(),
     releasedAt: row.released_at?.toISOString() ?? null,

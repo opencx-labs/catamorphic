@@ -82,15 +82,19 @@ export function nameOf(value: string, limit = 40): string {
 /**
  * Whether a machine with these labels and principals would take this work.
  * A spare takes only its project's chats that have a key, and its fills.
+ * Work waiting for one machine by name (its stopped workspace is there)
+ * is taken only by that machine.
  */
 export function takes(
   machine: {
+    name?: string;
     labels?: Readonly<Record<string, string>>;
     for?: readonly MachinePrincipal[] | null;
     spare?: boolean;
   },
   work: WaitingWork,
 ): boolean {
+  if (work.machine !== null) return machine.name === work.machine;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   if (!Object.entries(work.pool).every(([key, value]) => labels[key] === value))
     return false;
@@ -222,9 +226,9 @@ export function onDemand(
         machine.state === "disabled" ||
         machine.holding.workspaces > 0 ||
         // Short of disk and idle, it goes: a machine with room takes its place.
-        (machine.idleSince !== null &&
+        (machine.quietSince !== null &&
           !machine.disk?.low &&
-          minutesSince(facts.now, machine.idleSince) < idleMinutes);
+          minutesSince(facts.now, machine.quietSince) < idleMinutes);
       if (busy) kept.push(machine);
       else if (machine.state === "serving" && !machine.disk?.low)
         idle.push(machine);
@@ -232,7 +236,7 @@ export function onDemand(
     // The most recently idle stay as warm spares.
     idle.sort(
       (left, right) =>
-        Date.parse(right.idleSince ?? "") - Date.parse(left.idleSince ?? ""),
+        Date.parse(right.quietSince ?? "") - Date.parse(left.quietSince ?? ""),
     );
     for (const machine of idle) {
       if (kept.length >= keep) break;
@@ -522,7 +526,7 @@ export function stopWhenIdle(
         fact.state === "stopped" ||
         fact.state === "stopping" ||
         (fact.state === "serving" &&
-          minutesSince(facts.now, fact.idleSince) >= config.minutes);
+          minutesSince(facts.now, fact.quietSince) >= config.minutes);
       return stopped
         ? {
             ...machine,
@@ -562,8 +566,8 @@ export function dropWhenIdle(
       if (config.only && !config.only(machine)) return true;
       return !(
         (fact.state === "serving" || fact.state === "draining") &&
-        fact.idleSince !== null &&
-        minutesSince(facts.now, fact.idleSince) >= config.minutes
+        fact.quietSince !== null &&
+        minutesSince(facts.now, fact.quietSince) >= config.minutes
       );
     });
 }

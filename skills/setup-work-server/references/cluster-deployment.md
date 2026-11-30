@@ -220,7 +220,17 @@ Shared workers need sandbox isolation unless their host sets `trusted: true`.
 Only a machine for a single person can hold that person's harness sign-ins.
 When a chat idles past `idleReleaseMinutes`, Work saves its workspace and
 gives back the reservation. The next turn restores it. Closing a chat
-releases its workspace and key for good.
+releases its workspace and key for good. An Environment whose machines the
+plan stops when quiet (a desk per person) should set `idleReleaseMinutes:
+0`: its workspaces are then kept until the machine stops, and stop with it.
+
+A plan reads `quietSince` on each machine: since when nothing on it is in
+use, while it serves. It is null while a turn is queued or running in any
+of its chats, someone used a terminal, a preview or a workflow command there
+in the last two minutes, or a preparation runs. `holding.workspaces` counts
+its live workspaces and `holding.stopped` the stopped ones it keeps. Waiting
+work with `machine` set is a chat whose workspace a stopped machine keeps:
+only that machine takes it, so a plan resumes that machine.
 
 ### A machine plan
 
@@ -342,11 +352,20 @@ directory every replica mounts.
 With a machines hook, chats wait when eligible capacity is unavailable.
 The Environment's `waitMinutes` overrides `WORK_MACHINE_WAIT_MINUTES`
 (default 30 minutes). The chat shows when its machine is starting or
-resuming. Work stops or destroys a machine only after it has released
-its live work. A stop retains the worker's data directory, volumes and
-sign-ins. A missing worker becomes unreachable and then lost. Work
-retires its work and chats continue from their last save when capacity
-returns. The plan gets the loss facts and can keep the name to replace it.
+resuming. Work destroys a machine only after it has released its live
+work. When the plan wants a machine stopped, Work stops it once everything
+on it is quiet: each quiet workspace is saved to its chat's branch, its
+sandbox is stopped (never destroyed) and it keeps its reservation. While a
+turn, a terminal, a preview or setup is in use there, the stop waits and
+the machine's notice says so. A stop retains the worker's data directory,
+volumes, sign-ins and stopped workspaces. The next message, terminal,
+preview or workflow command for such a chat waits for that machine; the
+chat shows it resuming, and the turn continues in the same sandbox with no
+new checkout or setup. A stopped workspace is released when its chat
+closes, is archived or moves Environment, and retired when its machine is
+destroyed, reset for new owners or lost. A missing worker becomes
+unreachable and then lost. Work retires its work and chats continue from
+their last save when capacity returns. The plan gets the loss facts and can keep the name to replace it.
 A change of principals that would expose the previous owner's state
 waits for safe reset before the new owner can use it.
 

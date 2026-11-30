@@ -171,8 +171,9 @@ export interface MachineWorld {
    */
   declareLost(args: { name: string; unseenForMs: number }): Promise<boolean>;
   /**
-   * Take no new work and become `stopping`, under its lock: only while it
-   * holds nothing. False when it holds something.
+   * Stop its quiet workspaces, then take no new work and become
+   * `stopping`, under its lock (ADR 0361): only while every workspace it
+   * holds is stopped. False while something on it is in use.
    */
   beginStop(args: { name: string; at: string }): Promise<boolean>;
   stopped(args: { name: string }): Promise<void>;
@@ -551,7 +552,7 @@ async function stepManaged(
         phase = "stopping";
         phaseSince = context.now;
       } else
-        notice = `The plan wants it stopped. It stops once its ${workspaces(record)} given back.`;
+        notice = `The plan wants it stopped. It stops once its ${workspaces(record)} quiet: no turn, terminal, preview or setup in use.`;
     }
   }
   if (phase === "stopping") {
@@ -947,14 +948,21 @@ async function annotateWaits(args: {
 }
 
 /**
- * Whether a machine would take a piece of waiting work once it serves: its
- * labels (and `plane: worker`) satisfy the work's pool, and it is for the
- * work's owner.
+ * Whether a machine would take a piece of waiting work once it serves: the
+ * machine it waits for by name, if any (its stopped workspace is there,
+ * ADR 0361); otherwise its labels (and `plane: worker`) satisfy the work's
+ * pool, and it is for the work's owner.
  */
 export function machineTakes(
-  machine: Pick<MachineFacts, "labels" | "for"> & { spare?: boolean },
-  work: Pick<WaitingWork, "pool" | "project" | "user" | "key" | "kind">,
+  machine: Pick<MachineFacts, "name" | "labels" | "for"> & {
+    spare?: boolean;
+  },
+  work: Pick<
+    WaitingWork,
+    "pool" | "project" | "user" | "key" | "kind" | "machine"
+  >,
 ): boolean {
+  if (work.machine !== null) return work.machine === machine.name;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   return (
     Object.entries(work.pool).every(([key, value]) => labels[key] === value) &&

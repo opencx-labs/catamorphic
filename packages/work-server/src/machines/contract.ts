@@ -6,10 +6,11 @@ import { z } from "zod";
  * (`plan`) and makes the calls that touch its cloud (`create`, `destroy`,
  * `stop`, `start`, `describe`). Work sequences those calls (it records its
  * intent before each, repeats it until done, and never makes one machine
- * twice across replicas), enforces safety (nothing holding live work is
- * stopped or destroyed unless it is lost) and owns liveness, enrollment and
- * capacity. Everything here is plain data, so a plan can be tested without
- * a server.
+ * twice across replicas), enforces safety (nothing in use is stopped and
+ * nothing holding live work is destroyed unless it is lost; a machine
+ * stops with its quiet workspaces kept, ADR 0361) and owns liveness,
+ * enrollment and capacity. Everything here is plain data, so a plan can be
+ * tested without a server.
  */
 
 /**
@@ -148,8 +149,9 @@ export const MachinePlanSchema = z
  * - `serving`: connected and taking work.
  * - `draining`: the plan no longer names it; it takes no new work and is
  *   destroyed once it holds none.
- * - `stopping`, `stopped`, `resuming`: its disk is kept; it offers no
- *   capacity until it serves again.
+ * - `stopping`, `stopped`, `resuming`: its disk is kept, and the quiet
+ *   workspaces it stopped with (ADR 0361); it offers no capacity until it
+ *   serves again.
  * - `unreachable`: it was serving and has not called since its lease lapsed.
  * - `lost`: unreachable for its limit; its work is retired.
  * - `disabled`: an operator disabled it; its work waits and it is never lost.
@@ -205,10 +207,26 @@ export interface MachineFacts {
   /** The options it was created with. */
   options: Readonly<Record<string, unknown>>;
   reason: string | null;
-  /** Live workspaces on it, and whose they are. */
-  holding: { workspaces: number; for: readonly MachinePrincipal[] };
-  /** Since when it has held no workspace while serving; null while it holds one or is not serving. */
-  idleSince: string | null;
+  /**
+   * Live workspaces on it and whose they are, and the stopped workspaces it
+   * keeps (ADR 0361): saved, their sandboxes stopped, each woken when its
+   * chat next works while the machine serves.
+   */
+  holding: {
+    workspaces: number;
+    stopped: number;
+    for: readonly MachinePrincipal[];
+  };
+  /**
+   * Since when nothing on it has been in use (ADR 0361), while it serves or
+   * drains: it holds no live workspace, or every one it holds is quiet (no
+   * turn queued, held or running in a chat working there, no terminal,
+   * preview or workflow command in the last two minutes, no preparation).
+   * Null while something is in use, or while it does not serve. A plan
+   * stops a machine quiet for long enough: Work stops its quiet workspaces
+   * with it and keeps them.
+   */
+  quietSince: string | null;
   /** When its worker last called; null before its first call. */
   lastSeenAt: string | null;
   /** What it offers, from its worker's own report; null before it first connected. */
@@ -275,6 +293,12 @@ export interface WaitingWork {
   };
   /** No machine open to it had room (`capacity`), or none was online (`unavailable`). */
   reason: "capacity" | "unavailable";
+  /**
+   * The one machine it waits for, by name (ADR 0361): the machine keeping
+   * the chat's stopped workspace, which only that machine takes. Null for
+   * work any machine open to it takes.
+   */
+  machine: string | null;
   /** ISO 8601. */
   waitingSince: string;
 }
@@ -434,8 +458,10 @@ export interface MachinesHook {
     done: boolean;
   }>;
   /**
-   * Stop the machine and keep its disk. `requestedAt` is stable for this
-   * stop request. Without a stop verb, no machine is stopped.
+   * Stop the machine and keep its disk. Work asks once everything on it is
+   * quiet, having stopped its workspaces (ADR 0361). `requestedAt` is
+   * stable for this stop request. Without a stop verb, no machine is
+   * stopped.
    */
   stop?(
     args: MachineTarget & { requestedAt: string },
