@@ -9,6 +9,10 @@ import type {
   RuntimeSupervisorHealth,
   RuntimeTerminalResult,
 } from "@catamorphic/runtime";
+import type {
+  PreparedDeploymentMount,
+  PreparedDeploymentProvider,
+} from "./prepared-deployments.js";
 import type { SandboxProcessProvider } from "./processes.js";
 import type {
   SandboxCapability,
@@ -50,6 +54,12 @@ export interface SandboxHandle {
    * those copies and fills the machine again.
    */
   skippedVolumes?: string[];
+  /**
+   * For a sandbox made with `preparedDeployment` in `start` mode (ADR
+   * 0365): `started` when it holds the machine's sealed copy, `absent`
+   * when the machine has none, so the caller prepares one.
+   */
+  preparedDeployment?: "started" | "absent";
 }
 
 /** Hard sandbox limits. A provider must reject limits it cannot enforce. */
@@ -131,6 +141,11 @@ export interface CreateSandboxOpts {
    * provider that cannot cut a sandbox off entirely refuses it.
    */
   internal?: boolean;
+  /**
+   * Prepare a deployment's copy on this machine, or start from the sealed
+   * one (ADR 0365). Needs the `deployments.prepared` capability.
+   */
+  preparedDeployment?: PreparedDeploymentMount;
 }
 
 /** The limits of the agent side of a sandbox that runs commands apart (ADR 0332). */
@@ -574,6 +589,12 @@ export interface SandboxProvider {
    * present when it has either.
    */
   readonly disk?: SandboxDiskProvider;
+
+  /**
+   * Deployments prepared once on this machine (ADR 0365); present when the
+   * provider lists `deployments.prepared`.
+   */
+  readonly preparedDeployments?: PreparedDeploymentProvider;
 }
 
 /**

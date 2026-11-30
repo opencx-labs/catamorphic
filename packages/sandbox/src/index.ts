@@ -191,6 +191,16 @@ export {
   uploadPluginPayloads,
 } from "./plugin-upload.js";
 export {
+  assertPreparedDeploymentMount,
+  PREPARED_DEPLOYMENT_KEY_PATTERN,
+  PreparedDeploymentLog,
+  type PreparedDeploymentMount,
+  type PreparedDeploymentProvider,
+  type PreparedDeploymentRecord,
+  preparedDeploymentKey,
+  refusePreparedDeployment,
+} from "./prepared-deployments.js";
+export {
   assertProcessId,
   assertWriteSize,
   commandSideProcesses,
@@ -225,6 +235,8 @@ export {
   type EnvironmentNetworkPolicy,
   gatewayHostOf,
   isEgressPattern,
+  type OfferedSandboxCapability,
+  offeredCapabilities,
   resolveEgress,
   resolveSetupEgress,
   SANDBOX_CAPABILITIES,

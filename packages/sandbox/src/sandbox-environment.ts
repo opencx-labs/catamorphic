@@ -38,10 +38,38 @@ export const SANDBOX_CAPABILITIES = {
    * agent's, sharing only the checkout (ADR 0332).
    */
   separateCommands: "commands.separate",
+  /**
+   * Keeps one prepared copy of each deployment and starts every run's
+   * sandbox from it, so only a deployment's first run on the machine
+   * installs (ADR 0365).
+   */
+  preparedDeployments: "deployments.prepared",
 } as const;
 
 export type SandboxCapability =
   (typeof SANDBOX_CAPABILITIES)[keyof typeof SANDBOX_CAPABILITIES];
+
+/** A capability one machine tells another about; see {@link offeredCapabilities}. */
+export type OfferedSandboxCapability = Exclude<
+  SandboxCapability,
+  typeof SANDBOX_CAPABILITIES.preparedDeployments
+>;
+
+/**
+ * What a machine offers to work placed on it from elsewhere (a remote
+ * worker's connect offer, a member's own machine): everything its provider
+ * lists but prepared deployments (ADR 0365), which only the process that
+ * owns the provider can use. Workflow runs stay on the control plane, so a
+ * machine that is driven from afar is never asked for a copy.
+ */
+export function offeredCapabilities(
+  capabilities: readonly SandboxCapability[] | undefined,
+): OfferedSandboxCapability[] {
+  return (capabilities ?? []).filter(
+    (capability): capability is OfferedSandboxCapability =>
+      capability !== SANDBOX_CAPABILITIES.preparedDeployments,
+  );
+}
 
 /** The image a sandbox boots: a registry reference, or a reviewed Dockerfile. */
 export type SandboxImage =
