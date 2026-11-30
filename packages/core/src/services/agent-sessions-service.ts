@@ -204,9 +204,10 @@ import {
 } from "./delegation-grants.js";
 import { DevSandboxService } from "./dev-sandbox-service.js";
 import { checkpointDraft } from "./draft-workspace.js";
-import type {
-  ExecutionAllocation,
-  ExecutionAllocationsService,
+import {
+  type ExecutionAllocation,
+  type ExecutionAllocationsService,
+  sandboxResourcesOf,
 } from "./execution-allocations-service.js";
 import {
   type AdmittedCheckout,
@@ -16917,7 +16918,7 @@ export class AgentSessionsService {
         projectManager: this.projectManager,
         provider,
         store: new DbSandboxStore(this.db, allocation.id),
-        resources: allocation.policy.requirements.resources,
+        resources: sandboxResourcesOf(allocation.policy),
         sessionId: workspaceCopyId(session),
         ...(signIn ? { signIns: [signIn] } : {}),
       }),

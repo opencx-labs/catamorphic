@@ -68,6 +68,13 @@ export interface EnvironmentRuntimeBinding {
    * people's sign-ins would share.
    */
   ownSignIns?: boolean;
+  /**
+   * What a sandbox placed here may use when its Environment names no
+   * `limits` (ADR 0362): the machine's whole budget on a machine whose
+   * principals name one owner, set by the host that knows whom the machine
+   * serves. Absent, a sandbox's ceiling is what its work reserves.
+   */
+  ceiling?: EnvironmentLimits;
 }
 
 /**
@@ -103,13 +110,28 @@ export function harnessCapability(harness: SignInHarness): string {
     : MACHINE_CAPABILITIES.claudeCode;
 }
 
+/**
+ * A sandbox's ceiling (ADR 0362): what it may use, as opposed to what its
+ * work reserves (`resources`). Same units and provider rules as resources.
+ */
+export interface EnvironmentLimits {
+  cpuMillis?: number;
+  memoryMb?: number;
+}
+
 export interface EnvironmentRequirements {
   workload: WorkloadKind;
   topology?: AgentExecutionTopology;
   trust?: EnvironmentTrust;
   isolation?: EnvironmentIsolation;
   capabilities?: readonly string[];
+  /** What admission reserves against a machine's budget. */
   resources?: EnvironmentResourcePolicy;
+  /**
+   * The sandbox's ceiling (ADR 0362), at least what it reserves. Placement
+   * never gives more than the machine's budget.
+   */
+  limits?: EnvironmentLimits;
 }
 
 export interface EnvironmentProvider {
@@ -278,11 +300,12 @@ export function environmentSatisfies(
   const reasons: string[] = [];
   if (
     requirements.topology === "native" &&
-    ["cpuMillis", "memoryMb", "storageMb", "gpu"].some((key) =>
+    (["cpuMillis", "memoryMb", "storageMb", "gpu"].some((key) =>
       Object.entries(requirements.resources ?? {}).some(
         ([name, value]) => name === key && Boolean(value),
       ),
-    )
+    ) ||
+      Object.values(requirements.limits ?? {}).some(Boolean))
   ) {
     reasons.push(
       "Native agent execution does not enforce sandbox resource limits; choose a controller agent",
@@ -302,6 +325,14 @@ export function environmentSatisfies(
           : `Binding cannot enforce '${key}'`,
       );
     }
+  }
+  for (const key of ["cpuMillis", "memoryMb"] as const) {
+    if (
+      requirements.limits?.[key] &&
+      !requirements.resources?.[key] &&
+      !binding.resourceLimits?.includes(key)
+    )
+      reasons.push(`Binding cannot enforce '${key}'`);
   }
   if (!binding.workloads.includes(requirements.workload)) {
     reasons.push(`Workload '${requirements.workload}' is not supported`);

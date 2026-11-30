@@ -30,6 +30,39 @@ const ResourcePolicySchema = z.object({
   maxConcurrency: z.number().int().positive().optional(),
 });
 
+/**
+ * A sandbox's ceiling (ADR 0362), at least what it reserves: what it may
+ * use beyond its reservation while the machine has room.
+ */
+export const ResourceLimitsSchema = z.strictObject({
+  cpuMillis: z.number().int().positive().optional(),
+  memoryMb: z.number().int().positive().optional(),
+});
+
+/**
+ * Report each `limits` value below its reservation (ADR 0362). A
+ * reservation left out is the machine's default, known at placement, which
+ * raises a lower limit to it there.
+ */
+export function refineLimits(
+  value: {
+    resources?: { cpuMillis?: number; memoryMb?: number } | undefined;
+    limits?: { cpuMillis?: number; memoryMb?: number } | undefined;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  for (const key of ["cpuMillis", "memoryMb"] as const) {
+    const limit = value.limits?.[key];
+    const reserved = value.resources?.[key];
+    if (limit !== undefined && reserved !== undefined && limit < reserved)
+      ctx.addIssue({
+        code: "custom",
+        path: ["limits", key],
+        message: `limits.${key} (${limit}) is below resources.${key} (${reserved}): a sandbox's ceiling is at least what it reserves`,
+      });
+  }
+}
+
 const LABEL = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 
 /**
@@ -302,10 +335,14 @@ const ProjectEnvironmentDefinitionSchema = z
         trust: z.enum(["local", "managed"]).optional(),
         isolation: z.enum(["none", "process", "sandbox"]).optional(),
         capabilities: z.array(z.string().min(1)).optional(),
+        /** What admission reserves on the machine. */
         resources: ResourcePolicySchema.optional(),
+        /** The sandbox's ceiling (ADR 0362); see {@link ResourceLimitsSchema}. */
+        limits: ResourceLimitsSchema.optional(),
         /** An isolated container runtime inside the sandbox (ADR 0176). */
         containers: z.boolean().optional(),
       })
+      .superRefine(refineLimits)
       .optional(),
     /** The sandbox image: an OCI reference or a project Dockerfile (ADR 0176). */
     image: ImageSchema.optional(),

@@ -2,6 +2,7 @@ import { getTracer, withSpan } from "@catamorphic/otel";
 import type {
   EnvironmentBinding,
   EnvironmentIsolation,
+  EnvironmentLimits,
   EnvironmentProvider,
   EnvironmentRequirements,
   EnvironmentResourcePolicy,
@@ -249,9 +250,14 @@ export function admissionPolicy(input: {
   workflowEnablementId?: string;
 }): EnvironmentAllocationPolicy {
   const { admission } = input;
+  const limits = ceilingOf({
+    limits: admission.effectiveRequirements.limits,
+    ceiling: admission.runtime.ceiling,
+  });
+  const { limits: _named, ...requirements } = admission.effectiveRequirements;
   return {
     binding: admission.binding,
-    requirements: admission.effectiveRequirements,
+    requirements: { ...requirements, ...(limits ? { limits } : {}) },
     connections: input.connections,
     sandbox: admission.sandbox,
     ...(admission.approvals ? { approvals: admission.approvals } : {}),
@@ -260,6 +266,26 @@ export function admissionPolicy(input: {
       ? { workflowEnablementId: input.workflowEnablementId }
       : {}),
   };
+}
+
+/**
+ * The ceiling an Allocation asks of its machine (ADR 0362): each limit its
+ * Environment or agent names, else the placement's own (a machine of one
+ * owner offers its whole budget). Admission on the machine bounds it by
+ * the machine's budget and raises it to the reservation.
+ */
+function ceilingOf(input: {
+  limits: EnvironmentLimits | undefined;
+  ceiling: EnvironmentLimits | undefined;
+}): EnvironmentLimits | undefined {
+  const cpuMillis = input.limits?.cpuMillis ?? input.ceiling?.cpuMillis;
+  const memoryMb = input.limits?.memoryMb ?? input.ceiling?.memoryMb;
+  return cpuMillis === undefined && memoryMb === undefined
+    ? undefined
+    : {
+        ...(cpuMillis !== undefined ? { cpuMillis } : {}),
+        ...(memoryMb !== undefined ? { memoryMb } : {}),
+      };
 }
 
 /** The largest Dockerfile an Environment may name. */
@@ -1185,7 +1211,31 @@ function mergeRequirements(
       ]),
     ],
     resources: mergeResources(workload.resources, project?.resources),
+    ...mergeLimits(workload.limits, project?.limits),
   };
+}
+
+/** The larger of each ceiling an agent and its Environment name (ADR 0362). */
+function mergeLimits(
+  left: EnvironmentLimits | undefined,
+  right: EnvironmentLimits | undefined,
+): Pick<EnvironmentRequirements, "limits"> {
+  const larger = (key: keyof EnvironmentLimits) => {
+    const values = [left?.[key], right?.[key]].filter(
+      (value): value is number => value !== undefined,
+    );
+    return values.length > 0 ? Math.max(...values) : undefined;
+  };
+  const cpuMillis = larger("cpuMillis");
+  const memoryMb = larger("memoryMb");
+  return cpuMillis === undefined && memoryMb === undefined
+    ? {}
+    : {
+        limits: {
+          ...(cpuMillis !== undefined ? { cpuMillis } : {}),
+          ...(memoryMb !== undefined ? { memoryMb } : {}),
+        },
+      };
 }
 
 function maxTrust(

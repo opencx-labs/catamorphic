@@ -69,6 +69,7 @@ import type { DevSandboxService } from "./dev-sandbox-service.js";
 import {
   ExecutionAllocationConflictError,
   type ExecutionAllocationsService,
+  sandboxResourcesOf,
 } from "./execution-allocations-service.js";
 import {
   admissionPolicy,
@@ -2685,12 +2686,7 @@ export class RunsService {
       new KyselyDeploymentRuntimeStore(this.db, runtimeScope),
       {
         provider,
-        resources: {
-          cpuMillis: allocation.policy.requirements.resources?.cpuMillis,
-          memoryMb: allocation.policy.requirements.resources?.memoryMb,
-          storageMb: allocation.policy.requirements.resources?.storageMb,
-          gpu: allocation.policy.requirements.resources?.gpu,
-        },
+        resources: sandboxResourcesOf(allocation.policy),
         artifacts: this.deps.deploymentArtifacts,
         maxConcurrency: this.deps.deploymentRuntimeOptions?.maxConcurrency,
         autoStopMinutes: this.deps.deploymentRuntimeOptions?.autoStopMinutes,

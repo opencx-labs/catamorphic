@@ -287,8 +287,11 @@ without exercising the actual CLI.
 - Capacity returns only after physical cleanup succeeds. Heartbeat expiry is
   never proof that a VM stopped; keep cleanup independent of heartbeats and
   keep the operator recovery path for ambiguous create/destroy outcomes.
-- Requested limits must reach sandbox creation, including through client
-  runner RPC. Native CLI paths do not gain limits by declaring them.
+- The Allocation's ceiling (ADR 0362: `requirements.limits` fixed at
+  placement, else its reservation) must reach sandbox creation as
+  `CreateSandboxOpts.resources`, including through client runner RPC; the
+  reservation stays with the Allocation. Native CLI paths do not gain limits
+  by declaring them.
 - Durable workflow waits retire the root's Allocation with reason `idle` once
   no sharing child or batch compute is runnable and all invocations/jobs ended
   (ADR 0289). Existing node cleanup returns capacity only after destruction.

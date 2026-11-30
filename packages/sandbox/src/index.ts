@@ -150,6 +150,7 @@ export {
   type EnvironmentBinding,
   type EnvironmentCompatibility,
   type EnvironmentIsolation,
+  type EnvironmentLimits,
   type EnvironmentProvider,
   type EnvironmentRequirements,
   type EnvironmentResourcePolicy,

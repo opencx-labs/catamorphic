@@ -1,9 +1,11 @@
 import type { DB } from "@catamorphic/db";
 import type {
   EnvironmentBinding,
+  EnvironmentLimits,
   EnvironmentRequirements,
   SandboxEgress,
   SandboxImage,
+  SandboxResources,
   WorkloadKind,
 } from "@catamorphic/sandbox";
 import {
@@ -71,6 +73,12 @@ const AllocationPolicySchema = z.object({
     capabilities: z.array(z.string()).optional(),
     resources: z
       .record(z.string(), z.union([z.number(), z.boolean()]))
+      .optional(),
+    limits: z
+      .object({
+        cpuMillis: z.number().int().positive().optional(),
+        memoryMb: z.number().int().positive().optional(),
+      })
       .optional(),
   }),
   connections: z
@@ -322,6 +330,53 @@ export function reservedOf(policy: EnvironmentAllocationPolicy): {
   };
 }
 
+/**
+ * What an Allocation's sandboxes are given (ADR 0362): its ceiling where
+ * placement set one, else what it reserves. Storage and GPU are as
+ * reserved.
+ */
+export function sandboxResourcesOf(
+  policy: EnvironmentAllocationPolicy,
+): SandboxResources {
+  const { resources, limits } = policy.requirements;
+  return {
+    cpuMillis: limits?.cpuMillis ?? resources?.cpuMillis,
+    memoryMb: limits?.memoryMb ?? resources?.memoryMb,
+    storageMb: resources?.storageMb,
+    gpu: resources?.gpu,
+  };
+}
+
+/**
+ * The ceiling an Allocation gets on its machine (ADR 0362): the limits
+ * admission asked for, each only where the machine enforces it, never
+ * above the machine's budget and never below what the work reserves. A
+ * microsandbox machine's budget is taken in whole cores. Undefined: the
+ * sandbox's ceiling is its reservation.
+ */
+export function placedLimits(args: {
+  policy: EnvironmentAllocationPolicy;
+  capacity?: { cpuMillis?: number; memoryMb?: number };
+}): EnvironmentLimits | undefined {
+  const { binding, requirements } = args.policy;
+  const placed: EnvironmentLimits = {};
+  for (const key of ["cpuMillis", "memoryMb"] as const) {
+    const asked = requirements.limits?.[key];
+    if (asked === undefined || !binding.resourceLimits?.includes(key)) continue;
+    const budget = args.capacity?.[key];
+    const bounded = budget !== undefined ? Math.min(asked, budget) : asked;
+    const ceiling =
+      key === "cpuMillis" &&
+      bounded === budget &&
+      binding.backend?.kind === "microsandbox"
+        ? Math.floor(bounded / 1000) * 1000
+        : bounded;
+    const reserved = requirements.resources?.[key];
+    placed[key] = Math.max(ceiling, reserved ?? 0);
+  }
+  return Object.keys(placed).length > 0 ? placed : undefined;
+}
+
 export class ExecutionAllocationsService {
   constructor(
     private readonly db: Kysely<DB>,
@@ -401,7 +456,7 @@ export class ExecutionAllocationsService {
               machine.memoryMb ?? SEPARATE_COMMANDS_DEFAULT_RESOURCES.memoryMb,
           }
         : machine;
-    const policy: EnvironmentAllocationPolicy = {
+    const reserving: EnvironmentAllocationPolicy = {
       ...args.policy,
       requirements: {
         ...args.policy.requirements,
@@ -413,6 +468,18 @@ export class ExecutionAllocationsService {
             args.policy.requirements.resources?.memoryMb ?? defaults.memoryMb,
         },
       },
+    };
+    // The ceiling is fixed here, where the machine's budget is known.
+    const { limits: _asked, ...requirements } = reserving.requirements;
+    const limits = placedLimits({
+      policy: reserving,
+      ...(node.capacity
+        ? { capacity: WorkerCapacitySchema.parse(node.capacity) }
+        : {}),
+    });
+    const policy: EnvironmentAllocationPolicy = {
+      ...reserving,
+      requirements: { ...requirements, ...(limits ? { limits } : {}) },
     };
     const disk = node.disk_fresh ? machineDiskOf(node.disk) : undefined;
     if (node.capacity || disk) {

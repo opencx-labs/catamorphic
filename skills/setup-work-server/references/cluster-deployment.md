@@ -601,6 +601,25 @@ agent resource configuration file. For example, merge this into an ordinary
 }
 ```
 
+`resources` is what a workspace reserves on its machine. Its sandbox's
+ceiling is set where it is placed (ADR 0362): `requirements.limits`
+(`cpuMillis`, `memoryMb`, each at least its reservation) when the Environment
+or agent names them; otherwise, on a machine whose `for` names one owner (one
+person, one project, or one chat key), the machine's whole budget; otherwise
+the reservation. A ceiling never exceeds the machine's budget. So a person's
+own 8-CPU machine admits two chats that reserve 4 CPUs each, and either may use
+all 8 while the other is quiet. Shared machines keep each sandbox to its
+reservation unless an Environment names `limits`, which lets its sandboxes
+compete for what the machine has beyond their reservations. A member's own
+device keeps the reservation unless `limits` is set.
+
+```json
+"requirements": {
+  "resources": { "cpuMillis": 2000, "memoryMb": 4096 },
+  "limits": { "cpuMillis": 8000, "memoryMb": 16384 }
+}
+```
+
 Microsandbox enforces whole-core CPU limits (multiples of 1000 millicores),
 memory in MiB, and `storageMb` as the size of the VM's root disk, which holds
 the workspace. The container backend enforces CPU in any millicores and
@@ -645,7 +664,7 @@ Do not switch a machine's sandbox backend while it still owns workspaces.
 
 Member runners report their actual isolation and supported limits at registration;
 This machine remains local trust even when it uses a VM. Unsupported requirements
-are rejected before use, and requested limits travel with sandbox creation.
+are rejected before use, and the ceiling travels with sandbox creation.
 
 ### Disk
 
