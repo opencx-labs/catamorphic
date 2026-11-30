@@ -959,11 +959,11 @@ async function annotateWaits(args: {
 }
 
 /**
- * Whether a machine would take a piece of waiting work once it serves: the
- * machine it waits for by name, if any (its stopped workspace is there,
- * ADR 0361, or a member's sign-in was begun on it, ADR 0363); otherwise
- * its labels (and `plane: worker`) satisfy the work's pool, and it is for
- * the work's owner.
+ * Whether a machine would take a piece of waiting work once it serves: its
+ * labels (and `plane: worker`) satisfy the work's pool, it is for the
+ * work's owner, and it is the machine the work waits for by name, if any
+ * (its stopped workspace is there, ADR 0361, or a member's sign-in was
+ * begun on it, ADR 0363).
  */
 export function machineTakes(
   machine: Pick<MachineFacts, "name" | "labels" | "for"> & {
@@ -974,7 +974,7 @@ export function machineTakes(
     "pool" | "project" | "user" | "key" | "kind" | "machine"
   >,
 ): boolean {
-  if (work.machine !== null) return work.machine === machine.name;
+  if (work.machine !== null && work.machine !== machine.name) return false;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   return (
     Object.entries(work.pool).every(([key, value]) => labels[key] === value) &&

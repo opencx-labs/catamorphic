@@ -240,7 +240,6 @@ export class SimulatedWork {
       pool: {},
       requirements: { resources: {}, capabilities: [] },
       reason: "unavailable",
-      machine: null,
       waitingSince: this.now,
       machine: null,
       ...work,

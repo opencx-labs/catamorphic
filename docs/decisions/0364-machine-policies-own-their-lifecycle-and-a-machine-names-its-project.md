@@ -39,8 +39,11 @@ composing policies never changes what another policy's machines do.
   their own rules (never stopped: idle by design).
 
 Quiet is `MachineFacts.quietSince`, which replaces `idleSince`: since when
-nothing on the machine has been in use, while it serves. Work that must run
-on one machine carries `WaitingWork.machine` (its name, or null). Every
+nothing on the machine has been in use, while it serves or drains. A machine
+holding only quiet or stopped workspaces is quiet (ADR 0361), so a person's
+machine stops with their workspaces kept. Work that must run on one machine
+carries `WaitingWork.machine` (its name, or null): a chat whose workspace is
+stopped there (ADR 0361) or a sign-in begun on it (ADR 0363). Every
 policy treats it as wanting exactly that machine: a stopped machine it names
 is planned running, and no policy makes another for it. `takes()` honors it.
 

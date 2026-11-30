@@ -99,8 +99,8 @@ export function nameOf(value: string, limit = 40): string {
  * Whether a machine with this name, labels and principals would take this
  * work. Work that must run on one machine (its stopped workspace is there,
  * ADR 0361, or a member's sign-in was begun on it, ADR 0363) is taken by
- * that machine alone, whatever its labels and principals now say (a
- * machine with no name yet takes none of it). A spare takes only its
+ * that machine alone, when it would take it otherwise (a machine with no
+ * name yet takes none of it). A spare takes only its
  * project's chats that have a key, and its fills.
  */
 export function takes(
@@ -112,7 +112,7 @@ export function takes(
   },
   work: WaitingWork,
 ): boolean {
-  if (work.machine !== null) return machine.name === work.machine;
+  if (work.machine !== null && work.machine !== machine.name) return false;
   const labels: Record<string, string> = { ...machine.labels, plane: "worker" };
   if (!Object.entries(work.pool).every(([key, value]) => labels[key] === value))
     return false;

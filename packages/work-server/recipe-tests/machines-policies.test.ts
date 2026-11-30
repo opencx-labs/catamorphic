@@ -173,15 +173,23 @@ describe("machine policies own their lifecycle (ADR 0364)", () => {
       ),
     );
     await settle();
+    // Her chat's workspace is on her machine, quiet; the machine stops
+    // with it kept (ADR 0361).
+    const pinned = sim.addWork({ project: PROJECT, user: "ada" });
+    expect(sim.placedOn(pinned.id)).toBe("desk-ada");
+    sim.quietWork(pinned.id);
     sim.advance({ minutes: 61 });
     await settle();
-    expect(sim.machine("desk-ada")).toMatchObject({ state: "stopped" });
-
-    const pinned = sim.addWork({
-      project: PROJECT,
-      user: "ada",
-      machine: "desk-ada",
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "stopped",
+      holding: { stopped: 1 },
     });
+
+    // Her chat works again: it must run on that machine.
+    sim.workAgain(pinned.id);
+    expect(sim.waiting()).toEqual([
+      expect.objectContaining({ id: pinned.id, machine: "desk-ada" }),
+    ]);
     await sim.pass();
     expect(sim.startingFor(pinned.id)).toEqual({
       name: "desk-ada",

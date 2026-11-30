@@ -69,7 +69,12 @@ install the CLI twice.
   image must have the CLI, as it already must for turns.
 - A sign-in sandbox may build or pull the Environment's image first, so the
   begin operation's timeout follows image builds.
-- `machine.harnessSignIn` begin carries a new field: a worker of an older
-  release ignores it and runs the login on its own `PATH`.
+- `machine.harnessSignIn` begin carries a new field, so the worker protocol
+  is 6; a worker of protocol 5 (still driven) ignores it and runs the login
+  on its own `PATH`.
+- A plan starts the stopped machine because the wait names it: every
+  `machines-policies` policy plans a machine that `WaitingWork.machine`
+  names running (ADR 0364), and the machine's stopped workspaces
+  (ADR 0361) stay stopped while the sign-in runs.
 - `work worker sign-in` in a terminal still runs on the machine, with its
   own CLI.

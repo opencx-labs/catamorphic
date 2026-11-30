@@ -51,9 +51,11 @@ the save made when it stopped.
 
 Plan facts replace `idleSince` with `quietSince` (since when nothing on the
 machine is in use, while it serves or drains) and add `holding.stopped`.
-`holding.workspaces` counts active workspaces only. An Environment whose
-machines the plan stops when quiet should set `idleReleaseMinutes: 0`, so
-its workspaces are kept until the machine stops.
+`holding.workspaces` counts active workspaces only. In the
+`machines-policies` pack the stop is `onePerPerson({ stopWhenQuietMinutes })`
+(ADR 0364), which never destroys a person's machine for being stopped. An
+Environment whose machines the plan stops when quiet should set
+`idleReleaseMinutes: 0`, so its workspaces are kept until the machine stops.
 
 Alternatives: destroying sandboxes before a stop (today's behavior) loses
 everything a chat installed; keeping every sandbox running on a machine

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { onePerPerson } from "../../registry/src/machines-policies/machines-policies.js";
+import {
+  compose,
+  onePerPerson,
+} from "../../registry/src/machines-policies/machines-policies.js";
 import { SIGN_IN_WAIT_MINUTES } from "../src/machines/contract.js";
 import { MemoryCloud, machinesHook, SimulatedWork } from "../src/testing.js";
 
@@ -23,11 +26,13 @@ function desks() {
   });
   const sim = new SimulatedWork({
     hook: machinesHook({
-      plan: onePerPerson({
-        prefix: "desk",
-        people: ({ people }) => people,
-        stopWhenQuietMinutes: 30,
-      }),
+      plan: compose(
+        onePerPerson({
+          prefix: "desk",
+          people: ({ people }) => people,
+          stopWhenQuietMinutes: 30,
+        }),
+      ),
       provisioner: cloud.provisioner(),
     }),
     people: [person("ada"), person("grace")],
