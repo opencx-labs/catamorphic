@@ -1378,13 +1378,67 @@ describe("agents and profiles", () => {
         ta.closest('form').requestSubmit();
         return true;
       `);
-    const reply = (marker: string) =>
-      runWait<string>(
-        `return $$('[role="log"] article').find((el) =>
-           el.textContent.includes(${JSON.stringify(marker)}) &&
-           el.textContent.includes('terminal result'))?.textContent ?? false;`,
-        { timeoutMs: 30_000, label: `${marker} returned to the agent` },
-      );
+    // When the reply never shows, the timeout alone cannot say whether the
+    // agent's answer lacked the output, was an error, or was right and not
+    // drawn in a chat that had left the screen: this reads the answer from
+    // the server beside what each chat in the window holds.
+    const replyRecord = (marker: string) =>
+      app.eval<unknown>(`(async () => { ${helpers}
+        const tail = (text) => (text ?? '').split(/\\s+/).join(' ').slice(-240);
+        const { url } = await window.catamorphicDesktop.getServerState();
+        const { items: projects } = await fetch(url + '/api/projects').then((r) => r.json());
+        const server = [];
+        for (const project of projects) {
+          const { items } = await fetch(url + '/api/projects/' + project.id + '/agent/sessions').then((r) => r.json());
+          for (const session of items) {
+            const detail = await fetch(url + '/api/projects/' + project.id + '/agent/sessions/' + session.id).then((r) => r.json());
+            const texts = detail.snapshot.items.map((item) => item.text ?? '');
+            if (!texts.some((text) => text.includes(${JSON.stringify(`echo ${marker}`)}))) continue;
+            server.push({
+              session: session.id,
+              turns: detail.snapshot.turns.slice(-2).map((turn) =>
+                [turn.ordinal, turn.status, turn.error?.message?.slice(0, 120)]),
+              lastItems: detail.snapshot.items.slice(-4).map((item) => [item.kind, tail(item.text)]),
+            });
+          }
+        }
+        return {
+          server,
+          chats: $$('section[data-chat-local-id]').map((el) => ({
+            chat: el.dataset.chatLocalId,
+            floating: el.dataset.floatingChat === 'true',
+            inert: !!el.closest('[inert]'),
+            width: Math.round(el.getBoundingClientRect().width),
+            articles: [...el.querySelectorAll('[role="log"] article')].slice(-3)
+              .map((article) => tail(article.textContent)),
+          })),
+          tabs: $$('[data-point-key]').map((el) =>
+            el.getAttribute('data-point-key') + (el.hasAttribute('data-tab-active') ? ' (in front)' : '')),
+          chips: $$('[data-testid="chip"]').map((el) =>
+            [el.getAttribute('data-kind'), el.getAttribute('data-signal'), tail(el.textContent).slice(0, 40)]),
+          commands: await window.catamorphicDesktop.backgroundCommands(),
+          visibility: document.visibilityState,
+          now: new Date().toISOString(),
+        };
+      })()`);
+    const reply = async (marker: string) => {
+      try {
+        return await runWait<string>(
+          `return $$('[role="log"] article').find((el) =>
+             el.textContent.includes(${JSON.stringify(marker)}) &&
+             el.textContent.includes('terminal result'))?.textContent ?? false;`,
+          { timeoutMs: 30_000, label: `${marker} returned to the agent` },
+        );
+      } catch (cause) {
+        const record = await replyRecord(marker).catch((error: unknown) => ({
+          diagnosticError: String(error),
+        }));
+        throw new Error(
+          `${marker} never showed as returned: ${JSON.stringify(record)}`,
+          { cause },
+        );
+      }
+    };
     // A slow-ish command: the chip must spin DURING it and leave AFTER.
     await send("terminal: sleep 3 && echo chip-done");
     try {
