@@ -85,6 +85,8 @@ export interface PlannedMachine {
   for: readonly MachinePrincipal[] | null;
   /** A spare the first chat key placed on it takes (ADR 0360). */
   spare: boolean;
+  /** The project that accounts for it (ADR 0364). */
+  project: string | null;
   labels: Readonly<Record<string, string>>;
   state: "running" | "stopped";
   options: Readonly<Record<string, unknown>>;
@@ -127,6 +129,7 @@ export interface MachineWorld {
     reason: string | null;
     lostAfterMinutes: number | null;
     spare: boolean;
+    project: string | null;
   }): Promise<void>;
   /**
    * Prepare a machine for an Environment of a project (ADR 0360): join the
@@ -303,6 +306,7 @@ export function plannedMachine(desired: DesiredMachine): PlannedMachine {
     name: desired.name,
     for: desired.for === undefined ? null : normalizePrincipals(desired.for),
     spare: desired.spare ?? false,
+    project: desired.project ?? null,
     labels: desired.labels ?? {},
     state: desired.state ?? "running",
     options: desired.options ?? {},
@@ -396,6 +400,7 @@ export async function runMachinePass(args: {
         options: machine.options,
         labels: machine.labels,
         for: machine.for,
+        project: machine.project,
         reason: machine.reason,
         refused: null,
         failedBefore: false,
@@ -537,6 +542,7 @@ async function stepManaged(
         options: record.facts.options,
         labels: record.facts.labels,
         for: record.facts.for,
+        project: record.facts.project,
         reason: record.facts.reason,
         refused: record.refused,
         failedBefore: record.facts.lastError?.verb === "create",
@@ -698,6 +704,8 @@ async function applySettings(
     facts.trusted !== wanted.trusted ||
     facts.reason !== wanted.reason ||
     facts.spare !== wanted.spare ||
+    // Names who accounts for it, not who may use it: no reset (ADR 0364).
+    facts.project !== wanted.project ||
     record.lostAfterMinutes !== wanted.lostAfterMinutes
   ) {
     await context.fence();
@@ -708,6 +716,7 @@ async function applySettings(
       reason: wanted.reason,
       lostAfterMinutes: wanted.lostAfterMinutes,
       spare: wanted.spare,
+      project: wanted.project,
     });
     changed = true;
   }
@@ -749,6 +758,7 @@ async function createStep(
     options: Readonly<Record<string, unknown>>;
     labels: Readonly<Record<string, string>>;
     for: readonly MachinePrincipal[] | null;
+    project: string | null;
     reason: string | null;
     refused: MachineRecord["refused"];
     failedBefore: boolean;
@@ -815,6 +825,7 @@ async function createStep(
       managed: true,
       labels: machine.labels,
       for: machine.for,
+      project: machine.project,
       options: machine.options,
       reason: machine.reason,
     },
@@ -1000,6 +1011,7 @@ async function emit(
       managed: facts.managed,
       labels: facts.labels,
       for: facts.for,
+      project: facts.project,
       options: facts.options,
       reason: facts.reason,
     },

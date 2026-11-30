@@ -82,6 +82,12 @@ export interface DesiredMachine {
    * its key from then on (its facts say whose it is), or drop it.
    */
   spare?: boolean;
+  /**
+   * The project that accounts for the machine (ADR 0364): its events are
+   * recorded for that project as well as the projects in `for`, so its
+   * workflows hear about its people's machines. It grants nobody access.
+   */
+  project?: string;
   /** Labels an Environment's `pool` selects on. */
   labels?: Readonly<Record<string, string>>;
   /** Default "running". "stopped" keeps the disk. */
@@ -103,6 +109,7 @@ export const DesiredMachineSchema = z.strictObject({
   name: MachineNameSchema,
   for: z.array(MachinePrincipalSchema).max(500).optional(),
   spare: z.boolean().optional(),
+  project: z.uuid().optional(),
   labels: MachineLabelsSchema.optional(),
   state: z.enum(["running", "stopped"]).optional(),
   options: z.record(z.string(), z.json()).optional(),
@@ -201,6 +208,8 @@ export interface MachineFacts {
   for: readonly MachinePrincipal[] | null;
   /** A spare no chat key has taken yet (ADR 0360). */
   spare: boolean;
+  /** The project that accounts for it, as the plan named it (ADR 0364). */
+  project: string | null;
   /** What it was prepared for, so a plan tells a warm machine from a cold one. */
   preparations: readonly MachinePreparation[];
   trusted: boolean;
@@ -307,7 +316,8 @@ export interface WaitingWork {
    * The one machine it waits for, by name, which only that machine takes:
    * the machine keeping the chat's stopped workspace (ADR 0361), or the
    * member's machine a sign-in was begun on (ADR 0363). Null for work any
-   * machine open to it takes.
+   * machine open to it takes. A plan starts that machine and makes no
+   * other for it.
    */
   machine: string | null;
   /** ISO 8601. */
@@ -424,6 +434,8 @@ export interface MachineEvent {
     managed: boolean;
     labels: Readonly<Record<string, string>>;
     for: readonly MachinePrincipal[] | null;
+    /** The project that accounts for it; null for none. */
+    project: string | null;
     options: Readonly<Record<string, unknown>>;
     reason: string | null;
   };

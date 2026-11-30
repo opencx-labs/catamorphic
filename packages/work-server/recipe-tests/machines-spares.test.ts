@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   compose,
-  dropWhenIdle,
   onePerChatKey,
   prepareSpares,
 } from "../../registry/src/machines-policies/machines-policies.js";
@@ -33,9 +32,10 @@ function setup(
           ...REVIEW,
           spares: options.spares ?? 1,
           ...(options.max !== undefined ? { max: options.max } : {}),
+          // Its quiet rules leave a spare alone: it is idle by design.
+          stopWhenQuietMinutes: 5,
+          destroyStoppedAfterDays: 1,
         }),
-        // An idle policy leaves a spare alone: it is idle by design.
-        dropWhenIdle({ minutes: 5 }),
       ),
       provisioner: cloud.provisioner({ stoppable: true }),
     }),

@@ -364,7 +364,8 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0357](0357-a-wait-counts-from-the-call-and-a-turn-says-why-it-ended.md) | A tool's wait counts from the call, and a turn's record says why it ended | Proposed (amends 0198, 0246, 0264, 0351) |
 | [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md) | Chats that share a workspace start together, a setup's wait is recorded in parts, and a secret can be its setup's alone | Proposed (amends 0206, 0229, 0257, 0322, 0324, 0354, 0355) |
 | [0359](0359-a-projects-workflows-check-a-result-before-it-is-recorded.md) | A project's workflows check a result before it is recorded | Proposed (builds on 0355; amends 0323) |
-| [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md) | Warm spares and a shared cache store are host code | Proposed (amends 0349, 0334, 0336, 0208) |
+| [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md) | Warm spares and a shared cache store are host code | Proposed (amends 0349, 0334, 0336, 0208; amended by 0364) |
 | [0361](0361-a-machine-stops-with-its-quiet-workspaces.md) | A machine stops with its quiet workspaces | Proposed (amends 0173, 0258, 0349, 0350) |
 | [0362](0362-a-chat-reserves-what-it-needs-and-may-use-what-its-machine-has.md) | A chat reserves what it needs and may use what its machine has | Proposed (amends 0100, 0332) |
 | [0363](0363-a-sign-in-is-made-by-the-image-that-uses-it.md) | A sign-in is made by the image that uses it | Proposed (amends 0199, 0213, 0342, 0350) |
+| [0364](0364-machine-policies-own-their-lifecycle-and-a-machine-names-its-project.md) | Machine policies own their lifecycle, and a machine names its project | Proposed (amends 0349, 0360) |

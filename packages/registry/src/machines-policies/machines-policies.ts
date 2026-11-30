@@ -15,19 +15,35 @@ import type {
  * the `machines-policies` pack, yours to change. Policy is code: Work asks
  * `plan` for the machines that should exist and works out the difference.
  * Each policy here takes the facts and the machines planned so far and
- * returns the machines planned after it; `compose` runs them in order:
+ * returns the machines planned after it; `compose` runs them in order.
+ * Each policy owns its machines' lifecycle (ADR 0364), so composing them
+ * never changes what another's machines do:
  *
  *   plan: compose(
- *     onePerPerson({ prefix: "desk", role: { project, role: "engineer" } }),
+ *     // A person's machine stops when quiet and is never destroyed for
+ *     // being stopped: their sign-ins, volumes and images stay on its disk.
+ *     onePerPerson({
+ *       prefix: "desk",
+ *       role: { project, role: "engineer" },
+ *       stopWhenQuietMinutes: 60,
+ *     }),
  *     onDemand({ prefix: "ci", max: 4, serves: (work) => work.pool.pool === "ci" }),
- *     onePerChatKey({ prefix: "pr", project, spares: 2, environment: "review" }),
- *     stopWhenIdle({ minutes: 30 }),
- *     destroyStoppedAfter({ days: 14 }),
+ *     // A review machine stops when quiet and is destroyed after 3 stopped days.
+ *     onePerChatKey({
+ *       prefix: "pr",
+ *       project,
+ *       spares: 2,
+ *       environment: "review",
+ *       stopWhenQuietMinutes: 30,
+ *       destroyStoppedAfterDays: 3,
+ *     }),
  *     replaceNeverEnrolled({ minutes: 20 }),
  *   )
  *
  * Names come from things that last (a user id, a chat key, a slot number),
- * so the same facts always give the same machines.
+ * so the same facts always give the same machines. Work that must run on
+ * one machine (`work.machine`) wants exactly that one: a stopped machine it
+ * names is planned running, and no policy makes another for it.
  */
 
 export type MachinePolicy = (args: {
@@ -80,10 +96,12 @@ export function nameOf(value: string, limit = 40): string {
 }
 
 /**
- * Whether a machine with these labels and principals would take this work.
- * A spare takes only its project's chats that have a key, and its fills.
- * Work waiting for one machine by name (its stopped workspace is there,
- * or a member's sign-in, ADR 0363) is taken only by that machine.
+ * Whether a machine with this name, labels and principals would take this
+ * work. Work that must run on one machine (its stopped workspace is there,
+ * ADR 0361, or a member's sign-in was begun on it, ADR 0363) is taken by
+ * that machine alone, whatever its labels and principals now say (a
+ * machine with no name yet takes none of it). A spare takes only its
+ * project's chats that have a key, and its fills.
  */
 export function takes(
   machine: {
@@ -111,9 +129,61 @@ function minutesSince(now: string, since: string | null): number {
   return since === null ? 0 : (Date.parse(now) - Date.parse(since)) / 60_000;
 }
 
+/** Whether waiting work wants this machine: it takes it, or must run there. */
+function wanted(
+  facts: MachinePlanFacts,
+  machine: Pick<DesiredMachine, "name" | "labels" | "for" | "spare">,
+): boolean {
+  return facts.work.some((work) => takes(machine, work));
+}
+
+/** Whether waiting work must run on this machine and no other. */
+function named(facts: MachinePlanFacts, name: string): boolean {
+  return facts.work.some((work) => work.machine === name);
+}
+
+/**
+ * Whether a machine is to stay stopped, or be stopped: it is stopped or
+ * stopping, or it has served with nothing in use for `minutes`. Never one
+ * waiting work wants, one that is not managed, or a spare (idle by design).
+ */
+function stopsWhenQuiet(args: {
+  facts: MachinePlanFacts;
+  machine: DesiredMachine;
+  minutes: number;
+}): boolean {
+  const { facts, machine, minutes } = args;
+  if (machine.spare) return false;
+  const fact = factOf(facts, machine);
+  if (!fact?.managed || wanted(facts, machine)) return false;
+  return (
+    fact.state === "stopped" ||
+    fact.state === "stopping" ||
+    (fact.state === "serving" &&
+      fact.quietSince !== null &&
+      minutesSince(facts.now, fact.quietSince) >= minutes)
+  );
+}
+
+function stopped(machine: DesiredMachine, minutes: number): DesiredMachine {
+  return {
+    ...machine,
+    state: "stopped",
+    reason: `${machine.reason ?? "Planned"}. Stopped after ${minutes} quiet minutes; it starts again when work waits for it`,
+  };
+}
+
 /**
  * One machine of their own for each person: everyone `people` returns, or
  * everyone active who holds `role` in a project. Named `<prefix>-<user>`.
+ *
+ * With `stopWhenQuietMinutes`, a machine that has had nothing in use for
+ * that long is stopped, keeping its disk, and starts again when the
+ * person's work waits for it. It is never destroyed for being stopped: a
+ * person's sign-ins, volumes and images live on its disk. It goes only
+ * when the person no longer qualifies (they left the role, or their
+ * account was disabled). With `role`, the machine names that project
+ * (ADR 0364), so the project's workflows hear its events.
  */
 export function onePerPerson(
   config: {
@@ -122,9 +192,14 @@ export function onePerPerson(
     people?: (facts: MachinePlanFacts) => readonly PersonFacts[];
     /** Everyone active with this role in this project. */
     role?: { project: string; role: string };
+    /** The project that accounts for the machines; left out, `role`'s. */
+    project?: string;
+    /** Stop a machine once nothing on it has been in use this long. */
+    stopWhenQuietMinutes?: number;
     reason?: (person: PersonFacts) => string;
   } & MachineShape,
 ): MachinePolicy {
+  const project = config.project ?? config.role?.project;
   return ({ facts, machines }) => {
     const { role } = config;
     const people = config.people
@@ -138,14 +213,22 @@ export function onePerPerson(
       ...machines,
       ...people
         .filter((person) => person.active)
-        .map((person) => ({
-          name: `${config.prefix}-${nameOf(person.id)}`,
-          for: [{ user: person.id }],
-          ...shapeOf(config),
-          reason:
-            config.reason?.(person) ??
-            `${person.name ?? person.email ?? person.id}'s machine`,
-        })),
+        .map((person): DesiredMachine => {
+          const machine: DesiredMachine = {
+            name: `${config.prefix}-${nameOf(person.id)}`,
+            for: [{ user: person.id }],
+            ...(project ? { project } : {}),
+            ...shapeOf(config),
+            reason:
+              config.reason?.(person) ??
+              `${person.name ?? person.email ?? person.id}'s machine`,
+          };
+          const minutes = config.stopWhenQuietMinutes;
+          return minutes !== undefined &&
+            stopsWhenQuiet({ facts, machine, minutes })
+            ? stopped(machine, minutes)
+            : machine;
+        }),
     ];
   };
 }
@@ -169,10 +252,11 @@ function standing(machine: MachineFacts): boolean {
 /**
  * Machines that come and go with the work waiting for them: up to `max`,
  * named `<prefix>-1`, `<prefix>-2`, ... Each is kept while it starts, holds
- * work, or has been idle for less than `idleMinutes`; the most recently
- * idle are kept up to `keep` (warm spares). Waiting work no kept machine
- * has room for gets new machines, each sized by `options` for the work it
- * is made for.
+ * work, waiting work must run on it, or it has been quiet for less than
+ * `idleMinutes`; the most recently quiet are kept up to `keep` (warm
+ * spares). The rest are dropped, and Work destroys them. Waiting work no
+ * kept machine has room for gets new machines, each sized by `options` for
+ * the work it is made for.
  */
 export function onDemand(
   config: {
@@ -180,7 +264,7 @@ export function onDemand(
     max: number;
     /** Machines kept warm with nothing to do (default 0). */
     keep?: number;
-    /** Minutes a machine stays once idle (default 10). */
+    /** Minutes a machine stays once quiet (default 10). */
     idleMinutes?: number;
     /** Whose work these machines take; left out, anyone's. */
     for?: readonly MachinePrincipal[];
@@ -220,12 +304,13 @@ export function onDemand(
     const idle: MachineFacts[] = [];
     for (const machine of mine) {
       const busy =
+        named(facts, machine.name) ||
         machine.state === "starting" ||
         machine.state === "resuming" ||
         machine.state === "unreachable" ||
         machine.state === "disabled" ||
         machine.holding.workspaces > 0 ||
-        // Short of disk and idle, it goes: a machine with room takes its place.
+        // Short of disk and quiet, it goes: a machine with room takes its place.
         (machine.quietSince !== null &&
           !machine.disk?.low &&
           minutesSince(facts.now, machine.quietSince) < idleMinutes);
@@ -233,7 +318,7 @@ export function onDemand(
       else if (machine.state === "serving" && !machine.disk?.low)
         idle.push(machine);
     }
-    // The most recently idle stay as warm spares.
+    // The most recently quiet stay as warm spares.
     idle.sort(
       (left, right) =>
         Date.parse(right.quietSince ?? "") - Date.parse(left.quietSince ?? ""),
@@ -282,8 +367,11 @@ export function onDemand(
  * One machine for each chat key of a project: a pull request reviewer's
  * machine per pull request, named `<prefix>-<key>`. A key gets its machine
  * when its chat waits for one, and keeps it while `keep` says so (by
- * default, for as long as the machine exists: pair it with `stopWhenIdle`
- * and `destroyStoppedAfter`, or `dropWhenIdle`).
+ * default, for as long as the machine exists). `stopWhenQuietMinutes`
+ * stops a machine nothing on it has used for that long, keeping its disk;
+ * `destroyStoppedAfterDays` drops one stopped that many days, and Work
+ * destroys it. Neither touches a spare, or a machine waiting work wants.
+ * Each machine names the project (ADR 0364).
  *
  * `spares` keeps that many machines ready with no key, named
  * `<prefix>-spare-<n>`, so a new chat does not wait for a machine to be
@@ -306,6 +394,10 @@ export function onePerChatKey(
     keep?: (key: string) => boolean | Promise<boolean>;
     /** At most this many machines, spares included; further keys wait (default 50). */
     max?: number;
+    /** Stop a machine once nothing on it has been in use this long. */
+    stopWhenQuietMinutes?: number;
+    /** Drop (destroy) a machine that has been stopped this many days. */
+    destroyStoppedAfterDays?: number;
     /** Machines kept ready with no key (default 0). */
     spares?: number;
     /** The Environment the project's chats run in, for a spare's reason. */
@@ -359,6 +451,7 @@ export function onePerChatKey(
     ): DesiredMachine => ({
       name,
       for: [{ project: config.project, key }],
+      project: config.project,
       ...shapeOf(config),
       options,
       reason: `For ${key}`,
@@ -371,22 +464,41 @@ export function onePerChatKey(
       name,
       for: [{ project: config.project }],
       spare: true,
+      project: config.project,
       ...shapeOf(config),
       options,
       reason: warm(fact)
         ? "A prepared spare: the next new chat takes it"
         : "A spare being prepared: the next new chat takes it",
     });
+    const days = config.destroyStoppedAfterDays;
+    const minutes = config.stopWhenQuietMinutes;
     for (const machine of facts.machines) {
       const key = keyOf(machine);
       if (key === undefined || !standing(machine)) continue;
+      const entry = keyed(machine.name, key, machine.options);
+      const wantedNow = wanted(facts, entry);
       if (
+        !wantedNow &&
         machine.holding.workspaces === 0 &&
         config.keep &&
         !(await config.keep(key))
       )
         continue;
-      planned.set(machine.name, keyed(machine.name, key, machine.options));
+      if (
+        !wantedNow &&
+        days !== undefined &&
+        machine.state === "stopped" &&
+        minutesSince(facts.now, machine.since) >= days * 24 * 60
+      )
+        continue;
+      planned.set(
+        machine.name,
+        minutes !== undefined &&
+          stopsWhenQuiet({ facts, machine: entry, minutes })
+          ? stopped(entry, minutes)
+          : entry,
+      );
       keys.add(key);
     }
     // The spares there are, prepared ones first; more than `spares` go.
@@ -498,79 +610,8 @@ function factOf(
   return facts.machines.find((entry) => entry.name === machine.name);
 }
 
-function wanted(facts: MachinePlanFacts, machine: DesiredMachine): boolean {
-  return facts.work.some((work) => takes(machine, work));
-}
-
 /** Only the machines `only` picks (by default, all of them). */
 type Only = { only?: (machine: DesiredMachine) => boolean };
-
-/**
- * Stop a machine that has held no work for `minutes`, keeping its disk
- * (its worker's identity, members' sign-ins, volumes and caches), and start
- * it again when work waits for it. Work stops a machine only once it holds
- * no live work, and only when the hook has `stop` and `start`.
- */
-export function stopWhenIdle(
-  config: { minutes: number } & Only,
-): MachinePolicy {
-  return ({ facts, machines }) =>
-    machines.map((machine) => {
-      const fact = factOf(facts, machine);
-      if (!fact?.managed || machine.state !== undefined) return machine;
-      // A spare is idle by design: it waits for its chat.
-      if (machine.spare) return machine;
-      if (config.only && !config.only(machine)) return machine;
-      if (wanted(facts, machine)) return machine;
-      const stopped =
-        fact.state === "stopped" ||
-        fact.state === "stopping" ||
-        (fact.state === "serving" &&
-          minutesSince(facts.now, fact.quietSince) >= config.minutes);
-      return stopped
-        ? {
-            ...machine,
-            state: "stopped" as const,
-            reason: `Stopped after ${config.minutes} idle minutes; it starts again when work waits for it`,
-          }
-        : machine;
-    });
-}
-
-/** Drop a machine that has been stopped for `days`: Work destroys it. */
-export function destroyStoppedAfter(
-  config: { days: number } & Only,
-): MachinePolicy {
-  return ({ facts, machines }) =>
-    machines.filter((machine) => {
-      const fact = factOf(facts, machine);
-      if (fact?.state !== "stopped" || wanted(facts, machine)) return true;
-      if (config.only && !config.only(machine)) return true;
-      return minutesSince(facts.now, fact.since) < config.days * 24 * 60;
-    });
-}
-
-/**
- * Drop a machine that has held no work for `minutes`: Work destroys it
- * once it is dropped, since it holds nothing.
- */
-export function dropWhenIdle(
-  config: { minutes: number } & Only,
-): MachinePolicy {
-  return ({ facts, machines }) =>
-    machines.filter((machine) => {
-      const fact = factOf(facts, machine);
-      if (!fact?.managed || wanted(facts, machine)) return true;
-      // A spare is idle by design: it waits for its chat.
-      if (machine.spare) return true;
-      if (config.only && !config.only(machine)) return true;
-      return !(
-        (fact.state === "serving" || fact.state === "draining") &&
-        fact.quietSince !== null &&
-        minutesSince(facts.now, fact.quietSince) >= config.minutes
-      );
-    });
-}
 
 /**
  * Replace a machine that was created and has not connected for `minutes`

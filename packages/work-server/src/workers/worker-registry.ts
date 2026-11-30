@@ -421,6 +421,7 @@ export class WorkWorkerRegistry {
           managed: row.managed,
           labels: placement.labels,
           for: placement.for,
+          project: row.project_id,
           options: z.record(z.string(), z.unknown()).parse(row.options),
           reason: row.reason,
         },

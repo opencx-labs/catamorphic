@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  compose,
-  onePerPerson,
-  stopWhenIdle,
-} from "../../registry/src/machines-policies/machines-policies.js";
+import { onePerPerson } from "../../registry/src/machines-policies/machines-policies.js";
 import { SIGN_IN_WAIT_MINUTES } from "../src/machines/contract.js";
 import { MemoryCloud, machinesHook, SimulatedWork } from "../src/testing.js";
 
@@ -27,13 +23,11 @@ function desks() {
   });
   const sim = new SimulatedWork({
     hook: machinesHook({
-      plan: compose(
-        onePerPerson({
-          prefix: "desk",
-          people: ({ people }) => people,
-        }),
-        stopWhenIdle({ minutes: 30 }),
-      ),
+      plan: onePerPerson({
+        prefix: "desk",
+        people: ({ people }) => people,
+        stopWhenQuietMinutes: 30,
+      }),
       provisioner: cloud.provisioner(),
     }),
     people: [person("ada"), person("grace")],
@@ -45,7 +39,7 @@ function desks() {
   return { sim, cloud, step };
 }
 
-/** Both desks made, serving, then stopped after their idle half hour. */
+/** Both desks made, serving, then stopped after their quiet half hour. */
 async function stoppedDesks() {
   const desk = desks();
   await desk.sim.pass();

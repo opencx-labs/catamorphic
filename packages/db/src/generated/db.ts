@@ -1650,6 +1650,7 @@ export interface WorkMachines {
   options: Generated<Json>;
   phase: Generated<string>;
   phase_since: Generated<Timestamp>;
+  project_id: string | null;
   reason: string | null;
   ref: string | null;
   refused_at: Timestamp | null;

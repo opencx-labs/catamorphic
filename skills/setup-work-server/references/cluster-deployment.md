@@ -272,7 +272,26 @@ const machines = {
 ```
 
 Copy `machines-policies` for on-demand, per-person and per-chat-key
-policies with idle and retention limits. Choose `machines-ec2` or
+policies. Each owns its machines' lifecycle, so composing them never changes
+what another's machines do (ADR 0364):
+
+```ts
+plan: compose(
+  // A person's machine stops when quiet and is never destroyed for being
+  // stopped: their sign-ins, volumes and images stay on its disk.
+  onePerPerson({ prefix: "desk", role: { project, role: "engineer" }, stopWhenQuietMinutes: 60 }),
+  // A review machine stops when quiet and is destroyed after 3 stopped days.
+  onePerChatKey({ prefix: "pr", project, stopWhenQuietMinutes: 30, destroyStoppedAfterDays: 3 }),
+  replaceNeverEnrolled({ minutes: 20 }),
+)
+```
+
+A plan entry's `project` names the project that accounts for the machine:
+its events (`machine.stopped`, `machine.disk-low` and the rest) reach that
+project's workflows as well as the projects in `for`. `onePerPerson` with
+`role` sets it, so a project hears about its people's machines. Waiting work
+with `machine` set must run on that machine: the policies start it and make
+no other. Choose `machines-ec2` or
 `machines-hetzner` for cloud verbs, `machines-workflows` to call an admin
 project's enabled workflows, and `machines-install` for pinned Linux
 worker images and user data. The `@catamorphic/work-server/testing` contract
@@ -1165,14 +1184,16 @@ most (that person may hold both), so a shared machine runs Claude Code and
 Codex on keys whatever its isolation. The sign-in lives on that machine's
 disk, so the machine has to persist: a desk the host plan keeps for the member,
 or a hand-enrolled worker whose principals name only that person, not a
-machine the host plan destroys when idle. A sign-in names the Environment it
-is made with (ADR 0363): on a machine whose sandboxes run images, the worker
-runs the login in a short-lived sandbox of that Environment's image, so the
-CLI that signs in is the one the chats run, and the worker image needs no
-`claude` or `codex`; on local processes the login runs the machine's own
-CLI. A sign-in begun while the member's machine is stopped is waiting work
-of kind `sign-in` with `machine` set to that machine, so a plan that starts
-a machine for its owner's waiting work (`stopWhenIdle`) starts it; it waits
+machine the host plan destroys when idle. `onePerPerson` from
+`machines-policies` stops a quiet desk and never destroys it for being
+stopped. A sign-in names the Environment it is made with (ADR 0363): on a
+machine whose sandboxes run images, the worker runs the login in a
+short-lived sandbox of that Environment's image, so the CLI that signs in is
+the one the chats run, and the worker image needs no `claude` or `codex`; on
+local processes the login runs the machine's own CLI. A sign-in begun while
+the member's machine is stopped is waiting work of kind `sign-in` with
+`machine` set to that machine, so a plan that starts a machine for work
+waiting for it (every `machines-policies` policy does) starts it; it waits
 10 minutes at most. Whether a member's use of
 their plan this way is allowed under the provider's terms remains the
 operator's responsibility. Personal files follow the isolation rule:

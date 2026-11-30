@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   MACHINE_TRIGGER_KINDS,
+  machineEventProjects,
   machineProjectEvent,
 } from "./machine-trigger-kinds.js";
 
@@ -10,6 +11,7 @@ const machine = {
   managed: true,
   labels: { pool: "review" },
   for: [{ project: "7e0f7c3e-9a55-4d0b-8a35-0c0f4b1f2a10", key: "pr-7" }],
+  project: "7e0f7c3e-9a55-4d0b-8a35-0c0f4b1f2a10",
   options: { instanceType: "r7i.2xlarge" },
   reason: "Pull request 7 is open",
 };
@@ -103,5 +105,39 @@ describe("machine event kinds (ADR 0349)", () => {
       }),
     ).toEqual({ ok: true });
     expect(first.payload).toMatchObject({ disk });
+  });
+
+  it("reaches the project a machine names and the projects it is for, each once (ADR 0364)", () => {
+    const engineering = "0b6a4b52-2f7b-4f3a-9d2e-1f0c1a2b3c4d";
+    const reviews = "7e0f7c3e-9a55-4d0b-8a35-0c0f4b1f2a10";
+    // A person's machine: for the person alone, accounted to a project.
+    expect(
+      machineEventProjects({ project: engineering, for: [{ user: "ada" }] }),
+    ).toEqual([engineering]);
+    // Named and for the same project: once.
+    expect(
+      machineEventProjects({
+        project: reviews,
+        for: [{ project: reviews, key: "pr-7" }, { project: reviews }],
+      }),
+    ).toEqual([reviews]);
+    expect(
+      machineEventProjects({
+        project: engineering,
+        for: [{ user: "grace" }, { project: reviews }],
+      }),
+    ).toEqual([engineering, reviews]);
+    // Naming none: the projects it is for, as before.
+    expect(
+      machineEventProjects({ project: null, for: [{ project: reviews }] }),
+    ).toEqual([reviews]);
+    expect(machineEventProjects({ project: null, for: null })).toEqual([]);
+    expect(
+      machineProjectEvent({
+        kind: "machine.stopped",
+        at: "2026-11-20T10:00:00.000Z",
+        machine: { ...machine, for: [{ user: "ada" }], project: engineering },
+      }).payload,
+    ).toMatchObject({ project: engineering, for: [{ user: "ada" }] });
   });
 });

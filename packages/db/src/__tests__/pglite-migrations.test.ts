@@ -177,6 +177,7 @@ describe("PGlite migrations", () => {
       "101_result_checks.sql",
       "102_warm_spares_and_cache_store.sql",
       "103_stopped_workspaces.sql",
+      "104_machine_project.sql",
       "106_sign_in_waits.sql",
     ]);
 
@@ -262,6 +263,7 @@ describe("PGlite migrations", () => {
         "101_result_checks.sql",
         "102_warm_spares_and_cache_store.sql",
         "103_stopped_workspaces.sql",
+        "104_machine_project.sql",
         "106_sign_in_waits.sql",
       ]);
       const columns = await sql<{ count: number }>`
