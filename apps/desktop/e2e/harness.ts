@@ -148,6 +148,27 @@ export interface AppHandle {
     urlSubstring: string,
     opts?: { timeoutMs?: number },
   ) => Promise<FrameHandle>;
+  /**
+   * Waits until a guest's page is gone for good: no page whose address
+   * contains `urlSubstring` is left among the browser's targets, and the
+   * window has drawn two frames since.
+   *
+   * A guest's page (a webview's, an app frame's) outlives its element: the
+   * window removes the element and the browser tears the page down a
+   * moment later. From then until the window's next frame without it is on
+   * screen, Chromium sends pointer input over every other page of the
+   * window to the window itself: a press on a page lands on its <webview>
+   * element and the page never hears of it. A move that reached the page
+   * just before says nothing of the press after it, so a test that closes
+   * a guest and then presses on a page waits here first, then aims
+   * (`pointerOnPage`).
+   */
+  frameGone: (
+    urlSubstring: string,
+    opts?: { timeoutMs?: number },
+  ) => Promise<void>;
+  /** The browser's targets, as "type address" lines (diagnostics). */
+  frames: () => Promise<string[]>;
   /** Captured app stdout/stderr so far (diagnosing server-side behavior). */
   getOutput: () => string;
   /** Uncaught renderer exceptions and render errors caught by Work's boundaries. */
@@ -308,6 +329,41 @@ export async function launchApp(opts: LaunchOpts = {}): Promise<AppHandle> {
         `!!document.querySelector('[aria-label="Collapse sidebar"]')`,
       );
     }
+    const listTargets = async () =>
+      (await fetch(`http://127.0.0.1:${port}/json`).then((response) =>
+        response.json(),
+      )) as { type: string; url: string; webSocketDebuggerUrl: string }[];
+    const frames = async () =>
+      (await listTargets()).map((target) => `${target.type} ${target.url}`);
+    const frameGone = async (
+      urlSubstring: string,
+      frameOpts: { timeoutMs?: number } = {},
+    ): Promise<void> => {
+      const timeoutMs = frameOpts.timeoutMs ?? 15_000;
+      const deadline = performance.now() + timeoutMs;
+      let seen: string[] | undefined;
+      let listError = "";
+      for (;;) {
+        try {
+          seen = await frames();
+          listError = "";
+          if (!seen.some((frame) => frame.includes(urlSubstring))) break;
+        } catch (error) {
+          // /json can 404 transiently while targets churn; keep polling.
+          listError = error instanceof Error ? error.message : String(error);
+        }
+        if (performance.now() >= deadline)
+          throw new Error(
+            `A page matching "${urlSubstring}" was still there after ${timeoutMs}ms.${listError ? `\nLast attempt: ${listError}` : ""}\n--- targets ---\n${(seen ?? []).join("\n")}`,
+          );
+        await sleep(50);
+      }
+      // The frame that drops the page, and the one after it: from the
+      // second on, pointer input over the window's pages goes to them.
+      await client.eval(
+        "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))",
+      );
+    };
     // App iframes with an opaque origin render out of process; their CDP
     // targets appear on the same /json endpoint as the page. Attach a
     // dedicated WebSocket so tests can evaluate inside the frame.
@@ -320,9 +376,7 @@ export async function launchApp(opts: LaunchOpts = {}): Promise<AppHandle> {
       let attachError = "";
       while (performance.now() < deadline) {
         try {
-          const targets = (await fetch(`http://127.0.0.1:${port}/json`).then(
-            (response) => response.json(),
-          )) as { type: string; url: string; webSocketDebuggerUrl: string }[];
+          const targets = await listTargets();
           seen = targets
             .map((target) => `${target.type} ${target.url}`)
             .join("\n");
@@ -397,6 +451,8 @@ export async function launchApp(opts: LaunchOpts = {}): Promise<AppHandle> {
         await clickNativePointer({ x: bounds.x + x, y: bounds.y + y }, options);
       },
       connectToFrame,
+      frameGone,
+      frames,
       getOutput: () => output,
       userDataDir,
       stop: async (opts) => {
@@ -981,7 +1037,9 @@ export async function restingPoint(
  * Moves the CDP pointer onto `selector` in a web page (`view` is an
  * expression for its <webview>) until the page's own pointer events put it
  * there. The window routes input to a page a frame or more after it shows
- * one, and a press sent before then lands nowhere.
+ * one, and a press sent before then lands nowhere. After another guest of
+ * the window has been removed, wait for `frameGone` first: a move that
+ * arrives before that guest's page is torn down proves nothing.
  */
 export async function pointerOnPage(
   app: AppHandle,
