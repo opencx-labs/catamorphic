@@ -436,6 +436,34 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
   );
 
   it(
+    "starts a sandbox with containers that stopped with its machine in a new worker process, its Docker answering and its workspace kept (ADR 0361)",
+    async () => {
+      const before = provider({ image: DIND_IMAGE });
+      const id = await created(before, { containers: true });
+      const wrote = await before.executeCommand(
+        id,
+        "docker info >/dev/null && echo kept > /workspace/kept",
+        { timeout: 120 },
+      );
+      expect(wrote.exitCode, wrote.result).toBe(0);
+      await before.stopSandbox(id);
+      // The machine stopped, and its worker with it: a new process finds
+      // the sandbox by its labels and starts it, Docker included.
+      const after = provider({ image: DIND_IMAGE });
+      expect(await after.getSandboxStatus(id)).toBe("stopped");
+      await after.startSandbox(id);
+      const again = await after.executeCommand(
+        id,
+        "docker info --format '{{.ServerVersion}}' && cat /workspace/kept",
+        { timeout: 120 },
+      );
+      expect(again.exitCode, again.result).toBe(0);
+      expect(again.result).toContain("kept");
+    },
+    20 * MINUTES,
+  );
+
+  it(
     "keeps volumes across sandboxes and gives a held one's sandbox a temporary one",
     async () => {
       const sandboxProvider = provider({ setupCommand: "" });

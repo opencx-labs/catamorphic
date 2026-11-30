@@ -1398,11 +1398,25 @@ export class WorkWorkerRegistry {
         if (serving && Number(worker.unseen_for_ms) < args.lost.unseenForMs)
           return false;
       } else if (serving) {
+        const machine = await this.machines.row({
+          name: args.name,
+          transaction: trx,
+        });
         const held = await trx
           .selectFrom("execution_allocations")
           .select((eb) => eb.fn.countAll<string>().as("count"))
           .where("worker_node_id", "=", nodeId)
           .where("capacity_released_at", "is", null)
+          // Its stopped workspaces go with it (ADR 0361): their chats
+          // continue from the save made when they stopped. So do those
+          // given back while it was stopped, which it cannot clean up.
+          .where(
+            "status",
+            "not in",
+            machine?.phase === "running"
+              ? ["stopped"]
+              : ["stopped", "released"],
+          )
           .executeTakeFirst();
         // Connected, it gives them back as its chats idle (ADR 0173).
         if (Number(held?.count ?? 0) > 0) return false;
@@ -1449,10 +1463,14 @@ export class WorkWorkerRegistry {
   }
 
   /**
-   * Begin stopping a machine (ADR 0350): under its node's row lock, only
-   * while no Allocation holds its capacity, it takes no new work and
-   * becomes `stopping`. It keeps its worker, its credential and its disk.
-   * False when it holds something, or is not serving.
+   * Begin stopping a machine (ADRs 0350, 0361): under its node's row lock,
+   * only while every Allocation holding its capacity is a stopped
+   * workspace, it takes no new work and becomes `stopping`. Its quiet
+   * workspaces were stopped first (core's `stopQuietWorkspaces`); waking
+   * one takes the same lock, so none wakes on a machine that began to stop.
+   * It keeps its worker, its credential, its disk and its stopped
+   * workspaces. False when something on it is in use, or it is not
+   * serving.
    */
   async beginStop(args: { name: string; at?: string }): Promise<boolean> {
     const nodeId = `${WORKER_NODE_PREFIX}${args.name}`;
@@ -1469,6 +1487,7 @@ export class WorkWorkerRegistry {
         .select((eb) => eb.fn.countAll<string>().as("count"))
         .where("worker_node_id", "=", nodeId)
         .where("capacity_released_at", "is", null)
+        .where("status", "<>", "stopped")
         .executeTakeFirst();
       if (Number(held?.count ?? 0) > 0) return false;
       const moved = await this.machines.setPhase({
@@ -1532,8 +1551,9 @@ export class WorkWorkerRegistry {
   }
 
   /**
-   * Allocations still holding a machine's capacity: live workspaces, and
-   * ones given back whose sandboxes are not destroyed yet.
+   * Allocations still holding a machine's capacity that are in use: live
+   * workspaces, and ones given back whose sandboxes are not destroyed yet.
+   * Stopped workspaces (ADR 0361) are kept, not in use.
    */
   async holding(args: { name: string }): Promise<number> {
     const row = await this.deps.db
@@ -1541,6 +1561,7 @@ export class WorkWorkerRegistry {
       .select((eb) => eb.fn.countAll<number>().as("count"))
       .where("worker_node_id", "=", `${WORKER_NODE_PREFIX}${args.name}`)
       .where("capacity_released_at", "is", null)
+      .where("status", "<>", "stopped")
       .executeTakeFirst();
     return Number(row?.count ?? 0);
   }
@@ -1614,6 +1635,14 @@ export class WorkWorkerRegistry {
       if (!machine?.reset_pending) return "done";
       if ((await this.holding({ name })) > 0) return "busy";
       await this.resetMachine({ name, timeoutMs });
+      // Its stopped workspaces went with the reset (ADR 0361): their chats
+      // continue from the save made when they stopped, wherever their new
+      // owners' work is placed.
+      await this.retire({
+        nodeId: `${WORKER_NODE_PREFIX}${name}`,
+        name,
+        reason: "replaced",
+      });
       await this.machines.finishReset({ name });
       return "done";
     } finally {

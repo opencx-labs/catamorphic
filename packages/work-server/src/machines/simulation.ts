@@ -107,10 +107,22 @@ interface SimulatedMachine {
   /** When its worker connects, once it boots. */
   connectsAt: number | null;
   lastSeenAt: number | null;
-  /** Live workspaces: the work on it. */
-  holding: WaitingWork[];
+  /** Its workspaces: the work on it, busy, quiet or stopped (ADR 0361). */
+  holding: HeldWorkspace[];
   lastReleasedAt: number | null;
   resets: number;
+}
+
+/**
+ * A workspace a machine holds (ADR 0361): `busy` while its chat works,
+ * `quiet` once its turn ended and nobody uses it, `stopped` once its
+ * machine stopped with it. A stopped one keeps its reservation.
+ */
+interface HeldWorkspace {
+  work: WaitingWork;
+  state: "busy" | "quiet" | "stopped";
+  /** When it became quiet. */
+  quietAt: number | null;
 }
 
 export interface SimulatedWorkOptions {
@@ -199,7 +211,7 @@ export class SimulatedWork {
   /** Where a piece of work runs, once it has a machine. */
   placedOn(workId: string): string | undefined {
     for (const machine of this.machines.values())
-      if (machine.holding.some((work) => work.id === workId))
+      if (machine.holding.some((held) => held.work.id === workId))
         return machine.name;
     return undefined;
   }
@@ -226,6 +238,7 @@ export class SimulatedWork {
       pool: {},
       requirements: { resources: {}, capabilities: [] },
       reason: "unavailable",
+      machine: null,
       waitingSince: this.now,
       ...work,
     };
@@ -239,9 +252,78 @@ export class SimulatedWork {
     this.waitingWork = this.waitingWork.filter((work) => work.id !== workId);
     for (const machine of this.machines.values()) {
       const before = machine.holding.length;
-      machine.holding = machine.holding.filter((work) => work.id !== workId);
+      machine.holding = machine.holding.filter(
+        (held) => held.work.id !== workId,
+      );
       if (machine.holding.length < before) machine.lastReleasedAt = this.clock;
     }
+  }
+
+  /**
+   * The work's turn ended and nobody uses its workspace (ADR 0361): the
+   * machine keeps it, quiet, and may stop with it.
+   */
+  quietWork(workId: string): void {
+    const held = this.heldWorkspace(workId);
+    if (held?.state !== "busy") return;
+    held.state = "quiet";
+    held.quietAt = this.clock;
+  }
+
+  /**
+   * The work's chat works again in its kept workspace (ADR 0361): a quiet
+   * one is busy at once; a stopped one is woken while its machine serves,
+   * or waits for that machine by name.
+   */
+  workAgain(workId: string): void {
+    const machine = [...this.machines.values()].find((candidate) =>
+      candidate.holding.some((held) => held.work.id === workId),
+    );
+    const held = this.heldWorkspace(workId);
+    if (!machine || !held || held.state === "busy") return;
+    if (held.state === "quiet" || this.serves(machine)) {
+      held.state = "busy";
+      held.quietAt = null;
+      return;
+    }
+    if (this.waitingWork.some((work) => work.id === workId)) return;
+    this.waitingWork.push({
+      ...held.work,
+      reason: "unavailable",
+      machine: machine.name,
+      waitingSince: this.now,
+    });
+  }
+
+  private heldWorkspace(workId: string): HeldWorkspace | undefined {
+    for (const machine of this.machines.values()) {
+      const held = machine.holding.find((entry) => entry.work.id === workId);
+      if (held) return held;
+    }
+    return undefined;
+  }
+
+  /** It takes work now: running, live, and neither dropped nor being reset. */
+  private serves(machine: SimulatedMachine): boolean {
+    return (
+      machine.phase === "running" &&
+      this.live(machine) &&
+      machine.droppedAt === null &&
+      machine.reset === null
+    );
+  }
+
+  /**
+   * A machine's stopped workspaces go with it (ADR 0361): work waiting for
+   * it waits for any machine open to it instead.
+   */
+  private forgetStopped(machine: SimulatedMachine): void {
+    machine.holding = machine.holding.filter(
+      (held) => held.state !== "stopped",
+    );
+    this.waitingWork = this.waitingWork.map((work) =>
+      work.machine === machine.name ? { ...work, machine: null } : work,
+    );
   }
 
   /** An operator enrolls a machine by hand; it connects after it boots. */
@@ -475,6 +557,17 @@ export class SimulatedWork {
     const capacity = this.options.workspacesPerMachine ?? 4;
     const isolation = this.options.isolation ?? "sandbox";
     this.waitingWork = this.waitingWork.filter((work) => {
+      // Its stopped workspace is woken where it is kept (ADR 0361).
+      if (work.machine !== null) {
+        const keeper = this.machines.get(work.machine);
+        const held = keeper?.holding.find((entry) => entry.work.id === work.id);
+        if (!keeper || !held) return true;
+        if (!this.serves(keeper)) return true;
+        held.state = "busy";
+        held.quietAt = null;
+        this.waitingFor.delete(work.id);
+        return false;
+      }
       const takers = [...this.machines.values()]
         .filter(
           (machine) =>
@@ -499,7 +592,7 @@ export class SimulatedWork {
       const taker = takers[0];
       if (!taker) return true;
       const warm = this.warm(taker, work);
-      taker.holding.push(work);
+      taker.holding.push({ work, state: "busy", quietAt: null });
       // A spare is handed to the first chat key placed on it, in the step
       // that places the chat (ADR 0360): no second key lands there.
       if (taker.spare && work.key !== null && work.kind !== "fill") {
@@ -586,6 +679,7 @@ export class SimulatedWork {
                 ? (machine.droppedAt ?? machine.phaseSince)
                 : machine.phaseSince;
         const connected = machine.phase !== "starting";
+        const live = machine.holding.filter((held) => held.state !== "stopped");
         const facts: MachineFacts = {
           name: machine.name,
           ref: machine.ref,
@@ -600,9 +694,10 @@ export class SimulatedWork {
           options: machine.options,
           reason: machine.reason,
           holding: {
-            workspaces: machine.holding.length,
+            workspaces: live.length,
+            stopped: machine.holding.length - live.length,
             for: normalizePrincipals(
-              machine.holding.map((work) =>
+              live.map(({ work }) =>
                 work.user !== null
                   ? { user: work.user }
                   : work.key !== null
@@ -611,10 +706,16 @@ export class SimulatedWork {
               ),
             ),
           },
-          idleSince:
+          quietSince:
             (state === "serving" || state === "draining") &&
-            machine.holding.length === 0
-              ? iso(Math.max(machine.phaseSince, machine.lastReleasedAt ?? 0))
+            live.every((held) => held.state === "quiet")
+              ? iso(
+                  Math.max(
+                    machine.phaseSince,
+                    machine.lastReleasedAt ?? 0,
+                    ...live.map((held) => held.quietAt ?? 0),
+                  ),
+                )
               : null,
           lastSeenAt:
             machine.lastSeenAt === null ? null : iso(machine.lastSeenAt),
@@ -777,9 +878,17 @@ export class SimulatedWork {
       machine.revoked = true;
       machine.alive = false;
       machine.connectsAt = null;
-      // Its work is retired: its chats wait for another machine.
-      for (const work of machine.holding)
-        this.waitingWork.push({ ...work, waitingSince: this.now });
+      // Its work is retired: its busy chats wait for another machine. A
+      // quiet or stopped workspace goes with it; its chat continues from
+      // its save when it next works (ADR 0361).
+      this.forgetStopped(machine);
+      for (const { work, state } of machine.holding)
+        if (state === "busy")
+          this.waitingWork.push({
+            ...work,
+            machine: null,
+            waitingSince: this.now,
+          });
       machine.holding = [];
     };
     return {
@@ -890,7 +999,9 @@ export class SimulatedWork {
       reset: async ({ name }) => {
         const machine = this.require(name);
         if (!this.live(machine)) return "offline";
-        if (machine.holding.length > 0) return "busy";
+        if (machine.holding.some((held) => held.state !== "stopped"))
+          return "busy";
+        this.forgetStopped(machine);
         machine.for = machine.reset?.for ?? machine.for;
         machine.reset = null;
         machine.resets += 1;
@@ -908,7 +1019,11 @@ export class SimulatedWork {
         }),
       retire: async ({ name }) => {
         const machine = this.require(name);
-        if (machine.holding.length > 0 && !machine.revoked) return false;
+        if (
+          machine.holding.some((held) => held.state !== "stopped") &&
+          !machine.revoked
+        )
+          return false;
         condemn(machine);
         return true;
       },
@@ -921,10 +1036,18 @@ export class SimulatedWork {
         condemn(machine);
         return true;
       },
+      // Its quiet workspaces stop with it (ADR 0361); a busy one keeps it.
       beginStop: async ({ name }) => {
         const machine = this.require(name);
-        if (machine.holding.length > 0 || machine.phase !== "running")
+        if (
+          machine.holding.some((held) => held.state === "busy") ||
+          machine.phase !== "running"
+        )
           return false;
+        for (const held of machine.holding) {
+          held.state = "stopped";
+          held.quietAt = null;
+        }
         phase(machine, "stopping");
         return true;
       },
@@ -945,6 +1068,8 @@ export class SimulatedWork {
           machine.connectsAt = this.clock + this.bootMs;
         }),
       forget: async ({ name }) => {
+        const machine = this.machines.get(name);
+        if (machine) this.forgetStopped(machine);
         this.machines.delete(name);
       },
       note: async ({ name, notice }) =>

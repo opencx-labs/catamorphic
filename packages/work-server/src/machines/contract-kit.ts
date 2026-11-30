@@ -499,7 +499,7 @@ export async function checkMachinesHook(args: {
   if (after.length > 0)
     fail("plan does not flap", [
       `Nothing changed, yet within a simulated minute the plan had machines made or destroyed: ${recent(after)}.`,
-      "Keep a machine while the reason for it holds. If the plan drops machines that are idle, give them an idle time of minutes, not seconds, and measure it from the machine's own idleSince.",
+      "Keep a machine while the reason for it holds. If the plan drops or stops machines that are quiet, give them a quiet time of minutes, not seconds, and measure it from the machine's own quietSince.",
     ]);
   for (const [name, calls] of groupByName(creates(sim.calls))) {
     const keys = new Set(calls.map((call) => call.idempotencyKey));

@@ -306,8 +306,8 @@ import {
 import {
   type SessionWorkspaceHandle,
   SessionWorkspaceUnavailableError,
+  WORKSPACE_IN_USE_SECONDS,
   WORKSPACE_NOT_RUNNING_MESSAGE,
-  WORKSPACE_USE_INTERVAL_SECONDS,
 } from "./session-workspace.js";
 import {
   basePin,
@@ -435,6 +435,10 @@ import {
   stampDigest,
   type WantedWorkspace,
 } from "./sessions/workspace-stamp.js";
+import {
+  stoppedWorkspaceWait,
+  wakeStoppedAllocation,
+} from "./stopped-workspaces.js";
 import { UserNotificationsService } from "./user-notifications-service.js";
 import { temporaryVolumes, temporaryVolumesNote } from "./volume-holds.js";
 import type {
@@ -1520,7 +1524,7 @@ const ASK_USER_HOST_TOOL: ExtraTool = {
 };
 
 /** A person used a workspace this recently: they are using it now. */
-const IN_USE_SECONDS = 2 * WORKSPACE_USE_INTERVAL_SECONDS;
+const IN_USE_SECONDS = WORKSPACE_IN_USE_SECONDS;
 /**
  * How long a turn first waits before it looks again for a reshaped
  * workspace; the wait grows to a minute (ADR 0332).
@@ -1539,6 +1543,10 @@ const RESHAPE_ACTIVITY = "Waiting to make this chat's workspace again";
  * person using it, a machine this server cannot reach, other work on the
  * workspace, or a save that failed.
  */
+/** What a person reaching a workspace stopped with its machine is told (ADR 0361). */
+const STOPPED_MACHINE_MESSAGE =
+  "This chat's workspace is on a machine that stopped while it was quiet. The machine is starting again; try again in a moment.";
+
 type WorkspaceHold =
   | { kind: "turn" | "question" | "person" | "machine" | "saving" }
   | { kind: "sync"; error: string }
@@ -6191,6 +6199,18 @@ export class AgentSessionsService {
         )
           continue;
       }
+      // A workspace its machine stopped while it was quiet (ADR 0361):
+      // woken once that machine serves, its sandbox started as a kept one
+      // is; until then the chat waits for that machine.
+      if (allocation?.status === "stopped" && (due || recovering)) {
+        const woke = await this.waitForStoppedWorkspace({
+          identity,
+          waiter: session,
+          allocation,
+        });
+        if (woke === "waiting") return;
+        continue;
+      }
       // No workspace: given back while the chat waited, or a chat that is
       // waiting for a machine (ADR 0258).
       const placing =
@@ -6285,7 +6305,27 @@ export class AgentSessionsService {
           allocationId: host.allocation_id,
         })
       : undefined;
-    if (allocation?.status !== "active") {
+    if (allocation?.status === "stopped") {
+      // Its workspace session's workspace stopped with its machine (ADR
+      // 0361): a turn due here wakes it, or waits for that machine.
+      const due = await this.db
+        .selectFrom("agent_turns")
+        .select("id")
+        .where("session_id", "=", input.session.id)
+        .where("status", "=", "queued")
+        .where("available_at", "<=", sql<Date>`now()`)
+        .executeTakeFirst();
+      if (!due) return { kind: "followed", session: input.session };
+      const woke = await this.waitForStoppedWorkspace({
+        identity,
+        waiter: input.session,
+        allocation,
+      });
+      if (woke === "waiting") return { kind: "waiting" };
+      // Released meanwhile: followed as any workspace given back is.
+      if (woke === "gone") return this.followWorkspace(input);
+      host = (await read(workspaceSessionId)) ?? host;
+    } else if (allocation?.status !== "active") {
       const due = await this.db
         .selectFrom("agent_turns")
         .select("id")
@@ -14264,6 +14304,22 @@ export class AgentSessionsService {
               start: input.start,
             });
           if (!input.start) throw notRunning();
+          // Stopped with its machine (ADR 0361): woken once that machine
+          // serves; until then a terminal, a preview or a workflow's
+          // command waits for it, and asks again.
+          if (allocation?.status === "stopped") {
+            const woke = await this.waitForStoppedWorkspace({
+              identity: owner,
+              waiter: session,
+              allocation,
+            });
+            if (woke === "waiting")
+              throw new SessionWorkspaceUnavailableError(
+                "starting",
+                STOPPED_MACHINE_MESSAGE,
+              );
+            continue;
+          }
           if (allocation?.status !== "active") {
             // The drain loop's own readmission: a concurrent one wins
             // quietly. A chat waiting for a machine (ADR 0258) is admitted
@@ -14765,6 +14821,236 @@ export class AgentSessionsService {
   }
 
   /**
+   * Stop the quiet workspaces of a machine its plan wants stopped (ADR
+   * 0361), so the machine stops keeping them. Each is taken under this
+   * host's maintenance claim as idle release takes it, saved to its session
+   * branch as idle release saves it, its sandbox stopped (never destroyed),
+   * and its Allocation made `stopped` with its reservation kept; the chat
+   * keeps its sandbox. A workspace is quiet while no session sharing it has
+   * a queued, held or running turn, nobody used a terminal, a preview or a
+   * workflow's command there within {@link IN_USE_SECONDS} (its use is
+   * marked once a minute), and no preparation runs on the machine (a
+   * chat's setup runs in a turn that is preparing). `busy` counts the
+   * workspaces that keep it running: the machine stops once that is none.
+   */
+  async stopQuietWorkspaces(input: {
+    workerNodeId: string;
+  }): Promise<{ stopped: number; busy: number }> {
+    const allocations = await this.db
+      .selectFrom("execution_allocations as allocation")
+      .innerJoin("projects", "projects.id", "allocation.project_id")
+      .select([
+        "allocation.id",
+        "allocation.workload_kind",
+        "allocation.sandbox_creation_started",
+        "allocation.sandbox_provider_id",
+        "projects.tenant_id",
+      ])
+      .where("allocation.worker_node_id", "=", input.workerNodeId)
+      .where("allocation.status", "=", "active")
+      .orderBy("allocation.created_at")
+      .execute();
+    if (allocations.length === 0) return { stopped: 0, busy: 0 };
+    // A preparation makes sandboxes and fills caches there (ADR 0360).
+    const preparing = await this.db
+      .selectFrom("machine_preparations")
+      .select("id")
+      .where("worker_node_id", "=", input.workerNodeId)
+      .where("status", "in", ["queued", "running"])
+      .executeTakeFirst();
+    if (preparing) return { stopped: 0, busy: allocations.length };
+    let stopped = 0;
+    let busy = 0;
+    for (const allocation of allocations) {
+      // The chat whose workspace it is; its shared subsessions work in it.
+      const session =
+        allocation.workload_kind === "agent"
+          ? await this.db
+              .selectFrom("agent_sessions")
+              .select(["id", "project_id", "agent_id", "external_user_id"])
+              .where("allocation_id", "=", allocation.id)
+              .where("workspace_session_id", "is", null)
+              .where("status", "=", "active")
+              .executeTakeFirst()
+          : undefined;
+      // A workflow's or a cache fill's workspace, one being made, or one
+      // whose chat is turning on this host now keeps the machine running.
+      if (
+        !session ||
+        this.drainers.has(session.id) ||
+        (allocation.sandbox_creation_started && !allocation.sandbox_provider_id)
+      ) {
+        busy++;
+        continue;
+      }
+      const outcome = await this.stopWorkspace({
+        identity: {
+          tenantId: allocation.tenant_id,
+          externalUserId: PROJECT_PRINCIPAL_ID,
+          scope: [],
+        },
+        session,
+        allocationId: allocation.id,
+        sandboxProviderId: allocation.sandbox_provider_id,
+      });
+      if (outcome === true) stopped++;
+      else busy++;
+    }
+    return { stopped, busy };
+  }
+
+  /** Stop one quiet workspace under this host's claim (ADR 0361). */
+  private async stopWorkspace(input: {
+    identity: Identity;
+    session: {
+      id: string;
+      project_id: string;
+      agent_id: string | null;
+      external_user_id: string;
+    };
+    allocationId: string;
+    sandboxProviderId: string | null;
+  }): Promise<true | WorkspaceHold> {
+    const { identity, session } = input;
+    // Locks the chat and is refused while any session sharing the
+    // workspace has a turn; turns then wait until it is stopped, and find
+    // it stopped.
+    const claim = await claimAllocationMaintenance({
+      db: this.db,
+      allocationId: input.allocationId,
+      status: "active",
+      sessionId: session.id,
+    });
+    if (!claim) return this.workspaceHold(input.allocationId);
+    try {
+      return await withAllocationMaintenance({
+        db: this.db,
+        claim,
+        work: async (held) => {
+          const allocation = await this.executionAllocations.get({
+            identity,
+            allocationId: input.allocationId,
+          });
+          if (allocation?.status !== "active") return { kind: "saving" };
+          const usedSince = new Date(Date.now() - IN_USE_SECONDS * 1000);
+          const free = (trx: Transaction<DB>) =>
+            this.heldWorkspaceFree({
+              trx,
+              claim,
+              sessionId: session.id,
+              allocationId: allocation.id,
+              usedSince,
+              turns: "shared",
+            });
+          await held();
+          const quiet = await this.db.transaction().execute(free);
+          if (quiet !== true) return quiet;
+          const sandboxId = input.sandboxProviderId;
+          if (sandboxId) {
+            const provider = await this.workspaceMachine({
+              identity,
+              allocation,
+              owner: placementOwner(session.external_user_id),
+            });
+            if (!provider) return { kind: "machine" };
+            const agent = await this.resolveAgent(
+              session.agent_id,
+              session.project_id,
+            ).catch(() => undefined);
+            // Saved as idle release saves it, so a machine lost while
+            // stopped costs no more than one lost while idle. A contained
+            // agent's changes never leave its sandbox (ADR 0182).
+            if (agent?.sandboxing !== "contained") {
+              const saved = await this.saveHeldWorkspace({
+                held,
+                identity,
+                projectId: session.project_id,
+                sessionId: session.id,
+                provider,
+                sandboxProviderId: sandboxId,
+                message: "Save the workspace before its machine stops",
+              });
+              if (saved !== true) return saved;
+            }
+            await held();
+            const still = await this.db.transaction().execute(free);
+            if (still !== true) return still;
+            await held();
+            await provider.stopSandbox(sandboxId);
+          }
+          return this.db.transaction().execute(async (trx) => {
+            const still = await free(trx);
+            if (still !== true) return still;
+            await trx
+              .updateTable("execution_allocations")
+              .set({ status: "stopped" })
+              .where("id", "=", allocation.id)
+              .where("status", "=", "active")
+              .where("maintenance_claim", "=", claim.token)
+              .execute();
+            return true as const;
+          });
+        },
+      });
+    } catch (error) {
+      // Nothing is stopped when the workspace could not be saved first.
+      console.warn(
+        `[catamorphic] Workspace of session ${session.id} kept running`,
+        error,
+      );
+      return { kind: "saving" };
+    }
+  }
+
+  /**
+   * Work for a chat whose workspace its machine stopped (ADR 0361): the
+   * workspace is woken once that machine serves, or the work waits for
+   * that machine by name, as `unavailable` work its plan reads. `gone`
+   * when the workspace was released meanwhile or the waiting chat closed.
+   */
+  private async waitForStoppedWorkspace(input: {
+    identity: Identity;
+    /** Whose work waits: the chat, or a shared subsession working in it. */
+    waiter: SessionRow;
+    allocation: ExecutionAllocation;
+  }): Promise<"active" | "waiting" | "gone"> {
+    const { waiter } = input;
+    const woke = await wakeStoppedAllocation({
+      db: this.db,
+      allocationId: input.allocation.id,
+    });
+    if (woke.kind !== "waiting") {
+      await this.placementWaits.clear({ rootWorkloadIds: [waiter.id] });
+      return woke.kind;
+    }
+    const recorded = await this.db.transaction().execute(async (trx) => {
+      const current = await trx
+        .selectFrom("agent_sessions")
+        .select("status")
+        .where("id", "=", waiter.id)
+        .forShare()
+        .executeTakeFirst();
+      if (current?.status !== "active") return false;
+      await this.placementWaits.record({
+        tenantId: input.identity.tenantId,
+        projectId: waiter.project_id,
+        workloadKind: "agent",
+        rootWorkloadId: waiter.id,
+        target: stoppedWorkspaceWait({
+          allocation: input.allocation,
+          workerNodeId: woke.workerNodeId,
+          session: waiter,
+        }),
+        // A chat already open waits as long as its work is queued.
+        limitMinutes: null,
+        transaction: trx,
+      });
+      return true;
+    });
+    return recorded ? "waiting" : "gone";
+  }
+
+  /**
    * Give one chat's workspace back under this host's maintenance claim
    * (ADR 0192), saving it first: idle, or with `reshape` because its shape
    * no longer fits the agents working in it (ADR 0332). Refused while
@@ -15191,6 +15477,170 @@ export class AgentSessionsService {
     });
   }
 
+  /** The provider that reaches a workspace's machine, as its turns reach it. */
+  private async workspaceMachine(input: {
+    identity: Identity;
+    allocation: ExecutionAllocation;
+    /** The session's owner, whose machine may be open only to them. */
+    owner?: string | null;
+  }): Promise<SandboxProvider | undefined> {
+    const { allocation } = input;
+    const runtime = await this.executionEnvironments.getRuntimeBinding({
+      identity: input.identity,
+      bindingId: allocation.bindingId,
+      ...(allocation.workerNodeId
+        ? { workerNodeId: allocation.workerNodeId }
+        : {}),
+      ...(input.owner !== undefined ? { owner: input.owner } : {}),
+    });
+    return this.workspaceProvider(allocation, runtime?.sandboxProvider);
+  }
+
+  /**
+   * Save a chat's workspace to its session branch under this host's
+   * maintenance claim (ADR 0192): before idle release gives it back, and
+   * before its machine stops it (ADR 0361). Saved where the chat's turns
+   * save: its session's copy, with its agent's branch and commits,
+   * checkpointed as a turn checkpoints it. A save that fails keeps the
+   * workspace.
+   */
+  private async saveHeldWorkspace(input: {
+    held: () => Promise<void>;
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+    provider: SandboxProvider;
+    sandboxProviderId: string;
+    message: string;
+  }): Promise<true | WorkspaceHold> {
+    const { identity, projectId, sessionId, provider } = input;
+    await input.held();
+    const status = await provider.getSandboxStatus(input.sandboxProviderId);
+    if (status === "stopped" || status === "archived")
+      await provider.startSandbox(input.sandboxProviderId);
+    const chat = await this.db
+      .selectFrom("agent_sessions")
+      .selectAll()
+      .where("id", "=", sessionId)
+      .executeTakeFirst();
+    try {
+      await input.held();
+      if (chat) {
+        // A chat from before every chat stood on a base gets one first
+        // (ADR 0344), so what its sandbox holds is saved on it.
+        const based = parseWorkspaceBase(chat.workspace)
+          ? chat
+          : await this.adoptWorkspaceBase({
+              identity,
+              projectId,
+              session: chat,
+            });
+        await input.held();
+        await this.saveSandbox({
+          identity,
+          projectId,
+          session: based,
+          provider,
+          sandboxProviderId: input.sandboxProviderId,
+          message: input.message,
+          held: input.held,
+        });
+      }
+    } catch (error) {
+      if (error instanceof AllocationMaintenanceLostError) throw error;
+      // The changes could not be read: the workspace is kept.
+      console.warn(
+        `[catamorphic] Workspace of session ${sessionId} not saved`,
+        error,
+      );
+      return {
+        kind: "sync",
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return true;
+  }
+
+  /**
+   * Whether a workspace this host holds the claim on may be given back or
+   * stopped now, under the chat's row lock: the chat and its workspace did
+   * not move, the claim is still this host's (so no turn was claimed since
+   * the work began), no turn keeps it (`own`: the chat's queued, held or
+   * running ones; `shared`: those of any session sharing it, ADR 0322;
+   * `reshape`: one at work, ADR 0332), and nobody used it since
+   * `usedSince`.
+   */
+  private async heldWorkspaceFree(input: {
+    trx: Transaction<DB>;
+    claim: AllocationMaintenanceClaim;
+    sessionId: string;
+    allocationId: string;
+    usedSince: Date;
+    turns: "own" | "shared" | "reshape";
+  }): Promise<true | WorkspaceHold> {
+    const { trx, sessionId, allocationId } = input;
+    const current = await trx
+      .selectFrom("agent_sessions")
+      .select(["status", "allocation_id"])
+      .where("id", "=", sessionId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (current?.status !== "active" || current.allocation_id !== allocationId)
+      return { kind: "saving" };
+    const claimed = await trx
+      .selectFrom("execution_allocations")
+      .select("id")
+      .where("id", "=", allocationId)
+      .where("maintenance_claim", "=", input.claim.token)
+      .where("maintenance_claimed_until", ">", sql<Date>`now()`)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!claimed) throw new AllocationMaintenanceLostError();
+    if (input.turns === "reshape") {
+      const hold = await reshapeTurnHold(trx, allocationId);
+      if (hold) return hold;
+    } else {
+      const busy = await trx
+        .selectFrom("agent_turns")
+        .innerJoin(
+          "agent_sessions as sharer",
+          "sharer.id",
+          "agent_turns.session_id",
+        )
+        .select("agent_turns.id")
+        .where((eb) =>
+          input.turns === "shared"
+            ? eb("sharer.allocation_id", "=", allocationId)
+            : eb("sharer.id", "=", sessionId),
+        )
+        .where("agent_turns.status", "in", [
+          "queued",
+          "held",
+          ...ACTIVE_TURN_STATUSES,
+        ])
+        .executeTakeFirst();
+      if (busy) return { kind: "turn" };
+    }
+    const using = await trx
+      .selectFrom("session_workspace_use")
+      .innerJoin(
+        "agent_sessions as user",
+        "user.id",
+        "session_workspace_use.session_id",
+      )
+      .select("session_workspace_use.used_at")
+      .where((eb) =>
+        eb.or([
+          eb("user.id", "=", sessionId),
+          eb("user.workspace_session_id", "=", sessionId),
+        ]),
+      )
+      .where("session_workspace_use.used_at", ">", input.usedSince)
+      .executeTakeFirst();
+    if (using) return { kind: "person" };
+    return true;
+  }
+
   private async releaseIdleWorkspace(input: {
     /** This host's claim on the workspace (ADR 0192). */
     claim: AllocationMaintenanceClaim;
@@ -15249,134 +15699,41 @@ export class AgentSessionsService {
     // A contained agent's changes never leave its sandbox (ADR 0182), so
     // its workspace is given back without saving them.
     if (input.sandboxProviderId && agent?.sandboxing !== "contained") {
-      const runtime = await this.executionEnvironments.getRuntimeBinding({
-        identity,
-        bindingId: allocation.bindingId,
-        ...(allocation.workerNodeId
-          ? { workerNodeId: allocation.workerNodeId }
-          : {}),
-        ...(input.owner !== undefined ? { owner: input.owner } : {}),
-      });
       // Only the instance that reaches the machine can save its workspace,
       // reached as the chat's turns reach it (a machine with no node keeps
       // no record of its sandbox on the Allocation).
-      const provider = this.workspaceProvider(
+      const provider = await this.workspaceMachine({
+        identity,
         allocation,
-        runtime?.sandboxProvider,
-      );
+        ...(input.owner !== undefined ? { owner: input.owner } : {}),
+      });
       if (!provider) return { kind: "machine" };
-      await input.held();
-      const status = await provider.getSandboxStatus(input.sandboxProviderId);
-      if (status === "stopped" || status === "archived")
-        await provider.startSandbox(input.sandboxProviderId);
-      // Saved where the chat's turns save: its session's copy, with its
-      // agent's branch and commits, checkpointed as a turn checkpoints it.
-      const chat = await this.db
-        .selectFrom("agent_sessions")
-        .selectAll()
-        .where("id", "=", sessionId)
-        .executeTakeFirst();
-      const message = input.reshape
-        ? "Save the workspace before giving it back for its new shape"
-        : "Save the workspace before releasing it while idle";
-      try {
-        await input.held();
-        if (chat) {
-          // A chat from before every chat stood on a base gets one first
-          // (ADR 0344), so what its sandbox holds is saved on it.
-          const based = parseWorkspaceBase(chat.workspace)
-            ? chat
-            : await this.adoptWorkspaceBase({
-                identity,
-                projectId,
-                session: chat,
-              });
-          await input.held();
-          await this.saveSandbox({
-            identity,
-            projectId,
-            session: based,
-            provider,
-            sandboxProviderId: input.sandboxProviderId,
-            message,
-            held: input.held,
-          });
-        }
-      } catch (error) {
-        if (error instanceof AllocationMaintenanceLostError) throw error;
-        // The changes could not be read: the workspace is kept.
-        console.warn(
-          `[catamorphic] Workspace of session ${sessionId} not saved`,
-          error,
-        );
-        return {
-          kind: "sync",
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
+      const saved = await this.saveHeldWorkspace({
+        held: input.held,
+        identity,
+        projectId,
+        sessionId,
+        provider,
+        sandboxProviderId: input.sandboxProviderId,
+        message: input.reshape
+          ? "Save the workspace before giving it back for its new shape"
+          : "Save the workspace before releasing it while idle",
+      });
+      if (saved !== true) return saved;
     }
     // What keeps it now, under this host's claim and the chat's lock: the
     // chat or its workspace moved, a turn runs or waits for an answer in a
     // session sharing it, or a person uses it. Asked again before anything
     // is withdrawn and again as it is released.
-    const recheck = async (
-      trx: Transaction<DB>,
-    ): Promise<true | WorkspaceHold> => {
-      const current = await trx
-        .selectFrom("agent_sessions")
-        .select(["status", "allocation_id"])
-        .where("id", "=", sessionId)
-        .forUpdate()
-        .executeTakeFirst();
-      if (
-        current?.status !== "active" ||
-        current.allocation_id !== allocation.id
-      )
-        return { kind: "saving" };
-      // Released only while this host still holds the claim, so no turn
-      // was claimed since it began.
-      const claimed = await trx
-        .selectFrom("execution_allocations")
-        .select("id")
-        .where("id", "=", allocation.id)
-        .where("maintenance_claim", "=", input.claim.token)
-        .where("maintenance_claimed_until", ">", sql<Date>`now()`)
-        .forUpdate()
-        .executeTakeFirst();
-      if (!claimed) throw new AllocationMaintenanceLostError();
-      // A queued turn of the chat waits for a reshaped workspace; a turn
-      // at work in any session sharing it keeps it (ADR 0322).
-      if (input.reshape) {
-        const hold = await reshapeTurnHold(trx, allocation.id);
-        if (hold) return hold;
-      } else {
-        const busy = await trx
-          .selectFrom("agent_turns")
-          .select("id")
-          .where("session_id", "=", sessionId)
-          .where("status", "in", ["queued", "held", ...ACTIVE_TURN_STATUSES])
-          .executeTakeFirst();
-        if (busy) return { kind: "turn" };
-      }
-      const using = await trx
-        .selectFrom("session_workspace_use")
-        .innerJoin(
-          "agent_sessions as user",
-          "user.id",
-          "session_workspace_use.session_id",
-        )
-        .select("session_workspace_use.used_at")
-        .where((eb) =>
-          eb.or([
-            eb("user.id", "=", sessionId),
-            eb("user.workspace_session_id", "=", sessionId),
-          ]),
-        )
-        .where("session_workspace_use.used_at", ">", usedSince)
-        .executeTakeFirst();
-      if (using) return { kind: "person" };
-      return true;
-    };
+    const recheck = (trx: Transaction<DB>) =>
+      this.heldWorkspaceFree({
+        trx,
+        claim: input.claim,
+        sessionId,
+        allocationId: allocation.id,
+        usedSince,
+        turns: input.reshape ? "reshape" : "own",
+      });
     await input.held();
     const free = await this.db.transaction().execute((trx) => recheck(trx));
     if (free !== true) return free;

@@ -405,6 +405,7 @@ export {
   type EnvironmentSandboxVolume,
   type ExecutionAllocation,
   ExecutionAllocationConflictError,
+  type ExecutionAllocationStatus,
   ExecutionAllocationsService,
 } from "./services/execution-allocations-service.js";
 export {
@@ -888,6 +889,7 @@ export {
   type SessionWorkspaceHandle,
   SessionWorkspaceUnavailableError,
   type SessionWorkspaceUnavailableReason,
+  WORKSPACE_IN_USE_SECONDS,
 } from "./services/session-workspace.js";
 export {
   basePin,
@@ -965,6 +967,11 @@ export {
   parseSkillFrontmatter,
   SkillsService,
 } from "./services/skills-service.js";
+export {
+  type StoppedWorkspaceWake,
+  stoppedWorkspaceWait,
+  wakeStoppedAllocation,
+} from "./services/stopped-workspaces.js";
 export {
   documentsClientFor,
   type LocalStatus,

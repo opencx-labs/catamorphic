@@ -18,6 +18,7 @@ import { cleanupWorkerAllocations } from "../services/allocation-sandbox-provide
 import { MemoryCredentialVault } from "../services/credential-vault.js";
 import { ExecutionJobsService } from "../services/execution-jobs-service.js";
 import { toJson } from "../services/run-coordinator.js";
+import { wakeStoppedAllocation } from "../services/stopped-workspaces.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
 
 /**
@@ -1302,6 +1303,13 @@ it.skipIf(!db)(
       .where("id", "=", lease.id)
       .execute();
     const chats = [await placeChat(lease.id), await placeChat(lease.id)];
+    // One stopped with its machine while quiet (ADR 0361): it goes with
+    // the machine as a live one does.
+    await db
+      .updateTable("execution_allocations")
+      .set({ status: "stopped" })
+      .where("id", "=", chats[1] ?? "")
+      .execute();
     // One workspace was given back idle and its sandbox not yet destroyed.
     const idle = await placeChat(lease.id);
     await core.executionAllocations.release({
@@ -1363,6 +1371,57 @@ it.skipIf(!db)(
         reason: "replaced",
       }),
     ).toEqual({ released: 0, freed: 0, evictedFills: 0, remaining: 0 });
+  },
+);
+
+it.skipIf(!db)(
+  "wakes a stopped workspace only while its machine serves, and a closed chat's stopped workspace is released (ADR 0361)",
+  async () => {
+    if (!core || !db) return;
+    await quietOthers();
+    const lease = await register();
+    const chat = await placeChat(lease.id);
+    const closed = await placeChat(lease.id);
+    await db
+      .updateTable("execution_allocations")
+      .set({ status: "stopped" })
+      .where("id", "in", [chat, closed])
+      .execute();
+    const statusOf = async (id: string) =>
+      (
+        await db
+          ?.selectFrom("execution_allocations")
+          .select("status")
+          .where("id", "=", id)
+          .executeTakeFirstOrThrow()
+      )?.status;
+    // Not accepting work (it is resuming, or its plan dropped it): it waits.
+    await db
+      .updateTable("worker_nodes")
+      .set({ admission_revision: null })
+      .where("id", "=", lease.id)
+      .execute();
+    expect(await wakeStoppedAllocation({ db, allocationId: chat })).toEqual({
+      kind: "waiting",
+      workerNodeId: lease.id,
+    });
+    expect(await statusOf(chat)).toBe("stopped");
+    // Serving again: woken, its reservation as it was.
+    await db
+      .updateTable("worker_nodes")
+      .set({ admission_revision: randomUUID() })
+      .where("id", "=", lease.id)
+      .execute();
+    expect(await wakeStoppedAllocation({ db, allocationId: chat })).toEqual({
+      kind: "active",
+    });
+    expect(await statusOf(chat)).toBe("active");
+    // A stopped workspace is released like a live one when its chat ends.
+    await core.executionAllocations.release({ identity, allocationId: closed });
+    expect(await statusOf(closed)).toBe("released");
+    expect(await wakeStoppedAllocation({ db, allocationId: closed })).toEqual({
+      kind: "gone",
+    });
   },
 );
 

@@ -34,6 +34,12 @@ export interface PlacementWaitTarget {
   } & Pick<EnvironmentRequirements, "trust" | "isolation" | "topology">;
   /** Minutes the Environment lets work wait; 0 lets a new chat fail at once. */
   waitMinutes: number;
+  /**
+   * The one machine the work waits for (ADR 0361): the worker node that
+   * keeps its stopped workspace. Absent for work any machine open to it
+   * takes.
+   */
+  workerNodeId?: string;
 }
 
 /** One piece of work waiting for a machine, as the database sees it now. */
@@ -117,6 +123,7 @@ export class PlacementWaitsService {
         chat_key: target.key,
         requirements: JSON.stringify(target.requirements),
         reason: target.reason,
+        worker_node_id: target.workerNodeId ?? null,
         retry_at: sql<Date>`now() + interval '5 seconds'`,
         expires_at:
           args.limitMinutes === null
@@ -131,6 +138,7 @@ export class PlacementWaitsService {
           chat_key: (eb) => eb.ref("excluded.chat_key"),
           requirements: (eb) => eb.ref("excluded.requirements"),
           reason: (eb) => eb.ref("excluded.reason"),
+          worker_node_id: (eb) => eb.ref("excluded.worker_node_id"),
           waiting_since: sql<Date>`CASE WHEN ${stale} THEN now() ELSE placement_waits.waiting_since END`,
           expires_at: expiresAt,
           last_tried_at: sql<Date>`now()`,

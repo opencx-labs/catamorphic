@@ -826,6 +826,7 @@ export interface PlacementWaits {
   root_workload_id: string;
   tenant_id: string;
   waiting_since: Generated<Timestamp>;
+  worker_node_id: string | null;
   workload_kind: string;
 }
 
