@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -139,26 +138,16 @@ describe("sign-ins on a machine", () => {
     expect(listMachineSignIns(signInRoot(dataDir))).toEqual([]);
   });
 
-  it("signs in with the machine's codex, else the one Work carries", () => {
-    const own = path.join(dataDir, "own-bin");
-    fs.mkdirSync(own);
-    fs.writeFileSync(path.join(own, "codex"), "#!/bin/sh\n", { mode: 0o755 });
-    expect(harnessCommand("codex", { PATH: own })).toEqual({
-      command: "codex",
+  it("signs in with the machine's own CLI, and carries none of its own (ADR 0363)", () => {
+    expect(harnessCommand("codex")).toEqual({ command: "codex", args: [] });
+    expect(harnessCommand("claude-code")).toEqual({
+      command: "claude",
       args: [],
-    });
-    // The image has none on its PATH: the pinned one the harness speaks runs.
-    const carried = harnessCommand("codex", {
-      PATH: path.join(dataDir, "nothing"),
-    });
-    expect(carried.command).toBe(process.execPath);
-    const version = spawnSync(carried.command, [...carried.args, "--version"], {
-      encoding: "utf8",
     });
     const manifest: { dependencies: Record<string, string> } = JSON.parse(
       fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
     );
-    expect(version.stdout).toContain(manifest.dependencies["@openai/codex"]);
+    expect(manifest.dependencies["@openai/codex"]).toBeUndefined();
   });
 
   it("runs Claude Code's own login into the member's home (ADR 0342)", () => {
@@ -296,14 +285,16 @@ describe("sign-ins on a machine", () => {
   });
 
   it("points each harness's own login at one home", () => {
-    const env = { PATH: path.join(dataDir, "nothing") };
-    expect(signInCommand({ harness: "claude-code", home: "/h", env })).toEqual({
+    expect(signInCommand({ harness: "claude-code", home: "/h" })).toEqual({
       command: "claude",
       args: ["auth", "login", "--claudeai"],
       env: { CLAUDE_CONFIG_DIR: "/h" },
     });
-    const codex = signInCommand({ harness: "codex", home: "/h", env });
-    expect(codex.args.slice(-2)).toEqual(["login", "--device-auth"]);
+    const codex = signInCommand({ harness: "codex", home: "/h" });
+    expect(codex).toMatchObject({
+      command: "codex",
+      args: ["login", "--device-auth"],
+    });
     expect(codex.env).toEqual({ CODEX_HOME: "/h" });
     // Only Claude Code's login runs without the variables that would hand
     // it another credential.

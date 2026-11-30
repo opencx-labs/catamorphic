@@ -22,9 +22,13 @@ export const WORKER_PROTOCOL_HEADER = "work-protocol";
  * generation's archive to and from the control plane (ADR 0360), asked
  * only of a worker that offers `caches.archive`; a worker of protocol 4
  * offers none and is driven as before.
+ * 6: `machine.harnessSignIn` begin names the `sandbox` (image and egress)
+ * of the Environment the sign-in is for, and a worker whose sandboxes run
+ * images makes the login in a sandbox of it (ADR 0363); a worker of
+ * protocol 5 ignores it and runs its machine's own CLI, as before.
  */
 export const WORKER_PROTOCOL = {
-  server: 5,
+  server: 6,
   minimum: 4,
 } as const;
 

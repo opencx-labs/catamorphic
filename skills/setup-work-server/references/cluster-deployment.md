@@ -220,7 +220,17 @@ Shared workers need sandbox isolation unless their host sets `trusted: true`.
 Only a machine for a single person can hold that person's harness sign-ins.
 When a chat idles past `idleReleaseMinutes`, Work saves its workspace and
 gives back the reservation. The next turn restores it. Closing a chat
-releases its workspace and key for good.
+releases its workspace and key for good. An Environment whose machines the
+plan stops when quiet (a desk per person) should set `idleReleaseMinutes:
+0`: its workspaces are then kept until the machine stops, and stop with it.
+
+A plan reads `quietSince` on each machine: since when nothing on it is in
+use, while it serves. It is null while a turn is queued or running in any
+of its chats, someone used a terminal, a preview or a workflow command there
+in the last two minutes, or a preparation runs. `holding.workspaces` counts
+its live workspaces and `holding.stopped` the stopped ones it keeps. Waiting
+work with `machine` set is a chat whose workspace a stopped machine keeps:
+only that machine takes it, so a plan resumes that machine.
 
 ### A machine plan
 
@@ -262,7 +272,26 @@ const machines = {
 ```
 
 Copy `machines-policies` for on-demand, per-person and per-chat-key
-policies with idle and retention limits. Choose `machines-ec2` or
+policies. Each owns its machines' lifecycle, so composing them never changes
+what another's machines do (ADR 0364):
+
+```ts
+plan: compose(
+  // A person's machine stops when quiet and is never destroyed for being
+  // stopped: their sign-ins, volumes and images stay on its disk.
+  onePerPerson({ prefix: "desk", role: { project, role: "engineer" }, stopWhenQuietMinutes: 60 }),
+  // A review machine stops when quiet and is destroyed after 3 stopped days.
+  onePerChatKey({ prefix: "pr", project, stopWhenQuietMinutes: 30, destroyStoppedAfterDays: 3 }),
+  replaceNeverEnrolled({ minutes: 20 }),
+)
+```
+
+A plan entry's `project` names the project that accounts for the machine:
+its events (`machine.stopped`, `machine.disk-low` and the rest) reach that
+project's workflows as well as the projects in `for`. `onePerPerson` with
+`role` sets it, so a project hears about its people's machines. Waiting work
+with `machine` set must run on that machine: the policies start it and make
+no other. Choose `machines-ec2` or
 `machines-hetzner` for cloud verbs, `machines-workflows` to call an admin
 project's enabled workflows, and `machines-install` for pinned Linux
 worker images and user data. The `@catamorphic/work-server/testing` contract
@@ -342,11 +371,20 @@ directory every replica mounts.
 With a machines hook, chats wait when eligible capacity is unavailable.
 The Environment's `waitMinutes` overrides `WORK_MACHINE_WAIT_MINUTES`
 (default 30 minutes). The chat shows when its machine is starting or
-resuming. Work stops or destroys a machine only after it has released
-its live work. A stop retains the worker's data directory, volumes and
-sign-ins. A missing worker becomes unreachable and then lost. Work
-retires its work and chats continue from their last save when capacity
-returns. The plan gets the loss facts and can keep the name to replace it.
+resuming. Work destroys a machine only after it has released its live
+work. When the plan wants a machine stopped, Work stops it once everything
+on it is quiet: each quiet workspace is saved to its chat's branch, its
+sandbox is stopped (never destroyed) and it keeps its reservation. While a
+turn, a terminal, a preview or setup is in use there, the stop waits and
+the machine's notice says so. A stop retains the worker's data directory,
+volumes, sign-ins and stopped workspaces. The next message, terminal,
+preview or workflow command for such a chat waits for that machine; the
+chat shows it resuming, and the turn continues in the same sandbox with no
+new checkout or setup. A stopped workspace is released when its chat
+closes, is archived or moves Environment, and retired when its machine is
+destroyed, reset for new owners or lost. A missing worker becomes
+unreachable and then lost. Work retires its work and chats continue from
+their last save when capacity returns. The plan gets the loss facts and can keep the name to replace it.
 A change of principals that would expose the previous owner's state
 waits for safe reset before the new owner can use it.
 
@@ -601,6 +639,25 @@ agent resource configuration file. For example, merge this into an ordinary
 }
 ```
 
+`resources` is what a workspace reserves on its machine. Its sandbox's
+ceiling is set where it is placed (ADR 0362): `requirements.limits`
+(`cpuMillis`, `memoryMb`, each at least its reservation) when the Environment
+or agent names them; otherwise, on a machine whose `for` names one owner (one
+person, one project, or one chat key), the machine's whole budget; otherwise
+the reservation. A ceiling never exceeds the machine's budget. So a person's
+own 8-CPU machine admits two chats that reserve 4 CPUs each, and either may use
+all 8 while the other is quiet. Shared machines keep each sandbox to its
+reservation unless an Environment names `limits`, which lets its sandboxes
+compete for what the machine has beyond their reservations. A member's own
+device keeps the reservation unless `limits` is set.
+
+```json
+"requirements": {
+  "resources": { "cpuMillis": 2000, "memoryMb": 4096 },
+  "limits": { "cpuMillis": 8000, "memoryMb": 16384 }
+}
+```
+
 Microsandbox enforces whole-core CPU limits (multiples of 1000 millicores),
 memory in MiB, and `storageMb` as the size of the VM's root disk, which holds
 the workspace. The container backend enforces CPU in any millicores and
@@ -645,7 +702,7 @@ Do not switch a machine's sandbox backend while it still owns workspaces.
 
 Member runners report their actual isolation and supported limits at registration;
 This machine remains local trust even when it uses a VM. Unsupported requirements
-are rejected before use, and requested limits travel with sandbox creation.
+are rejected before use, and the ceiling travels with sandbox creation.
 
 ### Disk
 
@@ -1127,7 +1184,17 @@ most (that person may hold both), so a shared machine runs Claude Code and
 Codex on keys whatever its isolation. The sign-in lives on that machine's
 disk, so the machine has to persist: a desk the host plan keeps for the member,
 or a hand-enrolled worker whose principals name only that person, not a
-machine the host plan destroys when idle. Whether a member's use of
+machine the host plan destroys when idle. `onePerPerson` from
+`machines-policies` stops a quiet desk and never destroys it for being
+stopped. A sign-in names the Environment it is made with (ADR 0363): on a
+machine whose sandboxes run images, the worker runs the login in a
+short-lived sandbox of that Environment's image, so the CLI that signs in is
+the one the chats run, and the worker image needs no `claude` or `codex`; on
+local processes the login runs the machine's own CLI. A sign-in begun while
+the member's machine is stopped is waiting work of kind `sign-in` with
+`machine` set to that machine, so a plan that starts a machine for work
+waiting for it (every `machines-policies` policy does) starts it; it waits
+10 minutes at most. Whether a member's use of
 their plan this way is allowed under the provider's terms remains the
 operator's responsibility. Personal files follow the isolation rule:
 microsandbox, gVisor containers, a worker whose principals name only that

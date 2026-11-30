@@ -392,6 +392,19 @@ afterAll(async () => {
 describe("members' own sign-ins on the machine (ADRs 0199, 0213, 0342)", () => {
   let sessionId = "";
   const agentId = () => `project:${projectId}:codex`;
+  /**
+   * What a sign-in from the app names (ADR 0363): the Environment that
+   * runs on the machine in its URL.
+   */
+  const signInBody = (url: string) => ({
+    project: projectId,
+    environment:
+      {
+        "worker.alice-box": "mine",
+        "worker.alice-box-2": "mine2",
+        "worker.shared-box": "shared",
+      }[url.split("/")[1] ?? ""] ?? "mine",
+  });
   // One sign-in to the server each: its rate limit counts them.
   let tokens: Promise<{ alice: string; bob: string }> | undefined;
   const appToken = (username: "alice" | "bob") =>
@@ -573,6 +586,9 @@ describe("members' own sign-ins on the machine (ADRs 0199, 0213, 0342)", () => {
         method,
         url: `/api/work/me/machines${url}`,
         headers: { authorization: `Bearer ${as}` },
+        ...(method === "POST" && url.endsWith("/sign-in")
+          ? { payload: signInBody(url) }
+          : {}),
       });
     const machines = async (as = alice) =>
       Object.fromEntries(
@@ -694,9 +710,11 @@ describe("members' own sign-ins on the machine (ADRs 0199, 0213, 0342)", () => {
             ? {}
             : { "content-type": "application/json" }),
         },
-        ...(options.body === undefined
-          ? {}
-          : { payload: JSON.stringify(options.body) }),
+        ...(options.body !== undefined
+          ? { payload: JSON.stringify(options.body) }
+          : method === "POST" && url.endsWith("/sign-in")
+            ? { payload: signInBody(url) }
+            : {}),
       });
     const claudeState = async (machine: string) =>
       (await call("GET", ""))

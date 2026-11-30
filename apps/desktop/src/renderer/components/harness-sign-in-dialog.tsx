@@ -21,6 +21,11 @@ import { PendingButton } from "./pending-button.js";
 
 /** How often a waiting sign-in asks the server whether it finished. */
 export const HARNESS_SIGN_IN_POLL_MS = 2_000;
+/**
+ * How long a sign-in waits for its stopped machine to start (ADR 0363): as
+ * long as the server keeps the machine starting for it.
+ */
+export const MACHINE_START_WAIT_MS = 10 * 60_000;
 
 /** Why a sign-in that ended without its own words ended. */
 function endedText(input: {
@@ -35,15 +40,18 @@ function endedText(input: {
     : "The code expired before it was entered.";
 }
 
-/** The machine and harness a sign-in is for. */
+/** The machine and harness a sign-in is for, and the Environment making it. */
 export interface HarnessSignInTarget {
   id: string;
   name: string;
   harness: SignInHarness;
+  environment: string;
 }
 
 export type HarnessSignInStep =
   | { kind: "starting" }
+  /** The machine was stopped and is starting; the sign-in begins once it serves. */
+  | { kind: "machine-starting"; since: number }
   | { kind: "link"; signIn: HarnessSignIn }
   | { kind: "signed-in" }
   | { kind: "ended"; message: string };
@@ -87,9 +95,16 @@ export function useHarnessSignIn({
   onSignedIn,
 }: {
   projectId: string;
-  onSignedIn: (target: { machineId: string; harness: SignInHarness }) => void;
+  onSignedIn: (target: {
+    machineId: string;
+    harness: SignInHarness;
+    /** The Environment whose image made the sign-in. */
+    environment: string | undefined;
+  }) => void;
 }) {
   const [target, setTarget] = useState<HarnessSignInTarget | null>(null);
+  const targetRef = useRef(target);
+  targetRef.current = target;
   const [step, setStep] = useState<HarnessSignInStep>({ kind: "starting" });
   const [checkError, setCheckError] = useState<string | null>(null);
   // The code a login waits for: being sent, sent, or refused.
@@ -99,6 +114,8 @@ export function useHarnessSignIn({
   }>({ state: "idle", error: null });
   const [now, setNow] = useState(() => Date.now());
   const attemptRef = useRef(0);
+  // Since when a stopped machine has been starting for this sign-in.
+  const machineStartRef = useRef<number | null>(null);
   // The attempt still waiting, which closing cancels.
   const liveRef = useRef<LiveAttempt | null>(null);
   const onSignedInRef = useRef(onSignedIn);
@@ -118,6 +135,7 @@ export function useHarnessSignIn({
         onSignedInRef.current({
           machineId: live.machineId,
           harness: live.harness,
+          environment: targetRef.current?.environment,
         });
       } else
         setStep({
@@ -138,15 +156,34 @@ export function useHarnessSignIn({
     async (next: HarnessSignInTarget) => {
       attemptRef.current += 1;
       const attempt = attemptRef.current;
-      setStep({ kind: "starting" });
+      // A machine still starting keeps saying so while the sign-in asks again.
+      setStep((current) =>
+        current.kind === "machine-starting" ? current : { kind: "starting" },
+      );
       setCheckError(null);
       setCode({ state: "idle", error: null });
       try {
-        const signIn = await desktopApi.remoteHarnessSignIn({
+        const begun = await desktopApi.remoteHarnessSignIn({
           projectId,
           machineId: next.id,
           harness: next.harness,
+          environment: next.environment,
         });
+        if (attempt !== attemptRef.current) {
+          if (!("state" in begun))
+            cancelAttempt(
+              liveAttempt({ projectId, target: next, signIn: begun }),
+            );
+          return;
+        }
+        if ("state" in begun) {
+          // Stopped: the server starts it, and this begins again once it serves.
+          machineStartRef.current ??= Date.now();
+          setStep({ kind: "machine-starting", since: machineStartRef.current });
+          return;
+        }
+        machineStartRef.current = null;
+        const signIn = begun;
         const live = liveAttempt({ projectId, target: next, signIn });
         if (attempt !== attemptRef.current) {
           // Closed while the machine started it: nobody finishes this one.
@@ -174,6 +211,7 @@ export function useHarnessSignIn({
   const start = useCallback(
     (next: HarnessSignInTarget) => {
       abandon();
+      machineStartRef.current = null;
       setTarget(next);
       void begin(next);
     },
@@ -183,6 +221,7 @@ export function useHarnessSignIn({
   const retry = useCallback(() => {
     if (!target) return;
     abandon();
+    machineStartRef.current = null;
     void begin(target);
   }, [target, abandon, begin]);
 
@@ -217,6 +256,50 @@ export function useHarnessSignIn({
 
   // Leaving the screen ends whatever is still waiting.
   useEffect(() => abandon, [abandon]);
+
+  // A machine starting for the sign-in: once it serves, the sign-in begins.
+  useEffect(() => {
+    if (step.kind !== "machine-starting" || !target) return;
+    const attempt = attemptRef.current;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => !stopped && attempt === attemptRef.current;
+    const check = async () => {
+      if (Date.now() - step.since > MACHINE_START_WAIT_MS) {
+        setStep({
+          kind: "ended",
+          message: "Your machine did not start in time. Try again.",
+        });
+        return;
+      }
+      try {
+        const machines = await desktopApi.remoteMachines(projectId);
+        if (!current()) return;
+        setCheckError(null);
+        const machine = machines?.find((entry) => entry.id === target.id);
+        if (machine?.available) {
+          void begin(target);
+          return;
+        }
+        if (!machine) {
+          setStep({
+            kind: "ended",
+            message: "This machine is no longer yours to sign in on.",
+          });
+          return;
+        }
+      } catch (cause) {
+        if (!current()) return;
+        setCheckError(ipcErrorText(cause));
+      }
+      timer = setTimeout(() => void check(), HARNESS_SIGN_IN_POLL_MS);
+    };
+    timer = setTimeout(() => void check(), HARNESS_SIGN_IN_POLL_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [step, target, projectId, begin]);
 
   useEffect(() => {
     if (step.kind !== "link" || !target) return;
@@ -315,7 +398,7 @@ export function HarnessSignInDialog({
         {/* About the link step's height while it is coming, so the dialog
         holds still as the link arrives. */}
         <div
-          className={`flex flex-col px-5 pt-5 ${step.kind === "starting" || step.kind === "link" ? "min-h-[320px]" : ""}`}
+          className={`flex flex-col px-5 pt-5 ${step.kind === "starting" || step.kind === "machine-starting" || step.kind === "link" ? "min-h-[320px]" : ""}`}
         >
           <h2 id={titleId} className="text-sm font-semibold text-fg">
             Sign in to {name} on {machine}
@@ -332,6 +415,21 @@ export function HarnessSignInDialog({
                 <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
                 Asking {machine} for a sign-in link
               </p>
+            )}
+            {step.kind === "machine-starting" && (
+              <>
+                <p
+                  className="mt-4 flex items-center gap-2 text-xs text-fg-muted"
+                  data-testid="harness-sign-in-machine-starting"
+                >
+                  <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
+                  Starting your machine
+                </p>
+                <p className="mt-1.5 text-xs leading-5 text-fg-faint">
+                  {machine} was stopped. The sign-in continues as soon as it is
+                  running, usually within a few minutes.
+                </p>
+              </>
             )}
             {step.kind === "signed-in" && (
               <>
@@ -418,13 +516,15 @@ export function HarnessSignInDialog({
             aria-live="polite"
             data-testid="harness-sign-in-status"
           >
-            {step.kind === "link"
-              ? (linkError ??
-                code.error ??
-                (checkError
-                  ? `Could not check the sign-in: ${checkError}`
-                  : waiting))
-              : null}
+            {step.kind === "machine-starting" && checkError
+              ? `Could not check the machine: ${checkError}`
+              : step.kind === "link"
+                ? (linkError ??
+                  code.error ??
+                  (checkError
+                    ? `Could not check the sign-in: ${checkError}`
+                    : waiting))
+                : null}
           </p>
           {step.kind === "signed-in" ? (
             <button

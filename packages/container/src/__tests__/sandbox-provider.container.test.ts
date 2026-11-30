@@ -11,6 +11,7 @@ import {
   followProcess,
   machineSignInHome,
   measureDisk,
+  pendingSignInHome,
   volumeKey,
 } from "@catamorphic/sandbox";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -431,6 +432,34 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
         { timeout: 120 },
       );
       expect(again.exitCode, again.result).toBe(0);
+    },
+    20 * MINUTES,
+  );
+
+  it(
+    "starts a sandbox with containers that stopped with its machine in a new worker process, its Docker answering and its workspace kept (ADR 0361)",
+    async () => {
+      const before = provider({ image: DIND_IMAGE });
+      const id = await created(before, { containers: true });
+      const wrote = await before.executeCommand(
+        id,
+        "docker info >/dev/null && echo kept > /workspace/kept",
+        { timeout: 120 },
+      );
+      expect(wrote.exitCode, wrote.result).toBe(0);
+      await before.stopSandbox(id);
+      // The machine stopped, and its worker with it: a new process finds
+      // the sandbox by its labels and starts it, Docker included.
+      const after = provider({ image: DIND_IMAGE });
+      expect(await after.getSandboxStatus(id)).toBe("stopped");
+      await after.startSandbox(id);
+      const again = await after.executeCommand(
+        id,
+        "docker info --format '{{.ServerVersion}}' && cat /workspace/kept",
+        { timeout: 120 },
+      );
+      expect(again.exitCode, again.result).toBe(0);
+      expect(again.result).toContain("kept");
     },
     20 * MINUTES,
   );
@@ -1253,6 +1282,39 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       expect(read.result).toBe(`{}${harness}\n`);
       expect(fs.readFileSync(path.join(home, "refresh"), "utf8")).toBe(
         "refreshed\n",
+      );
+    },
+    10 * MINUTES,
+  );
+
+  it(
+    "mounts a login's pending home where a turn mounts the member's own (ADR 0363)",
+    async () => {
+      const signInRoot = path.join(root, "sign-ins-login");
+      const pending = pendingSignInHome({ root: signInRoot, name: "login-1" });
+      fs.mkdirSync(pending, { recursive: true, mode: 0o700 });
+      const sandboxProvider = provider({ setupCommand: "", signInRoot });
+      await expect(
+        sandboxProvider.createSandbox({
+          signInLogin: { harness: "codex", pending: "../codex" },
+        }),
+      ).rejects.toThrow("is not a pending sign-in");
+      await expect(
+        sandboxProvider.createSandbox({
+          signInLogin: { harness: "codex", pending: "login-2" },
+        }),
+      ).rejects.toThrow("no such pending sign-in");
+      const id = await created(sandboxProvider, {
+        signInLogin: { harness: "codex", pending: "login-1" },
+      });
+      // The login writes where turns read; nothing else of the root is there.
+      const wrote = await sandboxProvider.executeCommand(
+        id,
+        "echo signed > /workspace/.work-sign-in/codex/auth.json && ls /workspace/.work-sign-in",
+      );
+      expect(wrote.result).toBe("codex\n");
+      expect(fs.readFileSync(path.join(pending, "auth.json"), "utf8")).toBe(
+        "signed\n",
       );
     },
     10 * MINUTES,

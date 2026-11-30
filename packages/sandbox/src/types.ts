@@ -102,6 +102,13 @@ export interface CreateSandboxOpts {
    */
   signIns?: ReadonlyArray<{ harness: SignInHarness; member: string }>;
   /**
+   * A harness login making a member's sign-in (ADR 0363): the pending home
+   * of this name in the machine's sign-in root, mounted where a turn
+   * mounts the placed home ({@link signInHomePath}), so the login writes
+   * where turns read. Needs the `sign-ins` capability.
+   */
+  signInLogin?: { harness: SignInHarness; pending: string };
+  /**
    * Directories kept on the machine across sandboxes (ADR 0208), mounted
    * at their paths. Needs the `volumes` capability.
    */

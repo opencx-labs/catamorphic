@@ -21,6 +21,24 @@ export function machineSignInHome(input: {
 }
 
 /**
+ * Where a machine stages a login before it completes (ADR 0342):
+ * `<root>/.pending/<name>`, apart from every member's home. Refuses a name
+ * that is not one directory there.
+ */
+export function pendingSignInHome(input: {
+  root: string;
+  name: string;
+}): string {
+  if (
+    !/^[A-Za-z0-9._%-]{1,400}$/.test(input.name) ||
+    input.name === "." ||
+    input.name === ".."
+  )
+    throw new Error(`'${input.name}' is not a pending sign-in`);
+  return path.join(input.root, ".pending", input.name);
+}
+
+/**
  * The directory name of a member's sign-in home: their id, URI-encoded so
  * any id is one path segment. Refuses ids that are not one.
  */
@@ -55,9 +73,10 @@ export function signInMemberOf(directory: string): string | undefined {
  */
 export function refuseSignIns(input: {
   signIns?: ReadonlyArray<{ harness: SignInHarness; member: string }>;
+  signInLogin?: unknown;
   provider: string;
 }): void {
-  if (input.signIns?.length)
+  if (input.signIns?.length || input.signInLogin)
     throw new Error(
       `${input.provider} sandboxes cannot run on a member's own sign-in: a sign-in stays on the machine it was made on. Use a model connection, or a worker the member signed in on`,
     );

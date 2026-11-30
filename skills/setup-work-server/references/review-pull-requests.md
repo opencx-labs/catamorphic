@@ -159,9 +159,12 @@ For dedicated machines, use `onePerChatKey` from `machines-policies` with
 one checkout per open pull request, label the workers `pool=review`, and
 scope them to the project's review chat keys. Its `spares` option with
 `prepareSpares` keeps prepared machines for pull requests not opened yet. A shared pool can use
-`onDemand` with a maximum and the project's principal. Choose an idle policy
-that stops the machines to preserve their disk, or destroys them after
-draining. Use `machines-ec2` or `machines-hetzner` for the platform verbs
+`onDemand` with a maximum and the project's principal. Each policy owns its
+machines' lifecycle: `onePerChatKey({ stopWhenQuietMinutes: 30,
+destroyStoppedAfterDays: 3 })` stops a quiet review machine, keeping its
+disk, and destroys it after three stopped days; `onDemand` drops one quiet
+for its `idleMinutes`. Neither reaches people's own machines planned beside
+them. Use `machines-ec2` or `machines-hetzner` for the platform verbs
 and `machines-install` with `sandbox: "container"` for the worker image.
 See [the machine plan](cluster-deployment.md#a-machine-plan).
 

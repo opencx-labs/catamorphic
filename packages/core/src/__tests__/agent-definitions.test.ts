@@ -27,6 +27,27 @@ describe("validateAgentDefinition", () => {
     });
     expect("error" in invalid).toBe(true);
   });
+  it("takes a sandbox ceiling at least its reservation (ADR 0362)", () => {
+    const requirements = {
+      resources: { cpuMillis: 2000, memoryMb: 4096 },
+      limits: { cpuMillis: 8000, memoryMb: 16_384 },
+    };
+    expect(
+      validateAgentDefinition({ ...base, environment: { requirements } }),
+    ).toMatchObject({ definition: { environment: { requirements } } });
+    const below = validateAgentDefinition({
+      ...base,
+      environment: {
+        requirements: {
+          resources: { cpuMillis: 4000 },
+          limits: { cpuMillis: 1000 },
+        },
+      },
+    });
+    expect("error" in below && below.error).toContain(
+      "limits.cpuMillis (1000) is below resources.cpuMillis (4000)",
+    );
+  });
   it("takes a stall threshold of whole minutes from one to a day (ADR 0333)", () => {
     expect(
       validateAgentDefinition({ ...base, stall: { minutes: 20 } }),
