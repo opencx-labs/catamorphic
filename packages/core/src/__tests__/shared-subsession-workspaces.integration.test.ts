@@ -641,13 +641,14 @@ describe("subagents of a server agent (ADR 0322)", () => {
         sessions.createSubsession(identity, projectId, parent.id, {
           task: "Second look",
         }),
-        // Still working when the child reports, so its result steers in
-        // rather than starting a turn that would set up again.
+        // At work until it hears the child's result, however long that
+        // takes: the result joins this turn rather than starting one that
+        // would set up again.
         sessions.sendMessage(
           identity,
           projectId,
           parent.id,
-          "[[wait 4000]] First look",
+          "[[until-heard Second look]] First look",
         ),
       ]);
       expect(first.turn.status).toBe("completed");
@@ -1480,7 +1481,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       identity,
       projectId,
       parent.id,
-      { task: "[[wait 20000]] Long check" },
+      { task: "[[hang]] Long check" },
     );
     // Stopped while its turn runs, not while it is still being prepared.
     await until("the child works", async () =>
@@ -1628,12 +1629,13 @@ describe("subagents of a server agent (ADR 0322)", () => {
           { cwd: "/workspace" },
         )
       ).result.includes("REVIEW_TOKEN");
-    // The owner's own turn works with the secret.
+    // The owner's own turn works with the secret, until it is told the
+    // secret went.
     const working = sessions.sendMessage(
       identity,
       projectId,
       parent.id,
-      "[[wait 8000]] Working with the token",
+      "[[until-heard took the owner's secrets]] Working with the token",
     );
     await until("the secret is set", secretsSet);
     // The workspace was prepared with it already (ADR 0358), so the turn
@@ -1741,15 +1743,17 @@ describe("subagents of a server agent (ADR 0322)", () => {
       (await replies(parent.id)).some((reply) => reply.includes("First pass")),
     );
     await until("both rest", () => rested(parent.id, child.session.id));
-    // The parent works on; meanwhile the child's own background command
-    // finishes, its next turn settles with the result the parent waits on.
+    // The parent works on until it hears the verdict; meanwhile the
+    // child's own background command finishes, its next turn settles with
+    // the result the parent waits on. The parent's harness runs by then,
+    // so the result is steered into it, not carried in its prompt.
     const working = sessions.sendMessage(
       identity,
       projectId,
       parent.id,
-      "[[wait 8000]] Waiting for the verifier",
+      "[[until-heard Verdict: approve]] Waiting for the verifier",
     );
-    await until("the parent works", async () => !(await idle(parent.id)));
+    await until("the parent works", () => atWork(parent.id));
     await sessions.notify(identity, projectId, child.session.id, {
       task: {
         type: "background_command",
