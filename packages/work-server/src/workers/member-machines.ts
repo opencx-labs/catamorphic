@@ -77,6 +77,7 @@ export interface MachineStarting {
 /**
  * Where a machine of the member's own does not serve yet, so a sign-in
  * there waits for it to start instead of failing (ADR 0363).
+ * Replica memory (c): a constant, the same on every replica.
  */
 const NOT_YET_SERVING: ReadonlySet<MachineState> = new Set([
   "starting",
