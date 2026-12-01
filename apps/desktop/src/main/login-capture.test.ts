@@ -111,6 +111,26 @@ describe("LoginCapture", () => {
     ).toMatchObject({ username: "" });
   });
 
+  it("keeps a change form's current password with its new one", () => {
+    const { tracker } = capture();
+    tracker.markGenerated(1, origin, "Gen-3rated.pw", 0);
+    expect(
+      tracker.submit(1, {
+        frameId: 0,
+        origin,
+        username: "",
+        password: "Gen-3rated.pw",
+        currentPassword: "old",
+      }),
+    ).toEqual({
+      origin,
+      username: "",
+      password: "Gen-3rated.pw",
+      currentPassword: "old",
+      generated: true,
+    });
+  });
+
   it("marks a generated password and ignores the duplicate submit event", () => {
     const { tracker, advance } = capture();
     tracker.markGenerated(1, origin, "Gen-3rated.pw", 0);

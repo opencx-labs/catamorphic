@@ -12,6 +12,11 @@ export interface LoginSubmission {
   origin: string;
   username: string;
   password: string;
+  /**
+   * A change form's current password, beside the new one. It names the
+   * saved login a form without a username field changes.
+   */
+  currentPassword?: string;
   /** The password is one this browser generated for the page. */
   generated: boolean;
 }
@@ -79,6 +84,7 @@ export class LoginCapture {
       origin: string;
       username: string;
       password: string;
+      currentPassword?: string;
       frameId: number;
     },
   ): LoginSubmission | null {
@@ -97,6 +103,9 @@ export class LoginCapture {
       origin: input.origin,
       username,
       password: input.password,
+      ...(input.currentPassword
+        ? { currentPassword: input.currentPassword }
+        : {}),
       generated:
         generated?.frameId === frameId &&
         generated.origin === input.origin &&

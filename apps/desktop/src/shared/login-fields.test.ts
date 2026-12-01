@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyPasswordField,
+  declaresUsername,
   isStandaloneUsername,
   isUsernameCandidate,
 } from "./login-fields.js";
@@ -94,5 +95,15 @@ describe("username fields", () => {
     );
     expect(isStandaloneUsername(field("text", "", "Email"))).toBe(false);
     expect(isStandaloneUsername(field("email", "", "Newsletter"))).toBe(false);
+  });
+
+  it("reads the account a reset form declares, even in a hidden field", () => {
+    expect(declaresUsername(field("hidden", "username"))).toBe(true);
+    expect(declaresUsername(field("email", "section-reset username"))).toBe(
+      true,
+    );
+    expect(declaresUsername(field("text", "", "Email"))).toBe(false);
+    expect(declaresUsername(field("hidden", "one-time-code"))).toBe(false);
+    expect(declaresUsername(field("checkbox", "username"))).toBe(false);
   });
 });

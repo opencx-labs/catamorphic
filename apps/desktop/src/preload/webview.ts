@@ -3,6 +3,7 @@ import { installFieldDictation } from "../renderer/lib/field-dictation.js";
 import { matchesShortcut } from "../shared/keybindings.js";
 import {
   classifyPasswordField,
+  declaresUsername,
   type FieldDescriptor,
   isStandaloneUsername,
   isUsernameCandidate,
@@ -745,18 +746,36 @@ function installLoginFields(): void {
           }) === "new-password",
       );
       // A change form submits the new password; a sign-in its only one.
+      const changed = newPasswords.find((input) => input.value);
       const password =
-        newPasswords.find((input) => input.value)?.value ??
+        changed?.value ??
         group.passwords.find((input) => input.value)?.value ??
         "";
       if (!password) return;
+      // Beside a new password, the current one names whose password changes.
+      const currentPassword = changed
+        ? (group.passwords.find(
+            (input) => !newPasswords.includes(input) && input.value,
+          )?.value ?? "")
+        : "";
+      // A reset form often shows no username field, but may declare the
+      // account in a hidden one.
+      const declared = [
+        ...group.scope.querySelectorAll<HTMLInputElement>("input"),
+      ].find(
+        (input) =>
+          !isPasswordField(input) &&
+          input.value.trim() &&
+          declaresUsername(describe(input)),
+      );
       // An email-first SPA may add and remove its password step within
       // the observer's debounce. Record it now so its removal is reported.
       reportForms(false);
       ipcRenderer.send("catamorphic:browser-credentials-submitted", {
         origin: location.origin,
-        username: group.username?.value.trim() ?? "",
+        username: group.username?.value.trim() || declared?.value.trim() || "",
         password,
+        currentPassword,
       });
       return;
     }

@@ -1063,6 +1063,10 @@ export function registerBrowserSupport(
     const match = await vault.match(profileId, submission);
     if (match.status === "same" || guest.isDestroyed() || host.isDestroyed())
       return;
+    // An update keeps the saved login's username, which a reset form
+    // without a username field does not repeat.
+    const username =
+      match.status === "changed" ? match.username : submission.username;
     const id = randomUUID();
     pendingCredentials.set(id, {
       id,
@@ -1070,7 +1074,7 @@ export function registerBrowserSupport(
       hostId: host.id,
       profileId,
       origin: submission.origin,
-      username: submission.username,
+      username,
       password: submission.password,
       mode: match.status === "changed" ? "update" : "save",
       credentialId: match.status === "changed" ? match.id : null,
@@ -1080,20 +1084,32 @@ export function registerBrowserSupport(
       pendingId: id,
       guestId: guest.id,
       origin: submission.origin,
-      username: submission.username,
+      username,
       mode: match.status === "changed" ? "update" : "save",
     });
     setTimeout(() => pendingCredentials.delete(id), pendingLifetimeMs).unref();
   };
 
-  /** Generated passwords save the moment the form goes out. */
+  /**
+   * Generated passwords save the moment the form goes out. A change or
+   * reset form's new password replaces the saved login's, rather than
+   * becoming a second login without a username.
+   */
   const saveGenerated = async (
     guest: WebContents,
     host: WebContents,
     profileId: string,
     submission: LoginSubmission,
   ) => {
-    const credential = await vault.save(profileId, submission);
+    const match = await vault.match(profileId, submission);
+    const credential =
+      (match.status === "new"
+        ? null
+        : await vault.update(profileId, match.id, {
+            origin: submission.origin,
+            username: match.username,
+            password: submission.password,
+          })) ?? (await vault.save(profileId, submission));
     vaultChanged(profileId);
     if (host.isDestroyed()) return;
     host.send("catamorphic:browser-credential-saved", {
@@ -1159,6 +1175,7 @@ export function registerBrowserSupport(
       origin?: unknown;
       username?: unknown;
       password?: unknown;
+      currentPassword?: unknown;
     },
   ) => {
     const context = loginContext(event);
@@ -1176,6 +1193,11 @@ export function registerBrowserSupport(
       frameId: context.frameId,
       username: payload.username,
       password: payload.password,
+      ...(typeof payload.currentPassword === "string" &&
+      payload.currentPassword &&
+      payload.currentPassword !== payload.password
+        ? { currentPassword: payload.currentPassword }
+        : {}),
     });
     if (submission?.generated)
       void saveGenerated(

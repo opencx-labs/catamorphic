@@ -7,8 +7,9 @@ import { type AppHandle, launchApp } from "./harness.js";
  * The browser's password manager, Chrome-style: a sign-in that lands
  * offers to save (a failed one does not), clicking a login field lists
  * saved accounts under it, a new-password field suggests a strong
- * password that saves itself when the form goes out, and the saved card's
- * Update edits the username and note. Input into the page is real
+ * password that saves itself when the form goes out (on a reset or change
+ * form, into the login it changes), and the saved card's Update edits the
+ * username and note. Input into the page is real
  * keyboard input (the guest ignores untrusted events); synthetic pointer
  * clicks into a guest are unreliable on the native macOS runner, so the
  * page is driven by keys and only the app's own overlays are clicked.
@@ -139,6 +140,11 @@ const server = http.createServer((request, response) => {
     });
     request.on("end", () => {
       const form = new URLSearchParams(body);
+      if (url.pathname === "/reset" || url.pathname === "/change") {
+        response.writeHead(302, { Location: "/welcome" });
+        response.end();
+        return;
+      }
       const email = form.get("email") ?? "";
       const password = form.get("password") ?? "";
       if (url.pathname === "/signup") users.set(email, password);
@@ -156,6 +162,26 @@ const server = http.createServer((request, response) => {
       page(
         "Create account",
         `<form method=post action=/signup><label for=email>Email</label><input id=email name=email type=email autocomplete=email><label for=pw>Password</label><input id=pw name=password type=password autocomplete=new-password><label for=pw2>Confirm</label><input id=pw2 name=confirm type=password autocomplete=new-password><button id=submit>Create account</button></form>`,
+      ),
+    );
+    return;
+  }
+  // A reset link's form: no username field, only the account it declares.
+  if (url.pathname === "/reset") {
+    response.end(
+      page(
+        "Reset password",
+        `<form method=post action=/reset><input type=hidden name=user autocomplete=username value="${url.searchParams.get("user") ?? ""}"><label for=pw>New password</label><input id=pw name=password type=password autocomplete=new-password><label for=pw2>Confirm new password</label><input id=pw2 name=confirm type=password autocomplete=new-password><button id=submit>Reset password</button></form>`,
+      ),
+    );
+    return;
+  }
+  // An account page's change form: the current password says whose.
+  if (url.pathname === "/change") {
+    response.end(
+      page(
+        "Change password",
+        `<form method=post action=/change><label for=current>Current password</label><input id=current name=current type=password><label for=pw>New password</label><input id=pw name=password type=password><label for=pw2>Confirm</label><input id=pw2 name=confirm type=password><button id=submit>Change password</button></form>`,
       ),
     );
     return;
@@ -628,6 +654,85 @@ describe("browser passwords", () => {
         `window.catamorphicDesktop.vaultReveal({ profileId: ${JSON.stringify(await profileId())}, id: ${JSON.stringify(carol?.id)} }).then((secret) => [secret.note, secret.password])`,
       ),
     ).toEqual(["Recovery code 1234", users.get("carol@example.com")]);
+  });
+
+  /** Take the page's suggested password and send its form. */
+  async function submitSuggestion(): Promise<string> {
+    await focusInPage("#pw");
+    await app.waitFor(
+      `!!document.querySelector('[data-testid="password-suggestion-generated"]')`,
+      { label: "generated suggestion" },
+    );
+    const suggestion = await app.eval<string>(
+      `document.querySelector('[data-testid="suggested-password"]').textContent`,
+    );
+    await clickInApp('[data-testid="password-suggestion-generated"]');
+    await app.waitFor(
+      `${guest}.executeJavaScript(${JSON.stringify(
+        `document.querySelector('#pw').value === ${JSON.stringify(suggestion)} && document.querySelector('#pw2').value === ${JSON.stringify(suggestion)}`,
+      )})`,
+      { label: "new password and confirmation filled" },
+    );
+    await app.waitFor(
+      `!document.querySelector('[data-testid="password-suggestions"]') &&
+        ${guest}.executeJavaScript("document.hasFocus() && document.activeElement === document.querySelector('#pw')")`,
+      { label: "generated password returns keyboard focus to the page" },
+    );
+    await pressUntil(
+      "Enter",
+      `${prompt}?.dataset.kind === 'saved'`,
+      "saved card",
+    );
+    await pageReady("Welcome");
+    return suggestion;
+  }
+  const reveal = async (id: string | undefined) =>
+    app.eval<{ password: string; note: string }>(
+      `window.catamorphicDesktop.vaultReveal({ profileId: ${JSON.stringify(await profileId())}, id: ${JSON.stringify(id)} })`,
+    );
+  const siteLogins = async () =>
+    (await saved()).filter((login) => login.origin === origin);
+
+  it("saves a reset form's suggested password into the login it resets", async () => {
+    await app.waitFor(`!${prompt}`, { label: "previous password card closed" });
+    const before = await siteLogins();
+    const carol = before.find(({ username }) => username === "carol");
+    await navigate("/reset?user=carol", "Reset password");
+    const suggestion = await submitSuggestion();
+    expect(
+      await app.eval(
+        `document.querySelector('[data-testid="password-prompt-username"]').textContent`,
+      ),
+    ).toBe("carol");
+    // The same login, now with the new password; no second one without a
+    // username keeps it while the old one goes on filling the old password.
+    expect(await siteLogins()).toEqual(
+      before.map((login) => ({ ...login, updatedAt: expect.any(Number) })),
+    );
+    expect(await reveal(carol?.id)).toMatchObject({
+      password: suggestion,
+      note: "Recovery code 1234",
+    });
+  });
+
+  it("saves a change form's suggested password into the login whose current password it gave", async () => {
+    await app.waitFor(`!${prompt}`, { label: "previous password card closed" });
+    const before = await siteLogins();
+    const alice = before.find(
+      ({ username }) => username === "alice@example.com",
+    );
+    await navigate("/change", "Change password");
+    await typeInPage("#current", "correct horse");
+    const suggestion = await submitSuggestion();
+    expect(
+      await app.eval(
+        `document.querySelector('[data-testid="password-prompt-username"]').textContent`,
+      ),
+    ).toBe("alice@example.com");
+    expect((await siteLogins()).map(({ id }) => id)).toEqual(
+      before.map(({ id }) => id),
+    );
+    expect((await reveal(alice?.id)).password).toBe(suggestion);
   });
 
   /** A framed sign-in that lands offers to save, and Save keeps its password. */
