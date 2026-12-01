@@ -9,7 +9,7 @@ import type { SandboxProvider } from "@catamorphic/sandbox";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { EVERY_ARTIFACT, type Identity } from "../identity.js";
 import {
@@ -71,6 +71,15 @@ const unusedSandbox = new Proxy(
     },
   },
 );
+
+/** A promise a test opens itself, to hold one call behind another. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  const hold: { open: () => void } = { open: () => undefined };
+  const opened = new Promise<void>((resolve) => {
+    hold.open = resolve;
+  });
+  return { opened, open: () => hold.open() };
+}
 
 describe("session operations", () => {
   let tmpDir: string;
@@ -175,19 +184,29 @@ describe("session operations", () => {
       ...extra,
     });
 
-  /** Wait until the chat needs its caller, as a client loops. */
+  /**
+   * The state in which the chat needs its caller, as a client reaches it. A
+   * state other than `working` is the answer already, whichever call handed
+   * it over: a start that arrives once its turn settled answers the settled
+   * chat, and no wait moves past that cursor. A working chat is waited on.
+   * One that stays working fails here, within the test's own time, saying so.
+   */
   async function settle(state: SessionState): Promise<SessionState> {
-    let cursor = state.cursor;
-    for (let round = 0; round < 20; round += 1) {
-      const next = await run("session_wait", {
+    const seconds = 5;
+    const rounds = 6;
+    let latest = state;
+    for (let round = 0; latest.state === "working"; round += 1) {
+      if (round === rounds)
+        throw new Error(
+          `The chat is still working after ${rounds * seconds} seconds, its turn never settled: ${JSON.stringify({ turn: latest.turn, queued: latest.queued, waiting: latest.waiting })}`,
+        );
+      latest = await run("session_wait", {
         sessionIds: [state.sessionId],
-        cursor,
-        timeoutSeconds: 5,
+        cursor: latest.cursor,
+        timeoutSeconds: seconds,
       });
-      if (next.changed) return next;
-      cursor = next.cursor;
     }
-    throw new Error("The chat never needed its caller");
+    return latest;
   }
 
   it("declares compact answers: a client hands them to its model", () => {
@@ -295,6 +314,72 @@ describe("session operations", () => {
       author: { kind: "user", externalUserId: identity.externalUserId },
     });
     expect(other).not.toMatchObject({ sessionId: first.sessionId });
+  }, 60_000);
+
+  it("answers the settled chat to a start that lost its race and arrived after the turn", async () => {
+    const key = randomUUID();
+    const call = () =>
+      run("session_start", {
+        message: "[[wait 300]] Once",
+        idempotencyKey: key,
+      });
+    // The order a loaded machine produces: two starts with one key find no
+    // earlier action, and one is still opening its chat when the other's
+    // turn has settled. That one is held where it opens its chat.
+    const create = sessions.create.bind(sessions);
+    const reached = gate();
+    const turnSettled = gate();
+    const held = vi
+      .spyOn(sessions, "create")
+      .mockImplementationOnce(async (...args) => {
+        reached.open();
+        await turnSettled.opened;
+        return create(...args);
+      });
+    const lateCall = call();
+    await reached.opened;
+    const early = await call();
+    expect(early).toMatchObject({ state: "working", sent: { created: true } });
+    const done = await settle(early);
+    expect(done).toMatchObject({ state: "idle", changed: true });
+    turnSettled.open();
+    const late = await lateCall;
+    held.mockRestore();
+    // It lost: the same chat, nothing delivered twice, and the state it is
+    // handed is the settled one with the chat's newest cursor.
+    expect(late).toMatchObject({
+      sessionId: early.sessionId,
+      state: "idle",
+      cursor: done.cursor,
+      reply: done.reply,
+      sent: { created: false },
+    });
+    // Nothing moves past that cursor, so a wait on it only times out. The
+    // state is the answer: a client that has it does not wait.
+    expect(
+      await run("session_wait", {
+        sessionIds: [late.sessionId],
+        cursor: late.cursor,
+        timeoutSeconds: 1,
+      }),
+    ).toMatchObject({ changed: false, state: "idle", cursor: late.cursor });
+    expect(await settle(late)).toBe(late);
+    // A retry after the turn settled is answered the same way.
+    expect(await call()).toMatchObject({
+      sessionId: early.sessionId,
+      state: "idle",
+      cursor: done.cursor,
+      sent: { created: false },
+    });
+    const transcript = (
+      await run("session_read", {
+        sessionId: early.sessionId,
+        include: ["transcript"],
+      })
+    ).transcript;
+    expect(
+      transcript?.filter((message) => message.role === "inbound"),
+    ).toHaveLength(1);
   }, 60_000);
 
   it("reports a failed turn as a state with its error, never an empty reply", async () => {
@@ -740,5 +825,57 @@ describe("session operations", () => {
         cursor: "12",
       }),
     ).rejects.toThrow("Unknown cursor");
+  }, 60_000);
+
+  it("answers a turn that settled between a wait's last look and its answer", async () => {
+    const quiet = await settle(await start("quiet"));
+    const slow = await start("[[wait 2000]] slow");
+    expect(slow.state).toBe("working");
+    const sessionIds = [quiet.sessionId, slow.sessionId];
+    // The wait's time runs out while the turn works: its last look finds
+    // no chat. Its read of the states is held until the turn has settled.
+    const states = sessions.states.bind(sessions);
+    const waitFor = sessions.waitFor.bind(sessions);
+    const looked: Array<string | null> = [];
+    const look = vi
+      .spyOn(sessions, "waitFor")
+      .mockImplementationOnce(async (who, input) => {
+        const hit = await waitFor(who, input);
+        looked.push(hit);
+        return hit;
+      });
+    const read = vi
+      .spyOn(sessions, "states")
+      .mockImplementationOnce(async (who, input) => {
+        await waitFor(who, {
+          sessions: [{ projectId, sessionId: slow.sessionId }],
+          timeoutMs: 30_000,
+        });
+        return states(who, input);
+      });
+    const answer = await run<
+      SessionState & { others?: Array<{ sessionId: string }> }
+    >("session_wait", {
+      sessionIds,
+      cursor: `${quiet.sessionId}:${quiet.cursor},${slow.sessionId}:${slow.cursor}`,
+      timeoutSeconds: 1,
+    });
+    look.mockRestore();
+    read.mockRestore();
+    expect(looked).toEqual([null]);
+    // The answer agrees with the state it carries: the chat settled past
+    // the caller's cursor, so it is the one answered and it changed. Said
+    // unchanged, its newest cursor would never be moved past again.
+    expect(answer).toMatchObject({
+      sessionId: slow.sessionId,
+      state: "idle",
+      changed: true,
+      others: [{ sessionId: quiet.sessionId, state: "idle" }],
+    });
+    expect(answer.reply).toContain("slow");
+    const newest = await run("session_read", { sessionId: slow.sessionId });
+    expect(answer.cursor).toBe(
+      `${quiet.sessionId}:${quiet.cursor},${slow.sessionId}:${newest.cursor}`,
+    );
   }, 60_000);
 });
