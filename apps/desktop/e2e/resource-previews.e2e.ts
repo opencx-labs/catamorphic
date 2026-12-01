@@ -19,13 +19,43 @@ const js = `
 `;
 const run = <T = unknown>(body: string) =>
   app.eval<T>(`(()=>{${js}\n${body}})()`);
-const wait = (body: string) => app.waitFor(`(()=>{${js}\n${body}})()`);
+/**
+ * What a preview that never opened, or never closed, was looking at: the
+ * previews open, what has focus, where the page last saw a pointer and
+ * what is under that place now.
+ */
+const state = `(()=>{${js}
+  const name=(el)=>!(el instanceof Element)?null:(el.closest('a[href]')?.getAttribute('href')??(el.closest('[data-resource-inspector]')?'a preview':null)??(el.closest('[data-testid]')?.dataset.testid)??el.tagName.toLowerCase());
+  const at=window.__previewPointer??null;
+  return {open:[...document.querySelectorAll('[data-resource-inspector][data-open="true"]')].map(p=>p.querySelector('[data-preview-location]')?.textContent?.split('/').pop()??p.getAttribute('aria-label')??'?'),
+    focus:name(document.activeElement),pointer:at,underPointer:at?name(document.elementFromPoint(at.x,at.y)):null,seen:(window.__previewSeen??[]).slice(-10)};
+})()`;
+const wait = (body: string) =>
+  app.waitFor(`(()=>{${js}\n${body}})()`, { explain: state });
+/**
+ * Puts both pointers on a place where nothing previews: the real one, and
+ * Chromium's own.
+ *
+ * The first scenario moves Chromium's pointer with DevTools, onto its
+ * preview's card, and DevTools' pointer stays where it was put until a
+ * pointer event the app hears says otherwise. The real pointer's move is
+ * not always one: on Linux it is skipped when the pointer is already
+ * there, and on the hosted Mac the app has gone without hearing the OS
+ * pointer. A link that later renders under that place is then hovered, at
+ * whatever moment Chromium next looks, and its preview opens 400 ms after
+ * that: once, on the macOS runner, just after the Escape that closed
+ * another link's preview, where the pointer went on holding it.
+ */
+async function park(point: { x: number; y: number }) {
+  await app.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+  await app.movePointer(point);
+}
 async function clear() {
-  // The real pointer rests on an empty stretch of the tab bar first. Left
+  // The pointers rest on an empty stretch of the tab bar first. Left
   // where a scenario put it, the chips row can grow under it, and a chip
   // arriving there opens its preview again after Escape (on the macOS
   // runner, a terminal's chip did).
-  await app.movePointer(
+  await park(
     await app.eval<{ x: number; y: number }>(
       "({ x: Math.round(innerWidth * 0.6), y: 12 })",
     ),
@@ -115,6 +145,17 @@ beforeAll(async () => {
     `window.dispatchEvent(new KeyboardEvent('keydown',{key:'n',metaKey:/Mac/.test(navigator.platform),ctrlKey:!/Mac/.test(navigator.platform),bubbles:true}))`,
   );
   await wait(`return !!front();`);
+  // Where the page hears a pointer, and what it goes over and leaves.
+  await app.eval(`(()=>{
+    window.__previewSeen=[];const since=performance.now();
+    const name=(el)=>!(el instanceof Element)?String(el):(el.closest('a[href]')?.getAttribute('href')??(el.closest('[data-resource-inspector]')?'a preview':null)??(el.closest('[data-testid]')?.dataset.testid)??el.tagName.toLowerCase());
+    for(const type of ['pointermove','pointerover','pointerout'])addEventListener(type,(event)=>{
+      window.__previewPointer={x:Math.round(event.clientX),y:Math.round(event.clientY)};
+      if(type==='pointermove'||!(event.target instanceof Element)||!event.target.closest('a[href],[data-resource-inspector],[data-testid="composer-pill"]'))return;
+      const seen=window.__previewSeen;seen.push(Math.round(performance.now()-since)+'ms '+type+' '+name(event.target)+(event.isTrusted?'':' (script)'));if(seen.length>40)seen.shift();
+    },true);
+    return true;
+  })()`);
   // Use a fixed VP8 clip. Recording a canvas for 600 ms can produce an empty
   // stream when a busy compositor does not deliver frames before the timer.
   fs.copyFileSync(
@@ -244,9 +285,9 @@ it("gives AI file references pills and web links inline cards, resolving project
       `return front().querySelector('[data-response-link="app"]')?.textContent;`,
     ),
   ).toContain("App");
-  // Previews open above their trigger now, where the runner's own pointer
-  // may rest; park it so only focus and synthetic hover keep them open.
-  await app.movePointer({ x: 1, y: 1 });
+  // Previews open above their trigger now, where a pointer may rest; park
+  // both so only focus and synthetic hover keep them open.
+  await park({ x: 1, y: 1 });
   await run(`front().querySelector('a[href="file:linked-notes.md"]').focus();`);
   await wait(
     `return preview()?.querySelector('h1')?.textContent === 'Linked notes';`,
