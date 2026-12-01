@@ -680,8 +680,8 @@ export class SidebarSourceRuntime {
    * A read the module was serving is asked again of the one that starts.
    * Refused, it became its section's error: "Could not load this section"
    * opened above the rows and pushed them down until the next read
-   * landed. A header action ends in this restart with a read in flight
-   * whenever the action told the module's views that its data changed.
+   * landed. A header action ends in this restart, and most often with a
+   * read in flight: the one its own change of the module's data asked for.
    */
   reload() {
     const reads = [...this.pending].filter(([, request]) =>

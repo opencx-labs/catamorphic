@@ -182,10 +182,10 @@ afterAll(async () => {
 });
 
 it("adds tasks with presets and repeated custom reminders through native controls", async () => {
-  // Adding a task starts its module again, with the read the change asked
-  // for in flight. That read used to be refused, and the section showed
-  // "Could not load this section" above its rows until the next one
-  // landed: the rows moved down and back after every add.
+  // Adding a task starts its module again, most often with the read the
+  // change asked for still in flight. That read used to be refused, and the
+  // section showed "Could not load this section" above its rows until the
+  // next one landed: the rows moved down and back.
   await app.eval(`(()=>{
     window.__sectionErrors=[];
     const since=performance.now();
