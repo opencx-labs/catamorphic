@@ -66,12 +66,38 @@ export function assertObjectId(value: string): void {
 
 /**
  * Refuse a value Git would read as an option where a path, an address or a
- * revision is meant. Commands also put `--end-of-options` before such
- * values; this makes the refusal plain where it is not a Git error.
+ * revision is meant. Commands also mark where their options end (see
+ * {@link revisionThenPaths}); this makes the refusal plain where it is not
+ * a Git error.
  */
 export function assertNotOption(value: string): void {
   if (value.startsWith("-") || /[\n\0]/.test(value))
     throw new Error(
       `${JSON.stringify(value.slice(0, 80))} cannot be passed to Git as a value`,
     );
+}
+
+/**
+ * A revision as `git checkout` and `git reset` take it: the revision, then
+ * `--`, which says that what came before is a revision and never a path.
+ *
+ * How a value reaches Git, so that none is read as an option. There are two
+ * forms, and which one a command takes is a fact about Git, checked by
+ * running each command on Git 2.32 (the oldest Work supports) and later:
+ *
+ * - `--end-of-options` before the values, for every command that honours
+ *   it on Git 2.32: `log`, `rev-parse`, `for-each-ref`, `update-ref`,
+ *   `branch`, `diff`, `fetch`, `push`, `ls-remote`, `remote`.
+ * - The revision followed by `--`, for `checkout` and `reset`. Before Git
+ *   2.43.1 these two read the marker as the revision itself and fail
+ *   (`'--end-of-options' is not a commit`), and that is the Git of Debian
+ *   12, Ubuntu 22.04 and 24.04, and older Xcode. Nothing precedes the
+ *   revision to stop it reading as an option, so it is refused here when
+ *   it starts with a dash.
+ *
+ * A new command with the marker is run on Git 2.32 before it is trusted.
+ */
+export function revisionThenPaths(revision: string): [string, "--"] {
+  assertNotOption(revision);
+  return [revision, "--"];
 }

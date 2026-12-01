@@ -26,7 +26,11 @@ class, `NativeProjectRepo`, is a person's folder or a copy Work manages
 records the commit it is asked for). `ProjectRepoImpl`, `pull`, and the
 `native` switches are removed; no package depends on the library. A missing
 Git is a plain error at first use, and the stock server checks for Git 2.32 or
-newer at startup.
+newer at startup. Every command is written for that Git: a value is kept from
+reading as an option by `--end-of-options` where 2.32 honours it, and by the
+revision followed by `--` for `checkout` and `reset`, which read the marker as
+the revision until Git 2.43.1 (`revisionThenPaths` in `ref-names.ts` holds the
+rule).
 
 **An origin takes and gives whole histories as packs.** `OriginRepo` gains
 `receive` (take a commit and what it reaches from a repository on this
