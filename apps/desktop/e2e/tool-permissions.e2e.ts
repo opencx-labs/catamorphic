@@ -67,12 +67,16 @@ const runWait = <T>(body: string, opts?: WaitOptions) =>
  * with an answer just sent, a message was steered into the turn still
  * running ("Steered: ..."), and the question it should have asked never
  * came.
+ *
+ * `chat` is the chat the next message goes to. With a floating chat open
+ * over a tab's, `frontChat()` is the tab's, whose turn ended long ago: a
+ * wait on it passes at once while the floating chat still works.
  */
-const settled = () =>
-  runWait(`return turnEnded(frontChat());`, {
+const settled = (chat = "frontChat()") =>
+  runWait(`return turnEnded(${chat});`, {
     timeoutMs: 30_000,
     label: "the turn before settled",
-    explain: `(() => { ${helpers}\nreturn turnState(frontChat()); })()`,
+    explain: `(() => { ${helpers}\nreturn turnState(${chat}); })()`,
   });
 
 describe("tool permissions", () => {
@@ -517,7 +521,7 @@ describe("talking around questions", () => {
   it("answers a question in its own words through Other", async () => {
     const SHIFT = 8;
     const submit = `byText('section[aria-label="The agent has a question"] button', 'Submit')`;
-    await settled();
+    await settled("hereChat()");
     await run(`sendHere('blocking question about the layout'); return true;`);
     await runWait(
       `return !!modal() && modal().textContent.includes('Which layout should I use?');`,
@@ -598,7 +602,7 @@ describe("talking around questions", () => {
   }, 60_000);
 
   it("moves through several questions with Enter, focus going along", async () => {
-    await settled();
+    await settled("hereChat()");
     await run(`sendHere('ask me two questions'); return true;`);
     await runWait(
       `return !!modal() && modal().textContent.includes('What is your favorite color?');`,
@@ -630,7 +634,7 @@ describe("talking around questions", () => {
   }, 60_000);
 
   it("a long question scrolls inside its panel; the header and footer stay", async () => {
-    await settled();
+    await settled("hereChat()");
     await run(`sendHere('a long question to scroll'); return true;`);
     await runWait(
       `return !!modal() && modal().textContent.includes('Which benchmark should I run');`,
@@ -728,7 +732,7 @@ describe("talking around questions", () => {
       mobile: false,
     });
     try {
-      await settled();
+      await settled("hereChat()");
       await run(`sendHere('a long question to scroll'); return true;`);
       await runWait(
         `return !!modal() && modal().textContent.includes('Which benchmark should I run');`,
@@ -782,6 +786,7 @@ describe("talking around questions", () => {
   }, 60_000);
 
   it("the agent closes a question the conversation settled", async () => {
+    await settled("hereChat()");
     await run(`sendHere('blocking question again'); return true;`);
     await runWait(`return !!modal();`, { timeoutMs: 30_000 });
     await run(`sendHere('never mind'); return true;`);
@@ -797,6 +802,7 @@ describe("talking around questions", () => {
   }, 60_000);
 
   it("a message during a permission request withdraws it and reaches the agent", async () => {
+    await settled("hereChat()");
     await run(`sendHere('permission: fake/archive_thread'); return true;`);
     await runWait(
       `return !!approval() && approval().textContent.includes('archive_thread');`,
@@ -815,6 +821,7 @@ describe("talking around questions", () => {
   }, 60_000);
 
   it("the agent can see Work's window instead of asking", async () => {
+    await settled("hereChat()");
     await run(`sendHere('look at my screen'); return true;`);
     await runWait(`return hereLog().includes('Saw 1 window image');`, {
       timeoutMs: 30_000,

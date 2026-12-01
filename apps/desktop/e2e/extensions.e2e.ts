@@ -380,6 +380,117 @@ const clickExtensionAction = async () => {
 let extensionId = "";
 let popup: FrameHandle | null = null;
 
+/**
+ * What the window saw around a press on the extension's button, from now:
+ * the pointer and click events that reached it (and whether on the
+ * button), focus moving, the window resizing, a page telling the window to
+ * close its popups, and every time the popup's element came or went. A
+ * popup closed before its page sized it leaves without an exit animation,
+ * between two reads of a wait, so only this says it was ever there.
+ */
+const tracePopupOpening = () =>
+  app.eval(`(() => {
+    window.__stopPopupTrace?.();
+    const started = performance.now();
+    const events = [];
+    const name = (target) => target === window ? 'window' : target === document ? 'document'
+      : target instanceof Element
+        ? (target.closest('[data-testid="extension-action"]') ? 'the extension button'
+          : target.closest('[data-testid="extension-popup"]') ? 'the popup'
+          : target.getAttribute('data-testid') ?? target.tagName)
+        : String(target);
+    const note = (type, detail = {}) => {
+      events.push({ at: Math.round(performance.now() - started), type,
+        focused: document.hasFocus(), ...detail });
+      if (events.length > 60) events.splice(20, 1);
+    };
+    const heard = (event) => {
+      // Moves are many: one line per target the pointer came to rest on.
+      if (event.type === 'pointermove' && events.findLast((entry) =>
+        entry.type.startsWith('pointer'))?.target === name(event.target)) return;
+      note(event.type, { target: name(event.target), trusted: event.isTrusted,
+        ...(event instanceof KeyboardEvent ? { key: event.key } : {}) });
+    };
+    const types = ['pointerover', 'pointermove', 'pointerdown', 'pointerup', 'pointercancel',
+      'click', 'contextmenu', 'focusin', 'focusout', 'blur', 'focus', 'resize', 'keydown'];
+    for (const type of types) addEventListener(type, heard, true);
+    const holds = (nodes) => [...nodes].some((node) => node instanceof Element &&
+      (node.matches('[data-testid="extension-popup"]') || node.querySelector('[data-testid="extension-popup"]')));
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (holds(record.addedNodes)) note('popup added');
+        if (holds(record.removedNodes)) note('popup removed');
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    const unsubscribe = window.catamorphicDesktop.onExtensionsClosePopups(() =>
+      note('a page told the window to close its popups'));
+    window.__popupTrace = events;
+    window.__stopPopupTrace = () => {
+      for (const type of types) removeEventListener(type, heard, true);
+      observer.disconnect();
+      unsubscribe();
+      delete window.__stopPopupTrace;
+    };
+    return true;
+  })()`);
+
+/** The trace so far, with where the button, focus and the window stand. */
+const popupOpening = async () => {
+  const [host, frames] = await Promise.allSettled([
+    app.eval(`(async () => {
+      const button = document.querySelector('[data-testid="extension-action"][data-extension-id="${extensionId}"]');
+      const box = button?.getBoundingClientRect();
+      const under = box && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      const active = document.activeElement;
+      return {
+        events: window.__popupTrace,
+        button: button ? { pressed: button.getAttribute('aria-pressed'), hovered: button.matches(':hover'),
+          topmostAtItsMiddle: !!under && button.contains(under) } : null,
+        popup: !!document.querySelector('[data-testid="extension-popup"]'),
+        focused: document.hasFocus(),
+        active: active ? active.getAttribute('data-testid') ?? active.tagName : null,
+        native: await window.catamorphicDesktop.devWindow('get'),
+      };
+    })()`),
+    app.frames(),
+  ]);
+  const describe = (result: PromiseSettledResult<unknown>) =>
+    result.status === "fulfilled"
+      ? result.value
+      : { diagnosticError: String(result.reason) };
+  return { window: describe(host), frames: describe(frames) };
+};
+
+/**
+ * Press the extension's button and wait for its popup. The press is one
+ * OS click: when no popup shows, the error says what the window heard of
+ * it and what became of the popup, which a timeout alone cannot.
+ */
+const openPopupFromButton = async (label: string) => {
+  await tracePopupOpening();
+  try {
+    await clickExtensionAction();
+    await app.waitFor(
+      `!!document.querySelector('[data-testid="extension-popup"]')`,
+      { label },
+    );
+    // Kept on every run, to read a press that opened it beside one that
+    // did not.
+    console.info(
+      `Extension popup opening (${label}):`,
+      JSON.stringify(await popupOpening()),
+    );
+  } catch (cause) {
+    throw new Error(
+      `Extension popup opening (${label}): ${JSON.stringify(await popupOpening())}`,
+      { cause },
+    );
+  } finally {
+    await app.eval("window.__stopPopupTrace?.(); true");
+  }
+};
+
 describe("an unpacked extension", () => {
   it("loads from developer mode, and can't ask for more out of the blue", async () => {
     await app.waitFor(
@@ -527,13 +638,7 @@ describe("an unpacked extension", () => {
   });
 
   it("opens its popup, which sees the tab and storage.sync", async () => {
-    await clickExtensionAction();
-    await app.waitFor(
-      `!!document.querySelector('[data-testid="extension-popup"]')`,
-      {
-        label: "popup shown",
-      },
-    );
+    await openPopupFromButton("popup shown");
     popup = await app.connectToFrame(`${extensionId}/popup.html`);
     await popup.waitFor(
       `document.getElementById('tab').textContent === ${JSON.stringify(`${origin}/page`)}`,
@@ -571,13 +676,7 @@ describe("an unpacked extension", () => {
       },
     );
     popup.close();
-    await clickExtensionAction();
-    await app.waitFor(
-      `!!document.querySelector('[data-testid="extension-popup"]')`,
-      {
-        label: "popup shown again",
-      },
-    );
+    await openPopupFromButton("popup shown again");
     popup = await app.connectToFrame(`${extensionId}/popup.html`);
     await popup.waitFor(
       `document.getElementById('sync').textContent === 'sync:true'`,
