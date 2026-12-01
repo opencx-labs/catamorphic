@@ -182,6 +182,19 @@ afterAll(async () => {
 });
 
 it("adds tasks with presets and repeated custom reminders through native controls", async () => {
+  // Adding a task starts its module again, most often with the read the
+  // change asked for still in flight. That read used to be refused, and the
+  // section showed "Could not load this section" above its rows until the
+  // next one landed: the rows moved down and back.
+  await app.eval(`(()=>{
+    window.__sectionErrors=[];
+    const since=performance.now();
+    new MutationObserver(()=>{
+      const text=document.querySelector(${json(`${section} [role="alert"]`)})?.textContent;
+      if(text&&window.__sectionErrors.at(-1)?.text!==text)window.__sectionErrors.push({ms:Math.round(performance.now()-since),text});
+    }).observe(document.body,{childList:true,subtree:true,characterData:true});
+    return true;
+  })()`);
   await openAdd();
   await fill("title", "Plan launch");
   await fill("notes", "Confirm the checklist and invite the team.");
@@ -254,6 +267,13 @@ it("adds tasks with presets and repeated custom reminders through native control
   const dueAt = new Date(scheduled.data.dueAt).getTime();
   expect(dueAt).toBeGreaterThanOrEqual(submittedAt + 30000);
   expect(dueAt).toBeLessThanOrEqual(Date.now() + 30000);
+  // By the time an added task is listed, the read its add asked for has
+  // been refused or answered.
+  await app.waitFor(
+    `(()=>{const s=document.querySelector(${json(section)});return !!s&&['Plan launch','Send reminder'].every(t=>[...s.querySelectorAll('[data-tree-primary]')].some(e=>e.textContent===t))})()`,
+    { label: "both tasks listed" },
+  );
+  expect(await app.eval("window.__sectionErrors")).toEqual([]);
 });
 it("composes openings once and provides readable, copyable rich hover details", async () => {
   const task = `[...document.querySelectorAll(${json(`${section} [data-tree-primary]`)})].find(e=>e.textContent==='Plan launch')`;

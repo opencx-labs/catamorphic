@@ -530,6 +530,79 @@ it.each([
   },
 );
 
+it("answers a read a restart interrupts from the module that starts, and refuses an action", async () => {
+  // The first process never answers a read: only the one a restart starts
+  // does. A section's read in flight when its module is started again (a
+  // header action ends that way) used to be refused, and the section showed
+  // that as its error until its next read landed.
+  const { root, runtime, load } = setup(
+    `import {existsSync,writeFileSync} from 'node:fs';
+     const first=!existsSync('started'); writeFileSync('started','yes');
+     export default {
+       async load(){ if(first){ writeFileSync('reading',String(process.pid)); await new Promise(()=>{}); } return {items:[{id:String(process.pid),label:'Ready'}]} },
+       async action(){ writeFileSync('acting','yes'); await new Promise(()=>{}); },
+     }`,
+  );
+  const notify = vi.fn();
+  const release = runtime.subscribe(notify);
+  const read = load();
+  const acted = runtime.request({
+    projectId: "p",
+    sectionId: "s",
+    method: "action",
+    itemId: "item",
+    action: "change",
+    requestId: crypto.randomUUID(),
+  });
+  const refused = expect(acted).rejects.toThrow("restarted");
+  const pid = await eventually(() => {
+    expect(fs.existsSync(path.join(root, "acting"))).toBe(true);
+    const value = fs.readFileSync(path.join(root, "reading"), "utf8");
+    expect(value).toMatch(/^\d+$/);
+    return Number(value);
+  });
+  runtime.reload();
+  await refused;
+  const page = sanitizeSidebarSourcePage(await read);
+  expect(page.items[0]?.label).toBe("Ready");
+  expect(page.items[0]?.id).not.toBe(String(pid));
+  // Every view is still told to read again, with no error to show.
+  expect(notify.mock.calls).toEqual([[]]);
+  release();
+});
+
+it("answers a read interrupted while its module was still starting", async () => {
+  const launches: Array<() => void> = [];
+  const worker = path.join(import.meta.dirname, "sidebar-source-worker.ts");
+  const started = { modulePath: "" };
+  const { modulePath, runtime, load } = setup(
+    `export default {async load(){return {items:[{id:'ready',label:'Ready'}]}}}`,
+    {
+      // Each start waits until the test lets it go.
+      launch: () =>
+        new Promise((resolve) => {
+          launches.push(() =>
+            resolve({
+              command: "bun",
+              args: [worker, started.modulePath],
+              env: { PATH: process.env.PATH ?? "" },
+              close: async () => {},
+            }),
+          );
+        }),
+    },
+  );
+  started.modulePath = modulePath;
+  const read = load();
+  await eventually(() => expect(launches).toHaveLength(1));
+  runtime.reload();
+  await eventually(() => expect(launches).toHaveLength(2));
+  // The stopped start arrives late and must not refuse the read.
+  launches[0]?.();
+  launches[1]?.();
+  expect(sanitizeSidebarSourcePage(await read).items[0]?.id).toBe("ready");
+});
+
 it("rejects malformed pages and preserves executable actions and display fields", () => {
   expect(() =>
     sanitizeSidebarSourcePage({

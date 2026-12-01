@@ -47,20 +47,59 @@ const helpers = `
       room: box($('[data-tab-strip-room="end"]')),
     });
   };
-  /** Per-frame samples of the layout and one tab's button, for ms. */
-  const sample = (title, ms) => {
-    window.__tabFrames = undefined;
+  /**
+   * Samples of the layout and one tab's button: one now, then one per
+   * frame until the test takes them (sampleThrough). Not for a fixed
+   * time: what is sampled starts when the pointer's move lands, and the
+   * move is a process the test starts (xdotool, or Python on macOS) in
+   * front of a renderer that may draw nothing for a while. A window of
+   * 400 ms from before the move ended, on a slow runner, before the
+   * button had shown.
+   */
+  const sample = (title) => {
     const frames = [];
     const started = performance.now();
-    const tick = () => {
+    const taken = { frames, done: false };
+    window.__tabSample = taken;
+    const read = () => {
       const tab = tabByTitle(title);
       frames.push({ t: Math.round(performance.now() - started), layout: layout(), ...shown(tab),
+        hovered: tab.matches(':hover'),
         titleEnd: getComputedStyle(titleOf(tab)).getPropertyValue('--tab-title-end').trim() });
-      if (performance.now() - started < ms) requestAnimationFrame(tick);
-      else window.__tabFrames = frames;
     };
+    const tick = () => {
+      if (taken.done || window.__tabSample !== taken) return;
+      read();
+      // A test that died mid-sample must not leave this running.
+      if (performance.now() - started < 60000) requestAnimationFrame(tick);
+    };
+    // The first sample is from before whatever the test does next.
+    read();
     requestAnimationFrame(tick);
     return true;
+  };
+  /** The frames sampled so far, ending with one drawn after this call. */
+  const takeSample = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => {
+    const taken = window.__tabSample;
+    taken.done = true;
+    resolve(taken.frames);
+  })));
+  /** What a sample that never reached its state was looking at. */
+  const sampleState = (title) => {
+    const tab = tabByTitle(title);
+    const frames = window.__tabSample?.frames ?? [];
+    const at = window.__tabPointer;
+    const under = at ? document.elementFromPoint(at.x, at.y) : null;
+    return {
+      pointer: at ?? null,
+      under: under ? under.tagName.toLowerCase() + ' ' + JSON.stringify((under.getAttribute('aria-label') ?? under.textContent ?? '').trim().slice(0, 32)) : null,
+      tab: tab ? { hovered: tab.matches(':hover'), ...shown(tab), moving: closeOf(tab).getAnimations().length } : null,
+      windowHasFocus: document.hasFocus(),
+      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      frames: frames.length,
+      firstHoveredAt: frames.find((frame) => frame.hovered)?.t ?? null,
+      lastFrame: frames.at(-1) ? { t: frames.at(-1).t, opacity: frames.at(-1).opacity, hovered: frames.at(-1).hovered } : null,
+    };
   };
   const settled = () => tabs().every((tab) =>
     closeOf(tab).getAnimations().length === 0 && titleOf(tab).getAnimations().length === 0);
@@ -78,10 +117,29 @@ interface Frame {
   opacity: number;
   scale: string;
   events: string;
+  hovered: boolean;
   titleEnd: string;
 }
-const frames = () =>
-  app.waitFor<Frame[]>("window.__tabFrames", { label: "frames sampled" });
+/**
+ * The frames of one tab from before `act` (a pointer move) until `until`
+ * holds: a state of the page, so the sample covers what the move did
+ * however late the move landed. Without `until` it ends when `act` does.
+ */
+const sampleThrough = async (
+  title: string,
+  act: () => Promise<void>,
+  until?: { state: string; label: string },
+) => {
+  const name = JSON.stringify(title);
+  await run(`return sample(${name});`);
+  await act();
+  if (until)
+    await app.waitFor(`(() => { ${helpers}\nreturn ${until.state}; })()`, {
+      label: until.label,
+      explain: `(() => { ${helpers}\nreturn sampleState(${name}); })()`,
+    });
+  return run<Frame[]>("return takeSample();");
+};
 const center = (selector: string) =>
   run<{ x: number; y: number }>(`
     const rect = (${selector}).getBoundingClientRect();
@@ -161,6 +219,13 @@ beforeAll(async () => {
   await runWait("return tabs().length === 3 && settled();", {
     label: "three pages",
   });
+  // Where the app last saw the pointer, for a hover that never came.
+  await run(`
+    addEventListener('pointermove', (event) => {
+      window.__tabPointer = { x: Math.round(event.clientX), y: Math.round(event.clientY) };
+    }, true);
+    return true;
+  `);
 });
 
 afterAll(async () => {
@@ -256,9 +321,15 @@ describe("a tab's close button", () => {
 
   it("fades and grows in on hover while nothing in the strip moves", async () => {
     await rest();
-    await run("return sample('Launch plan', 700);");
-    await app.movePointer(await center("labelOf(tabByTitle('Launch plan'))"));
-    const sampled = await frames();
+    const sampled = await sampleThrough(
+      "Launch plan",
+      async () =>
+        app.movePointer(await center("labelOf(tabByTitle('Launch plan'))")),
+      {
+        state: "settled() && shown(tabByTitle('Launch plan')).opacity === 1",
+        label: "the hovered tab's button shown",
+      },
+    );
     const first = sampled[0];
     const last = sampled.at(-1);
     expect(first?.opacity).toBe(0);
@@ -300,9 +371,14 @@ describe("a tab's close button", () => {
         label: "shown",
       },
     );
-    await run("return sample('Launch plan', 700);");
-    await app.movePointer(away);
-    const sampled = await frames();
+    const sampled = await sampleThrough(
+      "Launch plan",
+      () => app.movePointer(away),
+      {
+        state: "settled() && shown(tabByTitle('Launch plan')).opacity === 0",
+        label: "the left tab's button hidden",
+      },
+    );
     const first = sampled[0];
     expect(first?.opacity).toBe(1);
     expect(sampled.at(-1)?.opacity).toBe(0);
@@ -323,13 +399,14 @@ describe("a tab's close button", () => {
       const all = tabs().map((tab) => tab.getBoundingClientRect());
       return { from: Math.round(all[0].left + 4), to: Math.round(all.at(-1).right - 4), y: Math.round(all[0].top + all[0].height / 2) };
     `);
-    await run("return sample('Inbox', 600);");
     const points: { x: number; y: number }[] = [];
     for (let x = ends.to; x >= ends.from; x -= 12)
       points.push({ x, y: ends.y });
     points.push(away);
-    await app.movePointerThrough(points);
-    const sampled = await frames();
+    // The whole sweep, however long the pointer takes to cross.
+    const sampled = await sampleThrough("Inbox", () =>
+      app.movePointerThrough(points),
+    );
     for (const frame of sampled) expect(frame.layout).toBe(sampled[0]?.layout);
     await sleep(300);
     await runWait(
@@ -404,9 +481,16 @@ describe("a tab's close button", () => {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });
     try {
-      await run("return sample('Launch plan', 400);");
-      await app.movePointer(await center("labelOf(tabByTitle('Launch plan'))"));
-      const sampled = await frames();
+      const sampled = await sampleThrough(
+        "Launch plan",
+        async () =>
+          app.movePointer(await center("labelOf(tabByTitle('Launch plan'))")),
+        {
+          state: "settled() && shown(tabByTitle('Launch plan')).opacity === 1",
+          label: "the hovered tab's button shown under reduced motion",
+        },
+      );
+      expect(sampled[0]?.opacity).toBe(0);
       expect(sampled.at(-1)?.opacity).toBe(1);
       expect(
         sampled.filter((frame) => frame.opacity > 0 && frame.opacity < 1),

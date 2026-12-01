@@ -34,6 +34,31 @@ const START_TIMEOUT_MS = 30_000;
 const MAX_WORK_CALLS = 8;
 const MAX_DEPENDENCIES = 512;
 
+/**
+ * Requests that only read. A module started again on purpose answers the
+ * ones it was serving from its new process; anything that changes data is
+ * refused instead, because whether it ran is not known.
+ */
+const READS: ReadonlySet<SidebarSourceRequest["method"]> = new Set([
+  "load",
+  "reveal",
+]);
+
+/** A request from when it is asked until it is answered or refused. */
+interface PendingRequest {
+  input: SidebarSourceRequest;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  /** Set once the request reaches a loaded worker. */
+  timer?: ReturnType<typeof setTimeout>;
+  /** Starts (or restarts) the request's own time budget. */
+  arm?: () => void;
+  /** Calls to Work outstanding; the budget waits while any are. */
+  working: number;
+  /** How many times it was sent; only the latest sending may settle it. */
+  attempt: number;
+}
+
 /** Explicit, disposable-profile diagnostics for intermittent lease failures. */
 const traceLeases = () =>
   Boolean(process.env.CATAMORPHIC_E2E_DATA_DIR) &&
@@ -87,19 +112,7 @@ export class SidebarSourceRuntime {
   private loadedRevision = "";
   private fingerprinting?: { key: string; promise: Promise<string> };
   private listeners = new Set<(error?: string) => void>();
-  private pending = new Map<
-    string,
-    {
-      resolve: (value: unknown) => void;
-      reject: (error: Error) => void;
-      /** Set once the request reaches a loaded worker. */
-      timer?: ReturnType<typeof setTimeout>;
-      /** Starts (or restarts) the request's own time budget. */
-      arm?: () => void;
-      /** Calls to Work outstanding; the budget waits while any are. */
-      working: number;
-    }
-  >();
+  private pending = new Map<string, PendingRequest>();
   constructor(
     private readonly opts: {
       modulePath: string;
@@ -480,67 +493,84 @@ export class SidebarSourceRuntime {
   }
   request(input: SidebarSourceRequest): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      const request = { resolve, reject, working: 0 };
-      this.pending.set(input.requestId, request);
-      const prepare = async () => {
-        const child = this.child;
-        const loadedRevision = this.loadedRevision;
-        if (child && loadedRevision) {
-          const revision = await this.fingerprint();
-          if (this.pending.get(input.requestId) !== request) return;
-          if (this.child === child && revision !== loadedRevision) {
-            // Keep this new request while retiring requests already using
-            // the old code. cancel() remains effective during the scan.
-            this.pending.delete(input.requestId);
-            this.stop(new Error("Sidebar source changed. Reloading."));
-            this.pending.set(input.requestId, request);
-          }
-        }
-        if (this.pending.get(input.requestId) !== request) return;
-        await this.start();
+      const request: PendingRequest = {
+        input,
+        resolve,
+        reject,
+        working: 0,
+        attempt: 0,
       };
-      void prepare()
-        .then(() => {
-          const pending = this.pending.get(input.requestId);
-          if (!pending) return this.scheduleIdle();
-          // The budget is the source's own work, so it starts when a loaded
-          // worker receives the request; process startup has its own guard.
-          // Time spent waiting on Work (a workflow call) is Work's, bounded
-          // there, so the budget pauses for it and starts again after.
-          pending.arm = () => {
-            clearTimeout(pending.timer);
-            const timer: ReturnType<typeof setTimeout> = setTimeout(
-              // Timers run before I/O in each event-loop turn. After a
-              // stall, an answer or exit the worker already delivered
-              // settles first.
-              () =>
-                setImmediate(() => {
-                  if (this.pending.get(input.requestId)?.timer !== timer)
-                    return;
-                  this.stop(
-                    new Error(
-                      "Sidebar source took too long. Retry to reload it.",
-                    ),
-                    true,
-                  );
-                }),
-              this.opts.timeoutMs ?? 30_000,
-            );
-            pending.timer = timer;
-          };
-          pending.arm();
-          this.send({ ...input, id: input.requestId });
-        })
-        .catch((error: unknown) => {
-          const pending = this.pending.get(input.requestId);
-          if (!pending) return;
-          clearTimeout(pending.timer);
-          this.pending.delete(input.requestId);
-          pending.reject(
-            error instanceof Error ? error : new Error(String(error)),
-          );
-        });
+      this.pending.set(input.requestId, request);
+      this.serve(request);
     });
+  }
+  /** Sends a pending request to the module, starting it when it is not running. */
+  private serve(request: PendingRequest) {
+    const input = request.input;
+    request.attempt += 1;
+    const attempt = request.attempt;
+    // A restart sends a read again while its first sending may still be
+    // waiting on the process it stopped: that one must neither send the
+    // request a second time nor refuse it with the stopped start's error.
+    const current = () =>
+      this.pending.get(input.requestId) === request &&
+      request.attempt === attempt;
+    const prepare = async () => {
+      const child = this.child;
+      const loadedRevision = this.loadedRevision;
+      if (child && loadedRevision) {
+        const revision = await this.fingerprint();
+        if (!current()) return;
+        if (this.child === child && revision !== loadedRevision) {
+          // Keep this new request while retiring requests already using
+          // the old code. cancel() remains effective during the scan.
+          this.pending.delete(input.requestId);
+          this.stop(new Error("Sidebar source changed. Reloading."));
+          this.pending.set(input.requestId, request);
+        }
+      }
+      if (!current()) return;
+      await this.start();
+    };
+    void prepare()
+      .then(() => {
+        if (!current()) return this.scheduleIdle();
+        const pending = request;
+        // The budget is the source's own work, so it starts when a loaded
+        // worker receives the request; process startup has its own guard.
+        // Time spent waiting on Work (a workflow call) is Work's, bounded
+        // there, so the budget pauses for it and starts again after.
+        pending.arm = () => {
+          clearTimeout(pending.timer);
+          const timer: ReturnType<typeof setTimeout> = setTimeout(
+            // Timers run before I/O in each event-loop turn. After a
+            // stall, an answer or exit the worker already delivered
+            // settles first.
+            () =>
+              setImmediate(() => {
+                if (this.pending.get(input.requestId)?.timer !== timer) return;
+                this.stop(
+                  new Error(
+                    "Sidebar source took too long. Retry to reload it.",
+                  ),
+                  true,
+                );
+              }),
+            this.opts.timeoutMs ?? 30_000,
+          );
+          pending.timer = timer;
+        };
+        pending.arm();
+        this.send({ ...input, id: input.requestId });
+      })
+      .catch((error: unknown) => {
+        if (!current()) return;
+        clearTimeout(request.timer);
+        this.pending.delete(input.requestId);
+        request.reject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      });
   }
   cancel(id: string) {
     const pending = this.pending.get(id);
@@ -646,9 +676,26 @@ export class SidebarSourceRuntime {
   /**
    * Start again with what is declared and allowed now (ADR 0277), and have
    * every view of the module read again.
+   *
+   * A read the module was serving is asked again of the one that starts.
+   * Refused, it became its section's error: "Could not load this section"
+   * opened above the rows and pushed them down until the next read
+   * landed. A header action ends in this restart, and most often with a
+   * read in flight: the one its own change of the module's data asked for.
    */
   reload() {
+    const reads = [...this.pending].filter(([, request]) =>
+      READS.has(request.input.method),
+    );
+    for (const [id] of reads) this.pending.delete(id);
     this.stop(new Error("Sidebar source restarted."));
+    for (const [id, request] of reads) {
+      clearTimeout(request.timer);
+      request.timer = undefined;
+      request.arm = undefined;
+      this.pending.set(id, request);
+      this.serve(request);
+    }
     for (const listener of this.listeners) listener();
   }
   dispose() {
