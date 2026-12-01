@@ -93,11 +93,15 @@ export interface PasskeyInput {
 /** How a user verification attempt ended. */
 export type UserVerification = "verified" | "unavailable" | "refused";
 
-/** How a submitted login relates to what the vault already holds. */
+/**
+ * How a submitted login relates to what the vault already holds. A match
+ * names the saved login's own username: a reset form without a username
+ * field still updates the account it belongs to.
+ */
 export type CredentialMatch =
   | { status: "new" }
-  | { status: "same"; id: string }
-  | { status: "changed"; id: string };
+  | { status: "same"; id: string; username: string }
+  | { status: "changed"; id: string; username: string };
 
 interface OpenVault {
   db: kdbx.Kdbx;
@@ -455,30 +459,57 @@ export class PasswordVault {
    */
   async match(
     profileId: string,
-    input: { origin: string; username: string; password: string },
+    input: {
+      origin: string;
+      username: string;
+      password: string;
+      /** A change form's current password, which names its account. */
+      currentPassword?: string;
+    },
   ): Promise<CredentialMatch> {
     const vault = await this.unlock(profileId);
     const origin = normalizeCredentialOrigin(input.origin);
     const candidates = this.logins(vault.db).filter(
       (entry) => this.originOf(entry) === origin,
     );
-    const sameUser = candidates.find(
-      (entry) => this.fieldText(entry, "UserName") === input.username,
-    );
-    if (sameUser) {
-      return this.fieldText(sameUser, "Password") === input.password
-        ? { status: "same", id: sameUser.uuid.id }
-        : { status: "changed", id: sameUser.uuid.id };
-    }
-    // A form without a username field (a password-only step) that repeats
-    // a saved password is the same login, not a new one.
-    if (!input.username) {
-      const samePassword = candidates.find(
-        (entry) => this.fieldText(entry, "Password") === input.password,
+    const compare = (entry: kdbx.KdbxEntry): CredentialMatch => ({
+      status:
+        this.fieldText(entry, "Password") === input.password
+          ? "same"
+          : "changed",
+      id: entry.uuid.id,
+      username: this.fieldText(entry, "UserName"),
+    });
+    if (input.username) {
+      const sameUser = candidates.find(
+        (entry) => this.fieldText(entry, "UserName") === input.username,
       );
-      if (samePassword) return { status: "same", id: samePassword.uuid.id };
+      return sameUser ? compare(sameUser) : { status: "new" };
     }
-    return { status: "new" };
+    // A form without a username field: a password-only step, or a change
+    // or reset form. Repeating a saved password is the same login.
+    const samePassword = candidates.find(
+      (entry) => this.fieldText(entry, "Password") === input.password,
+    );
+    if (samePassword) return compare(samePassword);
+    // A change form's current password says whose password changes.
+    const current = input.currentPassword
+      ? candidates.find(
+          (entry) =>
+            this.fieldText(entry, "Password") === input.currentPassword,
+        )
+      : undefined;
+    if (current) return compare(current);
+    // The site's only saved account is the one whose password was reset,
+    // not a new login without a username.
+    const named = candidates.filter((entry) =>
+      this.fieldText(entry, "UserName"),
+    );
+    if (named.length === 1 && named[0]) return compare(named[0]);
+    const unnamed = candidates.find(
+      (entry) => !this.fieldText(entry, "UserName"),
+    );
+    return unnamed ? compare(unnamed) : { status: "new" };
   }
 
   /** Origins the user chose never to save passwords for. */

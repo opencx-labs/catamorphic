@@ -886,6 +886,21 @@ the historical log explains how it arrived here.
 
 ## Design log
 
+### 2026-12-01: A reset password updates its login; a passkey sheet follows Touch ID
+
+Reset and change forms rarely show a username field. A password saved from
+one used to become a second login with no username, and autofill went on
+offering the old password. Now the new password replaces the saved login's,
+found by the account the form declares in a hidden field, by the current
+password a change form also asks for, or as the site's only saved login.
+A generated password saves into it at once, and **Update password?** names
+its username.
+
+A passkey sheet that could not use Touch ID (the lid was closed) said so and
+stayed that way until the person cancelled and asked again. It now checks
+while it is up. When Touch ID becomes available, or goes away, the sheet
+changes in place and its choices arm again after the usual moment.
+
 ### 2026-11-23: Chip-only pages close with their chat, and full tabs can shrink
 
 A tab can close back to its chip. Closing the chat then disposes its hidden

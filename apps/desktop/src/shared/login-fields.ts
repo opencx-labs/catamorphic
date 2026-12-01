@@ -67,6 +67,19 @@ export function isUsernameCandidate(field: FieldDescriptor): boolean {
 }
 
 /**
+ * A field that says outright it holds the account name, even hidden or
+ * read-only: change and reset forms carry one beside the new password
+ * so password managers know whose password changes.
+ */
+export function declaresUsername(field: FieldDescriptor): boolean {
+  const type = field.type.toLowerCase();
+  return (
+    (TEXT_LIKE.has(type) || type === "hidden") &&
+    tokens(field.autocomplete).includes("username")
+  );
+}
+
+/**
  * A username field standing alone, the first step of an email-first
  * sign-in. Stricter than a field beside a password: it must say so.
  */

@@ -143,13 +143,13 @@ describe("PasswordVault", () => {
         username: "alice",
         password: "first",
       }),
-    ).resolves.toEqual({ status: "same", id: saved.id });
+    ).resolves.toEqual({ status: "same", id: saved.id, username: "alice" });
     await expect(
       vault.match("profile-1", { origin, username: "alice", password: "next" }),
-    ).resolves.toEqual({ status: "changed", id: saved.id });
+    ).resolves.toEqual({ status: "changed", id: saved.id, username: "alice" });
     await expect(
       vault.match("profile-1", { origin, username: "", password: "first" }),
-    ).resolves.toEqual({ status: "same", id: saved.id });
+    ).resolves.toEqual({ status: "same", id: saved.id, username: "alice" });
     await expect(
       vault.match("profile-1", { origin, username: "bob", password: "first" }),
     ).resolves.toEqual({ status: "new" });
@@ -166,6 +166,65 @@ describe("PasswordVault", () => {
       note: "",
     });
     expect((await vault.list("profile-1"))[0]?.hasNote).toBe(false);
+  });
+
+  it("finds the account a reset or change form without a username changes", async () => {
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "cat-browser-vault-"),
+    );
+    directories.push(directory);
+    encryption.encrypt.mockResolvedValue(Buffer.from("sealed-key"));
+    const { PasswordVault } = await import("./browser-vault.js");
+    const vault = new PasswordVault(directory);
+    const origin = "https://accounts.example.com";
+    // Another site's account is not a candidate.
+    await vault.save("profile-1", {
+      origin: "https://other.example",
+      username: "carol",
+      password: "old",
+    });
+    const alice = await vault.save("profile-1", {
+      origin,
+      username: "alice",
+      password: "old",
+    });
+
+    // The site's only account: a reset form's new password is its update.
+    await expect(
+      vault.match("profile-1", { origin, username: "", password: "reset" }),
+    ).resolves.toEqual({ status: "changed", id: alice.id, username: "alice" });
+
+    const bob = await vault.save("profile-1", {
+      origin,
+      username: "bob",
+      password: "bobs",
+    });
+    // Two accounts: a change form's current password says whose changes.
+    await expect(
+      vault.match("profile-1", {
+        origin,
+        username: "",
+        password: "next",
+        currentPassword: "bobs",
+      }),
+    ).resolves.toEqual({ status: "changed", id: bob.id, username: "bob" });
+    // Nothing says which: a new login, as before.
+    await expect(
+      vault.match("profile-1", { origin, username: "", password: "next" }),
+    ).resolves.toEqual({ status: "new" });
+    // A login already saved without a username is the one it updates.
+    const unnamed = await vault.save("profile-1", {
+      origin,
+      username: "",
+      password: "first",
+    });
+    await expect(
+      vault.match("profile-1", { origin, username: "", password: "next" }),
+    ).resolves.toEqual({ status: "changed", id: unnamed.id, username: "" });
+    // A named submission never borrows another account.
+    await expect(
+      vault.match("profile-1", { origin, username: "dave", password: "old" }),
+    ).resolves.toEqual({ status: "new" });
   });
 
   it("remembers sites never to save for", async () => {

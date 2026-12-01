@@ -33,7 +33,9 @@ import {
  * (or saves a new one), Touch ID confirms it and main signs, so private
  * keys never leave this process. Autofill requests wait here until the
  * person picks a passkey under a field. A page that navigates or closes
- * takes its requests with it. Returns the disposer.
+ * takes its requests with it. Touch ID comes and goes (a closed lid, a
+ * Touch ID keyboard), so while a sheet is up main follows it and the sheet
+ * changes in place. Returns the disposer.
  */
 
 const binary = z
@@ -92,6 +94,9 @@ const beginInput = z.discriminatedUnion("kind", [
 ]);
 type BeginInput = z.infer<typeof beginInput>;
 
+/** How often an open sheet checks whether Touch ID can confirm it. */
+export const VERIFICATION_WATCH_MS = 1_000;
+
 /**
  * A profile's browsing windows that are not tabs: a tab's sign-in popups,
  * and windows an extension opens. Each shows its own passkey sheet.
@@ -125,6 +130,8 @@ interface Pending {
   resolve: (answer: PasskeyAnswer) => void;
   /** Touch ID is up for this request; a second pick waits its turn. */
   busy: boolean;
+  /** The sheet's description is being rebuilt. */
+  refreshing: boolean;
 }
 
 export function registerPasskeys({
@@ -438,6 +445,7 @@ export function registerPasskeys({
             .find(isPasskeyAlgorithm) ?? null,
         resolve: () => {},
         busy: false,
+        refreshing: false,
       };
       const answer = new Promise<PasskeyAnswer>((resolve) => {
         entry.resolve = resolve;
@@ -457,11 +465,55 @@ export function registerPasskeys({
           entry.request = shown;
           if (entry.inWindow) windows.show(guest);
           host.send("catamorphic:passkey-request", shown);
+          watchVerification();
         }
       }
       return answer;
     },
   );
+
+  /**
+   * While a sheet is up, whether Touch ID can confirm it: a request Touch
+   * ID could not answer when it arrived (the lid was closed) becomes one
+   * it can, and the sheet changes where it stands.
+   */
+  let verificationWatch: ReturnType<typeof setInterval> | null = null;
+  const stopWatchingVerification = () => {
+    if (verificationWatch) clearInterval(verificationWatch);
+    verificationWatch = null;
+  };
+  const refresh = async (entry: Pending) => {
+    entry.refreshing = true;
+    try {
+      const shown = await describeRequest(entry, entry.input.icon).catch(() =>
+        describeRequest(entry, entry.input.icon, "vault-unavailable"),
+      );
+      const host = entry.host;
+      if (pending.get(entry.id) !== entry || !host || host.isDestroyed())
+        return;
+      entry.request = shown;
+      host.send("catamorphic:passkey-request", shown);
+    } finally {
+      entry.refreshing = false;
+    }
+  };
+  function watchVerification(): void {
+    if (verificationWatch) return;
+    verificationWatch = setInterval(() => {
+      const shown = [...pending.values()].filter((entry) => entry.request);
+      if (shown.length === 0) return stopWatchingVerification();
+      const verifies = vault.canVerifyUser();
+      // Touch ID that is up for a pick finishes it first.
+      for (const entry of shown)
+        if (
+          entry.request?.verifies !== verifies &&
+          !entry.busy &&
+          !entry.refreshing
+        )
+          void refresh(entry);
+    }, VERIFICATION_WATCH_MS);
+    verificationWatch.unref?.();
+  }
 
   /** A modal request as the sheet shows it. */
   async function describeRequest(
@@ -605,6 +657,7 @@ export function registerPasskeys({
     ipcMain.removeHandler("catamorphic:passkey-autofill");
     ipcMain.removeHandler("catamorphic:passkey-autofill-use");
     ipcMain.removeHandler("catamorphic:passkey-capabilities");
+    stopWatchingVerification();
     settle([...pending.keys()]);
   };
 }

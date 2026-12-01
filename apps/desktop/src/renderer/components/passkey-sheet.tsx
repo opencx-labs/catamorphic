@@ -21,7 +21,8 @@ export const PASSKEY_INPUT_PROTECTION_MS = 500;
  * new passkey in Work. Either way Touch ID confirms, and a security key
  * can still answer. Cancel hands the page Chrome's NotAllowedError, so it
  * offers its other ways in. The sheet closes by itself when the request
- * settles.
+ * settles, and changes in place when main sends the request again (Touch
+ * ID became available or went away).
  */
 export function PasskeyHost({
   onOpenPasswords,
@@ -34,7 +35,9 @@ export function PasskeyHost({
     let live = true;
     const add = (shown: PasskeyRequest[]) =>
       setRequests((queue) => [
-        ...queue,
+        ...queue.map(
+          (entry) => shown.find((request) => request.id === entry.id) ?? entry,
+        ),
         ...shown.filter((request) =>
           queue.every((entry) => entry.id !== request.id),
         ),
@@ -76,7 +79,9 @@ export function PasskeyHost({
     >
       {request && (
         <PasskeySheet
-          key={request.id}
+          // A request that changes what Work can do starts over: its
+          // choices take a moment to arm, as when the sheet appeared.
+          key={`${request.id}:${request.unavailable ?? ""}:${request.verifies}`}
           request={request}
           onCancel={cancel}
           onOpenPasswords={
@@ -100,7 +105,7 @@ function unavailableText(request: PasskeyRequest, host: string): string {
     case "security-key-only":
       return `${host} asks for a security key, so passkeys saved in Work aren't offered.`;
     case "verification-unavailable":
-      return `${host} requires Touch ID to ${signIn ? "sign in with" : "save"} a passkey, and Touch ID isn't available on this Mac.`;
+      return `${host} requires Touch ID to ${signIn ? "sign in with" : "save"} a passkey. Touch ID isn't available right now. Open your Mac's lid or connect a Touch ID keyboard, and the passkey is offered here.`;
     case "unsupported-algorithm":
       return `${host} asks for a kind of passkey Work can't create.`;
     case "vault-unavailable":
