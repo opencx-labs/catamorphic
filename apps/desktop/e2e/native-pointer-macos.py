@@ -1,6 +1,6 @@
 """Native pointer input on a dedicated GitHub macOS desktop; no extra packages.
 
-Usage: native-pointer-macos.py X Y [X Y ...] [click|click-when-ready], or --displays
+Usage: native-pointer-macos.py X Y [X Y ...] [click|click-when-ready], --displays, or --under
 
 The pointer moves the way a hand moves it: mouse-moved events posted where
 the hardware's arrive, each point reached from a pixel beside it, so the app
@@ -82,12 +82,106 @@ def active_displays():
         )
     return result
 
+cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+cg.CGRectMakeWithDictionaryRepresentation.argtypes = [ctypes.c_void_p, ctypes.POINTER(Rect)]
+cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
+cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+cf.CFArrayGetCount.restype = ctypes.c_long
+cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_uint32]
+cf.CFStringGetCString.restype = ctypes.c_bool
+cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+cf.CFNumberGetValue.restype = ctypes.c_bool
+UTF8 = 0x08000100
+
+
+def under_pointer():
+    """Where the pointer is and the windows it is over, the topmost first.
+
+    For a move or press the app never heard: another app's window or a
+    system surface over that point takes them, and so does an app that is
+    not in front. Only what the window server tells any process: the owner,
+    layer and bounds of on-screen windows, never their titles or contents.
+    """
+    event = cg.CGEventCreate(None)
+    if not event:
+        sys.exit("Failed to read the native pointer")
+    try:
+        at = cg.CGEventGetLocation(event)
+    finally:
+        cf.CFRelease(event)
+
+    def value(entry, name, read):
+        key = cf.CFStringCreateWithCString(None, name.encode(), UTF8)
+        try:
+            found = cf.CFDictionaryGetValue(entry, key)
+            return read(found) if found else None
+        finally:
+            cf.CFRelease(key)
+
+    def text(found):
+        buffer = ctypes.create_string_buffer(1024)
+        return buffer.value.decode() if cf.CFStringGetCString(found, buffer, len(buffer), UTF8) else None
+
+    def integer(found):
+        number = ctypes.c_int64()
+        # kCFNumberSInt64Type = 4.
+        return number.value if cf.CFNumberGetValue(found, 4, ctypes.byref(number)) else None
+
+    def real(found):
+        number = ctypes.c_double()
+        # kCFNumberFloat64Type = 6.
+        return number.value if cf.CFNumberGetValue(found, 6, ctypes.byref(number)) else None
+
+    def bounds(found):
+        rect = Rect()
+        if not cg.CGRectMakeWithDictionaryRepresentation(found, ctypes.byref(rect)):
+            return None
+        return [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]
+
+    # kCGWindowListOptionOnScreenOnly = 1, front to back; kCGNullWindowID = 0.
+    listed = cg.CGWindowListCopyWindowInfo(1, 0)
+    if not listed:
+        sys.exit("Could not list on-screen windows")
+    over = []
+    front = None
+    try:
+        for index in range(cf.CFArrayGetCount(listed)):
+            entry = cf.CFArrayGetValueAtIndex(listed, index)
+            box = value(entry, "kCGWindowBounds", bounds)
+            window = {
+                "owner": value(entry, "kCGWindowOwnerName", text),
+                "pid": value(entry, "kCGWindowOwnerPID", integer),
+                "layer": value(entry, "kCGWindowLayer", integer),
+                "alpha": value(entry, "kCGWindowAlpha", real),
+                "bounds": box,
+                "order": index,
+            }
+            # The first ordinary window (layer 0) belongs to the app in front.
+            if front is None and window["layer"] == 0:
+                front = window
+            if box and box[0] <= at.x < box[0] + box[2] and box[1] <= at.y < box[1] + box[3]:
+                over.append(window)
+    finally:
+        cf.CFRelease(listed)
+    return {"pointer": {"x": at.x, "y": at.y}, "front": front, "over": over[:12]}
+
+
 # kCGEventLeftMouseDown = 1, kCGEventLeftMouseUp = 2, kCGEventMouseMoved = 5.
 DOWN, UP, MOVED = 1, 2, 5
 
 args = sys.argv[1:]
 if args == ["--displays"]:
     print(json.dumps(active_displays()))
+    sys.exit(0)
+if args == ["--under"]:
+    print(json.dumps(under_pointer()))
     sys.exit(0)
 armed = args[-1:] == ["click-when-ready"]
 click = armed or args[-1:] == ["click"]

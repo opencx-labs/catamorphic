@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -102,6 +102,40 @@ export async function moveNativePointer(point: { x: number; y: number }) {
   }
 }
 
+/**
+ * Where the OS has the pointer and what is on screen there, for a move or
+ * a press the app never heard. On macOS: the windows the pointer is over,
+ * the topmost first, and the frontmost ordinary window, each by its owner,
+ * layer and bounds. Another app's window or a system surface over that
+ * point takes the pointer, and so does an app that is not in front.
+ */
+export async function describeNativePointer(): Promise<string> {
+  assertIsolatedDesktopTestHost();
+  if (process.platform === "linux") {
+    const { stdout } = await promisify(execFile)(
+      "xdotool",
+      ["getmouselocation", "--shell"],
+      { timeout: 10_000 },
+    );
+    const window = /^WINDOW=(\d+)$/m.exec(stdout)?.[1];
+    const name = window
+      ? await promisify(execFile)("xdotool", ["getwindowname", window], {
+          timeout: 10_000,
+        }).then(
+          (result) => result.stdout.trim(),
+          () => "unnamed",
+        )
+      : "none";
+    return `${stdout.trim().split("\n").join(" ")} NAME=${JSON.stringify(name)}`;
+  }
+  const { stdout } = await promisify(execFile)(
+    "python3",
+    [path.join(import.meta.dirname, "native-pointer-macos.py"), "--under"],
+    { timeout: 10_000 },
+  );
+  return stdout.trim();
+}
+
 export interface NativeClickOptions {
   /** Run after native setup and movement, immediately before its one press. */
   beforePress?: () => Promise<void>;
@@ -119,39 +153,111 @@ export async function clickNativePointer(
     await moveNativePointer(point);
     await options?.beforePress?.();
     await promisify(execFile)("xdotool", ["click", "1"], { timeout: 10_000 });
+  } else if (options?.beforePress) {
+    await pressWhenReady({
+      command: "python3",
+      args: [
+        path.join(import.meta.dirname, "native-pointer-macos.py"),
+        ...coordinates,
+        "click-when-ready",
+      ],
+      beforePress: options.beforePress,
+    });
   } else {
-    const click = promisify(execFile)(
+    await promisify(execFile)(
       "python3",
       [
         path.join(import.meta.dirname, "native-pointer-macos.py"),
         ...coordinates,
-        options?.beforePress ? "click-when-ready" : "click",
+        "click",
       ],
       { timeout: 10_000 },
     );
-    if (!options?.beforePress) return void (await click);
-    const child = click.child;
-    const ready = new Promise<void>((resolve) => {
-      let output = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        output += chunk.toString();
-        if (output.includes("ready\n")) resolve();
-      });
+  }
+}
+
+/**
+ * Runs a helper that moves the pointer, prints `ready`, and presses once
+ * it reads `click`: between the two the caller waits for what the press
+ * needs (`beforePress`).
+ *
+ * `timeoutMs` is the helper's own time, to get ready and then to press. It
+ * never runs during the caller's wait. One limit over the helper's whole
+ * life ended the helper in the middle of a wait longer than it, and the
+ * failure read "Command failed: python3 ..." where the wait would have said
+ * what never came true.
+ */
+export async function pressWhenReady(input: {
+  command: string;
+  args: readonly string[];
+  beforePress: () => Promise<void>;
+  timeoutMs?: number;
+}): Promise<void> {
+  const timeoutMs = input.timeoutMs ?? 10_000;
+  const child = spawn(input.command, [...input.args], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  child.stdin.on("error", () => {});
+  let output = "";
+  let errors = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    errors = `${errors}${chunk.toString()}`.slice(-4000);
+  });
+  const said = () => (errors.trim() ? `: ${errors.trim()}` : "");
+  const exited = new Promise<number | null>((resolve) => {
+    child.once("error", (error) => {
+      errors = `${errors}${error.message}`;
+      resolve(null);
     });
-    const earlyExit = click.then(() => {
-      throw new Error("Native pointer helper exited before the press");
+    child.once("close", (code) => resolve(code));
+  });
+  const ready = new Promise<void>((resolve) => {
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+      if (output.includes("ready\n")) resolve();
+    });
+  });
+  /** `step` of the helper's own, held to its limit. */
+  const within = async <T>(step: Promise<T>, doing: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `The native pointer helper was still ${doing} after ${timeoutMs}ms${said()}`,
+            ),
+          ),
+        timeoutMs,
+      );
     });
     try {
-      await Promise.race([ready, earlyExit]);
-      await Promise.race([options.beforePress(), earlyExit]);
-      child.stdin?.end("click\n");
-      await click;
+      return await Promise.race([step, late]);
     } finally {
-      // EOF cancels an armed helper; never leave it waiting after a failure.
-      child.stdin?.end();
-      if (child.exitCode === null && child.signalCode === null) child.kill();
-      await click.catch(() => {});
+      clearTimeout(timer);
     }
+  };
+  const gone = exited.then((code) => {
+    throw new Error(
+      `The native pointer helper exited before the press (code ${code})${said()}`,
+    );
+  });
+  // Only the race below may hear of it.
+  gone.catch(() => {});
+  try {
+    await within(Promise.race([ready, gone]), "getting ready");
+    await Promise.race([input.beforePress(), gone]);
+    child.stdin.end("click\n");
+    const code = await within(exited, "pressing");
+    if (code !== 0)
+      throw new Error(
+        `The native pointer helper failed its press (code ${code})${said()}`,
+      );
+  } finally {
+    // EOF cancels an armed helper; never leave it waiting after a failure.
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
   }
 }
 
