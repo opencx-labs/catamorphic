@@ -198,6 +198,35 @@ describeIf("unified RunsService integration", () => {
     }
   });
 
+  it("starts no Git for an invocation's plugins and secrets after the first", async () => {
+    // Every boundary and every batch item loads the run's plugins and
+    // secrets before it invokes: the declarations in the workflow sources
+    // (the caller's draft, else `main`) and those in `project.json` (the
+    // program as `main` has it now). Each is a ref lookup or two in the
+    // project's origin, and a Git process for each made a batch start four
+    // an item, each a fork of the whole server process.
+    const load = () =>
+      core.runPluginsLoader.load({
+        identity,
+        projectId,
+        workflowName: "pagingWorkflow",
+      });
+    const counted = await countGitStarts(async (starts) => {
+      const first = await load();
+      const afterFirst = (await starts()).length;
+      for (let round = 0; round < 8; round++)
+        expect(await load()).toEqual(first);
+      // Eight at once, as two workers of four invoke.
+      for (const repeat of await Promise.all(Array.from({ length: 8 }, load)))
+        expect(repeat).toEqual(first);
+      return (await starts()).slice(afterFirst);
+    });
+    // Nothing but a long-lived reader is ever started by a later load, and
+    // a reader only when the last one stopped idle: never one a load.
+    expect(counted.filter((command) => !isObjectReader(command))).toEqual([]);
+    expect(counted.length).toBeLessThan(4);
+  });
+
   it("enrolls, signals, and opts a contact out by correlation key", async () => {
     const worker = core.runs.startWorker({
       name: "campaign",
@@ -2091,6 +2120,18 @@ describeIf("unified RunsService integration", () => {
   }, 20_000);
 
   it("applies source backpressure and distributes work across independent workers", async () => {
+    const gitStarts = await countGitStarts(async (starts) => {
+      await runPagedBatch();
+      return starts();
+    });
+    // 101 items, their source pages and their sink invoke the runtime over
+    // a hundred times. Git is started for none of them: only the origin's
+    // long-lived readers, which an idle spell may stop and start again.
+    expect(gitStarts.filter((command) => !isObjectReader(command))).toEqual([]);
+    expect(gitStarts.length).toBeLessThan(10);
+  }, 35_000);
+
+  async function runPagedBatch(): Promise<void> {
     const run = await core.runs.triggerProduction({
       identity,
       projectId,
@@ -2131,8 +2172,47 @@ describeIf("unified RunsService integration", () => {
       .select("id")
       .execute();
     expect(sourceJobs).toHaveLength(2);
-  }, 35_000);
+  }
 });
+
+/** Whether a Git command is a repository's long-lived object reader. */
+function isObjectReader(command: string): boolean {
+  return /(?:^| )cat-file --batch(?:-check)?$/.test(command);
+}
+
+/**
+ * Run `work` with a Git in front of the real one that notes each command it
+ * is started with and hands it on. `starts` lists the commands so far.
+ */
+async function countGitStarts<T>(
+  work: (starts: () => Promise<string[]>) => Promise<T>,
+): Promise<T> {
+  const machinePath = process.env.PATH ?? "";
+  const counting = await fs.mkdtemp(path.join(tempDirectory, "counting-git-"));
+  const log = path.join(counting, "starts.log");
+  const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+  await fs.writeFile(log, "");
+  await fs.writeFile(
+    path.join(counting, "git"),
+    [
+      "#!/bin/sh",
+      `echo "$*" >> ${quoted(log)}`,
+      `PATH=${quoted(machinePath)}`,
+      "export PATH",
+      'exec git "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${counting}${path.delimiter}${machinePath}`;
+  try {
+    return await work(async () =>
+      (await fs.readFile(log, "utf8")).split("\n").filter(Boolean),
+    );
+  } finally {
+    process.env.PATH = machinePath;
+  }
+}
 
 async function waitForRateBlock(args: {
   runId: string;
