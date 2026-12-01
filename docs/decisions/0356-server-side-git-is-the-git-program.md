@@ -26,7 +26,11 @@ class, `NativeProjectRepo`, is a person's folder or a copy Work manages
 records the commit it is asked for). `ProjectRepoImpl`, `pull`, and the
 `native` switches are removed; no package depends on the library. A missing
 Git is a plain error at first use, and the stock server checks for Git 2.32 or
-newer at startup.
+newer at startup. Every command is written for that Git: a value is kept from
+reading as an option by `--end-of-options` where 2.32 honours it, and by the
+revision followed by `--` for `checkout` and `reset`, which read the marker as
+the revision until Git 2.43.1 (`revisionThenPaths` in `ref-names.ts` holds the
+rule).
 
 **An origin takes and gives whole histories as packs.** `OriginRepo` gains
 `receive` (take a commit and what it reaches from a repository on this
@@ -42,7 +46,11 @@ chat. A copy or mirror whose lender is gone is rebuilt.
 **An origin on disk** (`FsRemoteBackend`, the Artifacts mirror) is a bare
 repository: `receive` is a fetch into it, refs move with `git update-ref`
 (atomic across processes), and single objects are read through one
-long-lived `git cat-file`.
+long-lived `git cat-file`. A ref is looked up by asking that reader too, not
+by a `git rev-parse` of its own: every workflow invocation looks up several,
+and a process for each is a fork of the server for each. The reader resolves
+a name when it is asked, so it sees refs as they are now; Git itself still
+answers a full id and a lookup the reader failed.
 
 **An origin in an object store keeps objects two ways.** Single objects under
 `objects/<id>`, as before: what drafts and small saves write, readable with
