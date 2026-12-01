@@ -389,6 +389,13 @@ export interface CatamorphicCoreConfig {
      * poll. Defaults to 15.
      */
     autoStopMinutes?: number;
+    /**
+     * Where a machine many runs share writes one line per start that made
+     * a sandbox: whether it prepared the deployment or started from the
+     * machine's copy, and how long each took (ADR 0365). Defaults to the
+     * console.
+     */
+    log?: (line: string) => void;
   };
   /**
    * Where built app bundles are stored (`S3ObjectStore` from `@catamorphic/s3`

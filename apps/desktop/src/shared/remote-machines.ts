@@ -52,6 +52,16 @@ export function remoteMachineState(
   return undefined;
 }
 
+/**
+ * A project Environment a sign-in can be made with (ADR 0363): the image a
+ * turn there runs makes the sign-in, so the CLI that signs in is the one
+ * that runs. `image` is null for the machine's own.
+ */
+export interface SignInEnvironmentChoice {
+  name: string;
+  image: string | null;
+}
+
 /** A machine that runs only this member's work. */
 export interface RemoteMachine {
   id: string;
@@ -61,6 +71,29 @@ export interface RemoteMachine {
   state?: RemoteMachineState;
   /** Whether the member is signed in to each harness there. */
   signIns: Record<SignInHarness, RemoteSignInState>;
+  /** The project's Environments a sign-in here can be made with. */
+  environments: SignInEnvironmentChoice[];
+  /** The Environment each sign-in there was made with. */
+  made: Partial<Record<SignInHarness, SignInEnvironmentChoice>>;
+}
+
+/**
+ * Whether a sign-in can begin on a machine now or once it starts (ADR
+ * 0363): a stopped machine starts for it.
+ */
+export function machineTakesSignIn(machine: RemoteMachine): boolean {
+  return (
+    machine.available ||
+    machine.state === "starting" ||
+    machine.state === "stopping" ||
+    machine.state === "stopped" ||
+    machine.state === "resuming"
+  );
+}
+
+/** A sign-in begun on a stopped machine: it waits while the machine starts. */
+export interface MachineStarting {
+  state: "starting";
 }
 
 /** A started sign-in: where to finish it, how, and until when. */

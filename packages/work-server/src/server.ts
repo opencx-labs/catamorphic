@@ -48,6 +48,7 @@ import {
   type GithubConnectionOptions,
   githubCodeHost,
   MACHINE_TRIGGER_KINDS,
+  machineEventProjects,
   machineProjectEvent,
   ObjectRemoteBackend,
   PostgresObjectStore,
@@ -956,15 +957,11 @@ async function createWorkServerInner(
     tenantId: SERVER_TENANT_ID,
     publicBase,
   });
-  // A machine event reaches the projects the machine is for, as a project
-  // event their workflows may trigger on, and the host's own listener.
-  // Work itself depends on neither (ADR 0349).
+  // A machine event reaches the project the machine names and the projects
+  // it is for, as a project event their workflows may trigger on, and the
+  // host's own listener. Work itself depends on neither (ADRs 0349, 0364).
   machineEvent = async (event) => {
-    const projects = new Set(
-      (event.machine.for ?? []).flatMap((principal) =>
-        "project" in principal ? [principal.project] : [],
-      ),
-    );
+    const projects = machineEventProjects(event.machine);
     const record = machineProjectEvent({
       kind: event.kind,
       at: event.at,
@@ -1017,6 +1014,7 @@ async function createWorkServerInner(
       }))
       .sort((left, right) => left.id.localeCompare(right.id));
   };
+  const machineSessions = core.agentSessions;
   const workMachines = hooks.machines
     ? new WorkMachines({
         db: core.db,
@@ -1029,6 +1027,13 @@ async function createWorkServerInner(
           workers,
           controlPlaneUrl: publicBase,
           people,
+          // A machine stops with its quiet workspaces kept (ADR 0361).
+          ...(machineSessions
+            ? {
+                stopQuietWorkspaces: (args: { workerNodeId: string }) =>
+                  machineSessions.stopQuietWorkspaces(args),
+              }
+            : {}),
           prepare: async ({ name, project, environment, commit }) => {
             const preparation = await core.machinePreparations.request({
               identity: projectPrincipalIdentity({
@@ -1399,6 +1404,8 @@ async function createWorkServerInner(
         dataDir: data,
         env: { ...process.env, PATH: config.execution.path },
         onChange: () => machine.refreshSignIns(),
+        // Where its sandboxes run images, a login runs in one (ADR 0363).
+        provider: sandboxProvider,
       })
     : undefined;
   if (ownSignIns) disposers.push(async () => ownSignIns.stop());
@@ -1414,6 +1421,8 @@ async function createWorkServerInner(
         ? { ownMachine: { nodeId: machine.lease.id, signIns: ownSignIns } }
         : {}),
       worker: (args) => workers.harnessSignIn(args),
+      environments: core.executionEnvironments,
+      signIns: workers.machines.signIns,
     }),
   });
   registerWorkAdmissionRoutes(app, {

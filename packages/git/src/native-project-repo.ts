@@ -21,11 +21,11 @@ import {
   walkDirectory,
 } from "./project-paths.js";
 import {
-  assertNotOption,
   assertObjectId,
   assertResolvableRef,
   assertValidRefName,
   isObjectId,
+  revisionThenPaths,
 } from "./ref-names.js";
 import type {
   BranchInfo,
@@ -617,23 +617,19 @@ export class NativeProjectRepo implements ProjectRepo {
   }
 
   async checkout(ref?: string): Promise<void> {
-    if (ref !== undefined) assertNotOption(ref);
     await nativeGit(this.repoPath, [
       "checkout",
       ...(this.managed ? ["--force"] : []),
-      "--end-of-options",
-      ref ?? "main",
+      ...revisionThenPaths(ref ?? "main"),
     ]);
   }
   async createBranch(name: string, fromRef?: string): Promise<void> {
     assertValidRefName(name);
-    if (fromRef) assertNotOption(fromRef);
     await nativeGit(this.repoPath, [
       "checkout",
       "-b",
       name,
-      "--end-of-options",
-      ...(fromRef ? [fromRef] : []),
+      ...(fromRef ? revisionThenPaths(fromRef) : []),
     ]);
   }
   async deleteBranch(name: string): Promise<void> {

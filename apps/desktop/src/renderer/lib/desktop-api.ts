@@ -98,6 +98,7 @@ import type {
 import type {
   HarnessSignIn,
   HarnessSignInStatus,
+  MachineStarting,
   RemoteMachine,
   SignInHarness,
 } from "../../shared/remote-machines.js";
@@ -1140,12 +1141,17 @@ export interface CatamorphicDesktopApi {
    * or null when the server has no such route.
    */
   remoteMachines: (projectId: string) => Promise<RemoteMachine[] | null>;
-  /** Start a harness's own sign-in on one of those machines. */
+  /**
+   * Start a harness's own sign-in on one of those machines, made with the
+   * image of a project Environment (ADR 0363); a stopped machine answers
+   * that it is starting.
+   */
   remoteHarnessSignIn: (input: {
     projectId: string;
     machineId: string;
     harness: SignInHarness;
-  }) => Promise<HarnessSignIn>;
+    environment: string;
+  }) => Promise<HarnessSignIn | MachineStarting>;
   remoteHarnessSignInStatus: (input: {
     projectId: string;
     machineId: string;

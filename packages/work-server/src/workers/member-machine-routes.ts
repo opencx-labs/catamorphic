@@ -1,4 +1,13 @@
-import { ExecutorNotConnectedError, type Identity } from "@catamorphic/core";
+import {
+  AccessDeniedError,
+  EnvironmentAccessDeniedError,
+  EnvironmentIncompatibleError,
+  EnvironmentNotFoundError,
+  EnvironmentPolicyInvalidError,
+  ExecutorNotConnectedError,
+  type Identity,
+  ProjectNotFoundError,
+} from "@catamorphic/core";
 import { type SignInHarness, signInHarness } from "@catamorphic/sandbox";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -14,6 +23,9 @@ import { type MemberMachines, NotYourMachineError } from "./member-machines.js";
  * machine of the caller's own; the sign-in itself happens in the member's
  * browser and on the machine. The code a member pastes for a login that
  * waits for one passes through to the machine: no route logs or repeats it.
+ * A sign-in names the project Environment it is for, whose image makes it
+ * (ADR 0363); one begun on a stopped machine answers 202 `starting` while
+ * the machine starts, and the app begins it again once it serves.
  */
 export function registerMemberMachineRoutes(
   app: FastifyInstance,
@@ -30,6 +42,11 @@ export function registerMemberMachineRoutes(
   const inputBody = z.strictObject({
     text: z.string().min(1).max(SIGN_IN_INPUT_MAX),
   });
+  const beginBody = z.strictObject({
+    project: z.string().uuid(),
+    environment: z.string().min(1).max(200),
+  });
+  const listQuery = z.object({ project: z.string().uuid().optional() });
 
   /** The caller, or a 401 already sent. */
   const member = async (
@@ -59,8 +76,24 @@ export function registerMemberMachineRoutes(
 
   /** What stopped a request, as the app shows it. */
   const refusal = (reply: FastifyReply, error: unknown) => {
-    if (error instanceof NotYourMachineError)
+    if (
+      error instanceof NotYourMachineError ||
+      error instanceof AccessDeniedError ||
+      error instanceof EnvironmentAccessDeniedError
+    )
       return reply.status(403).send({ error: error.message });
+    if (
+      error instanceof EnvironmentNotFoundError ||
+      error instanceof ProjectNotFoundError
+    )
+      return reply.status(404).send({ error: error.message });
+    if (
+      error instanceof EnvironmentIncompatibleError ||
+      error instanceof EnvironmentPolicyInvalidError
+    )
+      return reply
+        .status(409)
+        .send({ error: error.message, code: "environment_refused" });
     if (error instanceof HarnessSignInRefusedError)
       return reply
         .status(409)
@@ -80,7 +113,19 @@ export function registerMemberMachineRoutes(
   app.get("/api/work/me/machines", async (request, reply) => {
     const identity = await member(request, reply);
     if (!identity) return reply;
-    return { machines: await options.machines.list(identity) };
+    const query = listQuery.safeParse(request.query);
+    if (!query.success)
+      return reply.status(400).send({ error: "project is a project's id" });
+    try {
+      return {
+        machines: await options.machines.list(
+          identity,
+          query.data.project ? { projectId: query.data.project } : {},
+        ),
+      };
+    } catch (error) {
+      return refusal(reply, error);
+    }
   });
 
   app.post(
@@ -91,12 +136,22 @@ export function registerMemberMachineRoutes(
       const params = harnessParams.parse(request.params);
       const harness = await harnessOf(reply, params.harness);
       if (!harness) return reply;
+      const body = beginBody.safeParse(request.body);
+      if (!body.success)
+        return reply.status(400).send({
+          error:
+            "Name the project and the Environment the sign-in is for as { project, environment }",
+        });
       try {
         const started = await options.machines.begin({
           identity,
           machineId: params.id,
           harness,
+          projectId: body.data.project,
+          environment: body.data.environment,
         });
+        // The machine is stopped: it starts, and the sign-in begins again.
+        if ("state" in started) return reply.status(202).send(started);
         return reply.status(201).send(started);
       } catch (error) {
         return refusal(reply, error);

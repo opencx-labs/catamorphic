@@ -122,7 +122,9 @@ ones the scopes granted to the client allow.
 The loop is: `session_start`, keep working, `session_wait` with the returned
 `cursor`, then read or answer. Every changing call takes an
 `idempotencyKey` (any unique string): repeated after a timeout, it returns
-the first result, so a chat is never started twice or lost. A turn that
+the first result, so a chat is never started twice or lost. A repeated
+start returns the chat as it stands by then: wait only while `state` is
+`working`, any other state is the answer already. A turn that
 fails is `state: "failed"` with its `error`. A chat still waiting for a
 machine says so in `waiting`. The same chat appears in the Work app.
 

@@ -46,8 +46,19 @@ const AssignmentSchema = z.object({
   environment: z.string(),
   bindingId: z.string(),
   workerNodeId: z.string().nullable(),
-  status: z.enum(["active", "released"]),
+  status: z.enum(["active", "stopped", "released"]),
+  /** What the workspace reserves on its machine. */
   resources: ResourceSchema,
+  /**
+   * What its sandbox may use (ADR 0362), when placement gave it more than
+   * it reserves: up to its machine's budget on a machine of one owner.
+   */
+  limits: z
+    .object({
+      cpuMillis: z.number().optional(),
+      memoryMb: z.number().optional(),
+    })
+    .optional(),
 });
 const EnvironmentPageSchema = z.object({
   nextCursor: z.string().optional(),
@@ -786,6 +797,9 @@ export class AgentCapabilitiesService {
             workerNodeId: allocation.workerNodeId,
             status: allocation.status,
             resources: allocation.policy.requirements.resources ?? {},
+            ...(allocation.policy.requirements.limits
+              ? { limits: allocation.policy.requirements.limits }
+              : {}),
           };
         },
       }),

@@ -95,7 +95,9 @@ binding of its own with `git:read` alone, which reaches only the project's
 linked repository (a binding's default), so its commands (and `exec` from
 workflows) can `git fetch`; the reviewer's `github` binding keeps the
 GitHub reads and gives the commands nothing. Add another binding only when
-the change's tests need it, and never a write one. `requirements.resources` limits the command container;
+the change's tests need it, and never a write one. `requirements.resources` is what the command container reserves, and its
+ceiling unless `requirements.limits` or a machine kept for one project or chat
+key gives it more (ADR 0362);
 a reviewer whose harness runs in the sandbox takes `commands.agentResources`
 (1 CPU and 2 GiB by default) on top for its own, and a machine reserves
 both. The built-in reviewer reserves nothing more. Only container machines (the Work server's
@@ -269,8 +271,10 @@ took to start and to run.
 
 The sandbox's limits do not grow with the fan-out. Every subagent's
 commands run in the one command container, which `requirements.resources`
-limits: with `commands` apart and no limits named there or on the machine,
-1 CPU and 1 GiB (`cpuMillis: 1000`, `memoryMb: 1024`). A reviewer whose
+reserves: with `commands` apart and nothing named there or on the machine,
+1 CPU and 1 GiB (`cpuMillis: 1000`, `memoryMb: 1024`). Its ceiling is that
+reservation on a shared machine, `requirements.limits` when named, and the
+whole machine on a machine kept for the project or one chat key (ADR 0362). A reviewer whose
 harness runs in the sandbox also runs every subagent's harness in its one
 agent container, which `commands.agentResources` limits: 1 CPU and 2 GiB by
 default. The built-in reviewer and its subagents run on the control plane

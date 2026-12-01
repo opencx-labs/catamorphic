@@ -91,7 +91,12 @@ own subscription runs only on a machine where they are signed in:
   or a single person's server), they sign in from the Remote environment
   window, where each of their machines has a row for Claude Code and one
   for Codex. The sign-in stays on that machine, and a machine holds one
-  person's sign-ins only.
+  person's sign-ins only. It is made by the same Claude Code or Codex the
+  chats there run: the login runs in the image of a project Environment
+  that allows personal credentials, chosen in the window when more than one
+  applies; chats in any Environment on that machine then use it. A stopped
+  machine keeps **Sign in**: the window says "Starting your machine" and
+  continues the sign-in once it runs, within ten minutes.
   - **Sign in to Claude Code** shows a link to open in their own browser.
     After they sign in to Claude there, the page gives them a code, which
     they paste into the window and submit. Never ask them for that code

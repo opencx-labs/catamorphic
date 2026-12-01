@@ -22,10 +22,12 @@ import {
   type WorkServer,
 } from "./server.js";
 import {
+  countingBun,
   filesHolding,
   filesUnder,
   registryPack,
   registryPackDependencies,
+  runStarts,
   testServerOptions,
 } from "./test-support.js";
 
@@ -402,6 +404,7 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
   let workerDir: string;
   let reviewEnrollment: string | undefined;
   let server: WorkServer;
+  let bun: ReturnType<typeof countingBun>;
   let upstream: http.Server;
   let gitBase: string;
   let base: string;
@@ -626,6 +629,7 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
     );
     const port = await freePort();
     base = `http://127.0.0.1:${port}`;
+    bun = countingBun({ directory: path.join(root, "counting-bun") });
     server = await createWorkServer({
       ...testServerOptions({
         dataDir: path.join(root, "control-plane"),
@@ -634,7 +638,7 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
           WORK_FAKE_AGENT: "1",
           WORK_CONTROL_PLANE_WORKLOADS: "workflow",
           WORK_GATEWAY_CONFIG: gatewayFile,
-          PATH: process.env.PATH,
+          PATH: `${bun.path}${path.delimiter}${process.env.PATH}`,
         },
       }),
       hooks: {
@@ -834,6 +838,10 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
   }, 180_000);
 
   afterAll(async () => {
+    if (server && projectId)
+      console.info(
+        `run starts (ms from the run's row to its first boundary completing): ${JSON.stringify(await runStarts({ server, projectId }))}; deployment installs: ${bun.deploymentInstalls().length}`,
+      );
     await Promise.all(workers.map((running) => running.stop()));
     await server?.shutdown();
     upstream?.closeAllConnections();
@@ -1360,4 +1368,17 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
     // The transcript stays readable; a reopened pull request starts fresh.
     expect((await answers(sessionId)).length).toBeGreaterThan(0);
   }, 120_000);
+
+  it("installed the deployment once on the control plane's machine, for all of its runs (ADR 0365)", async () => {
+    const runs = await server.catamorphic.core.db
+      .selectFrom("workflow_runs")
+      .select("deployment_artifact_id")
+      .where("project_id", "=", projectId)
+      .execute();
+    const artifacts = new Set(runs.map((run) => run.deployment_artifact_id));
+    // Every run had a sandbox of its own; only the first one installed.
+    expect(runs.length).toBeGreaterThan(10);
+    expect(artifacts.size).toBe(1);
+    expect(bun.deploymentInstalls()).toHaveLength(1);
+  });
 });

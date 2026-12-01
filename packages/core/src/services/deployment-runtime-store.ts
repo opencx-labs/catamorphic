@@ -40,6 +40,16 @@ export interface DeploymentRuntimeStore {
     artifactId: string;
     operation: (lock: { signal: AbortSignal }) => Promise<Result>;
   }): Promise<Result>;
+  /**
+   * Run `operation` as the only preparation of one deployment's copy on
+   * one machine (ADR 0365); `signal` aborts once that is no longer true.
+   * A second caller waits, and then finds the copy the first sealed.
+   */
+  withPreparationLock<Result>(args: {
+    machine: string;
+    key: string;
+    operation: (lock: { signal: AbortSignal }) => Promise<Result>;
+  }): Promise<Result>;
   findReusable(args: {
     artifactId: string;
   }): Promise<DeploymentRuntimeRecord | null>;
@@ -102,6 +112,25 @@ export class KyselyDeploymentRuntimeStore implements DeploymentRuntimeStore {
     return withReplicaClaim({
       db: this.db,
       name: `deployment-runtime:${this.bindingId}:${args.artifactId}`,
+      waitMs: RUNTIME_CREATION_WAIT_MS,
+      pollMs: 250,
+      operation: args.operation,
+    });
+  }
+
+  /**
+   * One preparation of a deployment's copy per machine across every
+   * replica and every run (ADR 0365): the claim names the machine and the
+   * copy, never the run, so two first runs of one deployment install once.
+   */
+  async withPreparationLock<Result>(args: {
+    machine: string;
+    key: string;
+    operation: (lock: { signal: AbortSignal }) => Promise<Result>;
+  }): Promise<Result> {
+    return withReplicaClaim({
+      db: this.db,
+      name: `prepared-deployment:${args.machine}:${args.key}`,
       waitMs: RUNTIME_CREATION_WAIT_MS,
       pollMs: 250,
       operation: args.operation,

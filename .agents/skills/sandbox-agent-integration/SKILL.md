@@ -69,6 +69,15 @@ createCatamorphic({ sandboxProvider, environmentProvider, /* ... */ });
   snapshot (ADR 0142), installs its workspace dependencies, and applies the
   parser transform to that copy only. Plugin payloads land under
   `node_modules/<packageName>/` via `uploadPluginPayloads`.
+- A run on a worker-node Allocation has its own sandbox. Where the
+  provider lists `deployments.prepared`, that materialization happens once
+  per machine: the first run's sandbox installs and is sealed
+  (`preparedDeployments.seal`), and every run's sandbox is created with
+  `preparedDeployment: { mode: "start" }` and never installs (ADR 0365).
+  Nothing a sandbox does at that path may reach the sealed copy; a provider
+  that cannot guarantee it omits the capability. Never write a deployment's
+  directory after it is sealed, and keep what the runtime writes beside it
+  (`../runtime`, `../runs`).
 - Runs are queued in Postgres. The host starts
   `catamorphic.startExecutionWorker(...)` explicitly. Postgres stays
   authoritative for retries, pauses, child Runs, batch items, cancellation,
@@ -287,8 +296,11 @@ without exercising the actual CLI.
 - Capacity returns only after physical cleanup succeeds. Heartbeat expiry is
   never proof that a VM stopped; keep cleanup independent of heartbeats and
   keep the operator recovery path for ambiguous create/destroy outcomes.
-- Requested limits must reach sandbox creation, including through client
-  runner RPC. Native CLI paths do not gain limits by declaring them.
+- The Allocation's ceiling (ADR 0362: `requirements.limits` fixed at
+  placement, else its reservation) must reach sandbox creation as
+  `CreateSandboxOpts.resources`, including through client runner RPC; the
+  reservation stays with the Allocation. Native CLI paths do not gain limits
+  by declaring them.
 - Durable workflow waits retire the root's Allocation with reason `idle` once
   no sharing child or batch compute is runnable and all invocations/jobs ended
   (ADR 0289). Existing node cleanup returns capacity only after destruction.

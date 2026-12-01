@@ -419,11 +419,15 @@ jobs:
       - name: Real container sandboxes under gVisor
         env:
           WORK_TEST_CONTAINER: "1"
-        run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/container --config ../../vitest.config.ts src/__tests__/sandbox-provider.container.test.ts src/__tests__/separate-commands.container.test.ts
+        run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/container --config ../../vitest.config.ts src/__tests__/sandbox-provider.container.test.ts src/__tests__/separate-commands.container.test.ts src/__tests__/prepared-deployments.container.test.ts
       - name: A workspace saved and restored under gVisor
         env:
           WORK_TEST_CONTAINER: "1"
         run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/core --config ../../vitest.config.ts src/__tests__/workspace-save.container.test.ts
+      - name: A sign-in made in the Environment's image under gVisor
+        env:
+          WORK_TEST_CONTAINER: "1"
+        run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/work-server --config ../../vitest.config.ts --pool=forks src/workers/sign-in-image.container.test.ts
       # After Docker's restart above, which would stop a service container.
       # The image `bun run test` pins (scripts/test-postgres.ts).
       - name: Disposable Postgres
@@ -438,6 +442,11 @@ jobs:
           done
           docker logs work-test-postgres
           exit 1
+      - name: A workspace container's ceiling under gVisor
+        env:
+          WORK_TEST_CONTAINER: "1"
+          DATABASE_URL: postgresql://catamorphic:catamorphic@127.0.0.1:5432/catamorphic
+        run: bun scripts/tool-runtime.ts vitest --tool-cwd packages/core --config ../../vitest.config.ts src/__tests__/workspace-limits.container.test.ts
       # The review images the end-to-end run builds, and the CA they trust,
       # kept by what decides them (the pack's Dockerfile, the test's changes
       # to it in review-images.ts, the pinned Claude Code), not by the test:

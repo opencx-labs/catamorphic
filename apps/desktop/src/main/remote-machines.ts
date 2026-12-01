@@ -2,9 +2,12 @@ import {
   type HarnessSignIn,
   type HarnessSignInState,
   type HarnessSignInStatus,
+  type MachineStarting,
   type RemoteMachine,
   remoteMachineState,
   SIGN_IN_HARNESS_NAMES,
+  SIGN_IN_HARNESSES,
+  type SignInEnvironmentChoice,
   type SignInHarness,
 } from "../shared/remote-machines.js";
 
@@ -16,13 +19,19 @@ import {
  * request body and nowhere else: no error here repeats it.
  */
 
-/** One JSON request to the member's machines on the project's server. */
-export type RemoteMachinesRequest = (input: {
+/**
+ * One JSON request to the member's machines on the project's server, and
+ * the project's id there, which names its Environments (ADR 0363).
+ */
+export type RemoteMachinesRequest = ((input: {
   method: "GET" | "POST" | "DELETE";
-  /** Below `/work/me/machines`; `""` for the list. */
+  /** Below `/work/me/machines`; `""` for the list, with any query. */
   path: string;
   body?: unknown;
-}) => Promise<{ status: number; body: unknown }>;
+}) => Promise<{ status: number; body: unknown }>) & {
+  /** The project's id on its server; absent once it is no longer linked. */
+  project?: string;
+};
 
 const UNREACHABLE = "The project's server could not be reached.";
 const SIGN_IN_AGAIN = "Sign in to this project's server again.";
@@ -49,7 +58,11 @@ interface Target {
 export async function listRemoteMachines(input: {
   request: RemoteMachinesRequest;
 }): Promise<RemoteMachine[] | null> {
-  const response = await send(input.request, { method: "GET", path: "" });
+  const { project } = input.request;
+  const response = await send(input.request, {
+    method: "GET",
+    path: project ? `?project=${encodeURIComponent(project)}` : "",
+  });
   if (response.status === 404) return null;
   if (response.status !== 200) throw new Error(failure(response));
   const machines = field(response.body, "machines");
@@ -70,25 +83,54 @@ export async function listRemoteMachines(input: {
           "claude-code": signInState(machine, "claude-code"),
           codex: signInState(machine, "codex"),
         },
+        environments: readEnvironments(field(machine, "environments")),
+        made: Object.fromEntries(
+          SIGN_IN_HARNESSES.flatMap((harness) => {
+            const [made] = readEnvironments([
+              field(field(machine, "made"), harness),
+            ]);
+            return made ? [[harness, made]] : [];
+          }),
+        ),
       },
     ];
   });
 }
 
+/** The Environments a server named, as far as they are readable. */
+function readEnvironments(value: unknown): SignInEnvironmentChoice[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): SignInEnvironmentChoice[] => {
+    const name = field(entry, "environment") ?? field(entry, "name");
+    const image = field(entry, "image");
+    return typeof name === "string"
+      ? [{ name, image: typeof image === "string" ? image : null }]
+      : [];
+  });
+}
+
 /**
- * Start a harness's own sign-in on one of the member's machines. A 409 is
- * either the machine being offline (`machine_offline`) or the machine
- * refusing a login (`sign_in_refused`, such as another person's sign-in
- * already there); either way the server's words say which.
+ * Start a harness's own sign-in on one of the member's machines, made with
+ * the image of the project Environment named (ADR 0363). A machine that is
+ * stopped answers that it is starting; the caller begins again once it
+ * serves. A 409 is the machine being offline (`machine_offline`), the
+ * machine refusing a login (`sign_in_refused`, such as another person's
+ * sign-in already there), or the Environment not allowing it
+ * (`environment_refused`); the server's words say which.
  */
 export async function beginHarnessSignIn(
-  input: Target,
-): Promise<HarnessSignIn> {
+  input: Target & { environment: string },
+): Promise<HarnessSignIn | MachineStarting> {
   const { name } = SIGN_IN_HARNESS_NAMES[input.harness];
+  const { project } = input.request;
+  if (!project)
+    throw new Error("This project is no longer linked to its server.");
   const response = await send(input.request, {
     method: "POST",
     path: `${harnessPath(input)}/sign-in`,
+    body: { project, environment: input.environment },
   });
+  if (response.status === 202) return { state: "starting" };
   // A server without the route for this harness answers with its
   // framework's own words, which say nothing to a person.
   if (response.status === 404)
@@ -102,7 +144,9 @@ export async function beginHarnessSignIn(
         409:
           field(response.body, "code") === "machine_offline"
             ? "This machine is not connected right now."
-            : `This machine would not start a ${name} sign-in.`,
+            : field(response.body, "code") === "environment_refused"
+              ? `That Environment cannot make a ${name} sign-in.`
+              : `This machine would not start a ${name} sign-in.`,
         502: `${name} could not start a sign-in on this machine.`,
       }),
     );

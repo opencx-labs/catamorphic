@@ -21,7 +21,7 @@ alwaysApply: false
 2. Triggering enqueues work in Postgres and returns the Run. Hosts start workers explicitly with `catamorphic.startExecutionWorker(...)`; constructing the SDK or plugin never starts one.
 3. The run coordinator advances the ordered boundary and batch scopes on that one Run row.
 4. A boundary is one atomic retry scope. A batch owns paged source, per-item replay and retry, optional `defineBatchStep` coalescing inside `process`, and optional sink finalization.
-5. Deployment runtimes use warm, deployment-scoped supervisors that dispatch isolated Bun Workers. Environment values travel through provider execution options, never shell assignments. Sequenced runtime events update Postgres transactionally.
+5. Deployment runtimes use warm, deployment-scoped supervisors that dispatch isolated Bun Workers. Environment values travel through provider execution options, never shell assignments. Sequenced runtime events update Postgres transactionally. Runs on a static binding share one runtime per deployment; a run on a worker-node Allocation has its own sandbox, which starts from the machine's prepared copy of the deployment where the provider lists `deployments.prepared` (ADR 0365: one install per machine, sealed, then read only or cloned for every run).
 6. Public APIs expose capabilities, never execution categories. `stage` and internal job kinds stay private.
 
 ## What each execution sees
