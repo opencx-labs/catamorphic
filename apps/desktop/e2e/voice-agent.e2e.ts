@@ -353,11 +353,14 @@ async function talk(
         // A slow device: it opens no sooner than its delay, and not before
         // the processor exists. Capture that waited for the device before
         // making its processor never gets one, and the hold never ends.
-        if (hold)
+        if (hold) {
+          window.__captureHolding = true;
           await Promise.all([
             new Promise(resolve => setTimeout(resolve, hold.delayMs)),
             hold.processor,
           ]);
+          window.__captureHolding = false;
+        }
         const stream = await getUserMedia(...args);
         stages.inputOpenedAt = Date.now();
         window.__captureOrder.push('inputOpened');
@@ -397,6 +400,7 @@ async function talk(
     window.__captureStages = {};
     window.__captureOrder = [];
     window.__captureProcessorCreated = undefined;
+    window.__captureHolding = false;
     window.__captureDeviceHold = ${deviceOpeningDelayMs} > 0
       ? {
           delayMs: ${deviceOpeningDelayMs},
@@ -433,7 +437,7 @@ async function talk(
       button:mic()?.getBoundingClientRect().toJSON()
     };`);
       const capture = await captureProbe.eval(
-        "({ stages: window.__captureStages, order: window.__captureOrder, deviceHeld: window.__captureDeviceHold !== null })",
+        "({ stages: window.__captureStages, order: window.__captureOrder, stillHeldForProcessor: window.__captureHolding === true })",
       );
       throw new Error(
         `${String(cause)}; held input: ${JSON.stringify({ detail, capture })}`,
