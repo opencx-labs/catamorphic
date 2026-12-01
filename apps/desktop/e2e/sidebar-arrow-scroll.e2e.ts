@@ -218,7 +218,32 @@ it("follows the ring at the upper edge and when only the outer panel scrolls", a
     { id: "files", source: "work:files", height: 1120, collapsed: false },
   ]);
   await app.reload();
+  // Where the list and what is above it were, frame by frame, from here to
+  // the press: kept with the diagnostics, and in the error of a list that
+  // is not where it was measured.
+  await app.eval(`(()=>{
+    const trace=[];window.__arrowOuter=trace;let last='';const since=performance.now();
+    window.__arrowMark=(what)=>trace.push({ms:Math.round(performance.now()-since),mark:what});
+    const frame=()=>{
+      if(window.__arrowOuter!==trace)return;
+      const view=${viewport},own=document.querySelector('${section}'),panel=view?.closest('.sidebar-tab-panel');
+      if(view&&own&&panel){
+        const skeleton=own.querySelector('.sidebar-skeleton')?.closest('[data-collapsible]');
+        const state={top:Math.round(view.getBoundingClientRect().top*100)/100,height:view.clientHeight,rows:view.querySelectorAll('[data-tree-id]').length,
+          skeleton:skeleton?skeleton.dataset.collapsible+' '+Math.round(skeleton.getBoundingClientRect().height):null,
+          alert:own.querySelector('[role="alert"]')?.textContent??null,panel:panel.scrollTop,
+          moving:panel.getAnimations({subtree:true}).filter(a=>a.playState==='running'&&a.effect?.getTiming().iterations!==Infinity).length};
+        const key=JSON.stringify(state);
+        if(key!==last){last=key;trace.push({ms:Math.round(performance.now()-since),...state});if(trace.length>240)trace.splice(0,trace.length-240);}
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);return true;
+  })()`);
+  const mark = (what: string) =>
+    app.eval(`window.__arrowMark(${JSON.stringify(what)});true`);
   await ready(1120, true);
+  await mark("ready");
   await place(0);
   await app.eval(`${viewport}.closest('.sidebar-tab-panel').scrollTop=0`);
   try {
@@ -226,19 +251,61 @@ it("follows the ring at the upper edge and when only the outer panel scrolls", a
     // nudged down so the row after it crosses that edge by half a row. A
     // row picked by rounding alone could cross it by a fraction of a pixel
     // in some window sizes (the macOS runner's), which scrolls nothing.
-    const edge = await app.eval<number>(
-      `(()=>{const view=${viewport},panel=view.closest('.sidebar-tab-panel'),section=document.querySelector('${section}'),padding=parseFloat(getComputedStyle(panel).scrollPaddingBottom)||0;
-        const bound=panel.getBoundingClientRect().top+panel.clientTop+panel.clientHeight-padding,top=view.getBoundingClientRect().top;
+    //
+    // Measured where the list rests: the same reading twice, a moment
+    // apart, with nothing in the panel moving. One reading was taken once
+    // with the list 74 px below its place (Linux CI: row 16 chosen where
+    // the resting list gives 18), so by the press the next row fitted and
+    // the panel had nothing to scroll.
+    const geometry = `(()=>{const view=${viewport},panel=view.closest('.sidebar-tab-panel'),section=document.querySelector('${section}'),padding=parseFloat(getComputedStyle(panel).scrollPaddingBottom)||0;
+        const bound=panel.getBoundingClientRect().top+panel.clientTop+panel.clientHeight-padding;
+        // Where the list starts without the nudge.
+        const top=view.getBoundingClientRect().top-(parseFloat(section.style.marginTop)||0);
         let edge=Math.floor((bound-top)/28)-1,shift=bound+14-(top+(edge+2)*28);
         if(shift<0){edge-=1;shift+=28}
-        section.style.marginTop=shift+'px';
-        return edge})()`,
+        return {edge,shift,top,bound}})()`;
+    const outerState = `(()=>{const view=${viewport},panel=view.closest('.sidebar-tab-panel'),section=document.querySelector('${section}');
+        return {measured:window.__arrowEdge??null,now:${geometry},nudge:section.style.marginTop,active:document.activeElement?.dataset?.treeId??null,
+          trace:(window.__arrowOuter??[]).slice(-40)}})()`;
+    await app.eval("window.__arrowEdge=undefined;true");
+    const { edge } = await app.waitFor<{ edge: number }>(
+      `(()=>{const now=${geometry},last=window.__arrowEdge;window.__arrowEdge=now;
+        const view=${viewport},panel=view.closest('.sidebar-tab-panel');
+        document.querySelector('${section}').style.marginTop=now.shift+'px';
+        const still=panel.getAnimations({subtree:true}).every(a=>a.playState!=='running'||a.effect?.getTiming().iterations===Infinity);
+        return still&&!!last&&last.edge===now.edge&&Math.abs(last.top-now.top)<0.5&&Math.abs(last.bound-now.bound)<0.5&&now})()`,
+      { label: "the list at rest in its panel", explain: outerState },
     );
+    await mark(`edge ${edge}`);
     for (let i = 0; i < edge; i++) await app.press("ArrowDown");
     await settle();
     expect(await app.eval("document.activeElement?.dataset.treeId")).toBe(
       `item-${String(edge).padStart(2, "0")}.txt`,
     );
+    // What the press needs: the next row half across the panel's edge now,
+    // not when it was measured.
+    await app.waitFor(
+      `(()=>{const view=${viewport},panel=view.closest('.sidebar-tab-panel'),padding=parseFloat(getComputedStyle(panel).scrollPaddingBottom)||0;
+        const bound=panel.getBoundingClientRect().top+panel.clientTop+panel.clientHeight-padding,next=${row(edge + 1)};
+        return !!next&&Math.abs(next.getBoundingClientRect().bottom-bound-14)<1})()`,
+      {
+        label: "the next row half across the panel's lower edge",
+        explain: outerState,
+      },
+    );
+    await mark("press");
+    if (artifacts)
+      fs.writeFileSync(
+        path.join(artifacts, "sidebar-arrow-outer.json"),
+        JSON.stringify(
+          // Taking it ends the recording.
+          await app.eval(
+            "(()=>{const trace=window.__arrowOuter;window.__arrowOuter=undefined;return trace})()",
+          ),
+          null,
+          2,
+        ),
+      );
     const start = await app.eval<{ panel: number; ring: number }>(sample);
     await observe();
     await app.press("ArrowDown");
