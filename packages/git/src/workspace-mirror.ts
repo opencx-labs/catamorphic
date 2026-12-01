@@ -11,6 +11,7 @@ import {
   TRANSFER_TIMEOUT_MS,
   wasStopped,
 } from "./native-git.js";
+import { revisionThenPaths } from "./ref-names.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -361,7 +362,7 @@ export async function moveCheckoutBase(opts: {
   if (opts.update === "reset") {
     await nativeGit(
       opts.repoPath,
-      ["reset", "--quiet", "--hard", "--end-of-options", opts.to],
+      ["reset", "--quiet", "--hard", ...revisionThenPaths(opts.to)],
       undefined,
       budget,
     );

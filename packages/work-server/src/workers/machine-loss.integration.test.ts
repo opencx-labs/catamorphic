@@ -601,6 +601,10 @@ it.skipIf(!process.env.DATABASE_URL)(
           user: fleet.userId,
         }),
       ]);
+      // The waiting turn has started the machine. From here the plan keeps it
+      // running: once that turn settles the plan above would stop the machine
+      // again, and the workspace read below could already be stopped anew.
+      await fleet.plan(() => [desk]);
 
       const resumed = await fleet.worker({ name, dir: worker.dataDir });
       expect(
@@ -628,6 +632,9 @@ it.skipIf(!process.env.DATABASE_URL)(
       ])
         expect(phases).not.toContain(phase);
       expect(creates(fleet.platform)).toHaveLength(1);
+      expect(fleet.platform.filter((event) => event.kind === "stop")).toEqual([
+        { kind: "stop", name },
+      ]);
       expect(
         await fleet.db
           .selectFrom("placement_waits")

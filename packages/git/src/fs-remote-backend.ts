@@ -122,8 +122,29 @@ export class FsRemoteBackend implements RemoteBackend {
 export class FsOriginRepo implements OriginRepo {
   constructor(readonly gitdir: string) {}
 
+  /**
+   * The id a ref names now, or null when there is no such ref. Asked of the
+   * repository's long-lived reader, so a lookup starts no Git: every
+   * workflow invocation makes several (which draft, which `main`), and a
+   * process for each cost a batch four starts an item. The reader resolves
+   * the name when it is asked, as `git rev-parse` would, so it sees a ref
+   * that moved, was packed, was deleted or was made after it started.
+   *
+   * Git answers by itself, as before, where the reader cannot say the
+   * same: a full id (named back whether or not its object is here), and a
+   * lookup the reader failed (it was closed, or its Git stopped). What the
+   * reader calls missing is a ref that is not there: Git writes no ref to
+   * an object the repository lacks.
+   */
   async resolveRef(ref: string): Promise<string | null> {
     assertResolvableRef(ref);
+    if (!isObjectId(ref)) {
+      const asked = await objectHeader({ gitdir: this.gitdir, name: ref }).then(
+        (answer) => ({ oid: answer?.oid ?? null }),
+        () => null,
+      );
+      if (asked) return asked.oid;
+    }
     return nativeGit(this.gitdir, [
       "rev-parse",
       "--verify",

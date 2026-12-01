@@ -21,7 +21,7 @@ import {
   publishFilesToOrigin,
 } from "./origin-draft.js";
 import { GitObjectCache } from "./origin-objects.js";
-import { assertObjectId } from "./ref-names.js";
+import { assertObjectId, revisionThenPaths } from "./ref-names.js";
 import {
   currentSessionWork,
   type SessionWork,
@@ -117,8 +117,7 @@ async function resetSessionCheckout(repoPath: string, commit: string) {
       "core.autocrlf=false",
       "reset",
       "--hard",
-      "--end-of-options",
-      commit,
+      ...revisionThenPaths(commit),
     ],
     undefined,
     { timeoutMs: CHECKOUT_TIMEOUT_MS },
