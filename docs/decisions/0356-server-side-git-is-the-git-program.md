@@ -42,7 +42,11 @@ chat. A copy or mirror whose lender is gone is rebuilt.
 **An origin on disk** (`FsRemoteBackend`, the Artifacts mirror) is a bare
 repository: `receive` is a fetch into it, refs move with `git update-ref`
 (atomic across processes), and single objects are read through one
-long-lived `git cat-file`.
+long-lived `git cat-file`. A ref is looked up by asking that reader too, not
+by a `git rev-parse` of its own: every workflow invocation looks up several,
+and a process for each is a fork of the server for each. The reader resolves
+a name when it is asked, so it sees refs as they are now; Git itself still
+answers a full id and a lookup the reader failed.
 
 **An origin in an object store keeps objects two ways.** Single objects under
 `objects/<id>`, as before: what drafts and small saves write, readable with
