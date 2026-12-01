@@ -21,9 +21,11 @@ import {
 import {
   createTestDatabase,
   enqueue as enqueueMessage,
+  oauthAccessToken,
   testExecutionSettings,
   testServerOptions,
 } from "../test-support.js";
+import { SignInStore } from "./sign-in-store.js";
 import { startWorkWorker } from "./worker-runtime.js";
 
 /*
@@ -147,6 +149,16 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
               desk: environment({ class: "desk" }),
               burst: environment({ class: "burst" }),
               bench: environment({ pool: "bench" }),
+              // A desk whose workspaces have a setup to run (ADR 0361).
+              kept: {
+                ...environment({ class: "desk" }),
+                setup: { command: "echo set up" },
+              },
+              // Where a member's own sign-in may be made (ADR 0363).
+              own: {
+                ...environment({ class: "desk" }),
+                personalCredentials: true,
+              },
             },
             defaultEnvironment: "desk",
           }),
@@ -154,7 +166,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
             version: 1,
             name: "Member",
             agents: ["*"],
-            environments: ["desk", "burst", "bench"],
+            environments: ["desk", "burst", "bench", "kept", "own"],
           }),
         },
       },
@@ -194,6 +206,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
 
     await run({
       root,
+      server: live,
       db,
       platform,
       projectId: project.id,
@@ -203,7 +216,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
         await operator("POST", "/machines/plan");
       },
       operator,
-      worker: async ({ name, code, dir }) => {
+      worker: async ({ name, code, dir, path: searchPath }) => {
         const state = { down: false };
         const log: string[] = [];
         const fetchThrough: Fetch = async (input, init) => {
@@ -216,7 +229,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
           dataDir,
           ...(code ? { enrollmentCode: code } : {}),
           execution: testExecutionSettings({
-            PATH: process.env.PATH,
+            PATH: searchPath ?? process.env.PATH,
             WORK_MAX_WORKSPACES: "4",
           }),
           fetch: fetchThrough,
@@ -316,6 +329,28 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
         sessions.releaseIdleWorkspaces({
           now: new Date(Date.now() + 60 * 60_000),
         }),
+      close: async (sessionId) => {
+        await sessions.close(member, project.id, sessionId);
+      },
+      phases: async (turnId) => {
+        const attempts = await db
+          .selectFrom("agent_turn_attempts")
+          .select("phases")
+          .where("turn_id", "=", turnId)
+          .execute();
+        return attempts.flatMap((attempt) =>
+          Array.isArray(attempt.phases)
+            ? attempt.phases.flatMap((entry: unknown) =>
+                typeof entry === "object" &&
+                entry !== null &&
+                "phase" in entry &&
+                typeof entry.phase === "string"
+                  ? [entry.phase]
+                  : [],
+              )
+            : [],
+        );
+      },
       allocations: (sessionId) =>
         db
           .selectFrom("execution_allocations")
@@ -365,6 +400,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
 
 interface Fleet {
   root: string;
+  server: WorkServer;
   db: WorkServer["catamorphic"]["core"]["db"];
   /** Every call the platform received, in order. */
   platform: PlatformEvent[];
@@ -379,7 +415,13 @@ interface Fleet {
     payload?: unknown,
   ): Promise<Record<string, unknown>>;
   /** Start a worker process and wait until it serves. */
-  worker(args: { name: string; code?: string; dir?: string }): Promise<{
+  worker(args: {
+    name: string;
+    code?: string;
+    dir?: string;
+    /** The machine's own `PATH`, where its CLIs are. */
+    path?: string;
+  }): Promise<{
     dataDir: string;
     log: string[];
     unplug(): void;
@@ -396,6 +438,10 @@ interface Fleet {
     timeout?: number,
   ): Promise<{ status: string; content: string }>;
   releaseIdle(): Promise<number>;
+  /** The member closes the chat. */
+  close(sessionId: string): Promise<void>;
+  /** The phases every attempt of a turn recorded (ADR 0354). */
+  phases(turnId: string): Promise<string[]>;
   allocations(sessionId: string): Promise<
     Array<{
       id: string;
@@ -434,8 +480,11 @@ async function workerRow(fleet: Fleet, name: string) {
   );
 }
 
+/** A chat's workspace Allocations, newest last, as the database has them. */
+type AllocationRow = Awaited<ReturnType<Fleet["allocations"]>>[number];
+
 it.skipIf(!process.env.DATABASE_URL)(
-  "stops only after saving a live chat, then resumes the same worker for the waiting turn",
+  "stops with a quiet chat's workspace saved and kept, and the next turn wakes it on the same machine and sandbox without checkout or setup",
   () =>
     fleet(async (fleet) => {
       const name = "desk-ada";
@@ -444,73 +493,261 @@ it.skipIf(!process.env.DATABASE_URL)(
         for: [{ user: fleet.userId }],
         labels: { class: "desk" },
       };
+      const seen: { work: MachinePlanFacts["work"] } = { work: [] };
       await fleet.plan(() => [desk]);
       const [create] = creates(fleet.platform);
       if (!create?.code) throw new Error("No worker enrollment");
       const worker = await fleet.worker({ name, code: create.code });
-      const original = await fleet.db
-        .selectFrom("worker_nodes")
-        .select("lease_token")
-        .where("id", "=", `worker.${name}`)
-        .executeTakeFirstOrThrow();
       const credential = await fs.readFile(
         path.join(worker.dataDir, "worker-credential"),
       );
-      const chat = await fleet.chat("desk");
-      const saved = await fleet.settled(
-        await fleet.send(chat, "write-file note.txt saved-before-stop"),
+      const chat = await fleet.chat("kept");
+      const first = await fleet.send(chat, "write-file note.txt kept-at-stop");
+      expect((await fleet.settled(first)).status).toBe("completed");
+      // A new workspace: made, checked out, set up.
+      expect(await fleet.phases(first)).toEqual(
+        expect.arrayContaining([
+          "sandbox.create",
+          "workspace.checkout",
+          "setup.environment",
+        ]),
       );
-      expect(saved.status, saved.content).toBe("completed");
+      const [placed] = await fleet.allocations(chat);
+      if (!placed?.sandbox_provider_id) throw new Error("No sandbox");
 
-      await fleet.plan(({ work }) => [
-        {
-          ...desk,
-          state: work.some((entry) => entry.user === fleet.userId)
-            ? "running"
-            : "stopped",
-        },
-      ]);
-      expect(fleet.platform.some((event) => event.kind === "stop")).toBe(false);
-      expect(await fleet.releaseIdle()).toBe(1);
-      await expect
-        .poll(async () => (await workerRow(fleet, name))?.state, {
-          timeout: 30_000,
-        })
-        .toBe("stopped");
-      await worker.stop();
-
-      const waiting = await fleet.send(chat, "run cat note.txt");
+      // A turn at work keeps the machine running, whatever the plan wants.
+      const busy = await fleet.send(chat, "run sleep 6");
       await expect
         .poll(
           async () =>
             (
               await fleet.db
-                .selectFrom("placement_waits")
-                .select("machine")
-                .where("root_workload_id", "=", chat)
-                .executeTakeFirst()
-            )?.machine,
+                .selectFrom("agent_turns")
+                .select("status")
+                .where("id", "=", busy)
+                .executeTakeFirstOrThrow()
+            ).status,
+          { timeout: 30_000, interval: 100 },
+        )
+        .toBe("running");
+      await fleet.plan((facts) => {
+        seen.work = facts.work;
+        return [
+          {
+            ...desk,
+            state: facts.work.some((entry) => entry.user === fleet.userId)
+              ? "running"
+              : "stopped",
+          },
+        ];
+      });
+      expect(await workerRow(fleet, name)).toMatchObject({
+        state: "serving",
+        quietSince: null,
+        holding: { workspaces: 1, stopped: 0 },
+        notice: expect.stringContaining("quiet"),
+      });
+      expect(fleet.platform.some((event) => event.kind === "stop")).toBe(false);
+      expect((await fleet.settled(busy)).status).toBe("completed");
+
+      // Quiet now: the machine stops with the workspace saved and kept.
+      // Idle release is not what gave anything back.
+      await expect
+        .poll(async () => (await workerRow(fleet, name))?.state, {
+          timeout: 60_000,
+        })
+        .toBe("stopped");
+      expect(fleet.platform.filter((event) => event.kind === "stop")).toEqual([
+        { kind: "stop", name },
+      ]);
+      expect(await fleet.allocations(chat)).toEqual([
+        expect.objectContaining<Partial<AllocationRow>>({
+          id: placed.id,
+          status: "stopped",
+          sandbox_provider_id: placed.sandbox_provider_id,
+          freed: false,
+        }),
+      ]);
+      expect(await workerRow(fleet, name)).toMatchObject({
+        holding: { workspaces: 0, stopped: 1 },
+        notice: null,
+      });
+      expect(await fleet.releaseIdle()).toBe(0);
+      await worker.stop();
+
+      // The next message waits for that machine by name, and the plan
+      // resumes it.
+      const waiting = await fleet.send(chat, "run cat note.txt");
+      await expect
+        .poll(
+          async () =>
+            await fleet.db
+              .selectFrom("placement_waits")
+              .select(["machine", "worker_node_id", "reason"])
+              .where("root_workload_id", "=", chat)
+              .executeTakeFirst(),
           { timeout: 30_000 },
         )
-        .toEqual({ name, state: "resuming" });
+        .toEqual({
+          machine: { name, state: "resuming" },
+          worker_node_id: `worker.${name}`,
+          reason: "unavailable",
+        });
+      expect(seen.work).toEqual([
+        expect.objectContaining({
+          id: chat,
+          machine: name,
+          reason: "unavailable",
+          user: fleet.userId,
+        }),
+      ]);
+      // The waiting turn has started the machine. From here the plan keeps it
+      // running: once that turn settles the plan above would stop the machine
+      // again, and the workspace read below could already be stopped anew.
+      await fleet.plan(() => [desk]);
 
       const resumed = await fleet.worker({ name, dir: worker.dataDir });
       expect(
         await fs.readFile(path.join(resumed.dataDir, "worker-credential")),
       ).toEqual(credential);
-      const next = await fleet.db
-        .selectFrom("worker_nodes")
-        .select("lease_token")
-        .where("id", "=", `worker.${name}`)
-        .executeTakeFirstOrThrow();
-      expect(next.lease_token).not.toBe(original.lease_token);
       expect(await fleet.settled(waiting)).toEqual({
         status: "completed",
-        content: expect.stringContaining("saved-before-stop"),
+        content: expect.stringContaining("kept-at-stop"),
       });
+      // The same workspace, woken: no new Allocation or sandbox, no
+      // checkout, no restore, no setup.
+      expect(await fleet.allocations(chat)).toEqual([
+        expect.objectContaining<Partial<AllocationRow>>({
+          id: placed.id,
+          status: "active",
+          sandbox_provider_id: placed.sandbox_provider_id,
+        }),
+      ]);
+      const phases = await fleet.phases(waiting);
+      for (const phase of [
+        "sandbox.create",
+        "workspace.checkout",
+        "workspace.restore",
+        "setup.environment",
+      ])
+        expect(phases).not.toContain(phase);
       expect(creates(fleet.platform)).toHaveLength(1);
+      expect(fleet.platform.filter((event) => event.kind === "stop")).toEqual([
+        { kind: "stop", name },
+      ]);
+      expect(
+        await fleet.db
+          .selectFrom("placement_waits")
+          .select("root_workload_id")
+          .where("root_workload_id", "=", chat)
+          .executeTakeFirst(),
+      ).toBeUndefined();
     }),
-  150_000,
+  180_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a stopped workspace is released when its chat closes and retired with its machine, and its chat continues from the save made at the stop",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const plan: { desk: "running" | "stopped" | "gone" } = {
+        desk: "running",
+      };
+      const machines = () => [
+        ...(plan.desk === "gone"
+          ? []
+          : [
+              {
+                name,
+                for: [{ user: fleet.userId }],
+                labels: { class: "desk" },
+                state: plan.desk,
+              },
+            ]),
+        ...(plan.desk === "gone"
+          ? [
+              {
+                name: "desk-ada-next",
+                for: [{ user: fleet.userId }],
+                labels: { class: "desk" },
+              },
+            ]
+          : []),
+      ];
+      await fleet.plan(machines);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      const worker = await fleet.worker({ name, code: create.code });
+      const closing = await fleet.chat("desk");
+      const kept = await fleet.chat("desk");
+      for (const [chat, text] of [
+        [closing, "write-file a.txt closing"],
+        [kept, "write-file b.txt saved-at-stop"],
+      ] as const)
+        expect((await fleet.settled(await fleet.send(chat, text))).status).toBe(
+          "completed",
+        );
+
+      plan.desk = "stopped";
+      await fleet.plan(machines);
+      await expect
+        .poll(async () => (await workerRow(fleet, name))?.state, {
+          timeout: 60_000,
+        })
+        .toBe("stopped");
+      await worker.stop();
+      for (const chat of [closing, kept])
+        expect(await fleet.allocations(chat)).toEqual([
+          expect.objectContaining({ status: "stopped", freed: false }),
+        ]);
+      // Idle release leaves stopped workspaces alone.
+      expect(await fleet.releaseIdle()).toBe(0);
+
+      // Closing a chat releases its stopped workspace; its machine
+      // destroys the sandbox when it serves again, or goes with it.
+      await fleet.close(closing);
+      expect(await fleet.allocations(closing)).toEqual([
+        expect.objectContaining({ status: "released", freed: false }),
+      ]);
+
+      // The plan destroys the stopped machine: what it kept is retired.
+      plan.desk = "gone";
+      await fleet.plan(machines);
+      await expect
+        .poll(
+          async () =>
+            fleet.platform.some(
+              (event) => event.kind === "destroy" && event.name === name,
+            ),
+          { timeout: 60_000 },
+        )
+        .toBe(true);
+      expect(await fleet.allocations(kept)).toEqual([
+        expect.objectContaining({
+          status: "released",
+          release_reason: "node_lost",
+          freed: true,
+        }),
+      ]);
+      expect(await fleet.allocations(closing)).toEqual([
+        expect.objectContaining({ status: "released", freed: true }),
+      ]);
+
+      // Its chat continues from the save made when the machine stopped.
+      const next = creates(fleet.platform).find(
+        (event) => event.name === "desk-ada-next",
+      );
+      if (!next?.code) throw new Error("No replacement enrollment");
+      await fleet.worker({ name: "desk-ada-next", code: next.code });
+      expect(
+        await fleet.settled(await fleet.send(kept, "run cat b.txt")),
+      ).toEqual({
+        status: "completed",
+        content: expect.stringContaining("saved-at-stop"),
+      });
+    }),
+  180_000,
 );
 
 it.skipIf(!process.env.DATABASE_URL)(
@@ -976,4 +1213,154 @@ it.skipIf(!process.env.DATABASE_URL)(
       expect(record.words).not.toContain(SANDBOX_UNKNOWN_ERROR);
     }),
   300_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a sign-in begun on a member's stopped machine starts it, and begins there once it serves (ADR 0363)",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const desk = {
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "desk" },
+      };
+      // The host's plan: the desk runs while its owner has waiting work.
+      await fleet.plan(({ work }) => [
+        {
+          ...desk,
+          state:
+            work.length === 0 ||
+            work.some((entry) => entry.user === fleet.userId)
+              ? "running"
+              : "stopped",
+        },
+      ]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      // The machine's own Codex: a login there runs it (no image).
+      const bin = path.join(fleet.root, "bin");
+      await fs.mkdir(bin, { recursive: true });
+      await fs.copyFile(
+        path.join(import.meta.dirname, "fake-codex-cli.ts"),
+        path.join(bin, "codex"),
+      );
+      await fs.chmod(path.join(bin, "codex"), 0o755);
+      const searchPath = `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
+      const worker = await fleet.worker({
+        name,
+        code: create.code,
+        path: searchPath,
+      });
+
+      // Nothing waits for it: it stops.
+      await fleet.plan(({ work }) => [
+        {
+          ...desk,
+          state: work.some((entry) => entry.user === fleet.userId)
+            ? "running"
+            : "stopped",
+        },
+      ]);
+      await expect
+        .poll(async () => (await workerRow(fleet, name))?.state, {
+          timeout: 30_000,
+        })
+        .toBe("stopped");
+      await worker.stop();
+
+      const token = await oauthAccessToken({
+        app: fleet.server.app,
+        username: "ada",
+        password: "correct horse battery staple",
+      });
+      const begin = () =>
+        fleet.server.app.inject({
+          method: "POST",
+          url: `/api/work/me/machines/worker.${name}/codex/sign-in`,
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          payload: JSON.stringify({
+            project: fleet.projectId,
+            environment: "own",
+          }),
+        });
+      const listed = await fleet.server.app.inject({
+        method: "GET",
+        url: `/api/work/me/machines?project=${fleet.projectId}`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(listed.json().machines).toEqual([
+        expect.objectContaining({
+          id: `worker.${name}`,
+          state: "stopped",
+          environments: [{ name: "own", image: null }],
+        }),
+      ]);
+
+      // Stopped: the sign-in waits for exactly this machine, which starts.
+      const starting = await begin();
+      expect(starting.statusCode, starting.body).toBe(202);
+      expect(starting.json()).toEqual({ state: "starting" });
+      const waits = await fleet.db
+        .selectFrom("sign_in_waits")
+        .select([
+          "machine",
+          "member",
+          "harness",
+          "environment_name",
+          sql<boolean>`expires_at > now() + interval '9 minutes' AND expires_at <= now() + interval '10 minutes'`.as(
+            "ten_minutes",
+          ),
+        ])
+        .execute();
+      expect(waits).toEqual([
+        {
+          machine: name,
+          member: fleet.userId,
+          harness: "codex",
+          environment_name: "own",
+          ten_minutes: true,
+        },
+      ]);
+      // As the plan reads it: work for exactly that machine.
+      const waiting = await new SignInStore({
+        db: fleet.db,
+        tenantId: SERVER_TENANT_ID,
+      }).waiting();
+      expect(waiting).toEqual([
+        expect.objectContaining({
+          kind: "sign-in",
+          machine: name,
+          user: fleet.userId,
+          project: fleet.projectId,
+          environment: "own",
+        }),
+      ]);
+      await fleet.operator("POST", "/machines/plan");
+      await expect
+        .poll(
+          () => fleet.platform.filter((event) => event.kind === "start").length,
+          { timeout: 30_000 },
+        )
+        .toBe(1);
+
+      // Serving again: the app begins once more, and the machine signs in.
+      await fleet.worker({ name, dir: worker.dataDir, path: searchPath });
+      const started = await begin();
+      expect(started.statusCode, started.body).toBe(201);
+      expect(started.json()).toMatchObject({ userCode: "TEST-12345" });
+      expect(
+        await fleet.db.selectFrom("sign_in_waits").select("id").execute(),
+      ).toEqual([]);
+      const cancelled = await fleet.server.app.inject({
+        method: "DELETE",
+        url: `/api/work/me/machines/worker.${name}/codex/sign-in/${started.json().attempt}`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(cancelled.statusCode).toBe(200);
+    }),
+  150_000,
 );

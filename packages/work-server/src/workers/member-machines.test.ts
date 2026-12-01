@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { createWorkServer, type WorkServer } from "../server.js";
+import {
+  createWorkServer,
+  SERVER_TENANT_ID,
+  type WorkServer,
+} from "../server.js";
 import { oauthAccessToken, testServerOptions } from "../test-support.js";
 import { listMachineSignIns, signInRoot } from "./sign-ins.js";
 
@@ -20,7 +24,11 @@ const CLAUDE_CODE = "TEST-CLAUDE-CODE#state";
 const PASSWORD = "correct horse battery staple";
 let root = "";
 let server: WorkServer;
+let projectId = "";
 const tokens: Record<"alice" | "bob", string> = { alice: "", bob: "" };
+
+/** What a sign-in names: the project Environment it is for (ADR 0363). */
+const forDev = () => ({ project: projectId, environment: "dev" });
 
 async function waitFor(check: () => Promise<boolean>, what: string) {
   const deadline = Date.now() + 30_000;
@@ -47,6 +55,11 @@ const call = (
     ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
   });
 
+const MadeSchema = z.strictObject({
+  project: z.string().nullable(),
+  environment: z.string(),
+  image: z.string().nullable(),
+});
 const MachinesSchema = z.object({
   machines: z.array(
     z.strictObject({
@@ -59,11 +72,22 @@ const MachinesSchema = z.object({
         "claude-code": z.enum(["signed-in", "signed-out"]),
         codex: z.enum(["signed-in", "signed-out"]),
       }),
+      made: z.strictObject({
+        "claude-code": MadeSchema.optional(),
+        codex: MadeSchema.optional(),
+      }),
+      environments: z
+        .array(
+          z.strictObject({ name: z.string(), image: z.string().nullable() }),
+        )
+        .optional(),
     }),
   ),
 });
-const machines = async (as: "alice" | "bob") =>
-  MachinesSchema.parse((await call("GET", "", as)).json()).machines;
+const machines = async (as: "alice" | "bob", project?: string) =>
+  MachinesSchema.parse(
+    (await call("GET", project ? `?project=${project}` : "", as)).json(),
+  ).machines;
 
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "work-own-sign-in-"));
@@ -92,6 +116,56 @@ beforeAll(async () => {
   const secret = fs
     .readFileSync(path.join(root, "data", "operator-secret"), "utf8")
     .trim();
+  const project = await server.operatorApp.inject({
+    method: "POST",
+    url: "/_work/operator/projects",
+    headers: {
+      authorization: `Bearer ${secret}`,
+      "content-type": "application/json",
+    },
+    payload: JSON.stringify({
+      name: "own-sign-ins",
+      roles: [
+        {
+          slug: "engineer",
+          definition: {
+            version: 1,
+            name: "Engineer",
+            permissions: ["program:*"],
+            agents: ["*"],
+            workflows: ["*"],
+            apps: ["*"],
+            environments: ["*"],
+          },
+        },
+      ],
+      admission: {
+        mode: "invitation_only",
+        defaultRole: "engineer",
+        approvedDomains: [],
+      },
+    }),
+  });
+  expect(project.statusCode).toBe(201);
+  projectId = project.json().project.id;
+  // On a machine without images, a login runs with the machine's own CLI.
+  await server.catamorphic.core.deployment.deploy(
+    SERVER_TENANT_ID,
+    projectId,
+    "operator",
+    {
+      message: "An Environment for members' own sign-ins",
+      files: {
+        ".work/project.json": JSON.stringify({
+          environments: {
+            dev: { workloads: ["agent"], personalCredentials: true },
+            plain: { workloads: ["agent"] },
+          },
+          defaultEnvironment: "dev",
+        }),
+      },
+    },
+  );
   for (const who of ["alice", "bob"] as const) {
     const user = await server.operatorApp.inject({
       method: "POST",
@@ -105,6 +179,7 @@ beforeAll(async () => {
         name: who,
         email: `${who}@example.test`,
         password: PASSWORD,
+        memberships: [{ projectId, roles: ["engineer"] }],
       }),
     });
     expect(user.statusCode).toBe(201);
@@ -131,7 +206,25 @@ describe("a single person's server holds their sign-ins (ADRs 0213, 0342)", () =
     expect(await machines("bob")).toEqual([own]);
     const id = encodeURIComponent(own?.id ?? "");
 
-    const started = await call("POST", `/${id}/codex/sign-in`, "alice");
+    // A sign-in names the Environment it is for; this project offers one.
+    expect((await machines("alice", projectId))[0]?.environments).toEqual([
+      { name: "dev", image: null },
+    ]);
+    expect(
+      (await call("POST", `/${id}/codex/sign-in`, "alice")).statusCode,
+    ).toBe(400);
+    const plain = await call("POST", `/${id}/codex/sign-in`, "alice", {
+      project: projectId,
+      environment: "plain",
+    });
+    expect(plain.statusCode).toBe(409);
+    expect(plain.json()).toMatchObject({ code: "environment_refused" });
+    const started = await call(
+      "POST",
+      `/${id}/codex/sign-in`,
+      "alice",
+      forDev(),
+    );
     expect(started.statusCode).toBe(201);
     expect(started.json()).toMatchObject({ userCode: "TEST-12345" });
     const attempt = `/${id}/codex/sign-in/${started.json().attempt}`;
@@ -148,12 +241,16 @@ describe("a single person's server holds their sign-ins (ADRs 0213, 0342)", () =
       "claude-code": "signed-out",
       codex: "signed-in",
     });
+    // It notes the Environment it was made in: no image, the machine's own.
+    expect((await machines("alice"))[0]?.made).toEqual({
+      codex: { project: projectId, environment: "dev", image: null },
+    });
 
     // Hers now: Bob is offered it no longer, and may not sign in on it.
     expect(await machines("bob")).toEqual([]);
-    expect((await call("POST", `/${id}/codex/sign-in`, "bob")).statusCode).toBe(
-      403,
-    );
+    expect(
+      (await call("POST", `/${id}/codex/sign-in`, "bob", forDev())).statusCode,
+    ).toBe(403);
     expect(
       listMachineSignIns(signInRoot(path.join(root, "data"))).map(
         (signIn) => signIn.member,
@@ -162,12 +259,18 @@ describe("a single person's server holds their sign-ins (ADRs 0213, 0342)", () =
 
     // Hers for Claude Code too: Bob may not sign in to that there either.
     expect(
-      (await call("POST", `/${id}/claude-code/sign-in`, "bob")).statusCode,
+      (await call("POST", `/${id}/claude-code/sign-in`, "bob", forDev()))
+        .statusCode,
     ).toBe(403);
 
     // Her Claude Code sign-in goes beside her Codex one. The machine runs
     // Claude Code's own login and hands back its link; it shows no code.
-    const claude = await call("POST", `/${id}/claude-code/sign-in`, "alice");
+    const claude = await call(
+      "POST",
+      `/${id}/claude-code/sign-in`,
+      "alice",
+      forDev(),
+    );
     expect(claude.statusCode).toBe(201);
     expect(claude.json()).toMatchObject({ expects: "code" });
     expect(claude.json()).not.toHaveProperty("userCode");

@@ -511,6 +511,14 @@ class FakeDeploymentRuntimeStore implements DeploymentRuntimeStore {
     return args.operation({ signal: this.lock.signal });
   }
 
+  async withPreparationLock<Result>(args: {
+    machine: string;
+    key: string;
+    operation: (lock: { signal: AbortSignal }) => Promise<Result>;
+  }): Promise<Result> {
+    return args.operation({ signal: this.lock.signal });
+  }
+
   get(runtimeId: string): DeploymentRuntimeRecord | null {
     return this.runtimes.get(runtimeId) ?? null;
   }

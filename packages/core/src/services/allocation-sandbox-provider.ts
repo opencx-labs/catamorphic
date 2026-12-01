@@ -12,7 +12,10 @@ import {
 } from "@catamorphic/sandbox";
 import { type Kysely, type RawBuilder, type SqlBool, sql } from "kysely";
 import { cacheMounts } from "./cache-mounts.js";
-import type { ExecutionAllocation } from "./execution-allocations-service.js";
+import {
+  type ExecutionAllocation,
+  sandboxResourcesOf,
+} from "./execution-allocations-service.js";
 import { PLACEMENT_FREE_JOB_KINDS } from "./execution-jobs-service.js";
 import { retireAllocationWork } from "./node-recovery-service.js";
 import { RemoteSandboxUnknownError } from "./remote-operations.js";
@@ -182,9 +185,12 @@ export function allocationSandboxProvider(args: {
 }): SandboxProvider {
   const { db, allocation, provider } = args;
   const limits = allocation.policy.requirements.resources;
+  // Its ceiling, which placement fixed (ADR 0362); its reservation stays
+  // on the Allocation for admission.
+  const ceiling = sandboxResourcesOf(allocation.policy);
   const resources: SandboxResources = {
-    cpuMillis: limits?.cpuMillis,
-    memoryMb: limits?.memoryMb,
+    cpuMillis: ceiling.cpuMillis,
+    memoryMb: ceiling.memoryMb,
     // A limit only where the machine enforces it (microsandbox's root
     // disk); elsewhere admission reserved it and the machine measures
     // (ADR 0336).
@@ -228,7 +234,22 @@ export function allocationSandboxProvider(args: {
   };
   const create = async (opts: CreateSandboxOpts) => {
     const row = await requireActive();
-    if (row.sandbox_provider_id) {
+    // A sandbox takes its prepared deployment as it is made (ADR 0365).
+    // One the Allocation already has cannot be given it: a preparation a
+    // restart cut short, whose machine no longer knows what it was made
+    // for, would be installed into again and then refused at the seal. It
+    // is replaced, and the sandbox asked for is made.
+    if (row.sandbox_provider_id && opts.preparedDeployment)
+      await replaceAllocationSandbox({
+        db,
+        allocation,
+        provider,
+        sandboxId: row.sandbox_provider_id,
+        ...(args.workerLeaseToken
+          ? { workerLeaseToken: args.workerLeaseToken }
+          : {}),
+      });
+    else if (row.sandbox_provider_id) {
       const sandboxId = row.sandbox_provider_id;
       await healing(() => provider.startSandbox(sandboxId));
       return {
@@ -296,6 +317,7 @@ export function allocationSandboxProvider(args: {
   };
   const runtime = provider.deploymentRuntime;
   const processes = provider.processes;
+  const prepared = provider.preparedDeployments;
   const widenEgress = provider.widenEgress?.bind(provider);
   const widening = widenEgress
     ? allocationWidening({ allocation, widenEgress })
@@ -356,6 +378,17 @@ export function allocationSandboxProvider(args: {
               guard(opts.sandboxId, () => processes.listProcesses(opts)),
             writeProcessInput: (opts) =>
               guard(opts.sandboxId, () => processes.writeProcessInput(opts)),
+          },
+        }
+      : {}),
+    // The machine's prepared deployments (ADR 0365): only the Allocation's
+    // own sandbox seals one.
+    ...(prepared
+      ? {
+          preparedDeployments: {
+            has: (opts) => prepared.has(opts),
+            seal: (opts) => guard(opts.sandboxId, () => prepared.seal(opts)),
+            remove: (opts) => prepared.remove(opts),
           },
         }
       : {}),

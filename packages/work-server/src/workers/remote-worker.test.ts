@@ -282,8 +282,10 @@ describe("remote workers (ADR 0164)", () => {
       ),
     );
     expect(afterRestart.content).toContain(path.join(workerDir, "sandboxes"));
-    // The worker holds its credential, its key and sandboxes, nothing else.
+    // The worker holds its credential, its key and sandboxes, and the
+    // note of how long it ran that its cleanup counts, nothing else.
     expect(fs.readdirSync(workerDir).sort()).toEqual([
+      "running-time.json",
       "sandboxes",
       "sandboxes.json",
       "worker-credential",

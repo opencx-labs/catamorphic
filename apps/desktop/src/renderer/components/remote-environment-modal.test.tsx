@@ -9,7 +9,10 @@ import type {
   RemoteMachine,
   RemoteSignInState,
 } from "../../shared/remote-machines.js";
-import { HARNESS_SIGN_IN_POLL_MS } from "./harness-sign-in-dialog.js";
+import {
+  HARNESS_SIGN_IN_POLL_MS,
+  MACHINE_START_WAIT_MS,
+} from "./harness-sign-in-dialog.js";
 import { RemoteEnvironmentModal } from "./remote-environment-modal.js";
 
 const desktop = vi.hoisted(() => ({
@@ -295,6 +298,9 @@ describe("RemoteEnvironmentModal", () => {
   });
 });
 
+/** The project's one Environment that allows a member's own sign-in. */
+const DEV = { name: "dev", image: "ghcr.io/acme/dev:1" };
+
 function machine(
   overrides: Partial<Omit<RemoteMachine, "signIns">> & {
     codex?: RemoteSignInState;
@@ -310,6 +316,8 @@ function machine(
       "claude-code": claude ?? "signed-out",
       codex: codex ?? "signed-out",
     },
+    environments: [DEV],
+    made: {},
     ...rest,
   };
 }
@@ -473,7 +481,7 @@ describe("RemoteEnvironmentModal: your machines", () => {
     expect(section?.textContent).not.toMatch(/[–—]/);
   });
 
-  it("shows when a member's worker is stopped or resuming", async () => {
+  it("shows when a member's worker is stopped or resuming, and still signs in there", async () => {
     desktop.personalEnvironment.mockResolvedValue(view());
     desktop.remoteMachines.mockResolvedValue([
       machine({ name: "ada-parked", available: false, state: "stopped" }),
@@ -483,13 +491,136 @@ describe("RemoteEnvironmentModal: your machines", () => {
         available: false,
         state: "resuming",
       }),
+      machine({
+        id: "m-3",
+        name: "ada-off",
+        available: false,
+        state: "disabled",
+      }),
     ]);
     await render();
     expect(document.body.textContent).toContain("ada-parkedStopped");
     expect(document.body.textContent).toContain("ada-startingResuming");
+    // A stopped machine starts for a sign-in (ADR 0363).
+    expect(labelled("Sign in to Codex on ada-parked")?.disabled).toBe(false);
+    expect(labelled("Sign in to Codex on ada-starting")?.disabled).toBe(false);
+    expect(labelled("Sign in to Codex on ada-off")?.disabled).toBe(true);
     expect(
-      labelled("Sign in to Codex on ada-parked")?.dataset.disabledReason,
-    ).toBe("This machine is stopped");
+      labelled("Sign in to Codex on ada-off")?.dataset.disabledReason,
+    ).toBe("This machine is disabled");
+  });
+
+  it("starts a stopped machine for a sign-in, then continues it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    desktop.personalEnvironment.mockResolvedValue(view());
+    const stopped = machine({ available: false, state: "stopped" });
+    desktop.remoteMachines.mockResolvedValue([stopped]);
+    desktop.remoteHarnessSignIn
+      .mockResolvedValueOnce({ state: "starting" })
+      .mockResolvedValueOnce(codeFor("att-1"));
+    desktop.remoteHarnessSignInCancel.mockResolvedValue(undefined);
+    desktop.remoteHarnessSignInStatus.mockResolvedValue({ state: "waiting" });
+    await render();
+
+    await act(async () => labelled("Sign in to Codex on ada-devbox")?.click());
+    expect(signInDialog()?.textContent).toContain("Starting your machine");
+    expect(signInDialog()?.textContent).toContain(
+      "ada-devbox was stopped. The sign-in continues as soon as it is running",
+    );
+    expect(signInDialog()?.textContent).not.toMatch(/[–—]/);
+    // Still starting: it waits, and asks the machine nothing yet.
+    await advance(HARNESS_SIGN_IN_POLL_MS);
+    expect(desktop.remoteHarnessSignIn).toHaveBeenCalledTimes(1);
+    expect(signInDialog()?.textContent).toContain("Starting your machine");
+
+    // Serving: the sign-in begins again there, with the same Environment.
+    desktop.remoteMachines.mockResolvedValue([
+      machine({ available: true, state: undefined }),
+    ]);
+    await advance(HARNESS_SIGN_IN_POLL_MS);
+    expect(desktop.remoteHarnessSignIn).toHaveBeenCalledTimes(2);
+    expect(desktop.remoteHarnessSignIn).toHaveBeenLastCalledWith({
+      projectId: "project-1",
+      machineId: "m-1",
+      harness: "codex",
+      environment: "dev",
+    });
+    expect(code()?.querySelector('[aria-hidden="true"]')?.textContent).toBe(
+      "ABCD-1E2F3",
+    );
+  });
+
+  it("gives up on a machine that does not start in time", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    desktop.personalEnvironment.mockResolvedValue(view());
+    desktop.remoteMachines.mockResolvedValue([
+      machine({ available: false, state: "stopped" }),
+    ]);
+    desktop.remoteHarnessSignIn.mockResolvedValue({ state: "starting" });
+    await render();
+    await act(async () => labelled("Sign in to Codex on ada-devbox")?.click());
+    await advance(MACHINE_START_WAIT_MS + HARNESS_SIGN_IN_POLL_MS * 2);
+    expect(signInDialog()?.textContent).toContain(
+      "Your machine did not start in time. Try again.",
+    );
+    expect(desktop.remoteHarnessSignIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the member choose the Environment when more than one applies", async () => {
+    desktop.personalEnvironment.mockResolvedValue(view());
+    desktop.remoteMachines.mockResolvedValue([
+      machine({
+        environments: [DEV, { name: "gpu", image: "ghcr.io/acme/gpu:2" }],
+      }),
+      machine({ id: "m-2", name: "ada-plain", environments: [] }),
+    ]);
+    desktop.remoteHarnessSignInCancel.mockResolvedValue(undefined);
+    desktop.remoteHarnessSignIn.mockResolvedValue(codeFor("att-1"));
+    await render();
+    const select = document.body.querySelector<HTMLSelectElement>(
+      '[data-testid="remote-machine-environment"]',
+    );
+    expect(
+      Array.from(select?.options ?? [], (option) => option.textContent),
+    ).toEqual(["dev (ghcr.io/acme/dev:1)", "gpu (ghcr.io/acme/gpu:2)"]);
+    // Exactly one Environment needs no choice; none disables sign-in.
+    expect(
+      document.body.querySelectorAll(
+        '[data-testid="remote-machine-environment"]',
+      ),
+    ).toHaveLength(1);
+    const plain = labelled("Sign in to Codex on ada-plain");
+    expect(plain?.disabled).toBe(true);
+    expect(plain?.dataset.disabledReason).toBe(
+      "No Environment of this project allows your own sign-in on this machine",
+    );
+    await act(async () => {
+      if (!select) return;
+      select.value = "gpu";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => labelled("Sign in to Codex on ada-devbox")?.click());
+    expect(desktop.remoteHarnessSignIn).toHaveBeenCalledWith({
+      projectId: "project-1",
+      machineId: "m-1",
+      harness: "codex",
+      environment: "gpu",
+    });
+  });
+
+  it("says which Environment a sign-in was made in", async () => {
+    desktop.personalEnvironment.mockResolvedValue(view());
+    desktop.remoteMachines.mockResolvedValue([
+      machine({ codex: "signed-in", made: { codex: DEV } }),
+    ]);
+    await render();
+    expect(signInRow("codex")?.textContent).toContain(
+      "Codex signed in with dev",
+    );
+    // No native tooltip (the design lint): the Environment's name says it.
+    expect(signInRow("codex")?.querySelector("p")?.hasAttribute("title")).toBe(
+      false,
+    );
   });
 
   it("says when the list fails, and lists again on request", async () => {
@@ -522,6 +653,7 @@ describe("RemoteEnvironmentModal: your machines", () => {
       projectId: "project-1",
       machineId: "m-1",
       harness: "codex",
+      environment: "dev",
     });
     expect(signInOpen()).toBe(true);
     const dialog = signInDialog();
@@ -813,6 +945,7 @@ describe("RemoteEnvironmentModal: your machines", () => {
       projectId: "project-1",
       machineId: "m-1",
       harness: "claude-code",
+      environment: "dev",
     });
     const dialog = signInDialog();
     expect(

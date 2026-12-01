@@ -6,10 +6,11 @@ import { z } from "zod";
  * (`plan`) and makes the calls that touch its cloud (`create`, `destroy`,
  * `stop`, `start`, `describe`). Work sequences those calls (it records its
  * intent before each, repeats it until done, and never makes one machine
- * twice across replicas), enforces safety (nothing holding live work is
- * stopped or destroyed unless it is lost) and owns liveness, enrollment and
- * capacity. Everything here is plain data, so a plan can be tested without
- * a server.
+ * twice across replicas), enforces safety (nothing in use is stopped and
+ * nothing holding live work is destroyed unless it is lost; a machine
+ * stops with its quiet workspaces kept, ADR 0361) and owns liveness,
+ * enrollment and capacity. Everything here is plain data, so a plan can be
+ * tested without a server.
  */
 
 /**
@@ -81,6 +82,12 @@ export interface DesiredMachine {
    * its key from then on (its facts say whose it is), or drop it.
    */
   spare?: boolean;
+  /**
+   * The project that accounts for the machine (ADR 0364): its events are
+   * recorded for that project as well as the projects in `for`, so its
+   * workflows hear about its people's machines. It grants nobody access.
+   */
+  project?: string;
   /** Labels an Environment's `pool` selects on. */
   labels?: Readonly<Record<string, string>>;
   /** Default "running". "stopped" keeps the disk. */
@@ -102,6 +109,7 @@ export const DesiredMachineSchema = z.strictObject({
   name: MachineNameSchema,
   for: z.array(MachinePrincipalSchema).max(500).optional(),
   spare: z.boolean().optional(),
+  project: z.uuid().optional(),
   labels: MachineLabelsSchema.optional(),
   state: z.enum(["running", "stopped"]).optional(),
   options: z.record(z.string(), z.json()).optional(),
@@ -148,8 +156,9 @@ export const MachinePlanSchema = z
  * - `serving`: connected and taking work.
  * - `draining`: the plan no longer names it; it takes no new work and is
  *   destroyed once it holds none.
- * - `stopping`, `stopped`, `resuming`: its disk is kept; it offers no
- *   capacity until it serves again.
+ * - `stopping`, `stopped`, `resuming`: its disk is kept, and the quiet
+ *   workspaces it stopped with (ADR 0361); it offers no capacity until it
+ *   serves again.
  * - `unreachable`: it was serving and has not called since its lease lapsed.
  * - `lost`: unreachable for its limit; its work is retired.
  * - `disabled`: an operator disabled it; its work waits and it is never lost.
@@ -199,16 +208,34 @@ export interface MachineFacts {
   for: readonly MachinePrincipal[] | null;
   /** A spare no chat key has taken yet (ADR 0360). */
   spare: boolean;
+  /** The project that accounts for it, as the plan named it (ADR 0364). */
+  project: string | null;
   /** What it was prepared for, so a plan tells a warm machine from a cold one. */
   preparations: readonly MachinePreparation[];
   trusted: boolean;
   /** The options it was created with. */
   options: Readonly<Record<string, unknown>>;
   reason: string | null;
-  /** Live workspaces on it, and whose they are. */
-  holding: { workspaces: number; for: readonly MachinePrincipal[] };
-  /** Since when it has held no workspace while serving; null while it holds one or is not serving. */
-  idleSince: string | null;
+  /**
+   * Live workspaces on it and whose they are, and the stopped workspaces it
+   * keeps (ADR 0361): saved, their sandboxes stopped, each woken when its
+   * chat next works while the machine serves.
+   */
+  holding: {
+    workspaces: number;
+    stopped: number;
+    for: readonly MachinePrincipal[];
+  };
+  /**
+   * Since when nothing on it has been in use (ADR 0361), while it serves or
+   * drains: it holds no live workspace, or every one it holds is quiet (no
+   * turn queued, held or running in a chat working there, no terminal,
+   * preview or workflow command in the last two minutes, no preparation).
+   * Null while something is in use, or while it does not serve. A plan
+   * stops a machine quiet for long enough: Work stops its quiet workspaces
+   * with it and keeps them.
+   */
+  quietSince: string | null;
   /** When its worker last called; null before its first call. */
   lastSeenAt: string | null;
   /** What it offers, from its worker's own report; null before it first connected. */
@@ -249,12 +276,22 @@ export type MachineVerb =
   | "describe"
   | "onConnected";
 
+/**
+ * Minutes a sign-in begun on a stopped machine waits for it (ADR 0363):
+ * after this it is no reason for the machine to start.
+ */
+export const SIGN_IN_WAIT_MINUTES = 10;
+
 /** Work that has no machine yet. */
 export interface WaitingWork {
-  /** The chat's or run's id. */
+  /** The chat's, run's or sign-in's id. */
   id: string;
-  /** A chat, a workflow run, or a cache fill. */
-  kind: "chat" | "run" | "fill";
+  /**
+   * A chat, a workflow run, a cache fill, or a member's sign-in begun on a
+   * stopped machine of their own (ADR 0363), which needs that machine
+   * running and no workspace on it.
+   */
+  kind: "chat" | "run" | "fill" | "sign-in";
   project: string;
   /** The member whose work it is; null for the project's own. */
   user: string | null;
@@ -275,6 +312,14 @@ export interface WaitingWork {
   };
   /** No machine open to it had room (`capacity`), or none was online (`unavailable`). */
   reason: "capacity" | "unavailable";
+  /**
+   * The one machine it waits for, by name, which only that machine takes:
+   * the machine keeping the chat's stopped workspace (ADR 0361), or the
+   * member's machine a sign-in was begun on (ADR 0363). Null for work any
+   * machine open to it takes. A plan starts that machine and makes no
+   * other for it.
+   */
+  machine: string | null;
   /** ISO 8601. */
   waitingSince: string;
 }
@@ -389,6 +434,8 @@ export interface MachineEvent {
     managed: boolean;
     labels: Readonly<Record<string, string>>;
     for: readonly MachinePrincipal[] | null;
+    /** The project that accounts for it; null for none. */
+    project: string | null;
     options: Readonly<Record<string, unknown>>;
     reason: string | null;
   };
@@ -434,8 +481,10 @@ export interface MachinesHook {
     done: boolean;
   }>;
   /**
-   * Stop the machine and keep its disk. `requestedAt` is stable for this
-   * stop request. Without a stop verb, no machine is stopped.
+   * Stop the machine and keep its disk. Work asks once everything on it is
+   * quiet, having stopped its workspaces (ADR 0361). `requestedAt` is
+   * stable for this stop request. Without a stop verb, no machine is
+   * stopped.
    */
   stop?(
     args: MachineTarget & { requestedAt: string },
@@ -631,6 +680,11 @@ export function principalsTake(args: {
 }): boolean {
   if (args.for === null) return true;
   const { work } = args;
+  // A sign-in is for the member's own machine, which takes no one else's.
+  if (work.kind === "sign-in")
+    return args.for.some(
+      (principal) => "user" in principal && principal.user === work.user,
+    );
   if (args.spare && work.kind !== "fill" && work.key === null) return false;
   return args.for.some((principal) => {
     if ("user" in principal) return work.user === principal.user;

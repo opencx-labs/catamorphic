@@ -506,6 +506,56 @@ describe("project Environment policy", () => {
     expect(parsed.entries[0]?.invalid?.error).toContain(message);
   });
 
+  it("takes a sandbox ceiling at least its reservation (ADR 0362)", () => {
+    const parsed = parseProjectEnvironmentPolicy({
+      environments: {
+        build: {
+          workloads: ["agent"],
+          requirements: {
+            resources: { cpuMillis: 2000, memoryMb: 4096 },
+            limits: { cpuMillis: 8000, memoryMb: 4096 },
+          },
+        },
+        // A reservation left to the machine's default: any limit.
+        roomy: {
+          workloads: ["agent"],
+          requirements: { limits: { cpuMillis: 500 } },
+        },
+      },
+    });
+    expect(parsed.entries.map((entry) => entry.invalid)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(parsed.environments.build?.requirements).toMatchObject({
+      resources: { cpuMillis: 2000, memoryMb: 4096 },
+      limits: { cpuMillis: 8000, memoryMb: 4096 },
+    });
+    const below = parseProjectEnvironmentPolicy({
+      environments: {
+        build: {
+          workloads: ["agent"],
+          requirements: {
+            resources: { cpuMillis: 4000, memoryMb: 8192 },
+            limits: { memoryMb: 4096 },
+          },
+        },
+      },
+    });
+    expect(below.entries[0]?.invalid?.error).toContain(
+      "limits.memoryMb (4096) is below resources.memoryMb (8192)",
+    );
+    const unknown = parseProjectEnvironmentPolicy({
+      environments: {
+        build: {
+          workloads: ["agent"],
+          requirements: { limits: { storageMb: 1024 } },
+        },
+      },
+    });
+    expect(unknown.entries[0]?.invalid).toBeDefined();
+  });
+
   it("reports invalid secret declarations for the whole manifest", () => {
     const parsed = parseProjectEnvironmentPolicy({
       secrets: { "not-a-name": {} },

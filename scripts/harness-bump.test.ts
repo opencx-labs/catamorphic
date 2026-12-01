@@ -43,20 +43,13 @@ describe("harness pins", () => {
     );
   });
 
-  it("keep Codex's SDK, the desktop download and the Work server's CLI in step", () => {
+  it("keep Codex's SDK and the desktop download in step", () => {
     const harness = HARNESSES.codex;
     const sdk = pinnedSdkVersion(harness, read(harness.packageJson));
     const manifest = installed("packages/codex", harness.sdk);
     expect(manifest.version).toBe(sdk);
     const cli = manifest.dependencies?.["@openai/codex"];
     expect(constant("CODEX_VERSION")).toBe(cli);
-    expect(harness.cliPackageJsons).not.toHaveLength(0);
-    for (const pin of harness.cliPackageJsons ?? []) {
-      const pinned: { dependencies?: Record<string, string> } = JSON.parse(
-        read(pin.packageJson),
-      );
-      expect(pinned.dependencies?.[pin.name]).toBe(cli);
-    }
   });
 
   it("rewrites one dependency's pin and refuses a manifest without it", () => {

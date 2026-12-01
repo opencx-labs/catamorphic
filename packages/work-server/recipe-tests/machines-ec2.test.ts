@@ -11,7 +11,6 @@ import { workerUserData } from "../../registry/src/machines-install/machines-ins
 import {
   compose,
   onePerPerson,
-  stopWhenIdle,
 } from "../../registry/src/machines-policies/machines-policies.js";
 import {
   checkMachineProvisioner,
@@ -322,8 +321,11 @@ describe("machines on EC2", () => {
   it("stops an idle desk and brings the same instance back when its owner's chat waits", async () => {
     const hook = {
       plan: compose(
-        onePerPerson({ prefix: "desk", people: ({ people }) => people }),
-        stopWhenIdle({ minutes: 30 }),
+        onePerPerson({
+          prefix: "desk",
+          people: ({ people }) => people,
+          stopWhenQuietMinutes: 30,
+        }),
       ),
       ...machines(),
     };
@@ -354,7 +356,7 @@ describe("machines on EC2", () => {
     await step(1);
     expect(sim.machine("desk-ada")).toMatchObject({
       state: "stopped",
-      reason: expect.stringContaining("Stopped after 30 idle minutes"),
+      reason: expect.stringContaining("Stopped after 30 quiet minutes"),
     });
     expect(fake.alive()).toEqual([{ ...instance, state: "stopped" }]);
 

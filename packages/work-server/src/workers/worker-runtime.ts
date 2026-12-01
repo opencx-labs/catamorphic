@@ -6,6 +6,7 @@ import {
   executorPublicKey,
   generateExecutorKeyPair,
   MACHINE_CAPABILITIES,
+  offeredCapabilities,
   type SandboxProvider,
 } from "@catamorphic/sandbox";
 import {
@@ -250,7 +251,7 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
       workspaceRoot: provider.workspaceRoot ?? "/workspace",
       processes: Boolean(provider.processes),
       capabilities: [
-        ...(provider.capabilities ?? []),
+        ...offeredCapabilities(provider.capabilities),
         ...execution.machineCapabilities,
         ...(disk ? [MACHINE_CAPABILITIES.disk] : []),
         ...signInCapabilities(execution.signInRoot),
@@ -368,7 +369,10 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
     // The machine's own PATH, where its sandboxes find their tools too.
     env: { ...process.env, PATH: options.execution.path },
     onChange: () => offerSignIns.now(),
+    // Where its sandboxes run images, a login runs in one (ADR 0363).
+    provider,
   });
+  void harnessSignIns.recover();
   // One reset at a time: the control plane asks again when it stopped
   // waiting for a long one (ADR 0205), and the next one starts after it.
   const resets = { last: Promise.resolve() };

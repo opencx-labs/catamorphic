@@ -33,8 +33,13 @@ export interface SandboxStdioSpawnArgs {
    */
   pathEnv?: Readonly<Record<string, string>>;
   name?: string;
-  /** Absolute sandbox path standard error is appended to. */
-  stderrPath: string;
+  /**
+   * Absolute sandbox path standard error is appended to. Absent, standard
+   * error stays in the process's output, read on `stdout` with it: for a
+   * command that speaks to a person rather than a protocol, such as a
+   * harness login (ADR 0363).
+   */
+  stderrPath?: string;
   /** The last of standard error, read when the process fails. */
   readStderr?: () => Promise<string>;
   /** Stops the process (SIGTERM) when aborted. */
@@ -265,17 +270,20 @@ export function sandboxCommandLine(
 ): string {
   const relative = (target: string) =>
     path.posix.relative(spawn.cwd, target) || ".";
-  const stderr = relative(spawn.stderrPath);
+  const stderr =
+    spawn.stderrPath === undefined ? undefined : relative(spawn.stderrPath);
   const exports = Object.entries(spawn.pathEnv ?? {}).map(([name, target]) => {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
       throw new Error(`Invalid environment variable name '${name}'`);
     const at = relative(target);
     return `export ${name}="$(cd ${shellWord(path.posix.dirname(at))} && pwd -P)"/${shellWord(path.posix.basename(at))}`;
   });
+  const command = `exec ${[spawn.command, ...spawn.args].map(shellWord).join(" ")}`;
+  if (stderr === undefined) return [...exports, command].join("\n");
   return [
     `mkdir -p ${shellWord(path.posix.dirname(stderr))}`,
     ...exports,
-    `exec ${[spawn.command, ...spawn.args].map(shellWord).join(" ")} 2>>${shellWord(stderr)}`,
+    `${command} 2>>${shellWord(stderr)}`,
   ].join("\n");
 }
 

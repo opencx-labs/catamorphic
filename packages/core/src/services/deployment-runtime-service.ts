@@ -5,6 +5,8 @@ import {
   DEPLOYMENT_RUNTIME_VERSION,
   type DeploymentRuntime,
   type DeploymentRuntimeStatus,
+  type PreparedDeploymentProvider,
+  preparedDeploymentKey,
   type RunPluginPayload,
   removeWorkflowPackageDependency,
   type SandboxProvider,
@@ -74,6 +76,34 @@ export interface DeploymentRuntimeCleanupResult {
   failed: number;
 }
 
+/**
+ * How a runtime's sandbox came to hold its deployment (ADR 0365):
+ * `runtime`, the scope's runtime was found and started again; `installed`,
+ * a new sandbox installed the deployment in place; `prepared`, this start
+ * prepared the machine's copy and then started from it; `copy`, it started
+ * from a copy the machine already held.
+ */
+export type DeploymentStart = "runtime" | "installed" | "prepared" | "copy";
+
+/**
+ * Start a scope's sandboxes from the machine's prepared copy of each
+ * deployment (ADR 0365), where the provider keeps them.
+ */
+export interface PreparedDeploymentScope {
+  /** The machine whose copies these are; it names a preparation's claim. */
+  machine: string;
+  /**
+   * What the scope's sandboxes boot (an Environment's image): an install's
+   * native builds belong to it, so each has a copy of its own.
+   */
+  variant?: string;
+  /**
+   * Remove the scope's sandbox so that its next create makes a new one: a
+   * sandbox that prepared a copy runs nothing afterwards.
+   */
+  replaceSandbox(args: { sandboxId: string }): Promise<void>;
+}
+
 export class DeploymentRuntimeService {
   constructor(
     private readonly store: DeploymentRuntimeStore,
@@ -84,6 +114,13 @@ export class DeploymentRuntimeService {
       maxConcurrency?: number;
       autoStopMinutes?: number;
       now?: () => Date;
+      /**
+       * Absent, every new sandbox installs its deployment in place, as a
+       * scope whose one runtime every run shares does.
+       */
+      prepared?: PreparedDeploymentScope;
+      /** One line per start that made a sandbox, for the machine's log. */
+      log?: (line: string) => void;
     },
   ) {}
 
@@ -127,40 +164,37 @@ export class DeploymentRuntimeService {
             const existing = await this.store.findReusable({
               artifactId: args.artifact.id,
             });
-            const sandboxId =
-              existing?.sandboxId ??
-              (
-                await this.deps.provider.createSandbox({
-                  language: "typescript",
-                  resources: this.deps.resources,
-                  autoStopInterval: this.deps.autoStopMinutes ?? 15,
-                  labels: {
-                    purpose: "deployment-runtime",
-                    projectId: args.projectId,
-                    deploymentArtifactId: args.artifact.id,
-                    artifactDigest: args.artifact.artifactDigest,
-                    transformVersion: args.artifact.transformVersion,
-                    runtimeVersion: args.artifact.runtimeVersion,
-                  },
-                })
-              ).providerId;
             const projectDirectory = `${this.deps.provider.workspaceRoot}/deployments/${args.artifact.id}/project`;
+            const copies = this.deps.provider.preparedDeployments;
+            const scope = this.deps.prepared;
+            const beganAt = performance.now();
+            // Made here, a sandbox is this call's to remove when it fails.
+            let made: { sandboxId: string; start: DeploymentStart } | undefined;
 
             try {
-              if (!existing) {
+              if (existing) {
+                await this.deps.provider.startSandbox(existing.sandboxId);
+              } else {
                 await this.deps.artifacts.markStatus({
                   artifactId: args.artifact.id,
                   status: "building",
                 });
-                await this.materialize({
-                  sandboxId,
-                  projectDirectory,
-                  files: args.files,
-                  plugins: args.plugins,
-                });
-              } else {
-                await this.deps.provider.startSandbox(sandboxId);
+                made =
+                  copies && scope
+                    ? await this.startFromCopy({
+                        ...args,
+                        copies,
+                        scope,
+                        projectDirectory,
+                        signal,
+                      })
+                    : await this.installInPlace({ ...args, projectDirectory });
               }
+              const sandboxId = existing?.sandboxId ?? made?.sandboxId;
+              if (!sandboxId)
+                throw new Error("The deployment's sandbox was not made");
+              const start: DeploymentStart = made?.start ?? "runtime";
+              const heldAt = performance.now();
 
               const runtime = await runtimeProvider.ensureRuntime({
                 sandboxId,
@@ -204,12 +238,29 @@ export class DeploymentRuntimeService {
               });
               span.setAttribute("catamorphic.sandbox.id", sandboxId);
               span.setAttribute("catamorphic.runtime.id", runtime.runtimeId);
+              span.setAttribute("catamorphic.deployment.start", start);
+              if (made) {
+                const sandboxMs = Math.round(heldAt - beganAt);
+                const runtimeMs = Math.round(performance.now() - heldAt);
+                span.setAttribute(
+                  "catamorphic.deployment.sandbox_ms",
+                  sandboxMs,
+                );
+                span.setAttribute(
+                  "catamorphic.deployment.runtime_ms",
+                  runtimeMs,
+                );
+                this.deps.log?.(
+                  `Deployment ${args.artifact.id} ${START_WORDS[start]} in ${sandboxMs} ms; its runtime started in ${runtimeMs} ms`,
+                );
+              }
               return runtime;
             } catch (error) {
+              const sandboxId = made?.sandboxId;
               // Another replica took over this creation: its outcome is
               // theirs to record. Only this replica's sandbox goes.
               if (signal.aborted) {
-                if (!existing)
+                if (sandboxId)
                   await this.deps.provider
                     .destroySandbox(sandboxId)
                     .catch(() => {});
@@ -224,7 +275,7 @@ export class DeploymentRuntimeService {
                   runtimeId: existing.id,
                   status: "failed",
                 });
-              } else {
+              } else if (sandboxId) {
                 await this.deps.provider
                   .destroySandbox(sandboxId)
                   .catch(() => {});
@@ -234,6 +285,173 @@ export class DeploymentRuntimeService {
           },
         });
       },
+    );
+  }
+
+  private createSandbox(args: {
+    projectId: string;
+    artifact: DeploymentArtifact;
+    preparedDeployment?: {
+      key: string;
+      path: string;
+      mode: "prepare" | "start";
+    };
+  }) {
+    return this.deps.provider.createSandbox({
+      language: "typescript",
+      resources: this.deps.resources,
+      autoStopInterval: this.deps.autoStopMinutes ?? 15,
+      labels: {
+        purpose: "deployment-runtime",
+        projectId: args.projectId,
+        deploymentArtifactId: args.artifact.id,
+        artifactDigest: args.artifact.artifactDigest,
+        transformVersion: args.artifact.transformVersion,
+        runtimeVersion: args.artifact.runtimeVersion,
+      },
+      ...(args.preparedDeployment
+        ? { preparedDeployment: args.preparedDeployment }
+        : {}),
+    });
+  }
+
+  /** A new sandbox that installs the deployment where it will run. */
+  private async installInPlace(args: {
+    projectId: string;
+    artifact: DeploymentArtifact;
+    files: Record<string, string>;
+    plugins?: readonly RunPluginPayload[];
+    projectDirectory: string;
+  }): Promise<{ sandboxId: string; start: DeploymentStart }> {
+    const sandboxId = (await this.createSandbox(args)).providerId;
+    try {
+      await this.materialize({ ...args, sandboxId });
+    } catch (error) {
+      await this.deps.provider.destroySandbox(sandboxId).catch(() => {});
+      throw error;
+    }
+    return { sandboxId, start: "installed" };
+  }
+
+  /**
+   * A new sandbox that starts from the machine's prepared copy of the
+   * deployment (ADR 0365), preparing it first when the machine has none.
+   * One preparation per machine and copy at a time: a second start waits
+   * for the first and then finds its copy. The sandbox that installs seals
+   * the copy and is replaced, so every run, the first included, executes
+   * from the sealed copy in a sandbox where nothing else ran. A
+   * preparation that fails seals nothing, and the next start prepares
+   * again.
+   */
+  private async startFromCopy(args: {
+    projectId: string;
+    artifact: DeploymentArtifact;
+    files: Record<string, string>;
+    plugins?: readonly RunPluginPayload[];
+    projectDirectory: string;
+    copies: PreparedDeploymentProvider;
+    scope: PreparedDeploymentScope;
+    signal: AbortSignal;
+  }): Promise<{ sandboxId: string; start: DeploymentStart }> {
+    const { copies, scope } = args;
+    const key = preparedDeploymentKey({
+      deploymentArtifactId: args.artifact.id,
+      artifactDigest: args.artifact.artifactDigest,
+      transformVersion: args.artifact.transformVersion,
+      runtimeVersion: args.artifact.runtimeVersion,
+      ...(scope.variant ? { variant: scope.variant } : {}),
+    });
+    const attributes = {
+      "catamorphic.project.id": args.projectId,
+      "catamorphic.deployment_artifact.id": args.artifact.id,
+      "catamorphic.deployment.prepared_key": key,
+      "catamorphic.deployment.machine": scope.machine,
+    };
+    const start = (): Promise<string | undefined> =>
+      withSpan(
+        { tracer, name: "deployment_runtime.start_from_copy", attributes },
+        async (span) => {
+          if (!(await copies.has({ key }))) {
+            span.setAttribute("catamorphic.deployment.copy", "absent");
+            return undefined;
+          }
+          const handle = await this.createSandbox({
+            ...args,
+            preparedDeployment: {
+              key,
+              path: args.projectDirectory,
+              mode: "start",
+            },
+          });
+          if (handle.preparedDeployment === "started") {
+            span.setAttribute("catamorphic.deployment.copy", "started");
+            return handle.providerId;
+          }
+          // The machine lost its copy between the look and the create.
+          span.setAttribute("catamorphic.deployment.copy", "absent");
+          await scope.replaceSandbox({ sandboxId: handle.providerId });
+          return undefined;
+        },
+      );
+    const prepare = (lock: { signal: AbortSignal }): Promise<void> =>
+      withSpan(
+        { tracer, name: "deployment_runtime.prepare", attributes },
+        async () => {
+          const preparing = await this.createSandbox({
+            ...args,
+            preparedDeployment: {
+              key,
+              path: args.projectDirectory,
+              mode: "prepare",
+            },
+          });
+          try {
+            await this.materialize({
+              ...args,
+              sandboxId: preparing.providerId,
+            });
+            // A claim that moved on is another start's to seal.
+            lock.signal.throwIfAborted();
+            args.signal.throwIfAborted();
+            await copies.seal({
+              sandboxId: preparing.providerId,
+              deploymentArtifactId: args.artifact.id,
+            });
+          } catch (error) {
+            await scope
+              .replaceSandbox({ sandboxId: preparing.providerId })
+              .catch(() => {});
+            throw error;
+          }
+          await scope.replaceSandbox({ sandboxId: preparing.providerId });
+        },
+      );
+    // The claim covers the install alone. Every start makes its own
+    // sandbox outside it, so the starts that waited for one preparation
+    // make theirs together, not one after another. A copy that went
+    // between its preparation and a start's sandbox is prepared again.
+    let prepared = false;
+    for (let round = 1; ; round += 1) {
+      const sandboxId = await start();
+      if (sandboxId)
+        return { sandboxId, start: prepared ? "prepared" : "copy" };
+      // The last look found nothing either: no install that no start
+      // would follow.
+      if (round === START_ROUNDS) break;
+      const preparedNow = await this.store.withPreparationLock({
+        machine: scope.machine,
+        key,
+        operation: async (lock) => {
+          // Another start prepared it while this one waited.
+          if (await copies.has({ key })) return false;
+          await prepare(lock);
+          return true;
+        },
+      });
+      prepared = prepared || preparedNow;
+    }
+    throw new DeploymentPreparationError(
+      "The deployment was prepared on this machine, but no sandbox could start from its copy",
     );
   }
 
@@ -525,6 +743,13 @@ export class DeploymentRuntimeService {
       const retiredArtifact = await this.store.retireArtifactIfUnused({
         artifactId: args.runtime.artifactId,
       });
+      // A retired deployment's copy leaves this machine with it (ADR
+      // 0365); other machines' copies go when their cleanup finds them
+      // unused.
+      if (retiredArtifact)
+        await this.deps.provider.preparedDeployments
+          ?.remove({ deploymentArtifactId: args.runtime.artifactId })
+          .catch(() => {});
       return { status: "destroyed", retiredArtifact };
     } catch {
       await this.store.update({
@@ -622,6 +847,19 @@ export class DeploymentRuntimeService {
     }
   }
 }
+
+/**
+ * How often one start looks for the copy, preparing it between looks: a
+ * copy that keeps vanishing is a machine's fault a run reports.
+ */
+const START_ROUNDS = 3;
+
+const START_WORDS: Record<DeploymentStart, string> = {
+  runtime: "found its runtime",
+  installed: "installed in a new sandbox",
+  prepared: "was prepared on this machine and started from its copy",
+  copy: "started from this machine's prepared copy",
+};
 
 type RetirementOutcome = "retired" | "pinned" | "failed";
 
