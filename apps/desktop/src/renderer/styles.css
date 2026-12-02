@@ -1664,6 +1664,59 @@ kbd {
   }
 }
 
+/* A chat's tab group: one line over its tabs in the group's own colour
+   (--tab-group-color, lib/tab-group-colors.ts), so groups side by side
+   read apart. It is full while the group holds the tab in front and
+   quieter behind, never gone. Each tab's stretch draws in from its start
+   once the tab has arrived, its ends glide as neighbours come and go,
+   and a colour or focus change fades. */
+.tab-group-eyebrow {
+  background-color: var(--tab-group-color, var(--color-border-strong));
+  opacity: 0.5;
+  transition:
+    background-color 200ms var(--ease-standard),
+    opacity 200ms var(--ease-standard),
+    left 200ms var(--ease-standard),
+    right 200ms var(--ease-standard);
+  /* One sweep from the chat across its tabs: each stretch starts as the
+     one before it finishes (the chat's and its first tab's together),
+     the wait capped so a tab joining a long group still draws soon. */
+  animation: tab-group-eyebrow-in 130ms linear
+    calc(clamp(0, var(--tab-group-place, 0) - 1, 3) * 110ms) backwards;
+}
+.tab-group-eyebrow[data-tab-group-active] {
+  opacity: 1;
+}
+@keyframes tab-group-eyebrow-in {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+
+/* A group's fold chevrons close its line in its colour, so where one
+   group ends and the next begins reads at a glance; quieter behind, like
+   the line. */
+.tab-group-chevron {
+  color: var(--tab-group-color, var(--color-fg-faint));
+  opacity: 0.6;
+  transition:
+    color 200ms var(--ease-standard),
+    opacity 200ms var(--ease-standard);
+}
+.tab-group-chevron[data-tab-group-active],
+.tab-group-chevron:hover {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-group-eyebrow {
+    animation: none;
+  }
+}
+
 /* Every section's refresh indicator gives back its place as it fades.
    Keeping display until exit finishes also stops the hidden spinner. */
 .sidebar-refresh {
