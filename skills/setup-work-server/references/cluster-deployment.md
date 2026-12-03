@@ -821,9 +821,17 @@ outside the workspace and volumes is gone.
 Inspect `GET /_work/operator/machines` for budget, usage, and
 `acceptingWork`; `GET /_work/operator/machines/:id/workspaces` identifies
 retained allocations. Missing heartbeat or a cleanup error never frees capacity.
-An ambiguous sandbox creation stays reserved too. Inspect the backend for the
-`allocationId` label, stop and remove any matching sandbox, then use the
-loopback-only `POST /_work/operator/machines/:id/workspaces/:allocationId/confirm-destroyed`
+A sandbox creation whose answer was lost (its control plane stopped mid-create,
+or the create failed) is resolved by asking the machine (ADR 0373): cleanup
+destroys the sandboxes it names by the `allocationId` label and then frees the
+room, waits while a create for it still runs there (an image build), and frees
+the room once the machine says it holds none, after which that machine refuses
+any create for it still on its way. A chat whose create failed creates again the
+same way. Container, microsandbox and local-process machines of this release
+answer; a machine that cannot (an older worker) keeps the room reserved. For
+one of those, inspect the backend for the `allocationId` label, stop and remove
+any matching sandbox, then use the loopback-only
+`POST /_work/operator/machines/:id/workspaces/:allocationId/confirm-destroyed`
 with `{ "confirmedDestroyed": true }` only after verifying physical cleanup.
 The allocation must first be retired by closing/archiving/moving its session or
 terminating its workflow. This is operator recovery, not a way to oversubscribe.
