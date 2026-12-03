@@ -67,7 +67,10 @@ holds heals a checkpoint that failed after a save).
   come back. Staged changes come back unstaged. Other local branches,
   ignored files, `$HOME` and a rebase in progress do not.
 - History is shallow at the base; `git fetch --deepen` brings more where
-  the Environment binds Git.
+  the Environment binds Git. On the server too the base is one commit: the
+  mirror, the session's copy and the origin hold it with no history before
+  it (ADR 0371), and a move to a new base replays the chat's commits onto a
+  snapshot that shares none with the old one.
 - Every chat qualifies for a setup on its own network (0257), forks too.
 - Open chats without a base get one before their next turn, their saved
   files uncommitted on it. A chat that saved into a member's draft starts

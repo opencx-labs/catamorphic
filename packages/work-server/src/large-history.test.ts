@@ -341,7 +341,7 @@ describeIf(
           roles: { source: string; slugs: string[] };
         }>();
         projectId = body.project.id;
-        // Its roles were read from the history the origin now holds.
+        // Its roles were read from the commit the origin now holds.
         expect(body.roles).toEqual({ source: "repository", slugs: ["member"] });
         const origin = path.join(
           root,
@@ -351,9 +351,12 @@ describeIf(
           `${projectId}.git`,
         );
         expect(await git(origin, ["rev-parse", "refs/heads/main"])).toBe(main);
-        expect(packBytes(path.join(origin, "objects")).total).toBeGreaterThan(
-          2 * GIB,
+        // The code host keeps the history. The origin holds the commit the
+        // branch stands on, and nothing of what came before (ADR 0371).
+        expect(packBytes(path.join(origin, "objects")).total).toBeLessThan(
+          GIB / 4,
         );
+        expect(await git(origin, ["rev-list", "--count", "main"])).toBe("1");
         console.log(
           `large-history attach ${JSON.stringify({
             seconds: Number(attach.seconds.toFixed(1)),

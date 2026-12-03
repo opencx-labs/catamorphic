@@ -24,6 +24,8 @@ it reviewed.
 
 **The control plane fetches; sandboxes are seeded.** The host keeps one bare
 mirror per project (`StorageBackend.mirrorPath`), fetches the ref into it
+(the commit it names and no history before it, where Work manages the
+project's copies: ADR 0371)
 with the credential of the session's Git-capable binding (ADR 0175) or,
 failing that, the code host's (`RemoteSyncService.origin`, the one lookup of
 origin credentials), and pins the commit per session. For sandbox agents the

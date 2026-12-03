@@ -148,9 +148,11 @@ Roles grant the alias. Leave `capabilities` out to keep every action.
 
 `POST /_work/operator/projects` with `"repository": "owner/name"` attaches a
 repository through the `github` service connection (see
-[Work server](stock-server.md#github-backed-projects)). The server fetches
-what its default branch accepts every minute; Work's own changes arrive as
-`work/` branches and pull requests (ADR 0170).
+[Work server](stock-server.md#github-backed-projects)). Attach copies the
+commit its default branch stands on and none of the history before it, and
+the server follows the branch every minute the same way, one commit at a
+time (ADR 0371); Work's own changes arrive as `work/` branches and pull
+requests (ADR 0170).
 
 ## Members' own accounts
 
