@@ -533,6 +533,8 @@ describe("the model gateway", () => {
             "alt-svc": 'h3=":443"',
             "content-encoding": "gzip",
             "x-forwarded-for": "10.0.0.1",
+            // A provider cannot make the sandbox send its call again.
+            [GATEWAY_STOPPING_HEADER]: "1",
           },
         }),
     });
@@ -588,6 +590,7 @@ describe("the model gateway", () => {
       "alt-svc",
       "content-encoding",
       "x-forwarded-for",
+      GATEWAY_STOPPING_HEADER,
     ])
       expect(response.headers[denied], denied).toBeUndefined();
     // Reading spends nothing: audited, not counted.

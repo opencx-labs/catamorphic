@@ -1764,9 +1764,10 @@ export class AgentSessionsService {
    * settle here. All of it within `timeoutMs` (default 15 s): what is
    * still held then is handed back, never left for its lease to lapse.
    * `handBack: "all"` is for a host that starts again (a desktop
-   * restarting to update, ADR 0246): every turn is handed back, and the
-   * next process continues one whose runner went with this one, as after
-   * a crash (ADR 0198).
+   * restarting to update, ADR 0246): every turn is handed back at once,
+   * with no time served (nobody could take it meanwhile, and a restart
+   * never waits on work), and the next process continues one whose runner
+   * went with this one, as after a crash (ADR 0198).
    */
   async stopLocalTurns(
     input: {
@@ -1821,6 +1822,8 @@ export class AgentSessionsService {
             ? location.kind === "sandbox_process" &&
               remoteAllocations.has(location.allocationId)
             : remoteSessions.has(sessionId))),
+      // Only where another process can take a turn while this one stops.
+      serve: input.handBack !== "all",
       ...(input.serveUntil ? { serveUntil: input.serveUntil } : {}),
     });
     this.feed.close();
@@ -7956,6 +7959,10 @@ export class AgentSessionsService {
         if (changed) break;
       }
     } else await prepareWorkspace();
+    // Handed back meanwhile (a stopping holder, a lost lease): what follows
+    // issues the attempt's connection grants, ending the ones before, and
+    // the next holder prepares the same attempt and issues its own.
+    input.signal.throwIfAborted();
 
     const workingDirectory = workspace.workingDirectory;
     this.workingDirectories.set(turn.id, workingDirectory);
@@ -8036,6 +8043,9 @@ export class AgentSessionsService {
         ownPolicies,
         callerLayers ? { ...callerLayers } : undefined,
       ) ?? {};
+    // Handed back meanwhile: issuing this attempt's connection grants ends
+    // the ones before them, which by now may be its next holder's.
+    input.signal.throwIfAborted();
     const mcpServers: Record<string, AgentMcpServerConfig> = {
       ...(agent.harness.placement === "host"
         ? agent.harness.mcpServers?.(context)
@@ -16948,7 +16958,7 @@ export class AgentSessionsService {
               agentId: id,
               ...(await this.committedAgentSource(projectAgent)),
             };
-      const entry = committedAgentEntry(source);
+      const entry = committedAgentEntry({ source });
       // Hosts may provide a built-in, project-qualified assistant without a
       // source definition. A present but invalid definition must still fail.
       if (!entry) {

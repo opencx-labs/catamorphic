@@ -29,45 +29,67 @@ in flight. By reading:
 **Model access is fenced by the attempt, not by who holds the turn.** A grant
 is live while its attempt is the turn's active attempt, the turn, attempt,
 session and Allocation are in states that may call a model, and nobody asked
-the turn to stop. The lease token is no part of it (`model_lease_token` is
-dropped), so a hand-back, a stop and a boot leave the runner calling its
-model, and a new attempt cuts the old one off at once. What bounds a runner
-nobody holds: with no control plane there is no gateway; any live replica
-claims a lapsed turn within its lease and drives it or ends the attempt as
-lost; a person's stop needs no holder; a turn unheld for five minutes
-(`UNHELD_SECONDS`) loses its model until it is held again; and a grant
+the turn to stop. The lease token is no part of it, so a hand-back, a stop
+and a boot leave the runner calling its model, and a new attempt cuts the old
+one off at once. What bounds a runner nobody holds: with no control plane
+there is no gateway; any live replica claims a lapsed turn within its lease
+and drives it or ends the attempt as lost; a person's stop needs no holder; a
+turn unheld for five minutes (`UNHELD_SECONDS`) loses its model until it is
+held again, and a claim that could hold nothing (its machine not connected,
+its owner unable to act) hands it back as unheld as it was; and a grant
 expires an hour after the last holder renewed it. A reattach issues nothing
 before it reads the runner: it renews in the background.
 
-**An attempt runs with the agent definition it started with.** A change to
-the definition takes effect at the next attempt. The attempt keeps its
-committed files (`agent_turn_attempts.agent_source`), and its tool calls, its
-ending, and the sandboxing a connection or capability call asks about are
-read from that, on any replica, never from the project's stored files. Only
-the definition is kept. Authority is read as it stands: the owner's roles
-when a holder claims the turn (`roles-service.ts` `load`, cached per process
-by revision) and at each connection call for a member's chat
-(`connection-broker.ts` `resolveInvocation`), an automation's enablement at
-each connection call (same function), and grants and the Allocation at every
-call. Tool policies already travel to the runner at its start. Tools that
-read the project themselves (starting a subsession, discovering
-capabilities) read it fresh.
+The `model_lease_token` column stays for this release and is dropped in a
+later one: a process of the previous release reads and writes it, and this
+release writes into it the lease a grant was issued under, for that process
+alone. During a rolling deploy either release's grant is then served by
+either, while the lease it was issued under holds. Once a turn has changed
+hands, an old process refuses its grants (401, which fails that turn's
+attempt) until the new holder renews them, as it always refused its own
+after a hand-back: finish the roll promptly.
+
+**An attempt runs the agent it started as.** The attempt keeps its committed
+agent files (`agent_turn_attempts.agent_source`) and reads from that copy, on
+any replica and never from the project's stored files: its `sandboxing`,
+`harnessPermissions`, the narrowing `toolPolicies`, `results`, `delegation`
+and tool timeout, for its tool calls, its ending, and what a connection or
+capability call asks about the chat. A change to an agent's definition,
+including lowering its sandboxing, denying a tool or deleting the agent,
+takes effect at the next attempt. The copy can never widen: it is what was
+committed when the attempt started. Still read at every call, as they stand:
+the owner's roles and membership (`roles-service.ts` `load`, at each claim
+and, for a member's chat, each connection call), an automation's enablement,
+and connection permission and grants (`connection-broker.ts`
+`resolveInvocation`). To stop a running attempt now, interrupt its turn, or
+remove the access it uses. Tools that read the project themselves (starting
+a subsession, discovering capabilities) read it fresh.
 
 **One read's tool calls are answered each on its own**, native state in
-order. After a takeover the first read holds every call made meanwhile.
+order; what a read appended to the thread is stored before any of its tool
+calls starts. After a takeover the first read holds every call made
+meanwhile. How many run at once is what one answer of the model holds.
 
 **A stopping server leaves its turns first.** It stops claiming and takes no
 new model call, answering each with `x-work-gateway-stopping` (the calls it
-took finish, for up to 10 seconds). A turn whose runner outlives the process
-is served meanwhile, then handed back at its first moment with no call in
-flight; one still preparing is handed back at once. The rest settle here as
-before. Whatever is still held when the stop's time is up is handed back,
-never left for its lease to lapse. Only then does the listener close.
+took finish, for up to 10 seconds). Where another process can take the turn,
+one whose runner outlives this process is served meanwhile, as itself (it
+may end, retry or restart as on any day), then handed back at its first
+moment with no call in flight; one still preparing is handed back at once. A
+turn that finalizes settles here. The rest settle here as before. Whatever
+else is still held when the stop's time is up is handed back, never left for
+its lease to lapse. Only then does the listener close. A single process that
+starts again (the desktop, ADR 0246) hands every turn back at once.
 
-**The sandbox's model endpoint sends a call the gateway did not take again**
-for up to a minute: the gateway could not be reached, or said it is
-stopping. Only while no byte of an answer arrived; a provider's own answer
-is never resent there. A call given up leaves a line in the runner's log.
+**The sandbox's model endpoint sends a call again** for up to a minute, on a
+monotonic clock, when no response header arrived (the gateway could not be
+reached, or the connection was reset) or the gateway said it is stopping. A
+provider's own answer is never resent, and cannot carry the gateway's
+header. A call given up leaves a line in the runner's log. ACP agents
+(OpenCode among them) always call through this endpoint, and Claude Code
+does where it runs as its own user. Codex, and Claude Code otherwise, call
+the gateway directly: they receive the 503 and then a refused connection,
+and rely on their own retries, which this repository does not configure.
 
 **A worker asks a lost control plane again within 5 seconds.**
 
@@ -86,10 +108,13 @@ starting a subsession (no call crosses the limit in steady state).
   owner's roles. ADR 0371 (a repository held at the commits Work reads)
   shrinks that read and ADR 0368 (a cold start cannot lose a read) makes it
   wait rather than fail. Until 0371, a data directory on a volume avoids it.
-- A model answer cut mid-stream still fails that call: the harness decides.
-  A call resent after a crash may reach the provider twice.
+- A model answer cut after its headers still fails that call: the harness
+  decides. A call resent after a reset the gateway had already sent on
+  reaches the provider twice: its cost twice, its answer once.
 - A tool call still running when the stop's time is up is answered by the
   next holder as before (ADR 0198): it may have completed, check first.
+- A served turn that retries a passing failure and is handed back in its
+  pause is prepared by the next holder at once, without the rest of it.
 - Breaking: `TurnEngineHost.prepare` and `reattach` take no `leaseToken`;
   `ModelGrantFence` has none; `TurnEngine.stop`'s `handBack` takes
   `{ sessionId, location }`. Migration 108.

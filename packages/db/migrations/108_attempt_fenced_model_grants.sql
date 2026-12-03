@@ -2,12 +2,16 @@
 
 -- Model authority is fenced by the attempt, never by who holds the turn: a
 -- grant outlives a hand-back, a stop and a boot, and ends with its attempt.
--- The lease token it was issued under is no longer part of it.
+-- The lease token it was issued under is no longer part of the fence, so a
+-- grant no longer has to carry one. The column stays for this release: a
+-- process of the previous release that is still running during a rolling
+-- deploy reads and writes it, and would fail every model call without it.
+-- A later release drops it.
 ALTER TABLE connection_capability_grants
   DROP CONSTRAINT connection_grant_model_fence,
-  DROP COLUMN model_lease_token,
   ADD CONSTRAINT connection_grant_model_fence CHECK (
-    (model_turn_id IS NULL AND model_attempt_id IS NULL)
+    (model_turn_id IS NULL AND model_attempt_id IS NULL
+      AND model_lease_token IS NULL)
     OR (model_turn_id IS NOT NULL AND model_attempt_id IS NOT NULL
       AND agent_session_id IS NOT NULL)
   );

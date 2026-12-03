@@ -625,10 +625,11 @@ export interface CommittedAgentSource {
 }
 
 /** The entry committed files make; undefined where there is no definition file. */
-export function committedAgentEntry(
-  source: Omit<CommittedAgentSource, "agentId">,
-  opts?: { allowE2eFake?: boolean },
-): ProjectAgentEntry | undefined {
+export function committedAgentEntry(input: {
+  source: Omit<CommittedAgentSource, "agentId">;
+  opts?: { allowE2eFake?: boolean };
+}): ProjectAgentEntry | undefined {
+  const { source, opts } = input;
   if (source.definition === null) return undefined;
   const { slug } = source;
   if (!SLUG_PATTERN.test(slug))
@@ -777,14 +778,14 @@ export class AgentDefinitionsService {
       .map(([path, content]) => {
         const slug = path.slice(PROJECT_AGENTS_DIR.length + 1, -5);
         const promptFile = files[`${PROJECT_AGENTS_DIR}/${slug}.md`];
-        return committedAgentEntry(
-          {
+        return committedAgentEntry({
+          source: {
             slug,
             definition: content,
             ...(promptFile !== undefined ? { promptFile } : {}),
           },
-          this.opts,
-        );
+          ...(this.opts ? { opts: this.opts } : {}),
+        });
       })
       .flatMap((entry) => (entry ? [entry] : []))
       .sort((a, b) => a.slug.localeCompare(b.slug));

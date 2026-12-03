@@ -692,7 +692,10 @@ describe("the turn engine over sandbox runners", () => {
   }, 60_000);
 
   it("serves a turn until its call in flight is answered, and only then hands it back (ADR 0367)", async () => {
-    const { sessionId } = await chat("[[tool slow {}]] [[wait 300]] after");
+    // Its agent calls a tool, then works until it hears "proceed".
+    const { sessionId } = await chat(
+      "[[tool slow {}]] [[until-heard proceed]] after",
+    );
     const order: string[] = [];
     let release = () => {};
     const held = new Promise<void>((resolve) => {
@@ -718,8 +721,13 @@ describe("the turn engine over sandbox runners", () => {
         async () => order.includes("a:slow:start"),
         "the tool to be running",
       );
-      // The replica is told to stop with the call in flight.
-      const stopping = a.stop({ timeoutMs: 30_000, handBack: () => true });
+      // The replica is told to stop with the call in flight, where
+      // another process can take its turns.
+      const stopping = a.stop({
+        timeoutMs: 30_000,
+        handBack: () => true,
+        serve: true,
+      });
       expect(order).toEqual(["a:slow:start"]);
       // Another replica cannot take the turn: it is still held and served.
       const b = replica("takes-over", {
@@ -735,8 +743,11 @@ describe("the turn engine over sandbox runners", () => {
       expect(order).toEqual(["a:slow:start", "a:slow:end", "handed back"]);
       // Handed back while its agent still works: the next holder goes on,
       // and the call the last one answered is not answered again.
-      expect((await turnOf(sessionId)).status).toBe("running");
-      expect(await b.runNext({ sessionId })).toBe(true);
+      const left = await turnOf(sessionId);
+      expect(left.status).toBe("running");
+      const finishing = b.runNext({ sessionId });
+      await fixture.steer({ sessionId, turnId: left.id, text: "proceed" });
+      expect(await finishing).toBe(true);
       expect((await turnOf(sessionId)).status).toBe("completed");
       expect(order).toEqual(["a:slow:start", "a:slow:end", "handed back"]);
       expect(await toolCalls(sessionId)).toEqual([
@@ -745,6 +756,334 @@ describe("the turn engine over sandbox runners", () => {
       expect(await attemptsOf(sessionId)).toHaveLength(1);
     } finally {
       handBack.mockRestore();
+    }
+  }, 60_000);
+
+  it("hands a turn back at once, call in flight or not, where nobody could take it meanwhile (ADR 0246)", async () => {
+    const { sessionId } = await chat("[[tool slow {}]] after");
+    const order: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = fixture.queue.handBack.bind(fixture.queue);
+    const handBack = vi.spyOn(fixture.queue, "handBack");
+    try {
+      handBack.mockImplementation(async (input) => {
+        order.push("handed back");
+        await original(input);
+      });
+      const a = replica("restarts", {
+        hostTool: async ({ name }) => {
+          order.push(`${name}:start`);
+          await held;
+          order.push(`${name}:end`);
+          return said("late");
+        },
+      });
+      const working = a.runNext({ sessionId });
+      await until(
+        async () => order.includes("slow:start"),
+        "the tool to be running",
+      );
+      // A single process that starts again: no time is served.
+      const stopping = a.stop({ timeoutMs: 30_000, handBack: () => true });
+      expect(order).toEqual(["slow:start", "handed back"]);
+      // The restart does not wait for the call.
+      await stopping;
+      await working;
+      expect(order).toEqual(["slow:start", "handed back"]);
+      expect((await turnOf(sessionId)).lease_owner).toBeNull();
+    } finally {
+      release();
+      handBack.mockRestore();
+    }
+  }, 60_000);
+
+  it("settles here, once, a served turn whose attempt ends before it is handed back (ADR 0367)", async () => {
+    // Its agent calls a tool, ends, and stores the turn a while after.
+    const { sessionId } = await chat("[[tool hold {}]] [[late 3000]] done");
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let served = () => {};
+    const serving = new Promise<void>((resolve) => {
+      served = resolve;
+    });
+    let running = false;
+    let settled = 0;
+    const handBack = vi.spyOn(fixture.queue, "handBack");
+    try {
+      const a = replica("serves-to-the-end", {
+        hostTool: async () => {
+          running = true;
+          await held;
+          return said("held");
+        },
+        settled: async () => {
+          settled += 1;
+        },
+      });
+      const working = a.runNext({ sessionId });
+      await until(async () => running, "the tool to be running");
+      // Told to stop while the turn works: it is served, and its time to
+      // be served is held open.
+      const stopping = a.stop({
+        timeoutMs: 30_000,
+        handBack: () => true,
+        serve: true,
+        serveUntil: serving,
+      });
+      release();
+      // Its attempt ends by itself; its runner is still winding down.
+      await until(
+        async () => (await turnOf(sessionId)).status === "finalizing",
+        "the turn to finalize",
+      );
+      // Now the stop would hand its turns back: this one finalizes here.
+      served();
+      await stopping;
+      expect(await working).toBe(true);
+      expect(handBack).not.toHaveBeenCalled();
+      const ended = await turnOf(sessionId);
+      expect(ended.status).toBe("completed");
+      // As itself: nobody stopped it, and Work's stopping is not why it ended.
+      expect(ended.ending).toBeNull();
+      expect(settled).toBe(1);
+      expect(await stored(sessionId)).toEqual([
+        { turn: 1, text: "[[tool hold {}]] [[late 3000]] done" },
+      ]);
+      // Nothing is left for another holder.
+      expect(await replica("finds-nothing").runNext({ sessionId })).toBe(false);
+      expect(settled).toBe(1);
+    } finally {
+      release();
+      served();
+      handBack.mockRestore();
+    }
+  }, 60_000);
+
+  /**
+   * An agent of the test's own, in this process, standing where a sandbox
+   * runner stands: a stopping holder serves its turn (ADR 0367).
+   */
+  const servedLaunch = (adapter: HarnessAdapter) => async () => ({
+    ...startInProcessRunner({ adapter }),
+    location: {
+      kind: "sandbox_process" as const,
+      allocationId: "allocation",
+      sandboxId: `in-test-${randomUUID()}`,
+      processId: "runner",
+    },
+  });
+
+  /** An echo harness whose `pair` tool is `calls` made at once. */
+  const pairing = (
+    calls: (
+      attemptHost: Parameters<HarnessAdapter["start"]>[1],
+    ) => Promise<
+      Awaited<ReturnType<Parameters<HarnessAdapter["start"]>[1]["callTool"]>>
+    >,
+  ): HarnessAdapter => {
+    const echo = new EchoAdapter();
+    return {
+      id: "echo",
+      capabilities: () => echo.capabilities(),
+      start: (attempt, attemptHost) =>
+        echo.start(attempt, {
+          ...attemptHost,
+          callTool: async (input) =>
+            input.name === "pair"
+              ? calls(attemptHost)
+              : attemptHost.callTool(input),
+        }),
+    };
+  };
+
+  it("does not take a turn for quiet because one of its calls failed while another runs (ADR 0367)", async () => {
+    const { sessionId } = await chat("[[tool pair {}]] done");
+    const order: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = pairing(async (attemptHost) => {
+      const broken = attemptHost.callTool({ name: "broken", input: {} }).then(
+        () => order.push("broken answered"),
+        () => order.push("broken rejected"),
+      );
+      const second = attemptHost.callTool({ name: "second", input: {} });
+      await broken;
+      return second;
+    });
+    const original = fixture.queue.handBack.bind(fixture.queue);
+    const handBack = vi.spyOn(fixture.queue, "handBack");
+    try {
+      handBack.mockImplementation(async (input) => {
+        order.push("handed back");
+        await original(input);
+      });
+      const a = replica("one-call-fails", {
+        prepare: async (input) => ({
+          ...(await host.prepare(input)),
+          launch: servedLaunch(adapter),
+        }),
+        hostTool: async ({ name }) => {
+          order.push(`${name}:start`);
+          await held;
+          order.push(`${name}:end`);
+          return said(name);
+        },
+      });
+      // The first call's thread cannot be found: that call fails.
+      const engine = a as unknown as {
+        threadForCall(
+          attempt: unknown,
+          call: { kind: string; name?: string },
+        ): Promise<string>;
+      };
+      const threadForCall = engine.threadForCall.bind(a);
+      vi.spyOn(engine, "threadForCall").mockImplementation(
+        async (attempt, call) => {
+          if (call.kind === "tool" && call.name === "broken")
+            throw new Error("No thread for this call");
+          return threadForCall(attempt, call);
+        },
+      );
+      const working = a.runNext({ sessionId });
+      await until(
+        async () => order.includes("second:start"),
+        "the second call to be running",
+      );
+      const stopping = a.stop({
+        timeoutMs: 30_000,
+        handBack: () => true,
+        serve: true,
+      });
+      // The failed call was answered with its failure; the other still
+      // runs, so the turn is not handed back.
+      await until(
+        async () => order.includes("broken rejected"),
+        "the failed call to be answered",
+      );
+      const before = ["broken rejected", "second:start"];
+      expect([...order].sort()).toEqual(before);
+      release();
+      await stopping;
+      await working;
+      // Whatever came after, the other call ended first.
+      expect(order.slice(0, 2).sort()).toEqual(before);
+      expect(order[2]).toBe("second:end");
+    } finally {
+      release();
+      handBack.mockRestore();
+    }
+  }, 60_000);
+
+  it("stores what a read appended to the thread before a tool call of the same read starts (ADR 0367)", async () => {
+    const { sessionId } = await chat("[[tool pair {}]] done");
+    // What a subsession that forks the thread would do: write the thread,
+    // then call a tool that reads it, without waiting in between.
+    const adapter = pairing(async (attemptHost) => {
+      const appended = attemptHost.nativeState.append({
+        entries: [{ marker: "before the fork" }],
+      });
+      const forked = attemptHost.callTool({ name: "fork", input: {} });
+      await appended;
+      return forked;
+    });
+    const seen: unknown[][] = [];
+    const engine = replica("append-then-fork", {
+      prepare: async (input) => ({
+        ...(await host.prepare(input)),
+        launch: async () => startInProcessRunner({ adapter }),
+      }),
+      hostTool: async () => {
+        seen.push(await stored(sessionId));
+        return said("forked");
+      },
+    });
+    expect(await engine.runNext({ sessionId })).toBe(true);
+    expect((await turnOf(sessionId)).status).toBe("completed");
+    expect(seen).toEqual([[{ marker: "before the fork" }]]);
+  }, 60_000);
+
+  it("retries here a served turn's passing failure, as on any other day (ADR 0367)", async () => {
+    const { sessionId } = await chat("say this");
+    const echo = new EchoAdapter();
+    let fail = () => {};
+    const failing = new Promise<void>((resolve) => {
+      fail = resolve;
+    });
+    let starts = 0;
+    // Its first attempt fails on a sign-in that can be refreshed, before
+    // anything of the turn ran; its second answers.
+    const adapter: HarnessAdapter = {
+      id: "echo",
+      capabilities: () => echo.capabilities(),
+      start: (attempt, attemptHost) => {
+        starts += 1;
+        if (starts > 1) return echo.start(attempt, attemptHost);
+        const finished = failing.then(() => {
+          attemptHost.emit({
+            type: "turn.completed",
+            status: "failed",
+            error: {
+              message: "The sign-in expired",
+              kind: "auth",
+              retrySafe: true,
+            },
+          });
+        });
+        return { steer: async () => false, interrupt: () => {}, finished };
+      },
+    };
+    let asked = 0;
+    let served = () => {};
+    const serving = new Promise<void>((resolve) => {
+      served = resolve;
+    });
+    try {
+      const a = replica("retries-while-served", {
+        prepare: async (input) => ({
+          ...(await host.prepare(input)),
+          launch: servedLaunch(adapter),
+        }),
+        retryFailure: async () => {
+          asked += 1;
+          return { afterMs: 0, activity: "Signing in again" };
+        },
+      });
+      const working = a.runNext({ sessionId });
+      await until(async () => starts === 1, "the first attempt to start");
+      await until(
+        async () => (await turnOf(sessionId)).status === "running",
+        "the turn to run",
+      );
+      const stopping = a.stop({
+        timeoutMs: 30_000,
+        handBack: () => true,
+        serve: true,
+        serveUntil: serving,
+      });
+      fail();
+      // Not ended as stopped: asked whether the failure passes, and run again.
+      await until(
+        async () => (await turnOf(sessionId)).status === "completed",
+        "the retried turn to complete",
+      );
+      served();
+      await stopping;
+      expect(await working).toBe(true);
+      expect(asked).toBe(1);
+      expect((await attemptsOf(sessionId)).map(({ status }) => status)).toEqual(
+        ["failed", "completed"],
+      );
+      expect((await turnOf(sessionId)).ending).toBeNull();
+    } finally {
+      fail();
+      served();
     }
   }, 60_000);
 

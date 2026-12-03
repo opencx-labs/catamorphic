@@ -659,6 +659,13 @@ values: \`{ "permissionMode": "auto" }\` for \`claude-code\` (\`default\`,
 The two are independent: \`bypassPermissions\` inside a \`contained\`
 sandbox is fast inside and changes nothing outside.
 
+A change to an agent's definition takes effect the next time a turn of it
+starts or restarts: a turn already running keeps the definition it started
+with to its end, a lowered \`sandboxing\`, a denied tool and the agent's
+removal included, and it never gains anything from an edit. To stop a
+running turn now, interrupt it, or remove the access it uses (a role, a
+membership, a connection), which is read at every call.
+
 \`delegation\` says which subagents an agent may start (ADR 0271). Without it
 an agent starts copies of itself on any model and effort. \`agents\` lists
 grants: \`agent\` is \`self\`, an agent id, \`project:<slug>\`, or \`*\` (any

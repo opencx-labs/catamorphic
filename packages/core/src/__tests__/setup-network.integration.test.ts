@@ -688,6 +688,110 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
     }
   }, 60_000);
 
+  it("issues no connection grant from a preparation that was handed back, so its next holder's stay (ADR 0367)", async () => {
+    const chat = await sessions.create(identity, projectId, {
+      workspace: { ref: "main" },
+    });
+    const service = sessions as unknown as {
+      prepareAttempt(input: {
+        signal: AbortSignal;
+        turn: { id: string };
+      }): Promise<unknown>;
+      callerToolPolicies(...args: unknown[]): Promise<unknown>;
+    };
+    const prepareAttempt = service.prepareAttempt.bind(sessions);
+    const callerToolPolicies = service.callerToolPolicies.bind(sessions);
+    const preparation: {
+      signal?: AbortSignal;
+      turnId?: string;
+      done?: Promise<unknown>;
+    } = {};
+    let reached = () => {};
+    const atGrants = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prepared = vi
+      .spyOn(service, "prepareAttempt")
+      .mockImplementation((input) => {
+        preparation.signal = input.signal;
+        preparation.turnId = input.turn.id;
+        preparation.done = prepareAttempt(input);
+        return preparation.done;
+      });
+    // The step just before the attempt's connection grants are issued.
+    const policies = vi
+      .spyOn(service, "callerToolPolicies")
+      .mockImplementation(async (...args) => {
+        reached();
+        await held;
+        return callerToolPolicies(...args);
+      });
+    try {
+      await sessions.command(identity, projectId, chat.id, {
+        type: "send",
+        commandId: crypto.randomUUID(),
+        text: "review",
+      });
+      await atGrants;
+      // The turn changes hands: another replica holds it now.
+      await db
+        .updateTable("agent_turns")
+        .set({
+          lease_owner: "another-replica",
+          lease_token: crypto.randomUUID(),
+          lease_expires_at: sql`now() + interval '10 minutes'`,
+        })
+        .where("id", "=", preparation.turnId ?? "")
+        .execute();
+      await vi.waitFor(() => expect(preparation.signal?.aborted).toBe(true), {
+        timeout: 30_000,
+        interval: 50,
+      });
+      // Its next holder prepares the same attempt and issues its grant.
+      const session = await db
+        .selectFrom("agent_sessions")
+        .select("allocation_id")
+        .where("id", "=", chat.id)
+        .executeTakeFirstOrThrow();
+      const grants = new ConnectionCapabilityGrantsService(db, allocations);
+      const next = await grants.issue({
+        identity,
+        allocationId: session.allocation_id ?? "",
+        agentSessionId: chat.id,
+        alias: "logs",
+      });
+      // The preparation that was handed back goes on from where it stood.
+      release();
+      await preparation.done?.catch(() => undefined);
+      // It issued nothing: the next holder's grant is still the live one.
+      expect(await grants.validate({ token: next.token })).toMatchObject({
+        alias: "logs",
+        channel: "mcp",
+      });
+    } finally {
+      release();
+      prepared.mockRestore();
+      policies.mockRestore();
+      // The holder the test stood in for ends the turn: nothing of it is
+      // left working for the tests after this one.
+      await db
+        .updateTable("agent_turns")
+        .set({
+          status: "interrupted",
+          lease_owner: null,
+          lease_token: null,
+          lease_expires_at: null,
+        })
+        .where("id", "=", preparation.turnId ?? "")
+        .execute();
+      await fs.rm(runs, { force: true });
+    }
+  }, 120_000);
+
   /*
    * Where a project workflow listens for the setup (ADR 0355). Everything
    * of Work's is real here: who listens, the waited event, the setup, the

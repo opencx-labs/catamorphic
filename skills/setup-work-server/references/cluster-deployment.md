@@ -614,7 +614,10 @@ there, its tool calls are answered until none is in flight, and it is then
 handed to whichever replica serves next. Its agent's model calls go on
 through the restart: one the stopping replica did not take is sent again by
 the sandbox for up to a minute, and one already answering has ten seconds
-to finish, after which it fails for the harness to retry. A worker asks a
+to finish, after which it fails for the harness to retry. That resend is
+the sandbox endpoint's, which ACP agents such as OpenCode always use and
+Claude Code uses where it runs as its own user; Codex, and Claude Code
+otherwise, call the gateway themselves and rely on their own retries. A worker asks a
 control plane it lost again within five seconds.
 
 A replica that restarts with an empty data directory first reads the
@@ -1459,7 +1462,12 @@ data volume across updates.
    new version; boot applies coordinated migrations. A replica needs no data
    volume or identity carried over, though with an empty data directory the
    tool calls of agents at work wait for its first read of each project
-   (see [shared state and recovery](#shared-state-and-recovery)).
+   (see [shared state and recovery](#shared-state-and-recovery)). While
+   replicas of two releases run side by side, a model call is served by
+   whichever replica it reaches. The one exception is a turn that changed
+   hands during the roll: a replica of the older release refuses its model
+   calls until the turn's new holder has renewed its grants (ADR 0367). So
+   replace the old replicas promptly rather than leaving a roll half done.
 4. For a worker or a single server, disable the machine through the operator
    API before replacing its process. Disabling fences claims and lease
    renewal; it is not a graceful drain of running work. Never use it as
