@@ -838,6 +838,7 @@ export interface PlacementWaits {
   retry_at: Generated<Timestamp>;
   root_workload_id: string;
   tenant_id: string;
+  unfit: string | null;
   waiting_since: Generated<Timestamp>;
   worker_node_id: string | null;
   workload_kind: string;
@@ -1637,6 +1638,7 @@ export interface WorkMachines {
   disabled_at: Timestamp | null;
   dropped_at: Timestamp | null;
   enrollment_nonce: string | null;
+  hello_at: Timestamp | null;
   idempotency_key: string | null;
   labels: Generated<Json>;
   last_error: string | null;
@@ -1655,12 +1657,14 @@ export interface WorkMachines {
   ref: string | null;
   refused_at: Timestamp | null;
   refused_count: Generated<number>;
+  replaced_unconnected: Generated<number>;
   reset_pending: Generated<boolean>;
   reset_serves: Json | null;
   serves: Json | null;
   spare: Generated<boolean>;
   tenant_id: string;
   trusted: Generated<boolean>;
+  unconnected_noted_at: Timestamp | null;
   updated_at: Generated<Timestamp>;
   verb_done_at: Timestamp | null;
 }

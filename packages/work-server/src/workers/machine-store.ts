@@ -714,6 +714,7 @@ export class MachineStore {
               environment: entry.environment_name,
             })),
           admissionRevision: row.admission_revision,
+          leaving: row.phase === "destroying" || row.dropped_at !== null,
           accepting:
             row.phase === "running" &&
             row.admission_revision !== null &&

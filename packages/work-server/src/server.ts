@@ -588,6 +588,7 @@ async function createWorkServerInner(
     sandboxProvider,
     placement: { workers: () => workers.placements() },
     roomFreed: () => roomFreed(),
+    machinesOnDemand: Boolean(hooks.machines),
   });
   disposers.push(() => machine.stop());
   let maintaining: Promise<void> | undefined;

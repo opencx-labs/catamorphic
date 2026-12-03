@@ -3,15 +3,18 @@ import type {
   EnvironmentBinding,
   EnvironmentIsolation,
   EnvironmentLimits,
+  EnvironmentPlacement,
   EnvironmentProvider,
   EnvironmentRequirements,
   EnvironmentResourcePolicy,
   EnvironmentRuntimeBinding,
   EnvironmentTrust,
+  EnvironmentUnfit,
   SandboxCapability,
   SignInHarness,
 } from "@catamorphic/sandbox";
 import {
+  describeUnfit,
   dockerfileDigest,
   environmentSatisfies,
   harnessCapability,
@@ -405,25 +408,51 @@ export class EnvironmentAccessDeniedError extends Error {
   }
 }
 
+/**
+ * No machine that can take the work is online and open to it yet, and one
+ * may still come: the work may wait (ADR 0258). `unfit` says why the
+ * machines that are online cannot run it, when some are (ADR 0369).
+ */
 export class EnvironmentBindingUnavailableError extends Error {
-  constructor(readonly environment: string) {
+  constructor(
+    readonly environment: string,
+    readonly unfit?: EnvironmentUnfit,
+  ) {
     super(
-      `No machine for Environment '${environment}' is online and open to this work`,
+      unfit
+        ? `No machine that can run Environment '${environment}' is online and open to this work yet: ${describeUnfit(unfit)}`
+        : `No machine for Environment '${environment}' is online and open to this work`,
     );
     this.name = "EnvironmentBindingUnavailableError";
   }
 }
 
+/**
+ * The Environment's work can never be placed as things stand: waiting would
+ * not end. With `unfit` (ADR 0369), the machines online and open to the work
+ * were judged and none can run it; its message names the machine and each
+ * requirement it does not meet.
+ */
 export class EnvironmentIncompatibleError extends Error {
   constructor(
     readonly environment: string,
     readonly reasons: readonly string[],
+    readonly unfit?: EnvironmentUnfit,
   ) {
     super(
-      `Environment '${environment}' is incompatible: ${reasons.join("; ")}`,
+      unfit
+        ? `Environment '${environment}' cannot be placed: ${describeUnfit(unfit)}`
+        : `Environment '${environment}' is incompatible: ${reasons.join("; ")}`,
     );
     this.name = "EnvironmentIncompatibleError";
   }
+}
+
+/** Why no machine is there, as a discovery or a refusal lists it. */
+function unavailableReason(unfit: EnvironmentUnfit | undefined): string {
+  return unfit
+    ? `No machine that can run it is online and open to this work yet: ${describeUnfit(unfit)}`
+    : "No machine for it is online and open to this work";
 }
 
 export class NoCompatibleEnvironmentError extends Error {
@@ -473,8 +502,12 @@ export class ExecutionEnvironmentsService {
     } = {},
   ) {}
 
-  /** Resolve the host-only runtime realization recorded by an Allocation. */
-  getRuntimeBinding(args: {
+  /**
+   * Resolve the host-only runtime realization recorded by an Allocation;
+   * undefined while its machine is not online. It names no requirements
+   * and takes no new room, so the host has nothing else to answer.
+   */
+  async getRuntimeBinding(args: {
     identity: Identity;
     bindingId: string;
     workerNodeId?: string;
@@ -483,17 +516,15 @@ export class ExecutionEnvironmentsService {
      * resolves only for their work (ADR 0167).
      */
     owner?: string | null;
-  }):
-    | Promise<EnvironmentRuntimeBinding | undefined>
-    | EnvironmentRuntimeBinding
-    | undefined {
-    return this.provider.get({
+  }): Promise<EnvironmentRuntimeBinding | undefined> {
+    const answer = await this.provider.get({
       tenantId: args.identity.tenantId,
       pool: {},
       allocationBindingId: args.bindingId,
       ...(args.workerNodeId ? { workerNodeId: args.workerNodeId } : {}),
       ...(args.owner ? { ownerUserId: args.owner } : {}),
     });
+    return answer.kind === "placed" ? answer.binding : undefined;
   }
 
   async discover(args: {
@@ -558,7 +589,7 @@ export class ExecutionEnvironmentsService {
             "admission" in evaluated
               ? []
               : evaluated.bindingUnavailable
-                ? ["No machine for it is online and open to this work"]
+                ? [unavailableReason(evaluated.unfit)]
                 : evaluated.reasons;
           const reasons = allowed
             ? compatibilityReasons
@@ -789,12 +820,16 @@ export class ExecutionEnvironmentsService {
           ) {
             throw new EnvironmentAccessDeniedError(args.environment);
           }
-          const waitFor = (reason: PlacementWaitReason) =>
+          const waitFor = (
+            reason: PlacementWaitReason,
+            unfit?: EnvironmentUnfit,
+          ) =>
             waitTargetOf({
               ...args,
               name: args.environment ?? "",
               definition,
               reason,
+              ...(unfit ? { unfit } : {}),
               defaultWaitMinutes: this.options.defaultWaitMinutes,
             });
           const evaluated = await this.evaluate({
@@ -814,14 +849,20 @@ export class ExecutionEnvironmentsService {
           if ("admission" in evaluated) return evaluated;
           if (evaluated.bindingUnavailable) {
             return {
-              error: new EnvironmentBindingUnavailableError(args.environment),
-              waits: waitFor("unavailable"),
+              error: new EnvironmentBindingUnavailableError(
+                args.environment,
+                evaluated.unfit,
+              ),
+              waits: waitFor("unavailable", evaluated.unfit),
             };
           }
+          // Nothing to wait for (ADR 0369): no wait is offered, so none is
+          // written, and one already there ends with this refusal.
           return {
             error: new EnvironmentIncompatibleError(
               args.environment,
               evaluated.reasons,
+              evaluated.unfit,
             ),
             waits: [],
           };
@@ -880,12 +921,15 @@ export class ExecutionEnvironmentsService {
                 name,
                 definition,
                 reason: "unavailable",
+                ...(evaluated.unfit ? { unfit: evaluated.unfit } : {}),
                 defaultWaitMinutes: this.options.defaultWaitMinutes,
               }),
             );
           reasons[name] = evaluated.bindingUnavailable
-            ? ["No machine for it is online and open to this work"]
-            : evaluated.reasons;
+            ? [unavailableReason(evaluated.unfit)]
+            : "unfit" in evaluated && evaluated.unfit
+              ? [describeUnfit(evaluated.unfit)]
+              : evaluated.reasons;
         }
         for (const entry of policy.entries) {
           if (entry.invalid)
@@ -945,8 +989,14 @@ export class ExecutionEnvironmentsService {
     fill?: { storageMb: number };
   }): Promise<
     | { admission: EnvironmentAdmission }
-    | { bindingUnavailable: true; reasons: [] }
-    | { bindingUnavailable: false; reasons: readonly string[] }
+    /** No machine yet, and one may come; `unfit`: those online do not fit. */
+    | { bindingUnavailable: true; reasons: []; unfit?: EnvironmentUnfit }
+    /** It cannot be placed; `unfit`: the machines judged, when a host did. */
+    | {
+        bindingUnavailable: false;
+        reasons: readonly string[];
+        unfit?: EnvironmentUnfit;
+      }
   > {
     const definition = await this.projects.get(args);
     if (!definition)
@@ -965,7 +1015,8 @@ export class ExecutionEnvironmentsService {
       definition,
       owner,
     });
-    const runtime = await source?.get({
+    const answer: EnvironmentPlacement = source
+      ? await source.get({
       tenantId: args.identity.tenantId,
       pool: definition.pool ?? {},
       ...(definition.strict ? { strict: true } : {}),
@@ -978,8 +1029,24 @@ export class ExecutionEnvironmentsService {
       workerNodeId: args.workerNodeId,
       ...(args.fill ? { fill: args.fill } : {}),
       environment: args.name,
-    });
-    if (!runtime) return { bindingUnavailable: true, reasons: [] };
+    })
+      : { kind: "absent" };
+    // No room now is a wait the caller offers (ADR 0258).
+    if (answer.kind === "full")
+      throw new EnvironmentCapacityError(answer.machine.id, answer.short);
+    if (answer.kind === "absent")
+      return {
+        bindingUnavailable: true,
+        reasons: [],
+        ...(answer.unfit ? { unfit: answer.unfit } : {}),
+      };
+    if (answer.kind === "incompatible")
+      return {
+        bindingUnavailable: false,
+        reasons: answer.unfit.reasons,
+        unfit: answer.unfit,
+      };
+    const runtime = answer.binding;
     const compatibility = environmentSatisfies(
       runtime.descriptor,
       effectiveRequirements,
@@ -1277,6 +1344,8 @@ function waitTargetOf(args: {
   name: string;
   definition: ProjectEnvironmentDefinition;
   reason: PlacementWaitReason;
+  /** Why the machines online cannot run it, when some are (ADR 0369). */
+  unfit?: EnvironmentUnfit;
 }): PlacementWaitTarget[] {
   if (args.definition.device === "member") return [];
   const owner = ownerOf(args);
@@ -1293,6 +1362,7 @@ function waitTargetOf(args: {
         ...(args.harnessInSandbox ? { harnessInSandbox: true } : {}),
       }),
       waitMinutes: args.definition.waitMinutes ?? args.defaultWaitMinutes ?? 0,
+      ...(args.unfit ? { unfit: describeUnfit(args.unfit) } : {}),
     },
   ];
 }

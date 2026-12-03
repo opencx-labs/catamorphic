@@ -58,6 +58,11 @@ export function workerPlacement(
  */
 export type ScheduledPlacement = WorkerPlacement & {
   accepting: boolean;
+  /**
+   * It will not take work again: the plan dropped it, or it is being
+   * destroyed. One that is only stopped, resuming or being reset will.
+   */
+  leaving: boolean;
   admissionRevision: string | null;
   /**
    * A spare no chat key has taken yet (ADR 0360): it takes its project's

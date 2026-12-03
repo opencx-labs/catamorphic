@@ -5,6 +5,7 @@ import type { DB } from "@catamorphic/db";
 import { migrateToLatest } from "@catamorphic/db";
 import { FsBackend, ProjectManager } from "@catamorphic/git";
 import type {
+  EnvironmentUnfit,
   EnvironmentProvider,
   EnvironmentRuntimeBinding,
 } from "@catamorphic/sandbox";
@@ -53,13 +54,29 @@ const binding: EnvironmentRuntimeBinding = {
   },
 };
 
-/** The deployment's machines: one with room, all full, or none online. */
-const machines = { state: "free" as "free" | "full" | "none" };
+/** Why the machine online cannot run the work, as a host judged it. */
+const unfit: EnvironmentUnfit = {
+  machine: { id: "worker.review-1", label: "review-1" },
+  machines: 1,
+  reasons: ["It asks for 57,344 MB of memory and this machine offers 47,442 MB"],
+};
+
+/**
+ * The deployment's machines: one with room, all full, none online, one
+ * online that can never run the work (`unfit`), or such a one on a host
+ * that may still make one that fits (`unfit-for-now`).
+ */
+const machines = {
+  state: "free" as "free" | "full" | "none" | "unfit" | "unfit-for-now",
+};
 const environmentProvider: EnvironmentProvider = {
   get: () => {
     if (machines.state === "full")
-      throw new EnvironmentCapacityError("worker.review-1");
-    return machines.state === "none" ? undefined : binding;
+      return { kind: "full", machine: { id: "worker.review-1" } };
+    if (machines.state === "none") return { kind: "absent" };
+    if (machines.state === "unfit") return { kind: "incompatible", unfit };
+    if (machines.state === "unfit-for-now") return { kind: "absent", unfit };
+    return { kind: "placed", binding };
   },
 };
 

@@ -3,7 +3,6 @@ import {
   capacityFits,
   cleanupWorkerAllocations,
   diskFits,
-  EnvironmentCapacityError,
   floorFor,
   WORKER_NODE_LEASE_MS,
   type WorkerCapacity,
@@ -15,11 +14,14 @@ import type {
   EnvironmentBinding,
   EnvironmentLimits,
   EnvironmentProvider,
+  EnvironmentRuntimeBinding,
   MachineDisk,
   SandboxProvider,
 } from "@catamorphic/sandbox";
 import {
   accessTier,
+  awaitsSignIn,
+  closestUnfit,
   describeDisk,
   diskBudgetMb,
   environmentSatisfies,
@@ -27,6 +29,7 @@ import {
   placementOrder,
   poolMatches,
   servesOnlyThisOwner,
+  unfitReasons,
 } from "@catamorphic/sandbox";
 import { type Kysely, sql } from "kysely";
 import type { MachinePrincipal } from "./machines/contract.js";
@@ -93,6 +96,12 @@ export async function registerWorkMachine(args: {
    * that found no room is tried now.
    */
   roomFreed?: () => void;
+  /**
+   * The host makes machines for waiting work (a machines hook, ADR 0349):
+   * shared machines that are online and cannot run some work do not prove
+   * that none will, so such work waits for one that can (ADR 0369).
+   */
+  machinesOnDemand?: boolean;
 }) {
   const nodes = new WorkerNodesService(args.db);
   let signIns = args.signIns?.() ?? [];
@@ -193,23 +202,6 @@ export async function registerWorkMachine(args: {
       // Allocation's binding and its machine.
       const holdsAllocation = (nodeId: string) =>
         allocationBindingId === nodeId && workerNodeId === nodeId;
-      const eligible = described.filter(
-        ({ node, policy, worker, labels }) =>
-          node.available &&
-          (!worker ||
-            (policy && (policy.accepting || holdsAllocation(node.id)))) &&
-          (!allocationBindingId || allocationBindingId === node.id) &&
-          (!workerNodeId || workerNodeId === node.id) &&
-          poolMatches(labels, pool) &&
-          (!requirements ||
-            environmentSatisfies(node.descriptor, requirements).compatible) &&
-          // A worker serving several people runs agents in a microVM unless
-          // the operator marked those people as trusting each other.
-          (!policy ||
-            policy.trusted ||
-            servesOneOwner(policy.for) ||
-            node.descriptor.isolation !== "process"),
-      );
       const tierOf = (policy: ScheduledPlacement | undefined) =>
         // A spare waits for its chat key (ADR 0360): until one takes it, it
         // takes only its project's chats that have a key, and its fills.
@@ -222,6 +214,47 @@ export async function registerWorkMachine(args: {
               ...(chatKey ? { chatKey } : {}),
               ...(fill ? { fill: true } : {}),
             });
+      // Every machine Work knows that is for this work: of the
+      // Environment's pool and for its owner. Each is judged against what
+      // the work needs. What a machine is does not change while it is that
+      // machine, so one with reasons can never run this work.
+      const judged = described.flatMap((entry) => {
+        const { node, policy, worker, labels } = entry;
+        if (
+          (worker && !policy) ||
+          (allocationBindingId && allocationBindingId !== node.id) ||
+          (workerNodeId && workerNodeId !== node.id) ||
+          !poolMatches(labels, pool)
+        )
+          return [];
+        // Admission decided whom an Allocation's machine is for: it
+        // resolves for that Allocation whatever the machine is for now.
+        const tier =
+          tierOf(policy) ?? (holdsAllocation(node.id) ? 2 : undefined);
+        if (tier === undefined) return [];
+        const reasons = [
+          ...unfitReasons(node.descriptor, requirements),
+          // A worker serving several people runs agents in a microVM unless
+          // the operator marked those people as trusting each other.
+          ...(policy &&
+          !policy.trusted &&
+          !servesOneOwner(policy.for) &&
+          node.descriptor.isolation === "process"
+            ? [
+                "It serves more than one principal and runs agents as plain processes, so it takes no work until its sandboxes isolate agents or it is marked trusted",
+              ]
+            : []),
+        ];
+        // Open to the work now: online, taking work (or holding the
+        // Allocation asked about), and signed in where the work runs on
+        // its owner's sign-in.
+        const serving =
+          node.available &&
+          (!policy || policy.accepting || holdsAllocation(node.id)) &&
+          !awaitsSignIn(node.descriptor, requirements);
+        return [{ ...entry, tier, reasons, serving }];
+      });
+      const open = judged.filter((entry) => entry.serving);
       // Among machines as narrow as each other, one prepared for the
       // Environment first: its image and caches are already there.
       const warm = (policy: ScheduledPlacement | undefined) =>
@@ -234,14 +267,13 @@ export async function registerWorkMachine(args: {
             ),
         );
       const ordered = placementOrder(
-        [...eligible].sort(
-          (left, right) =>
-            Number(warm(right.policy)) - Number(warm(left.policy)),
-        ),
-        // Admission decided whom an Allocation's machine is for: it
-        // resolves for that Allocation whatever the machine is for now.
-        ({ node, policy }) =>
-          tierOf(policy) ?? (holdsAllocation(node.id) ? 2 : undefined),
+        open
+          .filter((entry) => entry.reasons.length === 0)
+          .sort(
+            (left, right) =>
+              Number(warm(right.policy)) - Number(warm(left.policy)),
+          ),
+        (entry) => entry.tier,
         { strict },
       );
       // The rule admission applies (ADR 0336): a workflow run down to the
@@ -276,20 +308,60 @@ export async function registerWorkMachine(args: {
       );
       if (!chosen) {
         const full = ordered[0];
-        // Short of disk is a wait like any other (ADR 0336), said as such.
-        const disk = full && !roomy(full) ? full.node.disk : undefined;
-        if (full)
-          throw new EnvironmentCapacityError(
-            full.node.id,
-            disk
+        if (full) {
+          // Not now: what other work holds is given back. Short of disk
+          // is a wait like any other (ADR 0336), said as such.
+          const disk = roomy(full) ? undefined : full.node.disk;
+          return {
+            kind: "full",
+            machine: { id: full.node.id },
+            ...(disk
               ? {
-                  disk,
-                  floorBytes: floorFor({ disk, ...workload }),
-                  ...(storageMb > 0 ? { storageMb } : {}),
+                  short: {
+                    disk,
+                    floorBytes: floorFor({ disk, ...workload }),
+                    ...(storageMb > 0 ? { storageMb } : {}),
+                  },
                 }
-              : undefined,
-          );
-        return undefined;
+              : {}),
+          };
+        }
+        // Said of the machine nearest to the work: the narrowest open to
+        // it (its own before a shared one), then the fewest reasons.
+        const narrowest = Math.min(...open.map((entry) => entry.tier));
+        const closest = closestUnfit(
+          open
+            .filter((entry) => entry.tier === narrowest)
+            .map((entry) => ({
+              machine: {
+                id: entry.node.id,
+                label: entry.node.descriptor.label,
+              },
+              reasons: entry.reasons,
+            })),
+        );
+        // Nothing online and open to this work yet.
+        if (!closest) return { kind: "absent" };
+        const unfit = { ...closest, machines: open.length };
+        // Never (ADR 0369): every machine online and open to the work
+        // cannot run it, and no other will come. One may come when a
+        // machine Work knows could run it and does not serve now (offline,
+        // stopped, resuming, being reset, or not signed in yet); or when
+        // those online are shared and the host makes machines for waiting
+        // work, which may make one that fits. A machine that is the
+        // work's own (its chat key's or its person's) is the one the host
+        // makes for it: no other comes for that owner. Work that waits
+        // says why the machines online do not fit.
+        const returning = judged.some(
+          (entry) =>
+            !entry.serving &&
+            entry.reasons.length === 0 &&
+            !entry.policy?.leaving,
+        );
+        const own = open.some((entry) => servesOnlyThisOwner(entry.tier));
+        return returning || (!own && args.machinesOnDemand)
+          ? { kind: "absent", unfit }
+          : { kind: "incompatible", unfit };
       }
       const selected = {
         ...chosen.node,
@@ -319,7 +391,7 @@ export async function registerWorkMachine(args: {
         for: chosen.policy?.for ?? null,
         capacity: chosen.node.capacity,
       });
-      return {
+      const binding: EnvironmentRuntimeBinding = {
         descriptor: selected.descriptor,
         workerNodeId: selected.id,
         ...(servesOnlyOwner ? { servesOnlyOwner } : {}),
@@ -345,6 +417,7 @@ export async function registerWorkMachine(args: {
               }
             : {}),
       };
+      return { kind: "placed", binding };
     },
   };
   let heartbeat: Promise<void> | undefined;

@@ -67,24 +67,27 @@ export async function createPrivateCustomizationEvalHost(input: {
       (!allocationBindingId || allocationBindingId === "local") &&
       Object.keys(pool).length === 0
         ? {
-            descriptor: {
-              id: "local",
-              label: "Isolated eval",
-              trust: "local",
-              isolation: "none",
-              workloads: ["workflow", "agent"],
-              agentTopologies: [
-                "controller",
-                "native",
-                "contained",
-                "external",
-              ],
-              capabilities: [],
-              resources: {},
+            kind: "placed",
+            binding: {
+              descriptor: {
+                id: "local",
+                label: "Isolated eval",
+                trust: "local",
+                isolation: "none",
+                workloads: ["workflow", "agent"],
+                agentTopologies: [
+                  "controller",
+                  "native",
+                  "contained",
+                  "external",
+                ],
+                capabilities: [],
+                resources: {},
+              },
+              sandboxProvider: provider,
             },
-            sandboxProvider: provider,
           }
-        : undefined,
+        : { kind: "absent" },
   };
   const manager = new ProjectManager(
     new FsBackend(path.join(storage, "copies"), async () => input.project),

@@ -994,7 +994,12 @@ export class CatamorphicCore {
         ? {
             // A member's own machine is no host's node: any host runs its
             // chats while its runner's lease is live (ADR 0192).
-            get: (args) => clientRunners.binding(args),
+            // Connected or not: nothing else can be said of it here, and
+            // admission judges its requirements against the binding.
+            get: async (args) => {
+              const binding = await clientRunners.binding(args);
+              return binding ? { kind: "placed", binding } : { kind: "absent" };
+            },
           }
         : undefined,
       {

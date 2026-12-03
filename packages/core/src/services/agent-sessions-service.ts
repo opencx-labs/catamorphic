@@ -18916,7 +18916,10 @@ function placementWaitExpired(wait: PlacementWait): string {
   const span = `${minutes} minute${minutes === 1 ? "" : "s"}`;
   return wait.reason === "capacity"
     ? `No machine for Environment '${wait.environmentName}' had room for this chat within ${span}, so this turn did not run. The next message waits again.`
-    : `No machine for Environment '${wait.environmentName}' came online for this chat within ${span}, so this turn did not run. The next message waits again.`;
+    : wait.unfit
+      ? // Machines were online and none could run it (ADR 0369).
+        `No machine that can run Environment '${wait.environmentName}' came online for this chat within ${span}, so this turn did not run: ${wait.unfit}. The next message waits again.`
+      : `No machine for Environment '${wait.environmentName}' came online for this chat within ${span}, so this turn did not run. The next message waits again.`;
 }
 
 function toPlacementJson(placement: SessionPlacement): Json {

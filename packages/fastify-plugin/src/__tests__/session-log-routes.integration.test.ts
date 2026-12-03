@@ -43,18 +43,21 @@ const localEnvironment: EnvironmentProvider = {
     (!allocationBindingId || allocationBindingId === "local") &&
     Object.keys(pool).length === 0
       ? {
-          descriptor: {
-            id: "local",
-            label: "Test Environment",
-            trust: "local",
-            isolation: "none",
-            workloads: ["agent", "workflow"],
-            agentTopologies: ["native"],
-            capabilities: [],
-            resources: {},
+          kind: "placed",
+          binding: {
+            descriptor: {
+              id: "local",
+              label: "Test Environment",
+              trust: "local",
+              isolation: "none",
+              workloads: ["agent", "workflow"],
+              agentTopologies: ["native"],
+              capabilities: [],
+              resources: {},
+            },
           },
         }
-      : undefined,
+      : { kind: "absent" },
 };
 
 interface Backend {

@@ -1,4 +1,9 @@
-import type { SandboxProvider, SignInHarness } from "./types.js";
+import type { MachineDisk } from "./disk.js";
+import {
+  isSignInCapability,
+  type SandboxProvider,
+  type SignInHarness,
+} from "./types.js";
 
 export type WorkloadKind = "agent" | "workflow";
 export type EnvironmentTrust = "local" | "managed";
@@ -134,6 +139,55 @@ export interface EnvironmentRequirements {
   limits?: EnvironmentLimits;
 }
 
+/**
+ * Why a machine's disk refused work (ADR 0336): its report, what the work
+ * reserves of it, and the floor that held it (the critical floor for a
+ * workflow run).
+ */
+export interface DiskShortfall {
+  disk: MachineDisk;
+  storageMb?: number;
+  floorBytes: number;
+}
+
+/**
+ * Machines that are online and open to a piece of work and cannot run it
+ * (ADR 0369): how many were judged, the one closest to fitting, and what it
+ * lacks, in words a person can act on.
+ */
+export interface EnvironmentUnfit {
+  /** The machine the reasons were judged against: the closest to fitting. */
+  machine: { id: string; label: string };
+  /** How many machines online and open to the work were judged. */
+  machines: number;
+  reasons: readonly string[];
+}
+
+/**
+ * A host's answer to where a piece of work runs (ADR 0369). Exactly one of:
+ *
+ * - `placed`: on this machine.
+ * - `absent`: no machine online and open to the work can take it yet, and
+ *   one may still come (a machine is starting, a host makes machines for
+ *   waiting work, a member has not signed in on theirs). The work may wait.
+ *   `unfit` says why the machines that are online do not fit, when some are.
+ * - `full`: a machine that can run it is online and has no room now. The
+ *   work may wait.
+ * - `incompatible`: machines open to the work are online, none can ever run
+ *   it, and no other will come. Waiting would never end.
+ */
+export type EnvironmentPlacement =
+  | { kind: "placed"; binding: EnvironmentRuntimeBinding }
+  | { kind: "absent"; unfit?: EnvironmentUnfit }
+  | {
+      kind: "full";
+      /** The machine that had no room. */
+      machine: { id: string };
+      /** Its disk was what refused the work (ADR 0336). */
+      short?: DiskShortfall;
+    }
+  | { kind: "incompatible"; unfit: EnvironmentUnfit };
+
 export interface EnvironmentProvider {
   get(args: {
     tenantId: string;
@@ -170,10 +224,116 @@ export interface EnvironmentProvider {
      * it (ADR 0360). Never a requirement.
      */
     environment?: string;
-  }):
-    | Promise<EnvironmentRuntimeBinding | undefined>
-    | EnvironmentRuntimeBinding
-    | undefined;
+  }): Promise<EnvironmentPlacement> | EnvironmentPlacement;
+}
+
+/**
+ * The placement answer of a host whose machines are a fixed set (ADR 0369):
+ * the first candidate that satisfies the requirements; `incompatible` when
+ * there are candidates and none does, since no other machine will come;
+ * `absent` when there are none.
+ */
+export function placeAmong(args: {
+  candidates: readonly EnvironmentRuntimeBinding[];
+  requirements?: EnvironmentRequirements;
+}): EnvironmentPlacement {
+  const { requirements } = args;
+  const judged = args.candidates.map((binding) => ({
+    binding,
+    reasons: unfitReasons(binding.descriptor, requirements),
+    signedIn: !awaitsSignIn(binding.descriptor, requirements),
+  }));
+  const fits = judged.find(
+    (entry) => entry.signedIn && entry.reasons.length === 0,
+  );
+  if (fits) return { kind: "placed", binding: fits.binding };
+  const unfit = closestUnfit(
+    judged
+      .filter((entry) => entry.reasons.length > 0)
+      .map((entry) => ({
+        machine: {
+          id: entry.binding.descriptor.id,
+          label: entry.binding.descriptor.label,
+        },
+        reasons: entry.reasons,
+      })),
+  );
+  // One that lacks only its owner's sign-in may yet take it.
+  if (judged.some((entry) => entry.reasons.length === 0) || !unfit)
+    return { kind: "absent", ...(unfit ? { unfit } : {}) };
+  return { kind: "incompatible", unfit };
+}
+
+/**
+ * Whether a machine lacks only time for this work: its owner's sign-in is
+ * required and not reported there yet (ADR 0199). Such a machine is not
+ * open to the work yet, rather than unable to run it: a sign-in comes and
+ * goes, unlike what a machine is.
+ */
+export function awaitsSignIn(
+  binding: EnvironmentBinding,
+  requirements: EnvironmentRequirements | undefined,
+): boolean {
+  return (requirements?.capabilities ?? []).some(
+    (capability) =>
+      isSignInCapability(capability) &&
+      !binding.capabilities.includes(capability),
+  );
+}
+
+/**
+ * What a machine lacks for a piece of work for as long as it is the machine
+ * it is (ADR 0369): every reason {@link environmentSatisfies} gives but a
+ * missing sign-in, which {@link awaitsSignIn} tells. None when it could run
+ * the work.
+ */
+export function unfitReasons(
+  binding: EnvironmentBinding,
+  requirements: EnvironmentRequirements | undefined,
+): readonly string[] {
+  if (!requirements) return [];
+  const compatibility = environmentSatisfies(binding, {
+    ...requirements,
+    capabilities: (requirements.capabilities ?? []).filter(
+      (capability) => !isSignInCapability(capability),
+    ),
+  });
+  return compatibility.compatible ? [] : compatibility.reasons;
+}
+
+/**
+ * Of machines that cannot run a piece of work, the one closest to fitting
+ * (the fewest reasons; the first of equals), with how many were judged.
+ */
+export function closestUnfit(
+  judged: readonly {
+    machine: { id: string; label: string };
+    reasons: readonly string[];
+  }[],
+): EnvironmentUnfit | undefined {
+  const [first, ...rest] = judged;
+  if (!first) return undefined;
+  const closest = rest.reduce(
+    (best, entry) =>
+      entry.reasons.length < best.reasons.length ? entry : best,
+    first,
+  );
+  return {
+    machine: closest.machine,
+    machines: judged.length,
+    reasons: closest.reasons,
+  };
+}
+
+/**
+ * What an unfit answer says to a person: which machine was judged and what
+ * it lacks.
+ */
+export function describeUnfit(unfit: EnvironmentUnfit): string {
+  const reasons = unfit.reasons.join("; ");
+  return unfit.machines === 1
+    ? `'${unfit.machine.label}', the only machine online and open to this work, cannot run it: ${reasons}`
+    : `none of the ${unfit.machines} machines online and open to this work can run it. The closest, '${unfit.machine.label}': ${reasons}`;
 }
 
 /** Whether a binding's labels satisfy an Environment's pool selector. */
@@ -321,8 +481,8 @@ export function environmentSatisfies(
     ) {
       reasons.push(
         key === "storageMb"
-          ? "Binding can neither enforce nor reserve 'storageMb'"
-          : `Binding cannot enforce '${key}'`,
+          ? `It asks for ${amount(requirements.resources.storageMb)} MB of storage, which this machine can neither limit nor reserve (it reports no disk)`
+          : cannotLimit(key),
       );
     }
   }
@@ -332,7 +492,7 @@ export function environmentSatisfies(
       !requirements.resources?.[key] &&
       !binding.resourceLimits?.includes(key)
     )
-      reasons.push(`Binding cannot enforce '${key}'`);
+      reasons.push(cannotLimit(key));
   }
   if (!binding.workloads.includes(requirements.workload)) {
     reasons.push(`Workload '${requirements.workload}' is not supported`);
@@ -363,36 +523,36 @@ export function environmentSatisfies(
   compareResource({
     requested: requirements.resources?.cpuMillis,
     ceiling: binding.resources.cpuMillis,
-    label: "CPU requirement",
-    unit: " millicores",
+    asks: (value) => `${value} millicores of CPU`,
+    offers: (value) => `offers ${value} millicores`,
     reasons,
   });
   compareResource({
     requested: requirements.resources?.memoryMb,
     ceiling: binding.resources.memoryMb,
-    label: "Memory requirement",
-    unit: " MB",
+    asks: (value) => `${value} MB of memory`,
+    offers: (value) => `offers ${value} MB`,
     reasons,
   });
   compareResource({
     requested: requirements.resources?.storageMb,
     ceiling: binding.resources.storageMb,
-    label: "Storage requirement",
-    unit: " MB",
+    asks: (value) => `${value} MB of storage`,
+    offers: (value) => `can reserve ${value} MB`,
     reasons,
   });
   compareResource({
     requested: requirements.resources?.commandTimeoutSeconds,
     ceiling: binding.resources.commandTimeoutSeconds,
-    label: "Command time requirement",
-    unit: " seconds",
+    asks: (value) => `commands that run up to ${value} seconds`,
+    offers: (value) => `allows ${value} seconds`,
     reasons,
   });
   compareResource({
     requested: requirements.resources?.maxConcurrency,
     ceiling: binding.resources.maxConcurrency,
-    label: "Concurrency requirement",
-    unit: "",
+    asks: (value) => `${value} at once`,
+    offers: (value) => `allows ${value}`,
     reasons,
   });
   if (requirements.resources?.gpu && !binding.resources.gpu) {
@@ -403,11 +563,12 @@ export function environmentSatisfies(
     : { compatible: false, reasons };
 }
 
+/** A requested amount over a machine's ceiling, said as both numbers. */
 function compareResource(args: {
   requested: number | undefined;
   ceiling: number | undefined;
-  label: string;
-  unit: string;
+  asks: (value: string) => string;
+  offers: (value: string) => string;
   reasons: string[];
 }): void {
   if (
@@ -416,7 +577,24 @@ function compareResource(args: {
     args.requested > args.ceiling
   ) {
     args.reasons.push(
-      `${args.label} ${args.requested}${args.unit} exceeds the ${args.ceiling}${args.unit} ceiling`,
+      `It asks for ${args.asks(amount(args.requested))} and this machine ${args.offers(amount(args.ceiling))}`,
     );
   }
+}
+
+const RESOURCE_NAMES = {
+  cpuMillis: "CPU (cpuMillis)",
+  memoryMb: "memory (memoryMb)",
+  storageMb: "storage (storageMb)",
+  gpu: "a GPU (gpu)",
+} as const;
+
+/** A limit the machine's sandboxes cannot hold work to. */
+function cannotLimit(key: keyof typeof RESOURCE_NAMES): string {
+  return `It sets ${RESOURCE_NAMES[key]}, which this machine's sandboxes cannot limit`;
+}
+
+/** A number as a person reads it: 57,344. */
+function amount(value: number): string {
+  return value.toLocaleString("en-US");
 }
