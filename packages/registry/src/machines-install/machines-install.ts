@@ -201,15 +201,30 @@ trap 'rm -rf "$WORK_TMP"' EXIT
 # Say hello before installing anything: the server then knows this machine
 # reaches it, and tells a machine with no route from one whose install is
 # slow. It consumes nothing; the worker enrolls with the same code later.
+# With curl, or wget where an image has only that.
+hello() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 -X POST -H 'content-type: application/json' \\
+      --data "{\\"code\\":\\"$CODE\\"}" \\
+      "$CONTROL_PLANE_URL/api/workers/hello" >/dev/null 2>&1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 20 -O /dev/null --header 'content-type: application/json' \\
+      --post-data "{\\"code\\":\\"$CODE\\"}" \\
+      "$CONTROL_PLANE_URL/api/workers/hello" >/dev/null 2>&1
+  else
+    return 99
+  fi
+}
 case "$CODE" in
   *[!A-Za-z0-9_-]*) ;;
   *)
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsS --max-time 20 -X POST -H 'content-type: application/json' \\
-        --data "{\\"code\\":\\"$CODE\\"}" \\
-        "$CONTROL_PLANE_URL/api/workers/hello" >/dev/null 2>&1 ||
-        say "Could not reach $CONTROL_PLANE_URL from this machine. The worker cannot connect until it can: check the machine's route to that address"
-    fi
+    HELLO=0
+    hello || HELLO=$?
+    case "$HELLO" in
+      0) ;;
+      99) say "This machine has neither curl nor wget, so it could not tell $CONTROL_PLANE_URL that it started. If its worker does not connect, the server cannot say whether the machine reaches it" ;;
+      *) say "Could not reach $CONTROL_PLANE_URL from this machine. The worker cannot connect until it can: check the machine's route to that address" ;;
+    esac
     ;;
 esac
 

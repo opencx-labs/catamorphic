@@ -32,8 +32,9 @@ import type {
  *   image             an AMI id, or "resolve:ssm:<public parameter>"
  *   subnetId          the subnet machines start in
  *   securityGroupIds  optional; the subnet's VPC default otherwise
- *   associatePublicIp optional; true gives the machine a public address,
- *                     for a subnet that assigns none and has no NAT
+ *   associatePublicIp optional; true gives the machine a public address
+ *                     (for a subnet that assigns none and has no NAT),
+ *                     false gives it none; left out, the subnet decides
  *   rootVolumeGb      optional; gp3, encrypted, deleted with the machine
  *   rootDeviceName    optional; "/dev/sda1" (Ubuntu) by default
  *   market            "on-demand" (default) or "spot"; Spot cannot stop
@@ -42,8 +43,8 @@ import type {
  * A worker needs two routes: out to its package sources and image
  * registry, and to the Work server's public URL. In a subnet that gives
  * machines no public address and has no NAT, a machine has neither, and
- * its worker never connects: set `associatePublicIp`, or give the subnet a
- * NAT gateway (and the registry's endpoints).
+ * its worker never connects: set `associatePublicIp: true`, or give the
+ * subnet a NAT gateway (and the registry's endpoints).
  *
  * Credentials are the server's own (its role, or the environment), through
  * the AWS SDK's default chain, unless `client` passes others.
@@ -55,9 +56,11 @@ export interface Ec2MachineOptions {
   subnetId: string;
   securityGroupIds?: readonly string[];
   /**
-   * Give the machine a public address at launch. For a subnet that assigns
-   * none by itself and routes to an internet gateway with no NAT: without
-   * it, a machine there reaches nothing and its worker never connects.
+   * Whether the machine gets a public address at launch: true gives it
+   * one, false gives it none, and left out the subnet's own setting
+   * decides. True is for a subnet that assigns none by itself and routes
+   * to an internet gateway with no NAT: without it, a machine there
+   * reaches nothing and its worker never connects.
    */
   associatePublicIp?: boolean;
   rootVolumeGb?: number;
@@ -164,7 +167,7 @@ function machineOptions(args: {
     ...(Array.isArray(groups)
       ? { securityGroupIds: groups.filter((id) => typeof id === "string") }
       : {}),
-    ...(publicIp === true ? { associatePublicIp: true } : {}),
+    ...(typeof publicIp === "boolean" ? { associatePublicIp: publicIp } : {}),
     ...(typeof size === "number" ? { rootVolumeGb: size } : {}),
     ...(deviceName ? { rootDeviceName: deviceName } : {}),
     market,
@@ -298,16 +301,17 @@ export function ec2Machines(
             InstanceType: instanceType,
             MinCount: 1,
             MaxCount: 1,
-            // A public address is a property of the network interface:
-            // EC2 then takes the subnet and the security groups there,
-            // and refuses them beside it.
-            ...(options.associatePublicIp
+            // Whether it gets a public address is a property of the
+            // network interface: said either way, EC2 takes the subnet and
+            // the security groups there, and refuses them beside it. Left
+            // out, the subnet's own setting decides.
+            ...(options.associatePublicIp !== undefined
               ? {
                   NetworkInterfaces: [
                     {
                       DeviceIndex: 0,
                       SubnetId: options.subnetId,
-                      AssociatePublicIpAddress: true,
+                      AssociatePublicIpAddress: options.associatePublicIp,
                       DeleteOnTermination: true,
                       ...(options.securityGroupIds
                         ? { Groups: [...options.securityGroupIds] }

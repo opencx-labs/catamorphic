@@ -108,7 +108,7 @@ export function workMachineWorld(deps: {
     startAsked: (args) => machines.startAsked(args),
     forget: (args) => machines.forget(args),
     note: (args) => machines.note(args),
-    notedUnconnected: (args) => machines.notedUnconnected(args),
+    unconnected: (args) => machines.unconnected(args),
     failed: (args) => machines.failed(args),
     succeeded: (args) => machines.succeeded(args),
     event: (event) => deps.event(event),

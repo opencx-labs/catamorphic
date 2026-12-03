@@ -583,10 +583,23 @@ export class WorkerNodesService {
         const stored = descriptorSchema.parse(row.descriptor);
         // What may be reserved is the latest report's (ADR 0336): the
         // tightest of a machine's filesystems can change after it connects.
+        // A machine that connected before its first measurement reports
+        // its disk from the first report on (ADR 0369).
+        const reports =
+          stored.capabilities.includes(MACHINE_CAPABILITIES.disk) ||
+          stored.capabilities.includes(MACHINE_CAPABILITIES.diskPending);
         const descriptor =
-          disk && stored.capabilities.includes(MACHINE_CAPABILITIES.disk)
+          disk && reports
             ? {
                 ...stored,
+                capabilities: [
+                  ...stored.capabilities.filter(
+                    (capability) =>
+                      capability !== MACHINE_CAPABILITIES.disk &&
+                      capability !== MACHINE_CAPABILITIES.diskPending,
+                  ),
+                  MACHINE_CAPABILITIES.disk,
+                ],
                 resources: {
                   ...stored.resources,
                   storageMb: diskBudgetMb(disk),

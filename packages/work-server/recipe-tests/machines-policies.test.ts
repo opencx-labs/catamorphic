@@ -303,6 +303,45 @@ describe("replaceNeverEnrolled stops when replacing does not help (ADR 0369)", (
     });
   });
 
+  it("stops after one replacement however soon the plan replaces, before any notice is due", async () => {
+    // One minute: sooner than the five after which Work says a machine
+    // has not connected.
+    const { sim } = setup(
+      compose(
+        onePerChatKey({ prefix: "pr", project: PROJECT }),
+        replaceNeverEnrolled({ minutes: 1 }),
+      ),
+    );
+    sim.neverConnects("pr-pr-7");
+    sim.addWork({ project: PROJECT, key: "pr-7" });
+    await sim.pass();
+    sim.advance({ minutes: 2 });
+    await sim.pass();
+    await sim.pass();
+    // Replaced once, with nothing said yet, and the count carried.
+    expect(calls(sim, "create")).toHaveLength(2);
+    expect(sim.machine("pr-pr-7")).toMatchObject({
+      state: "starting",
+      ref: "memory-2",
+      replacedUnconnected: 1,
+      notice: null,
+    });
+    // Its replacement does not connect either: kept, and then said.
+    for (let minute = 0; minute < 30; minute += 1) {
+      sim.advance({ minutes: 1 });
+      await sim.pass();
+    }
+    expect(calls(sim, "create")).toHaveLength(2);
+    expect(calls(sim, "destroy")).toHaveLength(1);
+    expect(sim.machine("pr-pr-7")).toMatchObject({
+      ref: "memory-2",
+      replacedUnconnected: 1,
+    });
+    expect(sim.machine("pr-pr-7")?.notice).toContain(
+      "The machine made before it under this name never connected either",
+    );
+  });
+
   it("replaces as often as `attempts` says", async () => {
     const { sim } = setup(plan(2));
     sim.neverConnects("pr-pr-7");

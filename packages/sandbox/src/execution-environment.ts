@@ -103,6 +103,12 @@ export const MACHINE_CAPABILITIES = {
    * and reserves an Environment's `storageMb` there.
    */
   disk: "disk",
+  /**
+   * The machine measures its disk and has no measurement yet (ADR 0369):
+   * `disk` follows with its first report. Work that reserves storage waits
+   * for that report, rather than finding the machine unable to run it.
+   */
+  diskPending: "disk.pending",
 } as const;
 
 export type MachineCapability =
@@ -243,10 +249,10 @@ export function placeAmong(args: {
     .map((binding) => ({
       binding,
       reasons: unfitReasons(binding.descriptor, requirements),
-      signedIn: !awaitsSignIn(binding.descriptor, requirements),
+      ready: !notYet(binding.descriptor, requirements),
     }));
   const fits = judged.find(
-    (entry) => entry.signedIn && entry.reasons.length === 0,
+    (entry) => entry.ready && entry.reasons.length === 0,
   );
   if (fits) return { kind: "placed", binding: fits.binding };
   const unfit = closestUnfit(
@@ -260,7 +266,8 @@ export function placeAmong(args: {
         reasons: entry.reasons,
       })),
   );
-  // One that lacks only its owner's sign-in may yet take it.
+  // One that lacks only its owner's sign-in or its first disk report may
+  // yet take it.
   if (judged.some((entry) => entry.reasons.length === 0) || !unfit)
     return { kind: "absent", ...(unfit ? { unfit } : {}) };
   return { kind: "incompatible", unfit };
@@ -296,17 +303,56 @@ export function awaitsSignIn(
 }
 
 /**
+ * Whether a machine lacks only its first disk report for this work (ADR
+ * 0369): the work reserves storage, the machine cannot limit it, and it
+ * measures its disk and has not reported yet.
+ */
+export function awaitsDiskReport(
+  binding: EnvironmentBinding,
+  requirements: EnvironmentRequirements | undefined,
+): boolean {
+  return (
+    Boolean(requirements?.resources?.storageMb) &&
+    !binding.resourceLimits?.includes("storageMb") &&
+    !binding.capabilities.includes(MACHINE_CAPABILITIES.disk) &&
+    binding.capabilities.includes(MACHINE_CAPABILITIES.diskPending)
+  );
+}
+
+/**
+ * Whether a machine that could run the work does not take it yet, for a
+ * reason that passes by itself: its owner's sign-in, or its first disk
+ * report. Such a machine is neither placed on nor called unfit.
+ */
+export function notYet(
+  binding: EnvironmentBinding,
+  requirements: EnvironmentRequirements | undefined,
+): boolean {
+  return (
+    awaitsSignIn(binding, requirements) ||
+    awaitsDiskReport(binding, requirements)
+  );
+}
+
+/**
  * What a machine lacks for a piece of work for as long as it is the machine
- * it is (ADR 0369): every reason {@link environmentSatisfies} gives but a
- * missing sign-in, which {@link awaitsSignIn} tells. None when it could run
- * the work.
+ * it is (ADR 0369): every reason {@link environmentSatisfies} gives but
+ * those {@link notYet} tells, a missing sign-in and a disk not reported
+ * yet. None when it could run the work.
  */
 export function unfitReasons(
   binding: EnvironmentBinding,
   requirements: EnvironmentRequirements | undefined,
 ): readonly string[] {
   if (!requirements) return [];
-  const compatibility = environmentSatisfies(binding, {
+  // Judged as it will be once its disk is reported.
+  const judged = awaitsDiskReport(binding, requirements)
+    ? {
+        ...binding,
+        capabilities: [...binding.capabilities, MACHINE_CAPABILITIES.disk],
+      }
+    : binding;
+  const compatibility = environmentSatisfies(judged, {
     ...requirements,
     capabilities: (requirements.capabilities ?? []).filter(
       (capability) => !isSignInCapability(capability),

@@ -15,6 +15,7 @@ import {
 } from "./contract.js";
 import {
   lostAfterMsOf,
+  MachinePassFencedError,
   type MachinePassSummary,
   type MachinePhase,
   type MachineRecord,
@@ -156,6 +157,11 @@ export interface SimulatedWorkOptions {
   isolation?: "process" | "sandbox";
   people?: readonly PersonFacts[];
   controlPlaneUrl?: string;
+  /**
+   * Whether another replica took the sequencer's claim, asked before every
+   * change a pass makes: true ends the pass there, as a moved claim does.
+   */
+  claimLost?: () => boolean;
 }
 
 /** The simulated Work: machines, work and people in memory, and a clock. */
@@ -387,6 +393,12 @@ export class SimulatedWork {
     this.neverConnect.add(name);
   }
 
+  /** When Work recorded that a machine has not connected; null before. */
+  unconnectedSince(name: string): string | null {
+    const at = this.machines.get(name)?.unconnectedNotedAt ?? null;
+    return at === null ? null : iso(at);
+  }
+
   /** Whatever kept machines of this name from connecting is fixed. */
   mayConnect(name: string): void {
     this.neverConnect.delete(name);
@@ -411,6 +423,7 @@ export class SimulatedWork {
   revoke(name: string): void {
     const machine = this.require(name);
     if (!machine.managed || machine.phase !== "starting") return;
+    if (machine.ref !== null) machine.unconnectedNotedAt ??= this.clock;
     machine.phase = "destroying";
     machine.phaseSince = this.clock;
     machine.destroyRequestedAt ??= this.clock;
@@ -471,6 +484,9 @@ export class SimulatedWork {
       verbTimeoutMs: 5_000,
       planTimeoutMs: 5_000,
       log: (line) => this.log.push(line),
+      fence: async () => {
+        if (this.options.claimLost?.()) throw new MachinePassFencedError();
+      },
     });
     this.tick();
     return summary;
@@ -766,6 +782,7 @@ export class SimulatedWork {
             machine.startAskedAt === null
               ? null
               : this.clock - machine.startAskedAt,
+          phaseForMs: this.clock - machine.phaseSince,
         });
         const since =
           state === "unreachable" || state === "lost"
@@ -1201,9 +1218,10 @@ export class SimulatedWork {
         set(name, (machine) => {
           machine.notice = notice;
         }),
-      notedUnconnected: async ({ name }) =>
+      unconnected: async ({ name, notice }) =>
         set(name, (machine) => {
           machine.unconnectedNotedAt = this.clock;
+          machine.notice = notice;
         }),
       failed: async ({ name, verb, message }) =>
         set(name, (machine) => {

@@ -8,8 +8,11 @@
 
 On a clustered server that makes one machine per pull request chat, an
 Environment asked for 57,344 MB of memory and 81,920 MB of storage. Its
-machine type offered 47,442 MB, and its container backend reserves no
-storage. The machines came online, no chat was ever placed, and each first
+machine type offered 47,442 MB, and each new machine offered no disk to
+reserve storage on. (A new machine's state folder does not exist at its
+first disk measurement, and a machine's offer was fixed when it connected;
+that this is what those machines hit is inferred from the code, not
+observed on them.) The machines came online, no chat was ever placed, and each first
 turn failed after the 30-minute machine wait saying only that no machine
 came online. The host's `EnvironmentProvider` answered `undefined` both for
 "no machine is online" and for "the machine that is online can never run
@@ -39,29 +42,43 @@ MB of memory and this machine offers 47,442 MB".
 work needs. What other work holds (workspaces, CPU, memory, disk in use, the
 disk floor) is "not now": `full`. What the machine is (a memory or storage
 ceiling, a limit its sandboxes cannot enforce, a missing capability,
-isolation, trust) is "never on this machine". Three things are neither: a
-machine of another pool, one that does not take this kind of work (a
-control plane kept for workflow runs), and one its owner has not signed in
-on yet where the work runs on a sign-in. Those are not open to the work,
-and are not judged.
+isolation, trust) is "never on this machine". Some things are neither. A
+machine of another pool, and one that does not take this kind of work (a
+control plane kept for workflow runs), are not open to the work and are not
+judged. A machine its owner has not signed in on yet, where the work runs
+on a sign-in, and one that measures its disk and has not reported it yet,
+where the work reserves storage, are "not yet": neither placed on nor
+called unfit. A machine's state folder is made before it is first measured,
+so a new machine offers its disk when it connects, and a later report gives
+a machine its disk without a reconnect.
 
 Work is `incompatible` when every machine online and open to it can never
-run it and no other will come. Another may come when a machine Work knows
-could run it and does not serve now (offline, stopped, resuming, being
-reset, not signed in), or when the machines online are shared and the host
-makes machines for waiting work. No other comes when one of the machines
-online is the work's own (its chat key's or its person's machine: the one
-the host makes for it), or when the host has no machines hook. Two examples:
+run it and no other will come. Another may always come when a machine Work
+knows could run it and does not take it now: offline, stopped, resuming,
+being reset, or not yet as above. Beyond that it depends on the host:
+
+- **A host that makes machines for waiting work** (a machines hook) may
+  make one sized for the wait, so the work waits. The one exception is the
+  machine made for this chat's own key: it is the host's answer for that
+  chat, and no other comes for it. A project's pool, a spare, or a person's
+  own machine beside a shared pool are not that: more may be made.
+- **A host that makes none** has only the machines that enrolled. "Never"
+  holds when none of them could run the work by its last offer, online or
+  not. A worker revoked to be enrolled again counts by its last offer. A
+  machine that never enrolled cannot be known, and failing with the reason
+  is right there.
+
+Two examples:
 
 - A chat's own machine is too small. The chat waits while its machine is
   made, as before, since nothing is online to judge. The moment that
   machine enrolls, admission refuses with `EnvironmentIncompatibleError`
   naming it and what it lacks; the wait ends and the turn fails saying so.
-- A small shared machine is online, and the host's plan sizes a machine
-  from waiting work (`sizeFor`). The work waits: its wait row is the only
-  demand the plan reads, and it still carries the requirements a sizing
-  plan uses. The wait also carries why the machine online does not fit,
-  shown while it waits and in the failure if no fitting machine comes.
+- A small machine of a project's pool is online, and the host's plan sizes
+  a machine from waiting work (`sizeFor`). The work waits: its wait row is
+  the only demand the plan reads, and it still carries the requirements a
+  sizing plan uses. The wait also carries why the machine online does not
+  fit, shown while it waits and in the failure if no fitting machine comes.
 
 Admission writes no wait for `incompatible`, and a wait already there is
 cleared by the refusal. A provider over a fixed set (`defineStaticEnvironments`)
@@ -77,14 +94,18 @@ anything; Work records that on the machine. So the notice tells "nothing
 from it reached this server: it has no route to the server's public URL"
 from "its install reached the server, so the install is slow or failed". The
 route answers 204 whatever the code. The notice is said once, and again
-only when a hello arrives after it. How long a machine has been starting is
-counted from when its platform made it, not from when Work first asked.
+only when a hello arrives after it. The marker and the words are one write.
+The script says hello with `curl`, or `wget` where an image has only that,
+and says on the machine when it has neither. How long a machine has been
+starting is counted from when its platform made it, not from when Work
+first asked.
 
 **Replacing a machine that never connected is bounded, in the policy.**
 ADR 0364 keeps that decision in `replaceNeverEnrolled`; it stays the one
 owner. Work counts, per name, the machines in a row that were destroyed
-having been noticed and never connected, and gives the next machine of the
-name the count as `MachineFacts.replacedUnconnected`. The policy replaces
+having been created and never connected, whether or not their notice was
+due yet, and gives the next machine of the name the count as
+`MachineFacts.replacedUnconnected`. The policy replaces
 while the count is below `attempts` (default 1) and keeps the machine after
 that, with its notice. Revoking a machine that never enrolled now destroys
 it, so the plan makes it again once the cause is fixed.
@@ -93,7 +114,10 @@ it, so the plan makes it again once the cause is fixed.
 unreachable machine `stopped` and the plan wants it running, Work makes it
 `resuming` and calls `start`, leaving everything it holds as after a
 reboot. Nothing is retired. A hook with no `start` gets a notice, and the
-machine is lost at its limit as before.
+machine is lost at its limit as before. A resuming machine whose `start`
+never answers is lost once it has been resuming for its loss limit and the
+resume grace, so its chats continue from their last save; that holds for a
+machine Work stopped too.
 
 Alternatives. Failing whenever an online machine cannot run the work would
 break hosts that size machines from waiting work. Carrying the
@@ -114,8 +138,22 @@ decision.
 A requirement no machine can meet fails in seconds with the number that is
 wrong. Custom `EnvironmentProvider`s return the new type (breaking). The
 compatibility reasons read as sentences; code matching the old strings must
-change. A pool that mixes machine sizes on a server with no machines hook
-now refuses oversized work at once. Hosts with their own install script
+change.
+
+What now fails at once where it used to wait, or be reported as "no
+machine online": on a host with a fixed set of machines, the desktop
+included, an Environment whose pool matches a machine that cannot run it.
+The common case is an Environment that sets CPU or memory on a machine
+that declares no such limit ("This Mac" declares none): its chats are
+refused and its automations suspended with that reason, where they waited
+or failed as unavailable before. On a server with no machines hook, work
+too large for every enrolled machine is refused at once, as is work a
+never-enrolled machine would have fitted. A queued run and a run being
+recovered from a lost machine fail the same way where they used to wait.
+
+What is unchanged, since someone will ask: workflow-kind work on a server
+whose workers take only agents still waits. The control plane takes it, so
+the answer is `absent` or `full`, never `incompatible`. Hosts with their own install script
 should call the hello route, or their unconnected machines always read as
 "no route". Migration 111 adds `placement_waits.unfit`, three columns on
 `work_machines`, and `work_machine_unconnected`.

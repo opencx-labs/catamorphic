@@ -20,11 +20,11 @@ import type {
 } from "@catamorphic/sandbox";
 import {
   accessTier,
-  awaitsSignIn,
   closestUnfit,
   describeDisk,
   diskBudgetMb,
   MACHINE_CAPABILITIES,
+  notYet,
   placementOrder,
   poolMatches,
   servesOnlyThisOwner,
@@ -119,7 +119,11 @@ export async function registerWorkMachine(args: {
       "network.egress",
       ...(args.sandboxProvider.capabilities ?? []),
       ...(args.capabilities ?? []),
-      ...(firstDisk ? [MACHINE_CAPABILITIES.disk] : []),
+      ...(firstDisk
+        ? [MACHINE_CAPABILITIES.disk]
+        : args.disk
+          ? [MACHINE_CAPABILITIES.diskPending]
+          : []),
       ...signIns,
     ],
     resources: {
@@ -248,15 +252,16 @@ export async function registerWorkMachine(args: {
             : []),
         ];
         // Open to the work now: online and taking work (or holding the
-        // Allocation asked about). It takes this work where it also has
-        // its owner's sign-in, when the work runs on one (ADR 0199).
+        // Allocation asked about). It takes this work unless it lacks
+        // something that comes by itself: its owner's sign-in, where the
+        // work runs on one (ADR 0199), or its first disk report.
         const open =
           node.available &&
           (!policy || policy.accepting || holdsAllocation(node.id));
         const takes =
           open &&
           reasons.length === 0 &&
-          !awaitsSignIn(node.descriptor, requirements);
+          !notYet(node.descriptor, requirements);
         return [{ ...entry, tier, reasons, open, takes }];
       });
       // Among machines as narrow as each other, one prepared for the
@@ -352,19 +357,38 @@ export async function registerWorkMachine(args: {
         if (!closest) return { kind: "absent" };
         const unfit = { ...closest, machines: unfitting.length };
         // Never (ADR 0369): every machine online and open to the work
-        // cannot run it, and no other will come. One may come when a
-        // machine Work knows could run it and does not serve now (offline,
-        // stopped, resuming, being reset, or not signed in yet); or when
-        // those online are shared and the host makes machines for waiting
-        // work, which may make one that fits. A machine that is the
-        // work's own (its chat key's or its person's) is the one the host
-        // makes for it: no other comes for that owner. Work that waits
-        // says why the machines online do not fit.
+        // cannot run it, and no other will come. Work that waits says why
+        // the machines online do not fit.
+        //
+        // One may come when a machine Work knows could run it and does not
+        // take it now (offline, stopped, resuming, being reset, or waiting
+        // for its owner's sign-in or its first disk report).
         const returning = judged.some(
           (entry) => entry.reasons.length === 0 && !entry.policy?.leaving,
         );
-        const own = unfitting.some((entry) => servesOnlyThisOwner(entry.tier));
-        return returning || (!own && args.machinesOnDemand)
+        // On a server that makes machines for waiting work, another may
+        // always be made, sized from the wait this answer lets be written:
+        // for a project's pool, a spare, a person's machine beside a
+        // shared pool. The one exception is the machine made for this
+        // chat's own key: it is the host's answer for that chat, and no
+        // other comes for it.
+        const keyed = unfitting.some((entry) => entry.tier === 0);
+        // On a server that makes none, only machines that enrolled can
+        // come. One that was revoked to be enrolled again has no placement
+        // until it is (so no one knows whom it will be for): it counts
+        // when its last offer could run the work.
+        const revoked = described.some(
+          ({ node, worker, policy }) =>
+            worker &&
+            !policy &&
+            (!allocationBindingId || allocationBindingId === node.id) &&
+            (!workerNodeId || workerNodeId === node.id) &&
+            poolMatches(node.descriptor.labels, pool) &&
+            takesWorkload(node.descriptor, requirements) &&
+            unfitReasons(node.descriptor, requirements).length === 0,
+        );
+        const mayCome = returning || (args.machinesOnDemand ? !keyed : revoked);
+        return mayCome
           ? { kind: "absent", unfit }
           : { kind: "incompatible", unfit };
       }

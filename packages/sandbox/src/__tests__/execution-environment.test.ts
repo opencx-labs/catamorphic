@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   accessTier,
+  awaitsDiskReport,
   awaitsSignIn,
   describeUnfit,
   type EnvironmentBinding,
   environmentSatisfies,
+  MACHINE_CAPABILITIES,
   type NodeAccess,
+  notYet,
   placeAmong,
   placementOrder,
   poolMatches,
@@ -372,5 +375,29 @@ describe("a fixed set of machines answers where work runs (ADR 0369)", () => {
         requirements: { ...requirements, resources: { memoryMb: 57_344 } },
       }),
     ).toMatchObject({ kind: "incompatible", unfit: { machines: 1 } });
+  });
+  it("waits for a machine's first disk report rather than calling it unable to reserve storage", () => {
+    const requirements = {
+      workload: "agent" as const,
+      resources: { storageMb: 81_920 },
+    };
+    // It measures its disk and has not reported yet.
+    const pending = {
+      ...small,
+      capabilities: [...small.capabilities, MACHINE_CAPABILITIES.diskPending],
+    };
+    expect(awaitsDiskReport(pending, requirements)).toBe(true);
+    expect(notYet(pending, requirements)).toBe(true);
+    expect(unfitReasons(pending, requirements)).toEqual([]);
+    expect(
+      placeAmong({ candidates: [{ descriptor: pending }], requirements }),
+    ).toEqual({ kind: "absent" });
+    // Work that reserves no storage does not wait for the report.
+    expect(notYet(pending, { workload: "agent" })).toBe(false);
+    // One that measures no disk at all never reserves storage.
+    expect(awaitsDiskReport(small, requirements)).toBe(false);
+    expect(unfitReasons(small, requirements)).toEqual([
+      "It asks for 81,920 MB of storage, which this machine can neither limit nor reserve (it reports no disk)",
+    ]);
   });
 });

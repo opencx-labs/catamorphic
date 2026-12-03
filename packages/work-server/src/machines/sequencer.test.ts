@@ -773,7 +773,7 @@ describe("a machine that does not connect, or was stopped by hand (ADR 0369)", (
     await sim.pass();
     const notice = sim.machine("pr-4761")?.notice ?? "";
     expect(notice).toBe(
-      "Created at 2026-01-01 00:00 UTC, and its worker has not connected. Nothing from it has reached this server. Its install calls https://work.example.test/api/workers/hello before it installs anything, so the machine most likely has no route to https://work.example.test. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. Its platform reports it running. Once the cause is fixed, revoke this machine and Work makes it again.",
+      "Created at 2026-01-01 00:00 UTC, and its worker has not connected. Nothing from it has reached this server. Its install calls https://work.example.test/api/workers/hello before it installs anything, so the machine most likely has no route to https://work.example.test. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. An image with neither curl nor wget, or an install script of your own that does not make that call, sends nothing either. Its platform reports it running. Once the cause is fixed, revoke this machine and Work makes it again.",
     );
     expect(unconnected(sim, "pr-4761")).toEqual([
       "Machine pr-4761 was created 5 minutes ago and its worker has not connected. Nothing from it has reached this server: it must be able to reach https://work.example.test. Its platform reports it running.",
@@ -798,6 +798,37 @@ describe("a machine that does not connect, or was stopped by hand (ADR 0369)", (
       notice: null,
       replacedUnconnected: 0,
     });
+  });
+
+  it("keeps the notice when the sequencer's claim moves just as it is recorded", async () => {
+    // The claim moves to another replica the moment Work has recorded
+    // that the machine has not connected: the pass ends there.
+    const claim = { moves: false };
+    const cloud = new MemoryCloud();
+    const sim: SimulatedWork = new SimulatedWork({
+      hook: machinesHook({
+        plan: async () => [{ name: "pr-4701" }],
+        provisioner: cloud.provisioner(),
+      }),
+      claimLost: () => claim.moves && sim.unconnectedSince("pr-4701") !== null,
+    });
+    sim.neverConnects("pr-4701");
+    await sim.pass();
+    sim.advance({ minutes: 5 });
+    claim.moves = true;
+    await expect(sim.pass()).rejects.toThrow("claim moved");
+    // Recorded as said, and its words with it.
+    expect(sim.unconnectedSince("pr-4701")).not.toBeNull();
+    expect(sim.machine("pr-4701")?.notice).toContain(
+      "its worker has not connected",
+    );
+    // The replica that takes over finds it said, and keeps the words.
+    claim.moves = false;
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    expect(sim.machine("pr-4701")?.notice).toContain(
+      "its worker has not connected",
+    );
   });
 
   it("counts from when the machine was created, not from when Work first asked for it", async () => {
@@ -897,6 +928,57 @@ describe("a machine that does not connect, or was stopped by hand (ADR 0369)", (
     ]);
   });
 
+  it("loses a machine stopped by hand whose start never answers, so its chat continues from its last save", async () => {
+    const starts: string[] = [];
+    const { sim, cloud, settle, verbs } = setup(
+      () => [{ name: "desk-ada", for: [{ user: "ada" }], lostAfterMinutes: 3 }],
+      {
+        hook: {
+          // The platform's start is broken: it throws every time.
+          start: async ({ name }) => {
+            starts.push(name);
+            throw new Error("the platform refused to start it");
+          },
+        },
+      },
+    );
+    await settle();
+    const chat = sim.addWork({ project: PROJECT, user: "ada" });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    cloud.stop("memory-1");
+    sim.lose("desk-ada");
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "resuming",
+      lastError: {
+        verb: "start",
+        message: "start threw: the platform refused to start it",
+      },
+    });
+    // Asked on every pass, and still resuming within its limit (3 minutes)
+    // and the time a boot takes (10).
+    sim.advance({ minutes: 11 });
+    await sim.pass();
+    expect(sim.machine("desk-ada")?.state).toBe("resuming");
+    expect(starts.length).toBeGreaterThan(1);
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    // Past that with no answer, it is lost: its work is retired and the
+    // plan makes the machine again, where her chat continues.
+    sim.advance({ minutes: 2 });
+    expect(sim.machine("desk-ada")?.state).toBe("lost");
+    await settle();
+    expect(sim.events.map((event) => event.kind)).toContain("machine.lost");
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "serving",
+      ref: "memory-2",
+    });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    expect(verbs("destroy", "desk-ada").at(-1)).toMatchObject({
+      ref: "memory-1",
+    });
+  });
+
   it("says that a machine stopped by hand cannot be started when the hook has no start, and replaces it once lost", async () => {
     const { sim, cloud, settle, verbs } = setup(
       () => [{ name: "desk-ada", for: [{ user: "ada" }], lostAfterMinutes: 3 }],
@@ -930,6 +1012,7 @@ describe("machine states", () => {
     unseenForMs: 0,
     lostAfterMs: 5 * 60_000,
     startAskedForMs: null,
+    phaseForMs: 0,
   };
 
   it("reads a machine's state from what Work stores and its worker's lease", () => {
@@ -980,6 +1063,34 @@ describe("machine states", () => {
         phase: "resuming",
         live: false,
         unseenForMs: 60 * 60_000,
+        startAskedForMs: 60_000,
+      }),
+    ).toBe("resuming");
+    // One whose `start` never answered is lost by how long it has been
+    // resuming, so its chats do not wait on it for ever (ADR 0369).
+    expect(
+      machineStateOf({
+        ...base,
+        phase: "resuming",
+        live: false,
+        phaseForMs: 14 * 60_000,
+      }),
+    ).toBe("resuming");
+    expect(
+      machineStateOf({
+        ...base,
+        phase: "resuming",
+        live: false,
+        phaseForMs: 15 * 60_000,
+      }),
+    ).toBe("lost");
+    // Its start answered: counted from then, however long it took to.
+    expect(
+      machineStateOf({
+        ...base,
+        phase: "resuming",
+        live: false,
+        phaseForMs: 60 * 60_000,
         startAskedForMs: 60_000,
       }),
     ).toBe("resuming");
