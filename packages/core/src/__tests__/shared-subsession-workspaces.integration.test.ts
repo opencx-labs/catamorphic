@@ -529,8 +529,8 @@ describe("subagents of a server agent (ADR 0322)", () => {
         {
           get: ({ allocationBindingId }) =>
             !allocationBindingId || allocationBindingId === "machine"
-              ? binding
-              : undefined,
+              ? { kind: "placed", binding }
+              : { kind: "absent" },
         },
       ),
       executionAllocations: allocations,

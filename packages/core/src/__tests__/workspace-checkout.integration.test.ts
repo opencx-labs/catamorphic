@@ -268,8 +268,8 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
           {
             get: ({ allocationBindingId }) =>
               !allocationBindingId || allocationBindingId === "machine"
-                ? binding
-                : undefined,
+                ? { kind: "placed", binding }
+                : { kind: "absent" },
           },
         ),
         executionAllocations: allocations,

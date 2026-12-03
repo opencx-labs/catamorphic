@@ -1017,19 +1017,19 @@ export class ExecutionEnvironmentsService {
     });
     const answer: EnvironmentPlacement = source
       ? await source.get({
-      tenantId: args.identity.tenantId,
-      pool: definition.pool ?? {},
-      ...(definition.strict ? { strict: true } : {}),
-      requirements: effectiveRequirements,
-      projectId: args.projectId,
-      ...(owner ? { ownerUserId: owner } : {}),
-      ...(args.chatKey ? { chatKey: args.chatKey } : {}),
-      clientRunnerId: args.identity.clientRunnerId,
-      allocationBindingId: args.allocationBindingId,
-      workerNodeId: args.workerNodeId,
-      ...(args.fill ? { fill: args.fill } : {}),
-      environment: args.name,
-    })
+          tenantId: args.identity.tenantId,
+          pool: definition.pool ?? {},
+          ...(definition.strict ? { strict: true } : {}),
+          requirements: effectiveRequirements,
+          projectId: args.projectId,
+          ...(owner ? { ownerUserId: owner } : {}),
+          ...(args.chatKey ? { chatKey: args.chatKey } : {}),
+          clientRunnerId: args.identity.clientRunnerId,
+          allocationBindingId: args.allocationBindingId,
+          workerNodeId: args.workerNodeId,
+          ...(args.fill ? { fill: args.fill } : {}),
+          environment: args.name,
+        })
       : { kind: "absent" };
     // No room now is a wait the caller offers (ADR 0258).
     if (answer.kind === "full")

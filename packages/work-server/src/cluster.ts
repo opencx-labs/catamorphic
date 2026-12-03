@@ -24,11 +24,11 @@ import {
   closestUnfit,
   describeDisk,
   diskBudgetMb,
-  environmentSatisfies,
   MACHINE_CAPABILITIES,
   placementOrder,
   poolMatches,
   servesOnlyThisOwner,
+  takesWorkload,
   unfitReasons,
 } from "@catamorphic/sandbox";
 import { type Kysely, sql } from "kysely";
@@ -215,7 +215,7 @@ export async function registerWorkMachine(args: {
               ...(fill ? { fill: true } : {}),
             });
       // Every machine Work knows that is for this work: of the
-      // Environment's pool and for its owner. Each is judged against what
+      // Environment's pool, taking its kind of work, and for its owner. Each is judged against what
       // the work needs. What a machine is does not change while it is that
       // machine, so one with reasons can never run this work.
       const judged = described.flatMap((entry) => {
@@ -224,7 +224,8 @@ export async function registerWorkMachine(args: {
           (worker && !policy) ||
           (allocationBindingId && allocationBindingId !== node.id) ||
           (workerNodeId && workerNodeId !== node.id) ||
-          !poolMatches(labels, pool)
+          !poolMatches(labels, pool) ||
+          !takesWorkload(node.descriptor, requirements)
         )
           return [];
         // Admission decided whom an Allocation's machine is for: it
@@ -245,16 +246,18 @@ export async function registerWorkMachine(args: {
               ]
             : []),
         ];
-        // Open to the work now: online, taking work (or holding the
-        // Allocation asked about), and signed in where the work runs on
-        // its owner's sign-in.
-        const serving =
+        // Open to the work now: online and taking work (or holding the
+        // Allocation asked about). It takes this work where it also has
+        // its owner's sign-in, when the work runs on one (ADR 0199).
+        const open =
           node.available &&
-          (!policy || policy.accepting || holdsAllocation(node.id)) &&
+          (!policy || policy.accepting || holdsAllocation(node.id));
+        const takes =
+          open &&
+          reasons.length === 0 &&
           !awaitsSignIn(node.descriptor, requirements);
-        return [{ ...entry, tier, reasons, serving }];
+        return [{ ...entry, tier, reasons, open, takes }];
       });
-      const open = judged.filter((entry) => entry.serving);
       // Among machines as narrow as each other, one prepared for the
       // Environment first: its image and caches are already there.
       const warm = (policy: ScheduledPlacement | undefined) =>
@@ -267,8 +270,8 @@ export async function registerWorkMachine(args: {
             ),
         );
       const ordered = placementOrder(
-        open
-          .filter((entry) => entry.reasons.length === 0)
+        judged
+          .filter((entry) => entry.takes)
           .sort(
             (left, right) =>
               Number(warm(right.policy)) - Number(warm(left.policy)),
@@ -328,9 +331,12 @@ export async function registerWorkMachine(args: {
         }
         // Said of the machine nearest to the work: the narrowest open to
         // it (its own before a shared one), then the fewest reasons.
-        const narrowest = Math.min(...open.map((entry) => entry.tier));
+        const unfitting = judged.filter(
+          (entry) => entry.open && entry.reasons.length > 0,
+        );
+        const narrowest = Math.min(...unfitting.map((entry) => entry.tier));
         const closest = closestUnfit(
-          open
+          unfitting
             .filter((entry) => entry.tier === narrowest)
             .map((entry) => ({
               machine: {
@@ -340,9 +346,10 @@ export async function registerWorkMachine(args: {
               reasons: entry.reasons,
             })),
         );
-        // Nothing online and open to this work yet.
+        // Nothing online and open to this work yet, or only machines its
+        // owner has not signed in on.
         if (!closest) return { kind: "absent" };
-        const unfit = { ...closest, machines: open.length };
+        const unfit = { ...closest, machines: unfitting.length };
         // Never (ADR 0369): every machine online and open to the work
         // cannot run it, and no other will come. One may come when a
         // machine Work knows could run it and does not serve now (offline,
@@ -353,12 +360,9 @@ export async function registerWorkMachine(args: {
         // makes for it: no other comes for that owner. Work that waits
         // says why the machines online do not fit.
         const returning = judged.some(
-          (entry) =>
-            !entry.serving &&
-            entry.reasons.length === 0 &&
-            !entry.policy?.leaving,
+          (entry) => entry.reasons.length === 0 && !entry.policy?.leaving,
         );
-        const own = open.some((entry) => servesOnlyThisOwner(entry.tier));
+        const own = unfitting.some((entry) => servesOnlyThisOwner(entry.tier));
         return returning || (!own && args.machinesOnDemand)
           ? { kind: "absent", unfit }
           : { kind: "incompatible", unfit };

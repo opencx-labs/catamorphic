@@ -238,11 +238,13 @@ export function placeAmong(args: {
   requirements?: EnvironmentRequirements;
 }): EnvironmentPlacement {
   const { requirements } = args;
-  const judged = args.candidates.map((binding) => ({
-    binding,
-    reasons: unfitReasons(binding.descriptor, requirements),
-    signedIn: !awaitsSignIn(binding.descriptor, requirements),
-  }));
+  const judged = args.candidates
+    .filter((binding) => takesWorkload(binding.descriptor, requirements))
+    .map((binding) => ({
+      binding,
+      reasons: unfitReasons(binding.descriptor, requirements),
+      signedIn: !awaitsSignIn(binding.descriptor, requirements),
+    }));
   const fits = judged.find(
     (entry) => entry.signedIn && entry.reasons.length === 0,
   );
@@ -262,6 +264,18 @@ export function placeAmong(args: {
   if (judged.some((entry) => entry.reasons.length === 0) || !unfit)
     return { kind: "absent", ...(unfit ? { unfit } : {}) };
   return { kind: "incompatible", unfit };
+}
+
+/**
+ * Whether a machine takes this kind of work at all (ADR 0164): a machine
+ * kept for workflow runs is not one an agent's work is judged against, any
+ * more than one of another pool.
+ */
+export function takesWorkload(
+  binding: EnvironmentBinding,
+  requirements: EnvironmentRequirements | undefined,
+): boolean {
+  return !requirements || binding.workloads.includes(requirements.workload);
 }
 
 /**
@@ -481,7 +495,7 @@ export function environmentSatisfies(
     ) {
       reasons.push(
         key === "storageMb"
-          ? `It asks for ${amount(requirements.resources.storageMb)} MB of storage, which this machine can neither limit nor reserve (it reports no disk)`
+          ? `It asks for ${amount(requirements.resources.storageMb ?? 0)} MB of storage, which this machine can neither limit nor reserve (it reports no disk)`
           : cannotLimit(key),
       );
     }

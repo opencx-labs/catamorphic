@@ -171,6 +171,7 @@ export {
   placementOrder,
   poolMatches,
   servesOnlyThisOwner,
+  takesWorkload,
   unfitReasons,
   type WorkloadKind,
 } from "./execution-environment.js";
@@ -341,6 +342,7 @@ export {
   assertSandboxResources,
   CACHE_VOLUME_KEY_PATTERN,
   cacheVolumeKey,
+  isSignInCapability,
   parseCacheVolumeKey,
   positiveTokenCount,
   RuntimeEventReportingError,
@@ -355,7 +357,6 @@ export {
   SIGN_IN_SPECS,
   type SignInHarness,
   type SignInSpec,
-  isSignInCapability,
   signInCapability,
   signInHarness,
   signInHomePath,
