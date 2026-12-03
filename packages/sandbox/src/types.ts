@@ -19,6 +19,7 @@ import type {
   SandboxEgress,
   SandboxImage,
 } from "./sandbox-environment.js";
+import type { SandboxesByLabel, SandboxLabel } from "./sandbox-labels.js";
 
 export type SandboxType = "execution" | "dev";
 
@@ -600,6 +601,15 @@ export interface SandboxProvider {
     key: string;
     from: VolumeTransfer;
   }): Promise<VolumeArchive>;
+
+  /**
+   * What this machine holds under one label (ADR 0373), where the provider
+   * lists `sandboxes.byLabel`: the sandboxes carrying it, a create carrying
+   * it still running here, or `none`, after which every create carrying it
+   * is refused. Answered from the backend's own labels, so a sandbox whose
+   * create's answer was lost is found.
+   */
+  sandboxesByLabel?(args: SandboxLabel): Promise<SandboxesByLabel>;
 
   /**
    * The disk the provider writes to and what it leaves there (ADR 0336);

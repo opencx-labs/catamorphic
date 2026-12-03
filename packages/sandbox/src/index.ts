@@ -262,6 +262,15 @@ export {
   sandboxingAllows,
   sandboxingRefusal,
 } from "./sandbox-environment.js";
+export {
+  ALLOCATION_CREATE_LABEL,
+  ALLOCATION_LABEL,
+  allocationCreateLabel,
+  type SandboxesByLabel,
+  type SandboxLabel,
+  SandboxLabelClosedError,
+  SandboxLabelLedger,
+} from "./sandbox-labels.js";
 export type { SandboxStore } from "./sandbox-manager.js";
 export { SandboxManagerImpl } from "./sandbox-manager.js";
 export {
