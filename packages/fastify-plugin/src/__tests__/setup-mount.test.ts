@@ -100,6 +100,32 @@ describe("a mount for the host's setup identity (ADR 0370)", () => {
     }
   });
 
+  it("answers a path the API does not have like a route it does not serve", async () => {
+    const unknown = [
+      { method: "GET", url: "/api/no-such-route" },
+      { method: "POST", url: "/api/projects/x/no-such-route" },
+      // A path that exists, by a method it does not answer.
+      { method: "DELETE", url: "/api/projects" },
+    ] as const;
+    const signedIn = await mount({ signedIn: true });
+    for (const request of unknown) {
+      const response = await signedIn.app.inject(request);
+      expect(response.statusCode, request.url).toBe(404);
+      expect(response.json(), request.url).toMatchObject({
+        code: "not_served",
+      });
+    }
+    const anonymous = await mount({ signedIn: false });
+    for (const request of unknown) {
+      const response = await anonymous.app.inject(request);
+      expect(response.statusCode, request.url).toBe(401);
+    }
+    // Outside the mount's prefix the host's own answer stands.
+    const outside = await signedIn.app.inject({ method: "GET", url: "/else" });
+    expect(outside.statusCode).toBe(404);
+    expect(outside.json()).not.toHaveProperty("code");
+  });
+
   it("has no anonymous route: every call without its credential is 401", async () => {
     const { app, routes } = await mount({ signedIn: false });
     expect(routes.some((route) => route.public)).toBe(true);

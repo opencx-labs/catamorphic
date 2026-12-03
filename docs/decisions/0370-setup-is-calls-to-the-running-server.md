@@ -34,9 +34,10 @@ identity hook:
 - no route is anonymous: a call without the credential is `401` on every
   path, including webhook deliveries, the gateways and public publications;
 - a route is served only when it opts in (`config: { setup: true }`); every
-  other route, and every route added later, answers `404`
-  `{ code: "not_served" }` naming where it is served. Marking what to leave
-  out instead would serve each new route to setup until someone remembered;
+  other route, every route added later and every path the API does not
+  have answers `404` `{ code: "not_served" }` naming where it is served.
+  Marking what to leave out instead would serve each new route to setup
+  until someone remembered;
 - the setup identity is nobody, so it owns nothing: enabling there requires
   `owner: { type: "project" }`, else `403` `{ code: "person_required" }`.
 
@@ -70,7 +71,11 @@ takes `automations:write`; a member's own is started by hand only by that
 member, since it runs with their connections; either must be allowed to run
 the workflow. A workflow bound to a host-only kind still starts only by the
 host's dispatch (ADR 0327). Firing a trigger kind keeps its meaning: an
-event delivered to every automation bound to that kind.
+event delivered to every automation bound to that kind. The SDK client's
+`runs.triggerWithEnablement` is the same checked call; before, any identity
+a host bound a client to could start any automation of its tenant as that
+automation's owner. The unchecked core method stays for Work's own dispatch
+of schedules and events.
 
 **A second process is visible.** A server on a shared database logs one
 line at boot: how many live server processes it joins and what it does as a

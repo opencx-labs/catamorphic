@@ -1456,9 +1456,13 @@ export class RunsService {
     identity: Identity;
     projectId: string;
     enablementId: string;
+    /** When given, the enablement must be of this workflow. */
+    workflowName?: string;
     input?: Json;
     correlationKey?: string;
     onConflict?: EnrollmentConflictPolicy;
+    /** One request's identity: it starts at most one run (ADR 0325). */
+    deliveryKey?: string;
   }): Promise<{ run: Run; enablement: WorkflowEnablement }> {
     return withSpan(
       {
@@ -1481,6 +1485,13 @@ export class RunsService {
         });
         if (enablement.projectId !== args.projectId)
           throw new WorkflowEnablementNotFoundError();
+        if (
+          args.workflowName !== undefined &&
+          args.workflowName !== enablement.workflowName
+        )
+          throw new Error(
+            "Workflow enablement does not match the requested workflow",
+          );
         span.setAttribute("catamorphic.workflow.name", enablement.workflowName);
         // A member's own automation runs with their connections, so only
         // they start it by hand; the project's takes managing its

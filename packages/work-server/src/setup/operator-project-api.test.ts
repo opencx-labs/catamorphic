@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PROJECT_PRINCIPAL_ID } from "@catamorphic/core";
+import { AccessDeniedError, PROJECT_PRINCIPAL_ID } from "@catamorphic/core";
 import { WORKFLOW_PACKAGE_VERSION } from "@catamorphic/workflow";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -194,6 +194,8 @@ describe("project setup on the operator listener (ADR 0370)", () => {
       ["POST", `/api/hooks/${projectId}/audit/a-token`],
       ["GET", `/api/public/${projectId}/a-slug`],
       ["GET", "/api/connection-authorizations/callback?state=x"],
+      // A path the API does not have.
+      ["GET", "/api/no-such-route"],
     ];
     for (const [method, url] of urls) {
       for (const token of [undefined, "x".repeat(43), manager]) {
@@ -214,6 +216,7 @@ describe("project setup on the operator listener (ADR 0370)", () => {
       ["PUT", `/api/projects/${projectId}/secrets/TOKEN/members/me`, {}],
       ["POST", `/api/hooks/${projectId}/audit/a-token`, {}],
       ["GET", "/api/me"],
+      ["GET", "/api/no-such-route"],
     ];
     for (const [method, url, body] of unserved) {
       const response = await operator(method, url, body);
@@ -422,6 +425,57 @@ describe("project setup on the operator listener (ADR 0370)", () => {
       suspensionReason: null,
     });
     expect((await run()).statusCode).toBe(201);
+  });
+
+  it("checks the SDK client's enablement trigger like the route", async () => {
+    const tenant = server.catamorphic.forTenant({ tenantId: SERVER_TENANT_ID });
+    const reaches = [{ kind: "workflow" as const, projectId, name: "*" }];
+    const start = (client: ReturnType<typeof tenant.forUser>) =>
+      client.runs.triggerWithEnablement({
+        projectId,
+        workflowName: "audit",
+        enablementId,
+        input: {},
+      });
+    const runsOf = async () =>
+      (
+        await server.catamorphic.core.db
+          .selectFrom("workflow_runs")
+          .select("id")
+          .where("project_id", "=", projectId)
+          .execute()
+      ).length;
+    const before = await runsOf();
+    // Reaching the workflow is not managing the project's automations: a
+    // scoped identity cannot start a run as the project.
+    await expect(
+      start(tenant.forUser({ externalUserId: "sdk-reader", scope: reaches })),
+    ).rejects.toBeInstanceOf(AccessDeniedError);
+    expect(await runsOf()).toBe(before);
+
+    const run = await start(
+      tenant.forUser({
+        externalUserId: "sdk-manager",
+        scope: reaches,
+        projectPermissions: [{ projectId, permission: "automations:write" }],
+      }),
+    );
+    expect(run).toMatchObject({
+      workflowName: "audit",
+      workflowEnablementId: enablementId,
+      initiatedBy: PROJECT_PRINCIPAL_ID,
+    });
+    // An enablement of another workflow than the one named is refused.
+    await expect(
+      tenant
+        .forUser({ externalUserId: SETUP_AGENT })
+        .runs.triggerWithEnablement({
+          projectId,
+          workflowName: "somethingElse",
+          enablementId,
+          input: {},
+        }),
+    ).rejects.toThrow("does not match the requested workflow");
   });
 
   it("leaves a member's own automation to that member", async () => {

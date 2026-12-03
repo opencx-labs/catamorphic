@@ -154,7 +154,13 @@ export interface RunsResource {
   triggerProduction(
     args: Omit<TriggerProductionRunInput, "identity">,
   ): Promise<Run>;
-  /** Enroll a run under the owner and authority already consented to. */
+  /**
+   * Start a run of an enabled automation, as the automation itself: under
+   * the owner and authority already consented to, whoever this client is
+   * bound to (ADR 0370). Allowed to a member for their own automation and,
+   * for a project automation, to an identity holding `automations:write`;
+   * either must be allowed to run the workflow.
+   */
   triggerWithEnablement(
     args: Omit<TriggerProductionRunInput, "identity" | "environment"> & {
       enablementId: string;
@@ -401,10 +407,13 @@ function buildRuns(core: CatamorphicCore, identity: Identity): RunsResource {
       withIdentity(identity, () =>
         core.runs.triggerProduction({ ...args, identity }),
       ),
+    // Checked like the HTTP route: the unchecked core method is for
+    // Work's own dispatch of schedules and events.
     triggerWithEnablement: (args) =>
-      withIdentity(identity, () =>
-        core.runs.triggerWithEnablement({ ...args, identity }),
-      ),
+      withIdentity(identity, async () => {
+        const { run } = await core.runs.runEnablement({ ...args, identity });
+        return run;
+      }),
     call: (args) =>
       withIdentity(identity, () => core.runs.call({ ...args, identity })),
     list: (args) =>

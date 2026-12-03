@@ -383,6 +383,12 @@ export const catamorphicPlugin: FastifyPluginAsync<
     );
   });
 
+  // A path this API does not have answers there like any route it does
+  // not serve: the hook above has already refused a call without the
+  // credential.
+  if (callers === "setup")
+    app.setNotFoundHandler((_request, reply) => notServedToSetup(reply));
+
   const ctx: RouteContext = {
     core: opts.core,
     callers,
