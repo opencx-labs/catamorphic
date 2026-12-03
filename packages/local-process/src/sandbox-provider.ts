@@ -44,6 +44,9 @@ import {
   refuseSeparateCommands,
   SANDBOX_CAPABILITIES,
   SANDBOX_PATHS_ENV,
+  type SandboxesByLabel,
+  type SandboxLabel,
+  SandboxLabelLedger,
   StdioDeploymentRuntimeProvider,
   signInHomePath,
   VOLUME_KEY_PATTERN,
@@ -116,6 +119,10 @@ export interface LocalProcessProviderConfig {
 const CONTAINERS_MARKER = "containers";
 /** Beside the sandboxes: the machine's persistent volumes. */
 const VOLUME_DIRECTORY = ".volumes";
+/** Every sandbox's directory name starts with this. */
+const SANDBOX_PREFIX = "local-";
+/** In a sandbox's directory, beside its workspace: the labels it was made with. */
+const LABELS_FILE = "labels.json";
 /** In a sandbox's directory: the persistent volumes it links. */
 const VOLUMES_FILE = "volumes.json";
 
@@ -228,6 +235,8 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
    * The sandboxes made to prepare a deployment, until they seal it, with
    * the Bun each installs with.
    */
+  /** Its creates in flight and the labels it answered `none` for (ADR 0373). */
+  private readonly creations = new SandboxLabelLedger();
   private readonly preparing = new Map<
     string,
     { mount: PreparedDeploymentMount; environment: string }
@@ -245,6 +254,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
         : []),
       SANDBOX_CAPABILITIES.volumes,
       SANDBOX_CAPABILITIES.preparedDeployments,
+      SANDBOX_CAPABILITIES.sandboxesByLabel,
     ];
     this.root =
       config?.root ?? path.join(os.tmpdir(), "catamorphic-local-process");
@@ -272,6 +282,54 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
   }
 
   async createSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
+    // Begun before anything is made (ADR 0373): a label answered `none`
+    // refuses it, and while it runs its labels answer `creating`.
+    const end = this.creations.begin(opts.labels);
+    try {
+      return await this.makeSandbox(opts);
+    } finally {
+      end();
+    }
+  }
+
+  /**
+   * The sandboxes carrying a label, and whether a create with it runs here
+   * (ADR 0373), from the labels each sandbox's directory keeps.
+   */
+  sandboxesByLabel(label: SandboxLabel): Promise<SandboxesByLabel> {
+    return this.creations.answer({
+      label,
+      find: async ({ key, value }) =>
+        fs
+          .readdirSync(this.root, { withFileTypes: true })
+          .filter(
+            (entry) =>
+              entry.isDirectory() &&
+              entry.name.startsWith(SANDBOX_PREFIX) &&
+              this.labelsOf(entry.name)[key] === value,
+          )
+          .map((entry) => entry.name),
+    });
+  }
+
+  /** The labels a sandbox was made with; none for one made before they were kept. */
+  private labelsOf(sandboxId: string): Record<string, string> {
+    try {
+      const stored: unknown = JSON.parse(
+        fs.readFileSync(path.join(this.root, sandboxId, LABELS_FILE), "utf8"),
+      );
+      if (typeof stored !== "object" || stored === null) return {};
+      return Object.fromEntries(
+        Object.entries(stored).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  private async makeSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
     assertSandboxResources(opts.resources, []);
     // A plain process can write any directory its user owns (ADR 0334).
     refuseCacheVolumes(opts.volumes, "Local-process", opts.internal);
@@ -293,9 +351,17 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
     const volumes = homeVolumes(opts.volumes);
     const prepared = opts.preparedDeployment;
     if (prepared) assertPreparedDeploymentMount(prepared);
-    const id = `local-${crypto.randomUUID().slice(0, 12)}`;
+    const id = `${SANDBOX_PREFIX}${crypto.randomUUID().slice(0, 12)}`;
     let started: SandboxHandle["preparedDeployment"];
     try {
+      // Its labels first (ADR 0373): a process that dies while making it
+      // leaves a directory that still says whose it is.
+      fs.mkdirSync(path.join(this.root, id), { recursive: true });
+      fs.writeFileSync(
+        path.join(this.root, id, LABELS_FILE),
+        JSON.stringify(opts.labels ?? {}),
+        { mode: 0o600 },
+      );
       for (const dir of ["workspace", "home", "tmp"]) {
         fs.mkdirSync(path.join(this.root, id, dir), { recursive: true });
       }
