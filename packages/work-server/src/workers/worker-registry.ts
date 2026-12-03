@@ -1335,9 +1335,14 @@ export class WorkWorkerRegistry {
       // authority to end: it is taken out of service all the same, so the
       // next pass destroys it and the plan makes it again (ADR 0369).
       const machine = await this.machines.row({ name: args.name });
-      return machine?.managed && machine.phase === "starting"
-        ? this.retireMachine({ name: args.name })
-        : false;
+      if (!machine?.managed || machine.phase !== "starting") return false;
+      // Created and never connected: the machine made in its place knows.
+      if (machine.ref !== null && machine.unconnected_noted_at === null)
+        await this.machines.unconnected({
+          name: args.name,
+          notice: machine.notice,
+        });
+      return this.retireMachine({ name: args.name });
     }
     await this.retireRevoked({ name: args.name, nodeId: row.node_id });
     return true;

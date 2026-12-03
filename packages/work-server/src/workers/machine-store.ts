@@ -324,9 +324,18 @@ export class MachineStore {
       .execute();
   }
 
-  /** Work said, now, that the machine was created and has not connected. */
-  async notedUnconnected(args: { name: string }): Promise<void> {
-    await this.update(args.name, { unconnected_noted_at: sql<Date>`now()` });
+  /**
+   * The machine was created and its worker has not connected (ADR 0369):
+   * recorded now, together with what its notice says.
+   */
+  async unconnected(args: {
+    name: string;
+    notice: string | null;
+  }): Promise<void> {
+    await this.update(args.name, {
+      unconnected_noted_at: sql<Date>`now()`,
+      notice: args.notice,
+    });
   }
 
   /**
@@ -970,6 +979,7 @@ export class MachineStore {
         startAskedForMs: row.verb_done_at
           ? now.getTime() - row.verb_done_at.getTime()
           : null,
+        phaseForMs: now.getTime() - row.phase_since.getTime(),
       });
       const placement = storedPlacement(row);
       const everConnected = phase !== "starting";
@@ -1272,6 +1282,9 @@ export class MachineStore {
         >`(extract(epoch from (now() - machine.verb_done_at)) * 1000)::float8`.as(
           "start_asked_for_ms",
         ),
+        sql<number>`(extract(epoch from (now() - machine.phase_since)) * 1000)::float8`.as(
+          "phase_for_ms",
+        ),
       ])
       .where("machine.tenant_id", "=", this.deps.tenantId)
       .execute();
@@ -1296,6 +1309,7 @@ export class MachineStore {
               row.start_asked_for_ms === null
                 ? null
                 : Number(row.start_asked_for_ms),
+            phaseForMs: Number(row.phase_for_ms),
           }),
         },
       ]),
