@@ -1,5 +1,7 @@
 import {
   OPERATION_NOT_OPENED_ERROR,
+  REMOTE_OPERATION_MAX_BYTES,
+  RemoteOperationTooLargeError,
   sealRemoteOperation,
 } from "@catamorphic/core";
 import {
@@ -224,6 +226,26 @@ describe("client runner transport (ADR 0187)", () => {
         error: "The result could not be delivered: Too large",
       },
     ]);
+  });
+
+  it("never sends a result larger than the queue carries: the operation fails, naming its kind and size (ADR 0366)", async () => {
+    const { provider } = recordingProvider();
+    const whole = "A".repeat(REMOTE_OPERATION_MAX_BYTES);
+    provider.executeCommand = async () => ({ exitCode: 0, result: whole });
+    const plane = controlPlane([execute("job-1", "cat a-whole-pack")]);
+    const runner = startClientRunner({
+      provider,
+      transport: plane.transport,
+      keys: RUNNER_KEYS,
+      sandboxes: new Set(["sandbox-1"]),
+    });
+    await until(() => plane.receipts.length === 1, "the failure receipt");
+    await runner.stop();
+    const [receipt] = plane.receipts;
+    expect(receipt?.response).toBeUndefined();
+    const named = RemoteOperationTooLargeError.from(receipt?.error ?? "");
+    expect(named).toMatchObject({ kind: "execute", what: "receipt" });
+    expect(named?.bytes).toBeGreaterThan(REMOTE_OPERATION_MAX_BYTES);
   });
 
   it("ends the session only on the control plane's definite answer", async () => {
