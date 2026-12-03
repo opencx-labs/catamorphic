@@ -120,6 +120,13 @@ function referencedObjects(object: {
   return [];
 }
 
+/** Null for a file that is not there; any other failure is thrown. */
+function missingFile(error: unknown): null {
+  if (error instanceof Error && "code" in error && error.code === "ENOENT")
+    return null;
+  throw error;
+}
+
 /** One piece of work per cache folder at a time, in this process. */
 const cacheLocks = new Map<string, Promise<unknown>>();
 
@@ -192,18 +199,24 @@ export class ObjectOriginCache {
     return this.ensure();
   }
 
-  /** The cache's repository, named by the folder's `current`, or null. */
+  /**
+   * The cache's repository, named by the folder's `current`, or null when
+   * there is none. Only a file that is not there says so: a read that
+   * fails is thrown, so a cache that could not be looked at is never taken
+   * for a missing one and made again over what it holds.
+   */
   private async exists(): Promise<string | null> {
     const folder = await this.locate();
     const generation = (
-      await fs.readFile(path.join(folder, "current"), "utf8").catch(() => "")
+      (await fs
+        .readFile(path.join(folder, "current"), "utf8")
+        .catch(missingFile)) ?? ""
     ).trim();
     if (!UUID.test(generation)) return null;
     const directory = path.join(folder, `${generation}.git`);
-    return fs.access(path.join(directory, "HEAD")).then(
-      () => directory,
-      () => null,
-    );
+    return fs
+      .access(path.join(directory, "HEAD"))
+      .then(() => directory, missingFile);
   }
 
   private async ensure(): Promise<string> {
