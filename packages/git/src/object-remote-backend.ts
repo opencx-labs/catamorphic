@@ -377,8 +377,11 @@ export class ObjectOriginRepo implements OriginRepo {
   async hasObject(sha: string): Promise<boolean> {
     if (await this.cache.has(sha)) return true;
     if (await this.store.has(this.objectKey(sha))) return true;
-    // Not a single object: it may be in a pack this machine lacks.
-    return (await this.cache.refreshPacks()) && this.cache.has(sha);
+    // Not a single object: it may be in a pack this machine lacks, or in
+    // one another reader brought while this one looked. Whoever brought
+    // it, the cache is asked again.
+    await this.cache.refreshPacks();
+    return this.cache.has(sha);
   }
 
   async readObject(
@@ -399,10 +402,12 @@ export class ObjectOriginRepo implements OriginRepo {
         throw new ObjectTooLargeError(sha, null, maxBytes);
       return unwrapObject(entry.data);
     }
-    if (await this.cache.refreshPacks()) {
-      const packed = await this.cache.read(sha, maxBytes);
-      if (packed) return { type: packed.type, data: packed.data };
-    }
+    // Not a single object: it may be in a pack this machine lacks, or in
+    // one another reader brought while this one looked. Whoever brought
+    // it, the cache is read again: only then is the object not here.
+    await this.cache.refreshPacks();
+    const packed = await this.cache.read(sha, maxBytes);
+    if (packed) return { type: packed.type, data: packed.data };
     throw new ObjectNotFoundError(sha);
   }
 
