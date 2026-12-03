@@ -13,6 +13,7 @@ import {
   nativeGit,
   nativeGitBytes,
   nativeGitStream,
+  refIfPresent,
 } from "../native-git.js";
 import { NativeProjectRepo } from "../native-project-repo.js";
 import { cloneFromRemote, fetchFromRemote, pushToRemote } from "../network.js";
@@ -136,6 +137,36 @@ function watchedStore(
 describe("the Git program on this machine", () => {
   it("is found and new enough", async () => {
     expect((await assertNativeGit()).version).toMatch(/^\d+\.\d+/);
+  });
+
+  it("answers null only for a ref that is not there, and throws one it could not read", async () => {
+    const folder = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-ref-")),
+    );
+    try {
+      // A plain folder, then a repository with no commit yet.
+      expect(await refIfPresent({ repoPath: folder, ref: "HEAD" })).toBeNull();
+      await git(folder, ["init", "--quiet", "--initial-branch=main"]);
+      expect(await refIfPresent({ repoPath: folder, ref: "HEAD" })).toBeNull();
+      await fs.writeFile(path.join(folder, "a.txt"), "a\n");
+      await git(folder, ["add", "-A"]);
+      await git(folder, [...person, "commit", "--quiet", "-m", "One"]);
+      const head = await git(folder, ["rev-parse", "HEAD"]);
+      expect(await refIfPresent({ repoPath: folder, ref: "HEAD" })).toBe(head);
+      expect(
+        await refIfPresent({
+          repoPath: folder,
+          ref: "refs/work/published/main",
+        }),
+      ).toBeNull();
+      // Git cannot answer for the folder: that is a failure, not "no ref".
+      await fs.writeFile(path.join(folder, ".git", "HEAD"), "not a ref\n");
+      await expect(
+        refIfPresent({ repoPath: folder, ref: "HEAD" }),
+      ).rejects.toThrow();
+    } finally {
+      await fs.rm(folder, { recursive: true, force: true });
+    }
   });
 
   it("says plainly when it is missing", async () => {
