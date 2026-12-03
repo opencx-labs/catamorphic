@@ -141,13 +141,19 @@ sandbox may mount because it runs its own Docker) and installs with
 what the pull request adds is fetched, into the overlay's upper layer in
 the workspace, never into the cache. A sandbox that cannot mount installs
 offline from the cache and falls back to the registries, so there a pull
-request that changes the lockfile downloads everything. Copies live on each machine: the first review on a new
-machine installs from the network while Work fills that machine's copy, and
-machines kept idle (`machines.demand.min`) stay warm. `sizeMb` bounds a
-fill, and a fill reserves it on its machine (ADR 0336): it starts only
-while the machine's free disk less `sizeMb` stays above its floor, so size
-it to the machines (the pack's 16 GiB suits machines of about 100 GB). A
-copy no review mounted for 30 days is evicted. Each copy holds
+request that changes the lockfile downloads everything. Copies live on each machine, made while
+the machine is prepared for the first review that needs one (ADR 0372),
+before that review's sandbox starts: restored from the host's cache store
+where it holds one, else filled there, and the attempt's `cache.fill` phase
+says which and how long it took. A copy some merges behind main is used as
+it is; one filled from another declaration of the cache (its command, path,
+size, the image or the checkout) or more than a day ago is made again under
+the next review. A fill that fails starts the review without the cache,
+which installs from the network and is told; the next review on that
+machine tries again after 30 minutes. `sizeMb` bounds a fill, and a fill
+starts only while the machine's free disk less `sizeMb` stays above its
+floor (ADR 0336), so size it to the machines (the pack's 16 GiB suits
+machines of about 100 GB). A copy no review mounted for 30 days is evicted. Each copy holds
 `.work-cache.json` saying which commit of main filled it and when, and the
 agent is told the same. The pack caches pnpm's store, which pnpm installs
 from read only; check that another package manager does before declaring
@@ -319,7 +325,7 @@ the tool the reviewer submits its review with. Where that matters, keep this
 pack's own reviewer, the built-in agent: it runs on the control plane, so
 the model key and Work's tools never enter the machine, and its tools run
 in the command container. The rest of the pack applies unchanged:
-the `review` Environment's read-only pnpm cache and `fillReviewCache`, and
+the `review` Environment's read-only pnpm cache, and
 `restartStalledReviews` (the OpenCode reviewer sets `stall` too).
 
 The image still turns off what OpenCode would otherwise start or read from
@@ -369,15 +375,12 @@ webhook adds nothing. `postReviews` is the one workflow holding a
 connection; enable it in `github-poster` so its runs use that
 Environment's binding.
 
-`fillReviewCache` asks Work every six hours to fill the `review`
-Environment's pnpm store from the revision of main that last went live
-(`host["catamorphic.environments"].fillCache`, `permissions:
-["caches:write"]`). It names only the Environment and the cache: the command
-is the one `.work/project.json` declares at that live revision, so no
-workflow and no pull request chooses what runs with the store writable. A
-revision fills only once it went live: a deploy workflow (ADR 0331) runs
-before its own revision does, so it cannot fill from it; the next scheduled
-fill takes it.
+No workflow fills the `review` Environment's pnpm store: each review
+machine's copy is made as its first review is prepared, and made again as
+the cache's declaration changes or the copy ages (ADR 0372). The command is
+the one `.work/project.json` declares at the revision of main that last went
+live, so no workflow and no pull request chooses what runs with the store
+writable.
 
 ## .work/workflows/src/review-report.ts
 
@@ -831,11 +834,11 @@ merge gate.
    the `@catamorphic/*` packages.
 2. Store `GITHUB_WEBHOOK_SECRET` as a project secret (the server does this
    when it registered the App for this project) and turn on
-   `reviewPullRequests`, `answerReviewComments`, `closePullRequestChats` and
-   `fillReviewCache` (and, if wanted, `restartStalledReviews`) for the project,
+   `reviewPullRequests`, `answerReviewComments` and `closePullRequestChats`
+   (and, if wanted, `restartStalledReviews`) for the project,
    and `postReviews` for the project in the `github-poster`
    Environment with its `github` connection. Whoever turns them on needs
-   `automations:write` (and `caches:write` for `fillReviewCache`) in a role whose `environments` list both
+   `automations:write` in a role whose `environments` list both
    Environments the workflows run in (`default` and `github-poster`) and
    whose `connections` include
    `{ "environment": "github-poster", "alias": "github" }`. The `github`
@@ -854,10 +857,10 @@ merge gate.
    the check with its verdict.
 4. Push again (same chat, new head), comment `@work why?` (an answer on the
    pull request), then close it (the chat closes; its workspace is gone).
-5. Run `fillReviewCache` once by hand, then open the project's caches
-   (`GET /projects/:id/environment-caches`): each review machine shows a copy
-   with the commit it was filled from. The next review's setup log shows an
-   offline install.
+5. Open the project's caches (`GET /projects/:id/environment-caches`): each
+   review machine that took a review shows a copy with the commit it was
+   filled from, and the first review's attempt shows its `cache.fill` phase.
+   The next review's setup log shows an offline install.
 
 When nothing happens, look at the webhook's deliveries (a signature failure
 means the secret differs), the workflow's runs (a filtered-out event starts

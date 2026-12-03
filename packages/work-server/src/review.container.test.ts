@@ -124,7 +124,8 @@ const MIB = 1024 * 1024;
 /**
  * The review machine's disk floor and the review cache's size, set as a
  * team sizes them to its machines (ADR 0336): admission keeps the floor
- * free and a fill reserves its cache's whole size, so the pack's 16 GiB
+ * free and a fill starts only where its cache's whole size fits above it
+ * (ADR 0372), so the pack's 16 GiB
  * cache and the default floor (10% of the disk) would make this test
  * depend on how much free disk the machine running it has.
  */
@@ -753,8 +754,8 @@ describe.skipIf(!enabled)(
      * A project for `repository`, set up as production sets one up: the
      * repository attached, the packs deployed on main beside the
      * application, GitHub's main at the published main, the workflows on,
-     * the poller's baseline taken, and the review cache filled from main on
-     * the review machine.
+     * and the poller's baseline taken. The review cache is filled from main
+     * on the review machine as the first review is prepared.
      */
     async function setUpProject(input: {
       repository: string;
@@ -854,7 +855,6 @@ describe.skipIf(!enabled)(
         ["reviewPullRequests", undefined],
         ["answerReviewComments", undefined],
         ["closePullRequestChats", undefined],
-        ["fillReviewCache", undefined],
         ["postReviews", "github-poster"],
         ["pollGithub", "github-poller"],
       ] as const) {
@@ -883,10 +883,10 @@ describe.skipIf(!enabled)(
         });
       }
 
-      // The schedules' first runs: the poller's baseline (it remembers the
-      // repository as it is and records nothing), and a fill of the review
-      // cache from main, on the review machine.
-      await fire(project.id, ["fillReviewCache", "pollGithub"]);
+      // The schedule's first run: the poller's baseline (it remembers the
+      // repository as it is and records nothing). The review cache is
+      // filled from main as the first review is prepared (ADR 0372).
+      await fire(project.id, ["pollGithub"]);
       // The baseline ran as the project, which holds the poller's folder
       // and nothing else of the store, and kept its cursor there.
       const cursor = await core.documents.read({
@@ -896,26 +896,6 @@ describe.skipIf(!enabled)(
       });
       expect(JSON.parse(cursor.text ?? "{}")).toMatchObject({
         repository: input.repository,
-      });
-      const fill = await waitFor(
-        `${input.repository}'s review cache fill on the review machine`,
-        async () => {
-          const fills = await db()
-            .selectFrom("environment_cache_fills")
-            .selectAll()
-            .where("project_id", "=", project.id)
-            .execute();
-          const failed = fills.find((entry) => entry.status === "failed");
-          if (failed) throw new Error(`The fill failed: ${failed.error}`);
-          return fills.find((entry) => entry.status === "succeeded");
-        },
-        25 * MINUTES,
-      );
-      expect(fill).toMatchObject({
-        environment_name: "review",
-        cache_name: "pnpm",
-        commit_sha: mainHead,
-        check_sandbox_id: null,
       });
       const entry: Reviewed = {
         repository: input.repository,
@@ -953,6 +933,8 @@ describe.skipIf(!enabled)(
 
       const look = inspection(project.repository, turn);
       const fill = await filled(project.projectId);
+      // Made from main under the first review's own preparation (ADR 0372).
+      expect(fill).toMatchObject({ commit_sha: project.mainHead });
       const volume = `work-volume-${cacheVolumeKey({
         projectId: project.projectId,
         environment: "review",
@@ -1623,24 +1605,11 @@ describe.skipIf(!enabled)(
           expect(listed?.descriptor.resources.storageMb).toBe(
             Math.floor((disk.totalBytes - disk.floorBytes) / MIB),
           );
-          const fillAllocation = await db()
-            .selectFrom("environment_cache_fills as fill")
-            .innerJoin(
-              "execution_allocations as allocation",
-              "allocation.id",
-              "fill.allocation_id",
-            )
-            .select([
-              "allocation.worker_node_id",
-              "allocation.reserved_storage_mb",
-            ])
-            .where("fill.project_id", "=", project.projectId)
-            .where("fill.status", "=", "succeeded")
-            .executeTakeFirstOrThrow();
-          expect(fillAllocation).toEqual({
-            worker_node_id: MACHINE_ID,
-            reserved_storage_mb: REVIEW_CACHE_MB,
-          });
+          // The cache was filled under the first review's own Allocation
+          // (ADR 0372), which kept its own reservation: the fill held the
+          // cache's size on the machine only while it ran, as its row's
+          // room, and holds nothing now. That reservation is proven in
+          // core; this file runs only in CI (it needs gVisor).
           const chatAllocation = await db()
             .selectFrom("agent_sessions")
             .innerJoin(
@@ -1649,9 +1618,9 @@ describe.skipIf(!enabled)(
               "agent_sessions.allocation_id",
             )
             .select([
+              "allocation.id",
               "allocation.worker_node_id",
               "allocation.reserved_storage_mb",
-              "allocation.status",
             ])
             .where("agent_sessions.project_id", "=", project.projectId)
             .where("agent_sessions.chat_key", "=", project.chatKey)
@@ -1660,6 +1629,51 @@ describe.skipIf(!enabled)(
             worker_node_id: MACHINE_ID,
             reserved_storage_mb: 0,
           });
+          const fills = await db()
+            .selectFrom("environment_cache_fills")
+            .select([
+              "status",
+              "reason",
+              "allocation_id",
+              "reserved_mb",
+              "worker_node_id",
+            ])
+            .where("project_id", "=", project.projectId)
+            .execute();
+          expect(fills).toEqual([
+            {
+              status: "succeeded",
+              reason: "chat",
+              allocation_id: chatAllocation.id,
+              reserved_mb: REVIEW_CACHE_MB,
+              worker_node_id: MACHINE_ID,
+            },
+          ]);
+          // Nothing running holds room any more, and the first review's
+          // attempt says it filled the cache.
+          const phases = (
+            await db()
+              .selectFrom("agent_turn_attempts as attempt")
+              .innerJoin(
+                "agent_sessions as chat",
+                "chat.id",
+                "attempt.session_id",
+              )
+              .select("attempt.phases")
+              .where("chat.project_id", "=", project.projectId)
+              .where("chat.chat_key", "=", project.chatKey)
+              .execute()
+          ).flatMap((row) => (Array.isArray(row.phases) ? row.phases : []));
+          const cacheFills = phases.filter(
+            (phase) =>
+              typeof phase === "object" &&
+              phase !== null &&
+              "phase" in phase &&
+              phase.phase === "cache.fill",
+          );
+          expect(cacheFills).toEqual([
+            expect.objectContaining({ cache: "pnpm", outcome: "filled" }),
+          ]);
         },
         30 * MINUTES,
       );

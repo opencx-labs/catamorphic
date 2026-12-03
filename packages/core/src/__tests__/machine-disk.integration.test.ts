@@ -1,10 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createDatabase, migrateToLatest } from "@catamorphic/db";
-import {
-  cacheVolumeKey,
-  type EnvironmentBinding,
-  type MachineDisk,
-} from "@catamorphic/sandbox";
+import type { EnvironmentBinding, MachineDisk } from "@catamorphic/sandbox";
 import { sql } from "kysely";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -209,45 +205,12 @@ describe.skipIf(!db)("machine disk (ADR 0336)", () => {
     await nodes.reportDisk({ lease, disk: report({ free: 3 * GIB }) });
     await expect(admit()).rejects.toBeInstanceOf(EnvironmentCapacityError);
     await expect(workflow()).resolves.toMatchObject({ status: "active" });
-    // A cache fill reserves its size: it needs that room above the
-    // critical floor, as a workflow's storage does.
+    // A workflow's storage needs that room above the critical floor.
     await expect(workflow(4 * 1024)).rejects.toBeInstanceOf(
       EnvironmentCapacityError,
     );
     await expect(workflow(1024)).resolves.toMatchObject({ status: "active" });
-    // A cache fill is held to the full floor whatever its Environment's
-    // workload: it fills a machine's disk for the work that comes after.
-    const fill = (sizeMb: number) =>
-      allocations.create({
-        identity,
-        projectId,
-        environmentName: "automations",
-        workloadKind: "workflow",
-        rootWorkloadId: randomUUID(),
-        workerNodeId: lease.id,
-        policy: {
-          binding,
-          requirements: { workload: "workflow" },
-          sandbox: {
-            fill: {
-              name: "pnpm",
-              path: "~/.cache/work/pnpm-store",
-              key: cacheVolumeKey({
-                projectId,
-                environment: "automations",
-                name: "pnpm",
-                generation: 1,
-              }),
-              sizeMb,
-            },
-          },
-        },
-      });
-    await expect(fill(64)).rejects.toThrow(
-      /no room for the 67\.1 MB this work reserves/,
-    );
     await nodes.reportDisk({ lease, disk: report({ free: 20 * GIB }) });
-    await expect(fill(64)).resolves.toMatchObject({ status: "active" });
     // Under the critical floor nothing more starts, and its words name the
     // floor that holds it.
     await nodes.reportDisk({ lease, disk: report({ free: 0.5 * GIB }) });

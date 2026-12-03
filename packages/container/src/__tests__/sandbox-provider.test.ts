@@ -418,8 +418,8 @@ describe("ContainerSandboxProvider without Docker", () => {
     const own = await machine.createSandbox({
       labels: { allocationId: "a-1", allocationCreate: "a-1/1" },
     });
-    // A cache fill's own sandbox, made for the same Allocation.
-    await machine.createSandbox({
+    // A cache fill's own sandbox, made for the same Allocation (ADR 0372).
+    const fill = await machine.createSandbox({
       labels: { purpose: "cache-fill", fill: "f-1", fillFor: "a-1" },
     });
     // An agent companion copies its sandbox's labels but is no sandbox.
@@ -433,6 +433,13 @@ describe("ContainerSandboxProvider without Docker", () => {
     expect(
       await machine.sandboxesByLabel({ key: "allocationId", value: "a-1" }),
     ).toEqual({ kind: "sandboxes", sandboxIds: [own.id] });
+    // A fill whose create's answer was lost is found by its own label, and
+    // is destroyed as any sandbox is (ADR 0372).
+    expect(
+      await machine.sandboxesByLabel({ key: "fill", value: "f-1" }),
+    ).toEqual({ kind: "sandboxes", sandboxIds: [fill.id] });
+    await machine.destroySandbox(fill.id);
+    expect(fake.containers.has(fill.id)).toBe(false);
 
     // A create that failed removed what it made: nothing carries its label.
     const failing = await setup({}, { failStart: "no runtime" });

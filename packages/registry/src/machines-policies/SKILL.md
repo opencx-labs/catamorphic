@@ -88,5 +88,5 @@ Size `spares` by how many new chats can start within one preparation time
 when no spare is left gets a machine of its own, cold, as without spares.
 `stopWhenQuietMinutes` and `destroyStoppedAfterDays` leave a spare alone:
 it is idle by design. A preparation that fails leaves a cold spare that still takes the
-next chat; the project's scheduled cache fill prepares it again, and so
-does calling `prepare` again.
+next chat, whose own preparation makes the caches it lacks (ADR 0372);
+calling `prepare` again prepares it again.

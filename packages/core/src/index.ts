@@ -188,10 +188,15 @@ export {
   resolveScope,
 } from "./services/artifact-scope.js";
 export {
-  CACHE_FILL_ATTEMPTS,
+  CACHE_FILL_RETRY_MINUTES,
+  CACHE_FILL_STOPPED,
+  CACHE_REFRESH_HOURS,
   CacheFillRefusedError,
   type CacheFillState,
   CacheFillsService,
+  type CachePreparation,
+  cacheDeclarationDigest,
+  copyNeed,
   type EnvironmentCacheState,
 } from "./services/cache-fills.js";
 export {
@@ -911,7 +916,10 @@ export {
 export {
   ATTEMPT_PHASES,
   type AttemptPhase,
+  type AttemptPhaseFields,
   type AttemptPhaseName,
+  CACHE_FILL_OUTCOMES,
+  type CacheFillOutcome,
   type PhaseTimer,
 } from "./services/sessions/attempt-phases.js";
 export {

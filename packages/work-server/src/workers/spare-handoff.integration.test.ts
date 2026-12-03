@@ -21,8 +21,8 @@ import { MachineStore } from "./machine-store.js";
  * A spare is handed to the first chat key placed on it (ADR 0360), in the
  * transaction that reserves that chat's capacity, under the machine's row
  * lock: two keys admitted against one spare at the same moment never both
- * land on it. And a machine kept for one key takes its project's cache
- * fills, which have no key.
+ * land on it. And a machine kept for one key takes its project's machine
+ * preparations, which have no key (ADR 0372).
  */
 const schema = `spares_${randomUUID().replaceAll("-", "")}`;
 const pool = process.env.DATABASE_URL
@@ -114,7 +114,7 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
   interface Work {
     project?: string;
     chatKey?: string;
-    fill?: boolean;
+    prepare?: boolean;
     workerNodeId?: string;
     environment?: string;
   }
@@ -131,7 +131,7 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
       pool: {},
       requirements: { workload: "agent" },
       ...(args.chatKey ? { chatKey: args.chatKey } : {}),
-      ...(args.fill ? { fill: { storageMb: 1 } } : {}),
+      ...(args.prepare ? { prepare: true } : {}),
       ...(args.workerNodeId ? { workerNodeId: args.workerNodeId } : {}),
       ...(args.environment ? { environment: args.environment } : {}),
     });
@@ -246,9 +246,9 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
     expect(
       await place({ project: otherProject, chatKey: "pr-1" }),
     ).toBeUndefined();
-    // Its project's cache fill is placed there and leaves it a spare.
+    // Its project's preparation is placed there and leaves it a spare.
     const fill = await place({
-      fill: true,
+      prepare: true,
       workerNodeId: "worker.spare-2",
     });
     expect(fill?.workerNodeId).toBe("worker.spare-2");
@@ -263,25 +263,28 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
     });
   });
 
-  it("places a project's cache fill on a machine kept for one of its chat keys", async () => {
+  it("places a project's machine preparation on a machine kept for one of its chat keys", async () => {
     await serving({
       name: "keyed-1",
       for: [{ project: projectId, key: "pr-9" }],
     });
-    // A fill runs as the project, with no key.
+    // A preparation runs as the project, with no key.
     expect(
-      (await place({ fill: true, workerNodeId: "worker.keyed-1" }))
+      (await place({ prepare: true, workerNodeId: "worker.keyed-1" }))
         ?.workerNodeId,
     ).toBe("worker.keyed-1");
     // Other keyless work of the project still does not land there.
     expect(await answer({ workerNodeId: "worker.keyed-1" })).toEqual({
       kind: "absent",
     });
-    // Nor another project's fill.
+    // Nor does keyless work that only says it prepares, naming no machine
+    // (ADR 0372).
+    expect(await place({ prepare: true })).toBeUndefined();
+    // Nor another project's preparation.
     expect(
       await place({
         project: otherProject,
-        fill: true,
+        prepare: true,
         workerNodeId: "worker.keyed-1",
       }),
     ).toBeUndefined();
@@ -336,7 +339,7 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
     expect((await fact("a-cold"))?.preparations).toEqual([]);
   });
 
-  it("says which machines take a project's fills and preparations, online or not, and knows nothing of the rest", async () => {
+  it("says which machines take a project's preparations, online or not, and knows nothing of the rest", async () => {
     await serving({ name: "desk-1", for: [{ user: "ada" }] });
     await serving({ name: "nobody-1", for: [] });
     await serving({ name: "open-1" });

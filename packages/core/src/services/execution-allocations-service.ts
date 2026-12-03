@@ -10,7 +10,6 @@ import type {
   WorkloadKind,
 } from "@catamorphic/sandbox";
 import {
-  CACHE_VOLUME_KEY_PATTERN,
   SEPARATE_COMMANDS_DEFAULT_RESOURCES,
   VOLUME_KEY_PATTERN,
   VOLUME_NAME_PATTERN,
@@ -155,14 +154,6 @@ const AllocationPolicySchema = z.object({
           }),
         )
         .optional(),
-      fill: z
-        .object({
-          name: z.string().regex(VOLUME_NAME_PATTERN),
-          path: z.string(),
-          key: z.string().regex(CACHE_VOLUME_KEY_PATTERN),
-          sizeMb: z.number().int().positive().optional(),
-        })
-        .optional(),
     })
     .optional(),
   approvals: z.object({ waitMinutes: z.number() }).optional(),
@@ -200,12 +191,6 @@ export interface EnvironmentSandbox {
    * generation its machine holds when the sandbox is made.
    */
   caches?: readonly EnvironmentSandboxCache[];
-  /**
-   * A cache fill's own Allocation (ADR 0334): the one cache generation its
-   * sandbox mounts writable, and no other cache, and the most it writes,
-   * reserved as storage (ADR 0336).
-   */
-  fill?: EnvironmentSandboxCache & { key: string; sizeMb?: number };
 }
 
 /** One cache an Allocation's sandboxes mount (ADR 0334). */
@@ -331,8 +316,7 @@ export function reservedOf(policy: EnvironmentAllocationPolicy): {
       : (left ?? 0) + (right ?? 0);
   const cpuMillis = sum(own?.cpuMillis, agent?.cpuMillis);
   const memoryMb = sum(own?.memoryMb, agent?.memoryMb);
-  // A cache fill writes up to its size (ADR 0336).
-  const storageMb = sum(own?.storageMb, policy.sandbox?.fill?.sizeMb);
+  const storageMb = own?.storageMb;
   return {
     ...(cpuMillis !== undefined ? { cpuMillis } : {}),
     ...(memoryMb !== undefined ? { memoryMb } : {}),
@@ -503,12 +487,8 @@ export class ExecutionAllocationsService {
       // A machine short of disk takes no new workspace; the work waits
       // (ADR 0336). A workflow run starts down to the lower critical
       // floor, so the workflows that free or replace a machine still run,
-      // and every reservation (a cache fill's size too) needs its room. A
-      // cache fill is held to the full floor whatever its Environment's
-      // workload: it fills the disk for the work that comes after it.
-      const workload = args.policy.sandbox?.fill
-        ? {}
-        : { workload: args.workloadKind };
+      // and every reservation needs its room.
+      const workload = { workload: args.workloadKind };
       if (
         !diskFits({
           usage,
@@ -683,6 +663,12 @@ export class ExecutionAllocationsService {
     rootWorkloadId: string;
     reason?: AllocationReleaseReason;
     transaction?: Transaction<DB>;
+    /**
+     * Release nothing while the root's row in this table holds a claim
+     * (`claimed_until` set): its Allocations are then the run that holds
+     * it, decided in the same statement as the release (ADR 0366).
+     */
+    unlessRootHeld?: "machine_preparations";
   }): Promise<Array<{ id: string; sandboxProviderId: string | null }>> {
     return withSpan(
       {
@@ -704,6 +690,22 @@ export class ExecutionAllocationsService {
           .where("tenant_id", "=", args.tenantId)
           .where("root_workload_id", "=", args.rootWorkloadId)
           .where("status", "in", ["active", "stopped"])
+          .$if(args.unlessRootHeld === "machine_preparations", (query) =>
+            query.where(({ not, exists, selectFrom }) =>
+              not(
+                exists(
+                  selectFrom("machine_preparations")
+                    .select("machine_preparations.id")
+                    .where("machine_preparations.id", "=", args.rootWorkloadId)
+                    .where(
+                      "machine_preparations.claimed_until",
+                      "is not",
+                      null,
+                    ),
+                ),
+              ),
+            ),
+          )
           .returning(["id", "sandbox_provider_id"])
           .execute();
         span.setAttribute("catamorphic.allocation.released", rows.length);

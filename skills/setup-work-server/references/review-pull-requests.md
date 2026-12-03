@@ -149,8 +149,9 @@ when it is created and runs no command container, so it cannot host the
 volumes](cluster-deployment.md#setup-and-volumes)); nor can a machine
 running privileged runc containers. The container backend mounts the
 `review` Environment's pnpm cache read only into the command container
-(`caches`, ADR 0334), filled from `main` by the pack's `fillReviewCache`:
-each machine keeps its own copy. Keep [warm spares](cluster-deployment.md#warm-spares)
+(`caches`, ADR 0334), filled from `main` on each machine as its first
+review is prepared (ADR 0372), and made again when the cache's declaration
+changes or the copy is a day old: each machine keeps its own copy. Keep [warm spares](cluster-deployment.md#warm-spares)
 in the plan when you want the image built and the cache ready before a
 review arrives, and add a [shared cache store](cluster-deployment.md#a-shared-cache-store)
 so a new machine restores the cache instead of filling it.
@@ -217,8 +218,7 @@ adds:
   company's own server image
   ([Harnesses on the server](harnesses.md#pin-what-requests-carry-your-own-server-image)).
 - `.work/workflows/src/reviews.ts`: `reviewPullRequests`,
-  `answerReviewComments`, `closePullRequestChats`, `fillReviewCache`, and
-  `postReviews`.
+  `answerReviewComments`, `closePullRequestChats`, and `postReviews`.
 - `.work/workflows/src/stalled-reviews.ts`: the optional
   `restartStalledReviews`. The reviewer's `stall` (20 minutes) makes Work
   emit `session.turn-stalled` when a review turn stops making progress (a
@@ -276,10 +276,9 @@ Someone with `automations:write`, in a role whose `environments` list
 `default` and `github-poster` and whose `connections` include
 `{ "environment": "github-poster", "alias": "github" }`, enables the
 workflows for the project:
-`reviewPullRequests`, `answerReviewComments`, `closePullRequestChats` and
-`fillReviewCache` in the `default` Environment, and `postReviews` in
-`github-poster`, with its `github` connection consented. `fillReviewCache`
-declares `caches:write`, so whoever turns it on needs that permission too.
+`reviewPullRequests`, `answerReviewComments` and `closePullRequestChats`
+in the `default` Environment, and `postReviews` in `github-poster`, with
+its `github` connection consented.
 Turn `restartStalledReviews` on for the
 project in `default` too to restart hung reviews. It declares
 `sessions:write` and writes `store/reviews/stalls/` (ADR 0335): the consent

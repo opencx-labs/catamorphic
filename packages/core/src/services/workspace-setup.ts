@@ -254,30 +254,6 @@ export function planWorkspaceSetup(input: {
 }
 
 /**
- * How long a session's turn waits for another session's setup of the same
- * workspace build (ADR 0322) before it gives up. Each part a setup may run
- * is bounded by the setup's timeout: following a setup an earlier holder
- * left running, the Environment's command, the runs of its setup event
- * (ADR 0355) and the owner's personal setup; five minutes more cover the
- * preparation around them. A command on its own network (ADR 0257) is the
- * same command, not another part.
- */
-export function setupClaimWaitMs(input: {
-  timeoutMinutes: number;
-  command?: string;
-  /** A project automation is bound to the setup's event. */
-  hook?: boolean;
-  personalAllowed: boolean;
-}): number {
-  const parts =
-    1 +
-    (input.command?.trim() ? 1 : 0) +
-    (input.hook ? 1 : 0) +
-    (input.personalAllowed ? 1 : 0);
-  return (input.timeoutMinutes * parts + 5) * 60_000;
-}
-
-/**
  * Why `plan` runs (ADR 0354), from what the sandbox recorded. It is about
  * the Environment's part when that runs, else the owner's own. With that
  * part not set up here yet (nothing recorded, or an earlier try that did

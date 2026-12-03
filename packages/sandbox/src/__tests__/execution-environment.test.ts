@@ -233,20 +233,20 @@ describe("placement (ADRs 0167, 0349)", () => {
     expect(servesOnlyThisOwner(undefined)).toBe(false);
   });
 
-  it("gives a project's cache fill, which has no key, a node kept for one of its chat keys (ADR 0360)", () => {
+  it("gives a project's machine preparation, which has no key, a node kept for one of its chat keys (ADRs 0360, 0372)", () => {
     const keyed = only({ keys: [{ project: "p1", key: "pr-7" }] });
-    const fill = { owner: undefined, projectId: "p1", fill: true };
-    // The fill writes what that key's sandboxes mount, on a node no one
-    // else's work reaches.
+    const fill = { owner: undefined, projectId: "p1", prepare: true };
+    // It prepares what that key's sandboxes use, on a node no one else's
+    // work reaches.
     expect(accessTier({ access: keyed, ...fill })).toBe(1);
-    // Never another project's fill, nor a member's work that says fill.
+    // Never another project's preparation, nor a member's work that says so.
     expect(
       accessTier({ access: keyed, ...fill, projectId: "p2" }),
     ).toBeUndefined();
     expect(
       accessTier({ access: keyed, ...fill, owner: alice }),
     ).toBeUndefined();
-    // A node shared by two keys is shared for the fill too.
+    // A node shared by two keys is shared for the preparation too.
     expect(
       accessTier({
         access: only({

@@ -30,8 +30,8 @@ export interface DirectoryCacheStoreConfig {
   /** The directory archives live under; made when missing. */
   root: string;
   /**
-   * Archives kept per cache, newest first (default 3). Each scheduled fill
-   * of a new revision saves one more, so older ones go when a save lands.
+   * Archives kept per cache, newest first (default 3). Each fill of a new
+   * revision saves one more, so older ones go when a save lands.
    */
   keep?: number;
 }

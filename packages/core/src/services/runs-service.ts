@@ -52,6 +52,7 @@ import {
   assertScopeAllowsWorkflow,
   resolveScope,
 } from "./artifact-scope.js";
+import type { CacheFillsService } from "./cache-fills.js";
 import type { ConnectionAdmissionService } from "./connection-admission.js";
 import type { ResolvedConnectionBinding } from "./connection-types.js";
 import {
@@ -917,6 +918,11 @@ interface RunsServiceDeps {
   executionJobs: ExecutionJobsService;
   executionEnvironments: ExecutionEnvironmentsService;
   executionAllocations: ExecutionAllocationsService;
+  /**
+   * Makes the copies of its Environment's caches a run's sandbox mounts,
+   * before that sandbox is made (ADR 0372).
+   */
+  cacheFills?: Pick<CacheFillsService, "prepareCaches">;
   connectionAdmission?: ConnectionAdmissionService;
   executionWorker: ExecutionWorkerService;
   runtimeEvents: RuntimeEventsService;
@@ -2624,6 +2630,7 @@ export class RunsService {
         const selected = await this.runtimeForAllocation({
           identity: args.identity,
           allocationId: args.allocationId,
+          ...(args.signal ? { signal: args.signal } : {}),
         });
         const provider = selected.provider;
         const deploymentRuntime = selected.runtime;
@@ -2763,6 +2770,8 @@ export class RunsService {
   private async runtimeForAllocation(args: {
     identity: Identity;
     allocationId: string;
+    /** The run's: a cache fill made for its sandbox stops with it. */
+    signal?: AbortSignal;
   }): Promise<{
     provider: SandboxProvider;
     runtime: DeploymentRuntimeService;
@@ -2789,6 +2798,18 @@ export class RunsService {
             allocation,
             provider: baseProvider,
             workerLeaseToken: binding?.workerLeaseToken,
+            // A run's sandbox mounts its caches' copies, made first (ADR
+            // 0372): a run is the only work some machines ever take.
+            ...(this.deps.cacheFills
+              ? {
+                  prepareCaches: () =>
+                    this.deps.cacheFills?.prepareCaches({
+                      allocation,
+                      reason: "run",
+                      ...(args.signal ? { signal: args.signal } : {}),
+                    }) ?? Promise.resolve([]),
+                }
+              : {}),
           })
         : baseProvider;
     if (!provider?.deploymentRuntime) {

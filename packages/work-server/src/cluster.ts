@@ -173,7 +173,7 @@ export async function registerWorkMachine(args: {
       workerNodeId,
       allocationBindingId,
       requirements,
-      fill,
+      prepare,
       environment,
     }) => {
       const candidates = await nodes.list({
@@ -207,17 +207,20 @@ export async function registerWorkMachine(args: {
       // Allocation's binding and its machine.
       const holdsAllocation = (nodeId: string) =>
         allocationBindingId === nodeId && workerNodeId === nodeId;
+      // The project's own keyless work is a preparation only on the machine
+      // it names (ADR 0372).
+      const preparing = Boolean(prepare && workerNodeId);
       const tierOf = (policy: ScheduledPlacement | undefined) =>
         // A spare waits for its chat key (ADR 0360): until one takes it, it
-        // takes only its project's chats that have a key, and its fills.
-        policy?.spare && !chatKey && !fill
+        // takes only its project's chats that have a key, and preparations.
+        policy?.spare && !chatKey && !preparing
           ? undefined
           : accessTier({
               access: policy ? nodeAccess(policy.for) : { everyone: true },
               owner,
               ...(projectId ? { projectId } : {}),
               ...(chatKey ? { chatKey } : {}),
-              ...(fill ? { fill: true } : {}),
+              ...(preparing ? { prepare: true } : {}),
             });
       // Every machine Work knows that is for this work: of the
       // Environment's pool, taking its kind of work, and for its owner.
@@ -287,12 +290,11 @@ export async function registerWorkMachine(args: {
         { strict },
       );
       // The rule admission applies (ADR 0336): a workflow run down to the
-      // critical floor, everything with the storage it reserves, and a cache
-      // fill with its cache's size above the full floor.
-      const storageMb =
-        (requirements?.resources?.storageMb ?? 0) + (fill?.storageMb ?? 0);
+      // critical floor, everything with the storage it reserves, and a
+      // machine preparation above the full floor.
+      const storageMb = requirements?.resources?.storageMb ?? 0;
       const workload =
-        requirements?.workload && !fill
+        requirements?.workload && !preparing
           ? { workload: requirements.workload }
           : {};
       const roomy = ({ node }: (typeof ordered)[number]) =>

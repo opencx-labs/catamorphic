@@ -220,11 +220,12 @@ export interface EnvironmentProvider {
     /** Preserve an existing Allocation's physical owner when resolving a pool. */
     workerNodeId?: string;
     /**
-     * A cache fill of this size (ADR 0334, 0336): placed only where it
-     * fits above the machine's full disk floor, whatever the workload. Not
-     * a requirement: a machine that reports no disk still takes it.
+     * A machine preparation (ADR 0360, 0372): the project's own trusted
+     * work with no chat key, naming its machine (`workerNodeId`). A machine
+     * for one of the project's chat keys, or a spare, takes it too, held
+     * to its full disk floor whatever the workload.
      */
-    fill?: { storageMb: number };
+    prepare?: boolean;
     /**
      * The Environment's name, so a host can prefer a machine prepared for
      * it (ADR 0360). Never a requirement.
@@ -427,10 +428,10 @@ export type NodeAccess =
  * user, or for a project's own work that one project), 2 for one shared
  * with other named users, projects or keys, 3 for a node open to anyone,
  * undefined when the node does not take the work. A member's work never
- * lands on a node opened only to projects or keys. A cache fill (`fill`)
- * is the project's own trusted work with no chat key: a node that is for
- * one of the project's keys takes it too, since that key's sandboxes mount
- * what it writes (ADR 0360).
+ * lands on a node opened only to projects or keys. A machine preparation
+ * (`prepare`) is the project's own trusted work with no chat key: a node
+ * that is for one of the project's keys takes it too, since that key's
+ * sandboxes use what it prepares (ADRs 0360, 0372).
  */
 export type AccessTier = 0 | 1 | 2 | 3;
 
@@ -441,8 +442,8 @@ export function accessTier(args: {
   projectId?: string;
   /** The chat key of a project's own chat. */
   chatKey?: string;
-  /** A cache fill of the project (ADR 0334). */
-  fill?: boolean;
+  /** A machine preparation of the project (ADR 0360). */
+  prepare?: boolean;
 }): AccessTier | undefined {
   const { access, owner } = args;
   if (access.everyone) return 3;
@@ -459,10 +460,10 @@ export function accessTier(args: {
       (entry) => entry.project === args.projectId && entry.key === args.chatKey,
     );
   const project = access.projects.includes(args.projectId);
-  const filled =
-    args.fill === true &&
+  const prepared =
+    args.prepare === true &&
     access.keys.some((entry) => entry.project === args.projectId);
-  if (!keyed && !project && !filled) return undefined;
+  if (!keyed && !project && !prepared) return undefined;
   if (principals > 1) return 2;
   return keyed ? 0 : 1;
 }

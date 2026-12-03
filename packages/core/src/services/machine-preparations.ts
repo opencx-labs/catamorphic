@@ -10,7 +10,6 @@ import {
   CacheFillRefusedError,
   type CacheFillsService,
 } from "./cache-fills.js";
-import { machineCopies, queueMachineFill } from "./cache-mounts.js";
 import type { ExecutionAllocationsService } from "./execution-allocations-service.js";
 import {
   admissionPolicy,
@@ -36,9 +35,8 @@ const QUEUE_LIMIT_MINUTES = 60;
  */
 export const MACHINE_PREPARATION_REFRESH_HOURS = 8;
 
-/** Image steps one pass starts, and preparations one pass settles. */
+/** Steps one pass starts. */
 const CLAIM_LIMIT = 8;
-const SETTLE_LIMIT = 200;
 
 type PreparationRow = Selectable<DB["machine_preparations"]>;
 
@@ -108,10 +106,10 @@ export function preparationStateOf(
 
 /**
  * Machines prepared for an Environment before any chat needs them (ADR
- * 0360): a sandbox of the Environment's image is made and removed on the
- * machine, so the image is built or pulled there, and each cache the
- * Environment declares is filled there (restored from the host's store
- * where it holds one). A preparation is the project's own trusted work, as
+ * 0360): each cache the Environment declares is made there, as any work's
+ * preparation makes it (ADR 0372: restored from the host's store where it
+ * holds one, else filled), and a sandbox of the Environment's image is made
+ * and removed there, so the image is built or pulled there. A preparation is the project's own trusted work, as
  * a fill is: it runs at a revision of `main` that went live, and nothing a
  * chat controls takes part. One row per project, Environment and machine,
  * claimed with `SKIP LOCKED`, so any replica runs it and asking again is
@@ -131,7 +129,7 @@ export class MachinePreparationsService {
       db: Kysely<DB>;
       cacheFills: Pick<
         CacheFillsService,
-        "liveRevision" | "declaredAt" | "requireMachine"
+        "liveRevision" | "declaredAt" | "requireMachine" | "prepareCaches"
       >;
       executionEnvironments: ExecutionEnvironmentsService;
       executionAllocations: ExecutionAllocationsService;
@@ -257,9 +255,9 @@ export class MachinePreparationsService {
   }
 
   /**
-   * One pass: fail preparations that waited too long, start the image
-   * steps that are due on this replica, and settle those whose caches were
-   * filled. Steps run in the background; {@link drain} waits for them.
+   * One pass: fail preparations that waited too long, and start the steps
+   * that are due on this replica. Steps run in the background; {@link
+   * drain} waits for them.
    */
   async dispatch(): Promise<number> {
     await this.expire();
@@ -275,7 +273,6 @@ export class MachinePreparationsService {
         .finally(() => this.running.delete(run));
       this.running.add(run);
     }
-    await this.settle();
     return claimed.length;
   }
 
@@ -473,13 +470,26 @@ export class MachinePreparationsService {
               .execute();
             return;
           }
+          // Prepared once its image is there and every cache has its copy;
+          // a cache that could not be made fails it with why.
+          const failures = outcome.failures;
           await mine()
             .set({
               image_at: sql<Date>`now()`,
               commit_sha: outcome.commit,
               caches: JSON.stringify(outcome.caches),
               claimed_until: null,
-              error: null,
+              ...(failures.length > 0
+                ? {
+                    status: "failed",
+                    error: failures.join("\n").slice(-4_000),
+                    finished_at: sql<Date>`now()`,
+                  }
+                : {
+                    status: "succeeded",
+                    error: null,
+                    finished_at: sql<Date>`now()`,
+                  }),
             })
             .execute();
         },
@@ -505,21 +515,24 @@ export class MachinePreparationsService {
         ),
       );
     }
-    await this.settle({ id: row.id }).catch(() => {});
   }
 
   /**
-   * The image step: a sandbox of the Environment's image, as its live
-   * revision declares it, made and removed on the machine in an Allocation
-   * of its own. It mounts nothing and runs nothing. Answers the revision
-   * and the caches it declares, or why the machine could not take it yet.
+   * The step: in an Allocation of its own on the machine, the caches the
+   * live revision declares are made as any work's preparation makes them
+   * (ADR 0372), every copy behind the live revision made again, and then a
+   * sandbox of the Environment's image is made and removed, so the image
+   * is there. Answers the revision, the caches it declares and what could
+   * not be made, or why the machine could not take it yet.
    */
   private async image(args: {
     row: PreparationRow;
     /** What its claim released of earlier runs, to remove there. */
     earlier: ClaimedStep["earlier"];
     signal: AbortSignal;
-  }): Promise<{ commit: string; caches: string[] } | { later: string }> {
+  }): Promise<
+    { commit: string; caches: string[]; failures: string[] } | { later: string }
+  > {
     const { row, signal } = args;
     const node = row.worker_node_id;
     const identity = projectPrincipalIdentity({
@@ -558,9 +571,9 @@ export class MachinePreparationsService {
         workerNodeId: node,
         requirements: { workload },
         commit,
-        // The project's own trusted work, placed as a fill is: a machine
-        // for one of the project's chat keys takes it too.
-        fill: { storageMb: 0 },
+        // The project's own trusted work: a machine for one of the
+        // project's chat keys, or a spare, takes it too.
+        prepare: true,
         always: true,
       })
       .catch((error: unknown) => ({
@@ -572,8 +585,9 @@ export class MachinePreparationsService {
     if (admission.runtime.workerNodeId !== node || !machine)
       return { later: "Its machine is not available to this Environment now" };
     const image = admission.sandbox.image;
-    // The machine's own image needs no preparing.
-    if (!image) return { commit, caches };
+    const mounts = admission.sandbox.caches ?? [];
+    // The machine's own image with no cache: nothing to prepare.
+    if (!image && mounts.length === 0) return { commit, caches, failures: [] };
     // The sandbox an earlier run left; the machine's own cleanup destroys
     // a released Allocation's sandbox too.
     for (const { sandboxProviderId } of args.earlier)
@@ -590,13 +604,15 @@ export class MachinePreparationsService {
         workerNodeId: node,
         policy: {
           ...policy,
-          // The image alone: none of the Environment's volumes or caches.
+          // The image and the caches alone: none of the Environment's
+          // volumes.
           sandbox: {
-            image,
+            ...(image ? { image } : {}),
             ...(admission.sandbox.containers ? { containers: true } : {}),
             ...(admission.sandbox.egress
               ? { egress: admission.sandbox.egress }
               : {}),
+            ...(mounts.length > 0 ? { caches: mounts } : {}),
           },
         },
       })
@@ -611,24 +627,41 @@ export class MachinePreparationsService {
       .set({ allocation_id: allocation.id })
       .where("id", "=", row.id)
       .execute();
-    const guarded =
-      allocation.policy.binding.trust === "managed"
-        ? allocationSandboxProvider({
-            db: this.deps.db,
-            allocation,
-            provider: machine,
-            ...(admission.runtime.workerLeaseToken
-              ? { workerLeaseToken: admission.runtime.workerLeaseToken }
-              : {}),
-          })
-        : withAllocationSandboxPolicy({
-            db: this.deps.db,
-            allocation,
-            provider: machine,
-          });
     let sandboxId: string | undefined;
     try {
       signal.throwIfAborted();
+      // Every copy behind the live revision is made again: a prepared
+      // machine is current when its chats arrive (ADR 0372).
+      const prepared = await this.deps.cacheFills.prepareCaches({
+        allocation,
+        reason: "prepare",
+        refresh: "stale",
+        signal,
+      });
+      const failures = prepared.flatMap((entry) =>
+        entry.outcome === "failed" || entry.outcome === "no-room"
+          ? [
+              `Cache '${entry.cache}' could not be made: ${entry.error ?? entry.outcome}`,
+            ]
+          : [],
+      );
+      signal.throwIfAborted();
+      if (!image) return { commit, caches, failures };
+      const guarded =
+        allocation.policy.binding.trust === "managed"
+          ? allocationSandboxProvider({
+              db: this.deps.db,
+              allocation,
+              provider: machine,
+              ...(admission.runtime.workerLeaseToken
+                ? { workerLeaseToken: admission.runtime.workerLeaseToken }
+                : {}),
+            })
+          : withAllocationSandboxPolicy({
+              db: this.deps.db,
+              allocation,
+              provider: machine,
+            });
       const handle = await guarded.createSandbox({
         labels: { purpose: "machine-prepare", projectId: row.project_id },
       });
@@ -641,7 +674,7 @@ export class MachinePreparationsService {
         .where("sandbox_provider_id", "is", null)
         .execute();
       signal.throwIfAborted();
-      return { commit, caches };
+      return { commit, caches, failures };
     } finally {
       if (sandboxId)
         await machine
@@ -662,149 +695,17 @@ export class MachinePreparationsService {
    * Give back what a preparation holds once no run holds its claim (ADR
    * 0366): its step ended, however it ended, or the row is gone. While
    * another run holds the claim, what is rooted at the preparation is that
-   * run's, and is left to it.
+   * run's, and is left to it. One statement, so a claim taken between a
+   * read and the release cannot have its new run's Allocation released.
    */
   private async releaseEnded(
     row: Pick<PreparationRow, "id" | "tenant_id">,
   ): Promise<void> {
-    const current = await this.deps.db
-      .selectFrom("machine_preparations")
-      .select("claimed_until")
-      .where("id", "=", row.id)
-      .executeTakeFirst();
-    if (current?.claimed_until) return;
     await this.deps.executionAllocations.releaseRooted({
       tenantId: row.tenant_id,
       rootWorkloadId: row.id,
+      unlessRootHeld: "machine_preparations",
     });
-  }
-
-  /**
-   * Settle preparations whose image is on their machine: one succeeds once
-   * every cache its revision declares has a copy there, fails when a cache's
-   * fill failed, and otherwise queues the fills it still needs. A prepared
-   * machine that lost a copy is being prepared again, and one that failed
-   * for a cache is prepared once a later fill (the project's schedule)
-   * gave it that copy.
-   */
-  private async settle(only?: { id: string }): Promise<void> {
-    const rows = await this.deps.db
-      .selectFrom("machine_preparations")
-      .selectAll()
-      .where("status", "in", ["running", "succeeded", "failed"])
-      .where("image_at", "is not", null)
-      .where((eb) =>
-        eb.or([
-          eb("status", "=", "succeeded"),
-          eb("claimed_until", "is", null),
-        ]),
-      )
-      .$if(only !== undefined, (query) =>
-        query.where("id", "=", only?.id ?? ""),
-      )
-      .orderBy("queued_at")
-      .limit(SETTLE_LIMIT)
-      .execute();
-    for (const row of rows) await this.settleOne(row);
-  }
-
-  private async settleOne(row: PreparationRow): Promise<void> {
-    const { db } = this.deps;
-    const node = row.worker_node_id;
-    const caches = cachesOf(row.caches);
-    const copies =
-      caches.length > 0
-        ? await machineCopies({
-            db,
-            projectId: row.project_id,
-            environment: row.environment_name,
-            node,
-          })
-        : new Map<string, unknown>();
-    const missing = caches.filter((name) => !copies.has(name));
-    const current = db
-      .updateTable("machine_preparations")
-      .where("id", "=", row.id)
-      .where("status", "=", row.status);
-    if (row.status === "failed") {
-      // It asks for nothing by itself; a fill someone else asked for may
-      // have given it what it lacked.
-      if (missing.length === 0)
-        await current
-          .set({
-            status: "succeeded",
-            finished_at: sql<Date>`now()`,
-            error: null,
-          })
-          .execute();
-      return;
-    }
-    const failures: string[] = [];
-    for (const cache of missing) {
-      const latest = await db
-        .selectFrom("environment_cache_fills")
-        .select(["status", "error", "finished_at"])
-        .where("project_id", "=", row.project_id)
-        .where("environment_name", "=", row.environment_name)
-        .where("cache_name", "=", cache)
-        .where("worker_node_id", "=", node)
-        .orderBy("created_at", "desc")
-        .limit(1)
-        .executeTakeFirst();
-      if (latest?.status === "queued" || latest?.status === "running") continue;
-      // A fill that failed since this preparation began is its failure.
-      if (
-        row.status === "running" &&
-        latest?.status === "failed" &&
-        latest.finished_at &&
-        row.started_at &&
-        latest.finished_at >= row.started_at
-      ) {
-        failures.push(
-          `Cache '${cache}' could not be filled: ${latest.error ?? "its fill failed"}`,
-        );
-        continue;
-      }
-      await queueMachineFill({
-        db,
-        tenantId: row.tenant_id,
-        projectId: row.project_id,
-        environment: row.environment_name,
-        cache,
-        node,
-        // Whatever is current: the store's newest archive, else a fill of
-        // the live revision.
-        commit: null,
-        reason: "prepare",
-        onlyWhenIdle: true,
-      });
-    }
-    if (failures.length > 0) {
-      await current
-        .set({
-          status: "failed",
-          error: failures.join("\n").slice(-4_000),
-          finished_at: sql<Date>`now()`,
-        })
-        .execute();
-      return;
-    }
-    if (missing.length === 0 && row.status === "running")
-      await current
-        .set({
-          status: "succeeded",
-          finished_at: sql<Date>`now()`,
-          error: null,
-        })
-        .execute();
-    if (missing.length > 0 && row.status === "succeeded")
-      await current
-        .set({
-          status: "running",
-          started_at: sql<Date>`now()`,
-          finished_at: null,
-        })
-        .execute();
   }
 }
 
