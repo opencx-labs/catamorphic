@@ -567,7 +567,8 @@ export class TurnEngine {
    *   whose runner is in this process and goes with it.
    * - The rest are asked to stop and settle here.
    * - Whatever is still held when time is up is handed back, never left
-   *   for its lease to lapse: the next holder takes it at once.
+   *   for its lease to lapse: the next holder takes it at once. A turn
+   *   that finalizes always settles here.
    */
   async stop(input: {
     timeoutMs: number;
@@ -634,8 +635,12 @@ export class TurnEngine {
     }
     while (this.local.size > 0 && Date.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 100));
+    // One that finalizes is left to settle here in the moments this
+    // process has left: its next holder finds it when its lease lapses.
     await Promise.allSettled(
-      [...this.local.values()].map((local) => this.handBack(local)),
+      [...this.local.values()]
+        .filter((local) => !local.finalizing)
+        .map((local) => this.handBack(local)),
     );
     this.leases.stop();
   }
