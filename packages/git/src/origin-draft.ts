@@ -19,6 +19,7 @@ import {
   OriginObjects,
   SYMLINK_MODE,
   type TreeChange,
+  throughLink,
 } from "./origin-objects.js";
 import { assertSafePath } from "./project-paths.js";
 import { RefMovedError } from "./ref-moved-error.js";
@@ -386,7 +387,7 @@ export class OriginDraftRepo {
       if (!sha) return null;
       const entry = await objects
         .entry((await objects.commit(sha)).tree, normalized)
-        .catch(() => null);
+        .catch(throughLink);
       if (!entry || isTreeMode(entry.mode)) return null;
       // Its size is asked before it is read: a file of any size may be
       // in the project, and only what fits the limit comes into memory.

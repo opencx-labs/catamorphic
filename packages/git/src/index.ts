@@ -2,7 +2,11 @@ export { CheckoutRemoteBackend } from "./checkout-remote-backend.js";
 export { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 export { FsBackend } from "./fs-backend.js";
 export { FsOriginRepo, FsRemoteBackend } from "./fs-remote-backend.js";
-export { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
+export {
+  OBJECT_MAX_BYTES,
+  ObjectNotFoundError,
+  ObjectTooLargeError,
+} from "./git-objects.js";
 export { fetchRemote, PushNotFastForwardError, push } from "./git-sync.js";
 export { InMemoryObjectStore } from "./in-memory-object-store.js";
 export { migrateWorkflowToProject } from "./migrate-workflow.js";

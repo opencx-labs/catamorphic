@@ -9,6 +9,7 @@ import {
 } from "./git-object-codec.js";
 import {
   OBJECT_MAX_BYTES,
+  ObjectNotFoundError,
   ObjectTooLargeError,
   openObjectReader,
 } from "./git-objects.js";
@@ -21,7 +22,7 @@ import {
 } from "./native-git.js";
 import { ObjectOriginCache } from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
-import { mapLimit } from "./origin-objects.js";
+import { absentObject, mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
 import type {
@@ -402,7 +403,7 @@ export class ObjectOriginRepo implements OriginRepo {
       const packed = await this.cache.read(sha, maxBytes);
       if (packed) return { type: packed.type, data: packed.data };
     }
-    throw new Error(`Object not found: ${sha}`);
+    throw new ObjectNotFoundError(sha);
   }
 
   async writeObject(opts: {
@@ -605,7 +606,9 @@ export class ObjectOriginRepo implements OriginRepo {
       if (!sha || seen.has(sha)) continue;
       seen.add(sha);
 
-      const obj = await this.readObject(sha).catch(() => null);
+      // A history ends where the origin holds no more of it; a read that
+      // fails is thrown, never shown as a shorter history.
+      const obj = await this.readObject(sha).catch(absentObject);
       if (obj?.type !== "commit") break;
 
       const commit = parseCommit(obj.data);
