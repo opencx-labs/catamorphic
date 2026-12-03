@@ -31,6 +31,7 @@ export function registerRunRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "GET",
     url: "/runs/:runId",
+    config: { setup: true },
     schema: {
       params: RunIdParamsSchema,
       response: { 200: RunDetailSchema, 404: ErrorSchema, 503: ErrorSchema },

@@ -345,7 +345,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         const chosen = workerNodeId
           ? machines.get(workerNodeId)
           : [...machines.values()][0];
-        if (!chosen) return undefined;
+        if (!chosen) return { kind: "absent" };
         const binding: EnvironmentRuntimeBinding = {
           descriptor: {
             ...descriptor,
@@ -356,7 +356,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
           workerLeaseToken: chosen.lease.token,
           sandboxProvider: chosen.fake.provider,
         };
-        return binding;
+        return { kind: "placed", binding };
       },
     });
     archives = new CacheArchivesService({

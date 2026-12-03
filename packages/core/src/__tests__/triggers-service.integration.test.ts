@@ -627,6 +627,42 @@ export const escalateTicket = defineWorkflow(({ defineBoundary }) => ({
     },
   );
 
+  it("runs an automation now at the revision it moved to while the run started (ADR 0370)", async () => {
+    const [published] = await core.workflowEnablements.list({
+      identity,
+      projectId,
+      workflowName: "escalateTicket",
+    });
+    if (!published) throw new Error("Missing published subscription");
+    const originalRevalidate = core.workflowEnablements.revalidate.bind(
+      core.workflowEnablements,
+    );
+    const revalidate = vi.spyOn(core.workflowEnablements, "revalidate");
+    // The first check reads the automation, and a following revision moves
+    // it before the run is written.
+    revalidate.mockImplementationOnce(async (input) => {
+      const result = await originalRevalidate(input);
+      await db
+        .updateTable("workflow_enablements")
+        .set((eb) => ({ revision: eb("revision", "+", 1) }))
+        .where("id", "=", published.id)
+        .execute();
+      return result;
+    });
+    try {
+      const { run } = await core.runs.runEnablement({
+        identity,
+        projectId,
+        enablementId: published.id,
+        input: { ticketId: "moved-while-starting" },
+      });
+      expect(run.workflowEnablementId).toBe(published.id);
+      expect(revalidate).toHaveBeenCalledTimes(2);
+    } finally {
+      revalidate.mockRestore();
+    }
+  });
+
   it("fires sync: detaches with an honest outcome at the first pause", async () => {
     const result = await core.triggers.fire({
       identity,
@@ -964,6 +1000,102 @@ export const inert = defineWorkflow(({ defineBoundary }) => ({
         enablementId: expired.id,
       }),
     ).toMatchObject({ status: "suspended", suspensionReason: "expired" });
+  });
+
+  it("reaches a suspended enablement, whose check the firing runs again, and never a disabled one (ADR 0368)", async () => {
+    const preview = await core.workflowEnablements.preview({
+      identity,
+      projectId,
+      workflowName: "escalateTicket",
+    });
+    const second = await core.workflowEnablements.create({
+      identity,
+      projectId,
+      workflowName: "escalateTicket",
+      consentDigest: preview.consentDigest,
+      temporary: true,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const listed = async () =>
+      (
+        await core.triggers.storedActiveActivations({
+          identity,
+          projectId,
+          kind: "ticket.created",
+        })
+      ).some((activation) => activation.enablementId === second.id);
+    const fire = (ticketId: string) =>
+      core.triggers.fire({
+        identity,
+        projectId,
+        kind: "ticket.created",
+        payload: { ticketId },
+        workflows: ["escalateTicket"],
+      });
+    const others = (await fire("T-before")).runs.length - 1;
+    // Work suspended it for an answer that no longer holds.
+    await db
+      .updateTable("workflow_enablements")
+      .set({
+        status: "suspended",
+        suspension_reason: "environment_not_found",
+      })
+      .where("id", "=", second.id)
+      .execute();
+    // It stays among what a dispatcher schedules and fires.
+    expect(await listed()).toBe(true);
+    expect((await fire("T-resumes")).runs).toHaveLength(others + 1);
+    expect(
+      await core.workflowEnablements.get({
+        identity,
+        enablementId: second.id,
+      }),
+    ).toMatchObject({ status: "active", suspensionReason: null });
+
+    await core.workflowEnablements.disable({
+      identity,
+      enablementId: second.id,
+    });
+    expect(await listed()).toBe(false);
+    expect((await fire("T-after")).runs).toHaveLength(others);
+  });
+
+  it("answers that the trigger is not enabled when every enablement is suspended and stays denied", async () => {
+    // Every enablement of the project is suspended for a reason its check
+    // still answers: its time is up.
+    const suspended = await db
+      .updateTable("workflow_enablements")
+      .set({
+        status: "suspended",
+        suspension_reason: "expired",
+        expires_at: new Date(Date.now() - 1_000),
+      })
+      .where("project_id", "=", projectId)
+      .where("status", "=", "active")
+      .returning(["id", "expires_at"])
+      .execute();
+    expect(suspended.length).toBeGreaterThan(0);
+    try {
+      await expect(
+        core.triggers.fire({
+          identity,
+          projectId,
+          kind: "ticket.created",
+          payload: { ticketId: "T-none" },
+          workflows: ["escalateTicket"],
+        }),
+      ).rejects.toBeInstanceOf(TriggerNotEnabledError);
+    } finally {
+      await db
+        .updateTable("workflow_enablements")
+        .set({ status: "active", suspension_reason: null, expires_at: null })
+        .where(
+          "id",
+          "in",
+          suspended.map((row) => row.id),
+        )
+        .execute();
+    }
   });
 });
 

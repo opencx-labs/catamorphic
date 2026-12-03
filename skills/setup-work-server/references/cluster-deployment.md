@@ -134,7 +134,9 @@ brain become replicas. Never add a replica just for capacity.
    credential in `/data/worker-credential` and the private key in
    `/data/worker-key` (both owner-only), and refuses to start if
    `DATABASE_URL`, `WORK_SECRET`, or `WORK_VAULT_KEY` is set. It dials out;
-   open no inbound port.
+   open no inbound port. A worker needs two routes: out to its package
+   sources and image registry, and to the server's public URL. A machine
+   with neither (no public address in a subnet with no NAT) never connects.
 3. Check `GET /_work/operator/machines` for `worker.build-1` with
    `available: true`, and `GET /_work/operator/workers` for its last contact
    (its last call to any replica).
@@ -265,6 +267,29 @@ permit it. An empty list serves nobody. Work prefers a matching chat-key
 machine, then a dedicated owner, then a shared machine and then open
 capacity. The Environment's `strict` setting limits fallback.
 
+Placement says why it did not place work (ADR 0369). With no machine online
+and open to the work, or none with room now, the work waits as its
+Environment allows. When every machine online and open to it can never run
+it (it asks for more memory than the machine offers, or for storage the
+machine cannot reserve) and no other will come, it fails at once and names
+the machine and each requirement it does not meet: `Environment 'review'
+cannot be placed: 'pr-12', the only machine online and open to this work,
+cannot run it: It asks for 57,344 MB of memory and this machine offers
+47,442 MB`. With a machines hook, no other comes only when one of those
+machines is the one made for the chat's own key; a project's pool, a spare
+or a person's machine may be joined by one the plan sizes for the wait, so
+that work waits, and its wait and its failure say why the machines online
+do not fit. With no machines hook, no other comes when none of the enrolled
+machines could run it by its last offer, online or not. A hook makes workers,
+and workers take agent work only, so a workflow run is judged as on a server
+with no hook: when no control plane could run it, its automation is paused
+with `environment_incompatible` and resumes once a control plane that can
+run it joins. Keep an Environment's
+`requirements.resources` within what its machine type offers a workspace.
+`storageMb` is reserved on a machine that reports its disk, which every
+stock backend does from its first measurement; work that reserves storage
+waits for that first report on a machine that has just connected.
+
 Shared workers need sandbox isolation unless their host sets `trusted: true`.
 Only a machine for a single person can hold that person's harness sign-ins.
 When a chat idles past `idleReleaseMinutes`, Work saves its workspace and
@@ -334,6 +359,11 @@ plan: compose(
   replaceNeverEnrolled({ minutes: 20 }),
 )
 ```
+
+`replaceNeverEnrolled` replaces a machine that never connected once
+(`attempts`, default 1), whatever `minutes` is. When its replacement does not connect either, it is
+kept: a machine made the same way would fail the same way. Each machine's
+facts carry `replacedUnconnected`, the count a plan of your own reads.
 
 A plan entry's `project` names the project that accounts for the machine:
 its events (`machine.stopped`, `machine.disk-low` and the rest) reach that
@@ -434,6 +464,23 @@ closes, is archived or moves Environment, and retired when its machine is
 destroyed, reset for new owners or lost. A missing worker becomes
 unreachable and then lost. Work retires its work and chats continue from
 their last save when capacity returns. The plan gets the loss facts and can keep the name to replace it.
+A machine someone stopped on its platform is not lost: when the hook's
+`describe` reports it stopped and the plan wants it running, Work calls
+`start`, and it comes back with its disk and its chats' workspaces as after
+a reboot (ADR 0369). A hook with no `start` gets a notice saying so. A machine whose `start`
+never answers is lost once it has been resuming for its loss limit and ten
+minutes more.
+
+A machine that was created and whose worker has not connected after five
+minutes gets a notice and one log line (ADR 0369), with what its platform
+reports. The install script calls `POST /api/workers/hello` with the
+enrollment code before it installs anything, so the notice tells a machine
+with no route to the server's public URL (nothing arrived) from one whose
+install is slow or failed (the hello arrived). An install script of your own
+should make the same call; it always answers 204 and consumes nothing. The
+script uses `curl`, or `wget` where an image has only that. Fix
+the cause, then revoke the machine (`DELETE /_work/operator/workers/:name`)
+and the plan makes it again.
 A change of principals that would expose the previous owner's state
 waits for safe reset before the new owner can use it.
 
@@ -448,6 +495,8 @@ Hand-enrolled machines are visible to the plan. It can update their
 placement and reason. Use `POST /_work/operator/workers` to issue a code
 and `PATCH /_work/operator/workers/:name` for placement changes. Use
 `DELETE /_work/operator/workers/:name` to revoke the worker immediately.
+Revoking a machine the hook made whose worker never connected destroys it,
+and the plan makes it again.
 
 ## Add a control-plane replica
 
@@ -501,7 +550,8 @@ fresh one with an empty disk at any time.
    up to 20) and allow 64 MiB request bodies. A worker owns its lease (ADR
    0192): its own calls renew it, and any replica runs its agents. Stopping a
    replica affects only the turns that replica was running: a stopping
-   replica lets them finish or interrupts them (see below), and a crashed
+   replica hands those on workers to the next replica and lets the others
+   finish or interrupts them (see below), and a crashed
    one's are settled as interrupted by another replica once their turn lease
    lapses, about a minute later. The chats' next turns run on any replica. A
    worker that is away for more than 45 seconds is unavailable: its chats'
@@ -558,7 +608,23 @@ A replica that stops (SIGTERM) stops claiming work, returns its running
 workflow jobs to the queue, lets its running chat turns finish (and
 interrupts any still running after about ten seconds), gives its machine
 back, moves its work to the other replicas at once, and removes its
-sandboxes. A replica that dies is lost once its lease has lapsed
+sandboxes. Its turns leave first, while it still answers workers and
+sandboxes (ADR 0367): a turn whose agent runs on a worker keeps running
+there, its tool calls are answered until none is in flight, and it is then
+handed to whichever replica serves next. Its agent's model calls go on
+through the restart: one the stopping replica did not take is sent again by
+the sandbox for up to a minute, and one already answering has ten seconds
+to finish, after which it fails for the harness to retry. That resend is
+the sandbox endpoint's, which ACP agents such as OpenCode always use and
+Claude Code uses where it runs as its own user; Codex, and Claude Code
+otherwise, call the gateway themselves and rely on their own retries. A worker asks a
+control plane it lost again within five seconds.
+
+A replica that restarts with an empty data directory first reads the
+project again from its origin. Until that first read is done, tool calls
+its agents made in the gap wait for it, and on a repository with a long
+history they can pass their client's limit. A data directory on a volume
+avoids this today (ADR 0367). A replica that dies is lost once its lease has lapsed
 for 30 seconds (about a minute and a quarter after its last renewal). Every
 replica checks for lost replicas every ten seconds and recovers their work:
 
@@ -592,6 +658,20 @@ recovery. Work not checkpointed before a machine is lost, and a chat's
 background processes, are gone with it and never automatically replayed.
 Members' program drafts live in the project origin (ADR 0191), never on a
 replica, so losing one loses no draft.
+
+A replica that starts with an empty data folder refills its copy of each
+project's origin on first use. A read that arrives meanwhile waits for the
+refill, and one that fails (the store, the network) fails only the work that
+made it: a firing fails and is tried again, and no automation is paused for
+it. Work pauses an automation only on a definite answer (its owner lost
+access, the project no longer declares its Environment, a connection is gone),
+checks it again whenever something would start it and after each published
+revision, and resumes it once the check passes (ADR 0368). Events and webhook
+requests that arrive meanwhile wait and are delivered in order on resume. Each
+pause is a warning in the server's log that names the project, the workflow
+and the reason (`Automation suspended`), a notification to the people who
+manage the automation, and, for the project's own automations, a
+`project.automation-suspended` project event; alert on any of the three.
 
 ## A member's This machine
 
@@ -1380,7 +1460,14 @@ data volume across updates.
 3. Stop each control-plane replica with SIGTERM: its work moves to the
    replicas still running, or waits for the next one to start. Then start the
    new version; boot applies coordinated migrations. A replica needs no data
-   volume or identity carried over.
+   volume or identity carried over, though with an empty data directory the
+   tool calls of agents at work wait for its first read of each project
+   (see [shared state and recovery](#shared-state-and-recovery)). While
+   replicas of two releases run side by side, a model call is served by
+   whichever replica it reaches. The one exception is a turn that changed
+   hands during the roll: a replica of the older release refuses its model
+   calls until the turn's new holder has renewed its grants (ADR 0367). So
+   replace the old replicas promptly rather than leaving a roll half done.
 4. For a worker or a single server, disable the machine through the operator
    API before replacing its process. Disabling fences claims and lease
    renewal; it is not a graceful drain of running work. Never use it as

@@ -64,6 +64,13 @@ export const MachineNameSchema = z
 /** Minutes a machine that was serving may go unseen before it is lost. */
 export const DEFAULT_LOST_AFTER_MINUTES = 5;
 
+/**
+ * Minutes after a machine was created before Work says its worker has not
+ * connected (ADR 0369). A healthy machine installing everything on its
+ * first boot connects in about a minute and a half, a slow one in five.
+ */
+export const UNCONNECTED_AFTER_MINUTES = 5;
+
 /** One machine the host wants to exist. */
 export interface DesiredMachine {
   /** Stable name chosen by the host; Work matches machines by it. */
@@ -262,7 +269,19 @@ export interface MachineFacts {
   isolation: "process" | "sandbox" | null;
   /** Users signed in to a harness on it. */
   signedIn: readonly string[];
-  /** Why Work cannot do what the plan asks yet (it holds live work, the hook has no `stop`). */
+  /**
+   * Machines of this name, in a row before this one, that were destroyed
+   * after their worker never connected in time (ADR 0369); 0 for the first
+   * of a name, and again once one of them connects. A plan that replaces
+   * machines that never connect stops when this is not 0: a machine made
+   * the same way would fail the same way.
+   */
+  replacedUnconnected: number;
+  /**
+   * Why Work cannot do what the plan asks yet (it holds live work, the hook
+   * has no `stop`), or that the machine was created and its worker has not
+   * connected, with what to check (ADR 0369).
+   */
   notice: string | null;
   /** The latest failure of a verb for it, cleared when that verb next succeeds. */
   lastError: { verb: MachineVerb; message: string; at: string } | null;
@@ -492,12 +511,19 @@ export interface MachinesHook {
   /**
    * Start a stopped machine; its worker connects again by itself. `gone`
    * when it no longer exists: Work treats it as lost and makes it again.
-   * `requestedAt` is stable for this start request.
+   * `requestedAt` is stable for this start request. Work also starts a
+   * machine someone stopped on the platform, when `describe` says so and
+   * the plan wants it running (ADR 0369).
    */
   start?(
     args: MachineTarget & { requestedAt: string },
   ): Promise<{ done: boolean } | { gone: true }>;
-  /** Lets Work confirm a loss at once instead of waiting out the limit. */
+  /**
+   * What the platform says of a machine. Lets Work confirm a loss at once
+   * instead of waiting out the limit, start a machine that was stopped
+   * outside Work instead of replacing it, and say where a machine whose
+   * worker never connected stands (ADR 0369).
+   */
   describe?(args: MachineTarget): Promise<{
     state: "running" | "stopped" | "gone" | "unknown";
   }>;

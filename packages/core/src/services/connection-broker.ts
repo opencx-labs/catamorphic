@@ -265,6 +265,8 @@ export class ConnectionBroker {
         "Connection authorization changed; retry the action",
       );
     await requireSandboxing();
+    /** The revision of the connection whose authorization the call used. */
+    let used: number | undefined;
     try {
       await this.connections.refreshIfNeeded({
         identity: args.identity,
@@ -287,6 +289,7 @@ export class ConnectionBroker {
         identity: args.identity,
         connectionId: binding.connectionId,
         use: (material, connection) => {
+          used = connection.revision;
           args.signal?.throwIfAborted();
           if (args.signal && args.deadlineAt)
             requireAttemptTime({
@@ -334,12 +337,24 @@ export class ConnectionBroker {
         cause instanceof ConnectionUnavailableError ||
         isConnectionAuthorizationExpiredError(cause)
       ) {
-        if (allocation.policy.workflowEnablementId) {
-          await this.workflowEnablements?.().suspendForConnection({
+        // A suspension is a state the automation's check answers the same
+        // way (ADR 0368), or it would resume at the next check and fail
+        // again. A provider that refused the saved authorization leaves
+        // the connection needing sign-in, which every check then denies.
+        // Anything else (a refresh that never reached the provider)
+        // suspends only what the check itself denies now: usually nothing,
+        // and the call fails as itself.
+        if (isConnectionAuthorizationExpiredError(cause) && used !== undefined)
+          await this.connections.authorizationRejected({
+            identity: args.identity,
+            connectionId: binding.connectionId,
+            revision: used,
+          });
+        else if (allocation.policy.workflowEnablementId)
+          await this.workflowEnablements?.().recheckConnection({
             identity: args.identity,
             connectionId: binding.connectionId,
           });
-        }
         throw new ConnectionUnavailableError(
           args.alias,
           isConnectionAuthorizationExpiredError(cause)

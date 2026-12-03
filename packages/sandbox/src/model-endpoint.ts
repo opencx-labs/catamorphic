@@ -75,6 +75,22 @@ export function passingRefusal(status: number): boolean {
   return PASSING_STATUSES.has(status);
 }
 
+/**
+ * On an answer the gateway gives while its process stops (ADR 0367): the
+ * call was not taken, and the same call sent again reaches the process that
+ * serves next. No provider's answer carries it.
+ */
+export const GATEWAY_STOPPING_HEADER = "x-work-gateway-stopping";
+
+/**
+ * How long a call the gateway did not take is sent again (ADR 0367): the
+ * 25 seconds a Work server has to stop, its boot, and no more. A gateway
+ * away longer than this is one the agent hears about.
+ */
+const GATEWAY_RETRY_MS = 60_000;
+/** The waits between tries; the last one repeats. */
+const GATEWAY_RETRY_PAUSES_MS = [250, 500, 1_000, 2_000];
+
 /** Largest part of a refusal's body read for its message. */
 const MAX_REFUSAL_BYTES = 64 * 1024;
 
@@ -100,6 +116,17 @@ export interface LoopbackModel {
  * agent that stops waiting stops the call, and closing the endpoint ends
  * every call still running. Each passing refusal is told to `onRefused`
  * as it passes back to the agent, which may retry it.
+ *
+ * A call that got no answer is sent again here, for up to a minute (ADR
+ * 0367): no response header arrived (the gateway could not be reached, or
+ * the connection was reset), or the gateway said its process is stopping.
+ * A Work server that restarts is then a pause in the agent's call, never
+ * an error. Only before a response header: an answer that began and was
+ * cut still fails its call, and a provider's own refusal is the agent's to
+ * retry, never this endpoint's. A connection reset after the gateway had
+ * sent the call on is resent too, so a call can reach the provider twice:
+ * its cost twice, its answer to the agent once. A call given up leaves a
+ * line in this process's log.
  */
 export async function serveLoopbackModel(input: {
   access: GatewayModelAccess;
@@ -107,9 +134,24 @@ export async function serveLoopbackModel(input: {
   onRefused?: (refusal: ModelRefusal) => void;
   /** A call the model answered (below 400): its provider answers again. */
   onAnswered?: () => void;
+  /** How a call the gateway did not take is sent again; tests hold these. */
+  retry?: {
+    /** How long, from the call's first try. */
+    forMs?: number;
+    now?: () => number;
+    /** Wait `ms`, ending early (by throwing or not) once `signal` aborts. */
+    pause?: (ms: number, signal: AbortSignal) => Promise<void>;
+  };
+  /** Where a call given up is logged (this process's log by default). */
+  log?: (line: string) => void;
 }): Promise<LoopbackModel> {
   const { access } = input;
   const send = input.fetch ?? ((url, init) => fetch(url, init));
+  const retryForMs = input.retry?.forMs ?? GATEWAY_RETRY_MS;
+  // A clock that only moves forward: the minute is not a wall clock's.
+  const now = input.retry?.now ?? (() => performance.now());
+  const pause = input.retry?.pause ?? abortablePause;
+  const log = input.log ?? ((line) => console.warn(line));
   const apiKey = `work-${randomBytes(24).toString("hex")}`;
   const upstream = access.baseUrl.replace(/\/+$/, "");
   /** Calls still running, so closing the endpoint ends them. */
@@ -156,14 +198,44 @@ export async function serveLoopbackModel(input: {
         ...(body.length > 0 ? { body } : {}),
       });
     let key = await grant();
-    let answer = await call(key);
+    /** The gateway's answer to this call, once it takes it (see above). */
+    const taken = async (): Promise<Response> => {
+      const startedAt = now();
+      for (let tries = 0; ; tries += 1) {
+        let reason: string;
+        try {
+          const answer = await call(key);
+          if (!answer.headers.has(GATEWAY_STOPPING_HEADER)) return answer;
+          await answer.body?.cancel();
+          reason = "Work is restarting";
+        } catch (error) {
+          if (signal.aborted) throw error;
+          reason = error instanceof Error ? error.message : String(error);
+        }
+        const wait =
+          GATEWAY_RETRY_PAUSES_MS[
+            Math.min(tries, GATEWAY_RETRY_PAUSES_MS.length - 1)
+          ] ?? 0;
+        if (now() + wait - startedAt > retryForMs) {
+          log(
+            `[work] The gateway took no model call for ${Math.round((now() - startedAt) / 1000)} s; giving this one up: ${reason}`,
+          );
+          throw new Error(reason);
+        }
+        await pause(wait, signal);
+        if (signal.aborted) throw new Error("The agent stopped waiting");
+        // A grant renewed while this waited is the one the next try sends.
+        key = await grant();
+      }
+    };
+    let answer = await taken();
     // A grant renewed between reading it and the gateway checking it.
     if (answer.status === 401) {
       const renewed = await grant();
       if (renewed !== key) {
         await answer.body?.cancel();
         key = renewed;
-        answer = await call(key);
+        answer = await taken();
       }
     }
     if (response.destroyed) {
@@ -275,6 +347,23 @@ export async function serveLoopbackModel(input: {
       server.closeAllConnections();
     },
   };
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function abortablePause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 /** The session's grant file could not be read. */

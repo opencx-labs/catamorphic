@@ -104,9 +104,11 @@ export function workMachineWorld(deps: {
       await machines.setPhase({ name, phase: "stopped", from: ["stopping"] });
     },
     beginResume: (args) => workers.beginResume(args),
+    resumeStopped: (args) => workers.resumeStoppedOutside(args),
     startAsked: (args) => machines.startAsked(args),
     forget: (args) => machines.forget(args),
     note: (args) => machines.note(args),
+    unconnected: (args) => machines.unconnected(args),
     failed: (args) => machines.failed(args),
     succeeded: (args) => machines.succeeded(args),
     event: (event) => deps.event(event),

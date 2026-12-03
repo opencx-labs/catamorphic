@@ -91,6 +91,12 @@ disagree with the installed source, the source wins.
   server's own operations. Organization administrators manage the named
   service connections (ADR 0172) and the worker inventory and machine plan
   (ADR 0205); they gain nothing inside projects.
+- **Setup is calls to the running server.** Never construct the server for
+  a setup or admin task: a second process on the same database is a replica
+  that runs and moves work. Projects, people, secrets, enabling an
+  automation, running one now and reading caches are calls to the operator
+  listener ([Project setup on the running
+  server](references/stock-server.md#project-setup-on-the-running-server)).
 - **Glue code is normal.** Compose ordinary TypeScript workflows, SDKs and
   application storage; put privileged calls and callbacks in the host's hooks.
   A missing native integration is not a blocker when these primitives express
@@ -161,4 +167,6 @@ disagree with the installed source, the source wins.
 - Treating one account authorization as consent to enable every workflow.
 - Writing Better Auth password hashes or rows directly.
 - Printing the operator secret, a password, or a token.
+- Booting the server from a setup script to enable an automation, set a
+  secret or run something once, instead of calling the operator listener.
 - Turning this guidance into a rigid stack recipe.

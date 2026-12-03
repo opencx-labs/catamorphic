@@ -202,8 +202,11 @@ workflow that binds \`session.workspace-setup\` sets a chat's workspace up befor
 its turns, one that binds \`session.result-check\` checks a typed result an
 agent submits before it is recorded and may refuse it (\`refuseResult\`), and
 one that binds \`project.deploy\` runs before a published revision goes live
-(no configuration names a workflow). The first three are in
-\`session-workflows\`, the deploy in \`workflow-lifecycle\`.
+(no configuration names a workflow), and one that binds
+\`project.automation-suspended\` or \`project.automation-resumed\` hears when
+Work pauses or resumes one of the project's automations, to alert on it. The
+first three are in \`session-workflows\`, the deploy and the automation events
+in \`workflow-lifecycle\`.
 
 A run holds no project permission it does not declare. Name the ones it needs
 in an inline \`permissions\` array, such as \`permissions: ["sessions:write"]\`

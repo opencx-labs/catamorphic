@@ -90,6 +90,12 @@ export class MemoryCloud {
     if (machine) machine.state = "gone";
   }
 
+  /** Someone stops a machine on the platform, by hand. */
+  stop(ref: string): void {
+    const machine = this.machines.find((entry) => entry.ref === ref);
+    if (machine && machine.state === "running") machine.state = "stopped";
+  }
+
   provisioner(options: { stoppable?: boolean } = {}): MachineProvisioner {
     const find = (target: MachineTarget) =>
       this.machines.filter(

@@ -180,6 +180,9 @@ describe("PGlite migrations", () => {
       "104_machine_project.sql",
       "106_sign_in_waits.sql",
       "107_project_checkouts.sql",
+      "108_attempt_fenced_model_grants.sql",
+      "111_placement_says_why.sql",
+      "112_suspension_checked_sequence.sql",
     ]);
 
     const rerun = await migrateToLatest({ db });
@@ -205,7 +208,7 @@ describe("PGlite migrations", () => {
       WHERE table_schema = ${DEFAULT_SCHEMA}
         AND table_type = 'BASE TABLE'
     `.execute(db);
-    expect(tables.rows[0]?.count).toBe(116);
+    expect(tables.rows[0]?.count).toBe(117);
   });
 
   // Development profiles applied them under earlier numbers: 090 and 091
@@ -267,6 +270,9 @@ describe("PGlite migrations", () => {
         "104_machine_project.sql",
         "106_sign_in_waits.sql",
         "107_project_checkouts.sql",
+        "108_attempt_fenced_model_grants.sql",
+        "111_placement_says_why.sql",
+        "112_suspension_checked_sequence.sql",
       ]);
       const columns = await sql<{ count: number }>`
         SELECT COUNT(*)::int AS count

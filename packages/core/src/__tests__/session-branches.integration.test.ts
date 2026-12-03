@@ -283,8 +283,8 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
         {
           get: ({ allocationBindingId }) =>
             !allocationBindingId || allocationBindingId === "machine"
-              ? binding
-              : undefined,
+              ? { kind: "placed", binding }
+              : { kind: "absent" },
         },
       ),
       executionAllocations: allocations,

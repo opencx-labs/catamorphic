@@ -618,18 +618,26 @@ type Only = { only?: (machine: DesiredMachine) => boolean };
  * (it could not reach the server, or its sandboxes do not start): dropped
  * from the plan, Work destroys it, and the next plan names it again, so it
  * is made anew. A machine that was lost needs nothing here: Work replaces
- * one the plan still names by itself. `attempts` bounds how often, by a
- * count the host keeps (left out, for ever).
+ * one the plan still names by itself.
+ *
+ * `attempts` bounds how often (default 1): a machine that replaced
+ * `attempts` machines of its name which never connected either is kept,
+ * since one made the same way would fail the same way. Work counts them
+ * (`replacedUnconnected`), and the kept machine's notice says what to
+ * check. Once the cause is fixed, revoke the machine and it is made again;
+ * the count starts over when a machine of that name connects.
  */
 export function replaceNeverEnrolled(
-  config: { minutes: number } & Only,
+  config: { minutes: number; attempts?: number } & Only,
 ): MachinePolicy {
+  const attempts = config.attempts ?? 1;
   return ({ facts, machines }) =>
     machines.filter((machine) => {
       const fact = factOf(facts, machine);
       if (!fact?.managed || fact.state !== "starting" || fact.ref === null)
         return true;
       if (config.only && !config.only(machine)) return true;
+      if (fact.replacedUnconnected >= attempts) return true;
       return minutesSince(facts.now, fact.since) < config.minutes;
     });
 }

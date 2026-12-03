@@ -514,6 +514,8 @@ stock-server bootstrap file.
 
 Scope is how a host says "may not"; a few coarse switches say what the whole instance offers: `app.register(catamorphicPlugin, { …, features: { publications: "public" | "members" | false, proposals, mcp, storeUploadMaxBytes } })`. They are enforced by the routes concerned (403 / 404 / 413) *and* advertised on **`GET /me`**, together with the caller's own summary (`{ version: 1, identity: { externalUserId, root }, projects: [{ projectId, source, permissions, agents, workflows, apps, documents: [{ path, access }], roles }], features: { publications, proposals, proposalsOpenPullRequests, mcp, agentSessions, storeUploadMaxBytes } }`), so a client (the desktop, a member's own agent) shows what is possible instead of discovering it by 403. `permissions` are effective: wildcards and implications expanded. `source` contains the Git remote and default branch for holders of `program:read` and is `null` for other members.
 
+A host with a setup authority of its own (an operator credential, a deploy job) mounts the plugin a second time for it rather than building a second server or a parallel set of routes: `app.register(catamorphicPlugin, { core, identity, callers: "setup", prefix: "/api" })` on a listener only that authority reaches, with `identity` returning the host's root identity for its credential and `null` otherwise (ADR 0370). Such a mount serves only the routes that opt in with `config: { setup: true }` (project secrets, enabling and running automations, Environments and caches, webhooks, reading a run); every other route answers `404` `{ code: "not_served" }` there, no route is anonymous, and an automation enabled there must be owned by the project (`403` `{ code: "person_required" }` otherwise), because the setup identity is nobody. `POST /projects/:id/workflow-enablements/:enablementId/runs` starts a run of an enabled automation now as the automation itself (`core.runs.runEnablement`), for setup and for members who manage automations alike. The route takes an `input` and nothing else, records who asked on the enablement's events (`run_requested`), and makes the check every firing makes: a suspended automation answers `409` `{ reason }` while its denial stands and resumes once the cause is gone (ADR 0368). The SDK client's `runs.triggerWithEnablement` makes the same checked call: the bound identity needs `automations:write` for a project automation, or is the member whose own automation it is, and must be allowed to run the workflow; its `deliveryKey` is kept apart from Work's own (`manual:`). A fire (`client.triggers.fire`, `POST /projects/:id/triggers/:kind/fire`) is unchanged: it reaches every automation bound to the kind for anyone who may run the workflow, a member's enablement of a published workflow included.
+
 **Remote login.** Connect links are credential-free locators: `work://connect?server=…&project=…&invitation=…`. A compatible host publishes OAuth protected-resource and authorization-server metadata. The desktop and PWA dynamically register public clients, use authorization code with S256 PKCE, keep refreshable credentials in local protected storage, and redeem admission after sign-in. A 401 changes the connection state to "Sign in again" and reruns the same OAuth path. Embedders may implement that contract with their existing identity system; Catamorphic's framework packages remain auth-neutral.
 
 ### Agent sessions: an event log of turns (ADRs 0197, 0198)
@@ -1096,11 +1098,22 @@ that person or their groups, using `accessTier` and `placementOrder` from
 its host-owned realization, and an Allocation is the immutable decision for
 one root session or workflow run. Machine selection is never a project choice.
 
-When the provider has no machine for a chat (it throws
-`EnvironmentCapacityError`, or answers nothing), an Environment with
+`EnvironmentProvider.get` answers one of four things (ADR 0369): `placed` on
+a binding; `absent`, when no machine online and open to the work can take it
+yet and one may come; `full`, when one that can run it has no room now; or
+`incompatible`, when the machines open to it are online, none can ever run
+it, and no other will come. `absent` and `incompatible` may carry `unfit`:
+the machine judged and each requirement it does not meet, in words.
+`placeAmong` from `@catamorphic/sandbox` gives a fixed set of bindings that
+answer, and `defineStaticEnvironments` uses it. A scheduler that makes
+machines for waiting work answers `absent` with `unfit` while a machine that
+fits may still be made, so the wait row it reads is written.
+
+When the provider answers `absent` or `full`, an Environment with
 `"waitMinutes": n` starts the chat without an Allocation and its turns wait
 up to `n` minutes; a chat whose Allocation was released waits as long as it
-is queued. Core records each piece of waiting work in `placement_waits`
+is queued. `incompatible` never waits: admission throws
+`EnvironmentIncompatibleError` naming the machine and what it lacks. Core records each piece of waiting work in `placement_waits`
 (Environment, pool, owner, needs, on the database clock), deletes it in the
 transaction that creates the Allocation and when the chat's queued work is
 withdrawn (close, archive), and exposes

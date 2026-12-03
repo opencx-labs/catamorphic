@@ -98,6 +98,19 @@ export function registerWorkerRoutes(
     }
   });
 
+  // A machine's install calls this first, before it installs anything, with
+  // its enrollment code (ADR 0369): Work then knows the machine has a route
+  // to the server, and tells "no route" from "slow install" when its worker
+  // does not connect. It consumes nothing and always answers 204, whatever
+  // the code, so it tells a caller nothing.
+  app.post("/api/workers/hello", async (request, reply) => {
+    const body = z
+      .object({ code: z.string().min(10).max(500) })
+      .safeParse(request.body);
+    if (body.success) await registry.hello(body.data).catch(() => undefined);
+    return reply.status(204).send();
+  });
+
   app.post("/api/workers/connect", async (request, reply) => {
     const worker = await authenticated(request, reply);
     if (!worker) return reply;

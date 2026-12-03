@@ -102,6 +102,12 @@ const provider: ConnectionProvider = {
       throw new Error(
         `Upstream repeated ${new TextDecoder().decode(material)}`,
       );
+    if (input && typeof input === "object" && !Array.isArray(input)) {
+      // The provider refuses the saved authorization, or cannot be reached.
+      if (input.refuseAuthorization)
+        throw new ConnectionAuthorizationExpiredError();
+      if (input.unreachable) throw new ConnectionUnavailableError("upstream");
+    }
     decodedMaterials.push(new TextDecoder().decode(material));
     invokedRevisions.push(`${connection.id}@${connection.revision}`);
     return { action, ok: true };
@@ -945,6 +951,112 @@ describe("credential connections", () => {
     ).rejects.toThrow("Workflow enablement authority is unavailable");
     expect(revalidate).toHaveBeenCalledWith({ identity: member, enablementId });
     expect(decodedMaterials).toHaveLength(invocationsBefore);
+  });
+
+  it("suspends for a failure at use only through a state the check reproduces (ADR 0368)", async () => {
+    const unavailable = vi.fn(async (_input: { connectionId: string }) => {});
+    const watched = new ConnectionsService({
+      db,
+      vault,
+      providers,
+      bindings: async ({ environment }) =>
+        environment === "company" ? committed : {},
+      onConnectionUnavailable: unavailable,
+    });
+    const [resolved] = await watched.resolve({
+      identity: member,
+      projectId,
+      environment: "company",
+      aliases: ["directory"],
+      principalsByAlias: { directory: "service" },
+    });
+    if (!resolved) throw new Error("No service connection");
+    const allocation = await allocations.create({
+      identity: member,
+      projectId,
+      environmentName: "company",
+      workloadKind: "workflow",
+      rootWorkloadId: crypto.randomUUID(),
+      policy: {
+        binding: {
+          id: "managed",
+          label: "Managed",
+          trust: "managed",
+          isolation: "sandbox",
+          workloads: ["workflow"],
+          agentTopologies: [],
+          capabilities: ["network.egress"],
+          resources: {},
+        },
+        requirements: { workload: "workflow" },
+        connections: [resolved],
+        workflowEnablementId: crypto.randomUUID(),
+      },
+    });
+    const recheckConnection = vi.fn(async () => 0);
+    const automated = new ConnectionBroker(
+      watched,
+      providers,
+      allocations,
+      () =>
+        ({
+          revalidate: async () => undefined,
+          recheckConnection,
+        }) as unknown as WorkflowEnablementsService,
+    );
+    const call = (input: Record<string, boolean>) =>
+      automated.invoke({
+        identity: member,
+        allocationId: allocation.id,
+        alias: "directory",
+        action: "users.list",
+        input,
+      });
+    const status = async () =>
+      (
+        await db
+          .selectFrom("connections")
+          .select("status")
+          .where("id", "=", resolved.connectionId)
+          .executeTakeFirstOrThrow()
+      ).status;
+    try {
+      // The provider could not be reached: the call fails, the connection
+      // stays ready, and only what its automations' own check denies is
+      // suspended. Nothing is suspended by the caller.
+      await expect(call({ unreachable: true })).rejects.toBeInstanceOf(
+        ConnectionUnavailableError,
+      );
+      expect(await status()).toBe("ready");
+      expect(unavailable).not.toHaveBeenCalled();
+      expect(recheckConnection).toHaveBeenCalledTimes(1);
+
+      // The provider refused the saved authorization: the connection needs
+      // signing in again, which every check of its automations denies, and
+      // they are checked now.
+      await expect(call({ refuseAuthorization: true })).rejects.toThrow(
+        "Connection authorization has expired",
+      );
+      expect(await status()).toBe("expired");
+      expect(unavailable).toHaveBeenCalledTimes(1);
+      expect(unavailable.mock.calls[0]?.[0]).toMatchObject({
+        connectionId: resolved.connectionId,
+      });
+      await expect(
+        watched.resolveSnapshot({
+          identity: member,
+          projectId,
+          environment: "company",
+          snapshot: [resolved],
+        }),
+      ).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    } finally {
+      await db
+        .updateTable("connections")
+        .set({ status: "ready" })
+        .where("id", "=", resolved.connectionId)
+        .execute();
+    }
   });
 
   it("refreshes with compare-and-swap and revokes locally when upstream fails", async () => {

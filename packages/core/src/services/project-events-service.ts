@@ -17,6 +17,12 @@ export interface ProjectEvent {
   payload: Json;
 }
 
+/**
+ * The source of the project's own events (ADR 0355): a revision's deploy,
+ * an automation suspended or resumed (ADR 0368).
+ */
+export const PROJECT_EVENT_SOURCE = "project";
+
 const tracer = getTracer("@catamorphic/core");
 
 export class ProjectEventsService {
@@ -112,7 +118,8 @@ export class ProjectEventsService {
       },
       async (span) => {
         const db = input.transaction ?? this.db;
-        // The activations the dispatcher delivers to.
+        // The activations the dispatcher delivers to: those of a suspended
+        // enablement among them (ADR 0368), never of a disabled one.
         const projects = await db
           .selectFrom("workflow_enablement_triggers as activation")
           .innerJoin(
@@ -130,7 +137,7 @@ export class ProjectEventsService {
           .where("enablement.tenant_id", "=", input.tenantId)
           .where("definition.trigger_kind", "=", input.kind)
           .where("activation.status", "=", "active")
-          .where("enablement.status", "=", "active")
+          .where("enablement.status", "!=", "disabled")
           .where(({ or, eb }) =>
             or([
               eb("enablement.expires_at", "is", null),

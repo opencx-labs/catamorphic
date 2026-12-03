@@ -149,7 +149,10 @@ describe("project events", () => {
     const listening = await subscriber({ kind });
     await subscriber({ kind: "directory.member-left" });
     await subscriber({ kind, activation: "paused" });
-    await subscriber({ kind, enablement: "suspended" });
+    // A suspended automation still listens: delivering the event checks it
+    // again (ADR 0368). One a person disabled does not.
+    const suspended = await subscriber({ kind, enablement: "suspended" });
+    await subscriber({ kind, enablement: "disabled" });
     await subscriber({ kind, expiresAt: new Date(Date.now() - 60_000) });
     await subscriber({ kind, tenant: crypto.randomUUID() });
     const event = {
@@ -177,12 +180,15 @@ describe("project events", () => {
     expect(await stored()).toEqual([]);
 
     const first = await events.appendToSubscribers(event);
-    expect(first.events.map((appended) => appended.projectId)).toEqual([
-      listening,
-    ]);
+    const listeners = [listening, suspended].sort();
+    expect(first.events.map((appended) => appended.projectId).sort()).toEqual(
+      listeners,
+    );
     const replay = await events.appendToSubscribers(event);
     expect(replay.events).toEqual(first.events);
-    expect(await stored()).toEqual([{ project_id: listening }]);
+    expect((await stored()).map((row) => row.project_id).sort()).toEqual(
+      listeners,
+    );
   });
 
   it("claims a placement-compatible monitor with a durable cursor lease", async () => {

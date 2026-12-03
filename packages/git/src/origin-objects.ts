@@ -5,7 +5,7 @@ import {
   type ParsedCommit,
   parseCommit,
 } from "./git-object-codec.js";
-import { ObjectTooLargeError } from "./git-objects.js";
+import { ObjectNotFoundError, ObjectTooLargeError } from "./git-objects.js";
 import { isPersonalFile } from "./personal-files.js";
 import type { ConflictEntry, OriginRepo } from "./types.js";
 
@@ -260,6 +260,24 @@ export interface TreeDifference {
   after: TreeFile | null;
 }
 
+/**
+ * For a caller that treats an object the origin does not hold as an answer:
+ * null for exactly that, and every other failure of the read thrown.
+ */
+export function absentObject(error: unknown): null {
+  if (error instanceof ObjectNotFoundError) return null;
+  throw error;
+}
+
+/**
+ * For a caller that treats a path through a link as naming nothing: null
+ * for exactly that, and every other failure of the lookup thrown.
+ */
+export function throughLink(error: unknown): null {
+  if (error instanceof DraftPathError) return null;
+  throw error;
+}
+
 /** Reads and writes of one origin's objects through a shared cache. */
 export class OriginObjects {
   constructor(
@@ -390,7 +408,7 @@ export class OriginObjects {
       return true;
     if (!treeOid) return false;
     // A path through a link is tracked by nothing; the write itself says so.
-    if (await this.entry(treeOid, filePath).catch(() => null)) return false;
+    if (await this.entry(treeOid, filePath).catch(throughLink)) return false;
     let ignored = false;
     for (let depth = 0; depth < segments.length; depth++) {
       const directory = segments.slice(0, depth).join("/");
@@ -398,7 +416,7 @@ export class OriginObjects {
       let matcher = rules.get(directory);
       if (matcher === undefined) {
         const entry = await this.entry(treeOid, `${base}.gitignore`).catch(
-          () => null,
+          throughLink,
         );
         matcher =
           entry && !isTreeMode(entry.mode)
@@ -678,24 +696,36 @@ export class OriginObjects {
    * newest first and stops at commits clearly older than `sha` (a day of
    * clock skew allowed) or after `limit` commits, so a lookup costs the
    * history since that commit, not the project's age. Anything it cannot
-   * prove reachable answers false.
+   * prove reachable answers false: a commit the origin does not hold, or
+   * one that is no commit. A read that fails is thrown, never taken for
+   * "not reachable": the caller would answer that the commit, and every
+   * file read at it, does not exist.
    */
   async isReachable(input: {
     sha: string;
     tips: readonly string[];
     limit?: number;
   }): Promise<boolean> {
-    const object = await this.read(input.sha).catch(() => null);
-    if (object?.type !== "commit") return false;
-    const floor = parseCommit(object.data).author.timestamp - 86_400;
+    const commitOrAbsent = async (sha: string) => {
+      const object = await this.read(sha).catch(absentObject);
+      return object?.type === "commit" ? parseCommit(object.data) : null;
+    };
+    const target = await commitOrAbsent(input.sha);
+    if (!target) return false;
+    const floor = target.author.timestamp - 86_400;
     const limit = input.limit ?? 20_000;
     const seen = new Set<string>();
-    const queue: Array<{ sha: string; time: number }> = [];
+    const queue: Array<{ sha: string; time: number; parents: string[] }> = [];
     const enqueue = async (sha: string) => {
       if (seen.has(sha)) return;
       seen.add(sha);
-      const commit = await this.commit(sha).catch(() => null);
-      if (commit) queue.push({ sha, time: commit.author.timestamp });
+      const commit = await commitOrAbsent(sha);
+      if (commit)
+        queue.push({
+          sha,
+          time: commit.author.timestamp,
+          parents: commit.parents,
+        });
     };
     for (const tip of input.tips) await enqueue(tip);
     while (queue.length > 0 && seen.size <= limit) {
@@ -704,8 +734,7 @@ export class OriginObjects {
       if (!next) break;
       if (next.sha === input.sha) return true;
       if (next.time < floor) continue;
-      for (const parent of (await this.commit(next.sha)).parents)
-        await enqueue(parent);
+      for (const parent of next.parents) await enqueue(parent);
     }
     return false;
   }
@@ -907,13 +936,13 @@ async function clashesWithTree(
   treeOid: string,
   filePath: string,
 ): Promise<boolean> {
-  const at = await objects.entry(treeOid, filePath).catch(() => null);
+  const at = await objects.entry(treeOid, filePath).catch(throughLink);
   if (at && isTreeMode(at.mode)) return true;
   const segments = filePath.split("/");
   for (let depth = 1; depth < segments.length; depth++) {
     const parent = await objects
       .entry(treeOid, segments.slice(0, depth).join("/"))
-      .catch(() => null);
+      .catch(throughLink);
     if (!parent) return false;
     if (!isTreeMode(parent.mode)) return true;
   }

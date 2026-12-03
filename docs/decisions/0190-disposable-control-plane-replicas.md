@@ -1,6 +1,6 @@
 # 0190 — Disposable control-plane replicas
 
-- **Status:** Accepted (amended by [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md); enrolled workers' work is retired the same way by [0348](0348-every-lost-machine-recovers.md))
+- **Status:** Accepted (amended by [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md); enrolled workers' work is retired the same way by [0348](0348-every-lost-machine-recovers.md); a stopping server leaves its turns first by [0367](0367-a-restart-is-invisible-to-a-running-turn.md))
 - **Date:** 2026-09-30
 - **Supersedes:** 0099's "local checkouts and runtime files are instance-owned working state" for control-plane replicas
 - **Refines:** 0100, 0164, 0167, 0173
@@ -33,7 +33,10 @@ sandbox physically lives on one machine, so placement is unchanged.
 - **Stopping gives the node back.** SIGTERM stops claiming (in-flight jobs
   return to the queue), lets running chat turns finish (then interrupts
   those still running, within 15 seconds), releases the lease and disables
-  the node, recovers it at once, and destroys the sandboxes it held.
+  the node, recovers it at once, and destroys the sandboxes it held. Its
+  turns leave first, while the listener still answers (ADR 0367): one whose
+  runner is on a worker is served until no call is in flight and handed
+  back, and whatever is still held after the 15 seconds is handed back too.
 - **A job stops before its lease could lapse.** A workflow step aborts once
   its last landed renewal is older than five sixths of the job lease, so a
   process frozen past its lease never acts after another took the job.

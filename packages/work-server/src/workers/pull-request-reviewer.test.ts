@@ -112,13 +112,26 @@ async function waitFor(
   check: () => Promise<boolean>,
   what: string,
   timeoutMs = 60_000,
+  /**
+   * What stood in the way, read only once the wait ran out: the failure
+   * then says what it found instead of only what it waited for.
+   */
+  found?: () => Promise<unknown>,
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await check()) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Timed out waiting for ${what}`);
+  let state = "";
+  if (found)
+    try {
+      state = `. Found:\n${JSON.stringify(await found(), null, 2)}`;
+    } catch (error) {
+      // Never hides the timeout itself.
+      state = `. What it found could not be read: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  throw new Error(`Timed out waiting for ${what}${state}`);
 }
 
 /**
@@ -1138,6 +1151,75 @@ describe("a pull request reviewer on Work, end to end", () => {
       async () => (await checks()).some((check) => check.status === "recorded"),
       "the corrected finding to be recorded",
       120_000,
+      // The subagent submits exactly twice and never again, so one check
+      // that ends unrecorded, or a turn that never ran, is what this wait
+      // would have run out on: each check with its reason, and how the
+      // subagent's turn and its attempts stand.
+      async () => {
+        const child = await subagent();
+        if (!child) return { subagent: "never started" };
+        return {
+          subagent: child.id,
+          checks: await db()
+            .selectFrom("result_checks")
+            .select([
+              "event_id",
+              "name",
+              "status",
+              "reason",
+              "refusals",
+              "result_item_id",
+              "created_at",
+              "deadline_at",
+              "settled_at",
+            ])
+            .where("session_id", "=", child.id)
+            .orderBy("created_at")
+            .execute(),
+          turns: await db()
+            .selectFrom("agent_turns")
+            .select([
+              "id",
+              "status",
+              "activity",
+              "error",
+              "ending",
+              "attempt_count",
+              "result_submissions",
+              "lease_owner",
+              "lease_expires_at",
+              "started_at",
+              "updated_at",
+            ])
+            .where("session_id", "=", child.id)
+            .orderBy("ordinal")
+            .execute(),
+          attempts: await db()
+            .selectFrom("agent_turn_attempts")
+            .select([
+              "turn_id",
+              "ordinal",
+              "reason",
+              "status",
+              "error",
+              "ending",
+              "started_at",
+              "completed_at",
+              "progress_at",
+            ])
+            .where("session_id", "=", child.id)
+            .orderBy("ordinal")
+            .execute(),
+          checkRuns: await db()
+            .selectFrom("workflow_runs")
+            .select(["event_id", "status", "error", "created_at"])
+            .where("project_id", "=", projectId)
+            .where("workflow_name", "=", "checkFindings")
+            .orderBy("created_at", "desc")
+            .limit(4)
+            .execute(),
+        };
+      },
     );
     const child = await subagent();
     if (!child) throw new Error("No subagent");

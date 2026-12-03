@@ -1,5 +1,6 @@
 export type { AppConfig } from "./app.js";
 export { createApp } from "./app.js";
+export type { MountCallers } from "./callers.js";
 export {
   HttpIdentityError,
   type IdentityResolver,

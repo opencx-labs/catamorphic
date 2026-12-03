@@ -100,7 +100,8 @@ Work server is up.
   API:    ${reachableBases.map((base) => `${base}/api`).join("\n          ")}
   Docs:   ${primary}/docs
   Sign in: ${primary}/login
-  Setup:  http://127.0.0.1:${operatorPort}/_work/operator
+  Setup:  http://127.0.0.1:${operatorPort}/_work/operator (people, projects, machines)
+          http://127.0.0.1:${operatorPort}/api (project setup: secrets, automations, caches)
 
 Point an AI setup agent at skills/setup-work-server in the Work repository to
 configure authentication, projects, ordinary roles, and the first user.

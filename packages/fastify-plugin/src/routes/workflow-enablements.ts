@@ -21,16 +21,20 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import type { RouteContext } from "../app.js";
+import { PersonRequiredError } from "../callers.js";
 import { resolveIdentity } from "../http-identity.js";
 import {
   AuthenticationRequiredSchema,
+  EnablementRunSchema,
   ErrorSchema,
   ProjectIdParamsSchema,
   PublishedRevisionSchema,
+  RunEnablementSchema,
   WorkflowEnablementOwnerSchema,
   WorkflowEnablementPreviewSchema,
   WorkflowEnablementSchema,
 } from "../schemas.js";
+import { replyForTriggerError } from "./run-errors.js";
 
 const EnablementParamsSchema = ProjectIdParamsSchema.extend({
   enablementId: z.string().uuid(),
@@ -43,7 +47,20 @@ const NotPublishedErrorSchema = z.object({
   error: z.string(),
   reason: z.literal("not_published"),
 });
-const PreviewConflictSchema = z.union([NotPublishedErrorSchema, ErrorSchema]);
+/**
+ * The automation is suspended or turned off (ADR 0368). `reason` is why
+ * its last check refused it (`environment_not_found`, `workflow_denied`,
+ * `connection_unavailable` and the rest), or `disabled`.
+ */
+const SuspendedErrorSchema = z.object({
+  error: z.string(),
+  reason: z.string(),
+});
+const PreviewConflictSchema = z.union([
+  NotPublishedErrorSchema,
+  SuspendedErrorSchema,
+  ErrorSchema,
+]);
 
 const SelectionSchema = z.record(z.string(), z.string().uuid()).optional();
 const PreviewBodySchema = z.object({
@@ -59,10 +76,19 @@ export function registerWorkflowEnablementRoutes(
 ): void {
   const typed = app.withTypeProvider<ZodTypeProvider>();
   const service = () => ctx.core?.workflowEnablements;
+  // The owner defaults to the caller as a member; the setup identity is
+  // nobody, so what it enables is the project's (ADR 0370).
+  const requireOwner = (owner: { type: string } | undefined) => {
+    if (ctx.callers === "setup" && owner?.type !== "project")
+      throw new PersonRequiredError(
+        'The setup identity is nobody, so it owns no automations. Pass "owner": { "type": "project" }: the automation then runs as the project.',
+      );
+  };
 
   typed.route({
     method: "GET",
     url: "/projects/:projectId/workflow-enablements",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       querystring: z.object({ workflowName: z.string().optional() }),
@@ -102,6 +128,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "POST",
     url: "/projects/:projectId/workflow-enablement-preview",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       body: PreviewBodySchema,
@@ -120,6 +147,7 @@ export function registerWorkflowEnablementRoutes(
           .status(503)
           .send({ error: "Workflow enablements unavailable" });
       }
+      requireOwner(request.body.owner);
       try {
         return reply.send(
           await workflowEnablements.preview({
@@ -137,6 +165,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "POST",
     url: "/projects/:projectId/workflow-enablements",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       body: PreviewBodySchema.extend({
@@ -162,6 +191,7 @@ export function registerWorkflowEnablementRoutes(
           .status(503)
           .send({ error: "Workflow enablements unavailable" });
       }
+      requireOwner(request.body.owner);
       try {
         return reply.status(201).send(
           await workflowEnablements.create({
@@ -179,6 +209,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/workflow-enablements/:enablementId",
+    config: { setup: true },
     schema: {
       params: EnablementParamsSchema,
       response: {
@@ -212,6 +243,7 @@ export function registerWorkflowEnablementRoutes(
     typed.route({
       method: "POST",
       url: `/projects/:projectId/workflow-enablements/:enablementId/${action}`,
+      config: { setup: true },
       schema: {
         params: EnablementParamsSchema,
         response: {
@@ -253,7 +285,73 @@ export function registerWorkflowEnablementRoutes(
 
   typed.route({
     method: "POST",
+    url: "/projects/:projectId/workflow-enablements/:enablementId/runs",
+    config: { setup: true },
+    schema: {
+      description:
+        "Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to a member for their own automation and, for the project's, to whoever manages project automations (automations:write). Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. A suspended automation is checked again here: while its denial stands the answer is 409 with the reason, and once the cause is gone it resumes and the run starts. One a person turned off always answers 409 with reason disabled. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead.",
+      params: EnablementParamsSchema,
+      body: RunEnablementSchema,
+      response: {
+        201: EnablementRunSchema,
+        400: ErrorSchema,
+        403: ErrorSchema,
+        404: ErrorSchema,
+        409: PreviewConflictSchema,
+        422: ErrorSchema,
+        428: AuthenticationRequiredSchema,
+        429: ErrorSchema,
+        503: ErrorSchema,
+      },
+    },
+    handler: async (request, reply) => {
+      if (!ctx.core?.workflowEnablements) {
+        return reply
+          .status(503)
+          .send({ error: "Workflow enablements unavailable" });
+      }
+      try {
+        const identity = resolveIdentity(request);
+        // The setup identity is nobody: it never runs a member's own
+        // automation, not even one an older setup script left in its name.
+        if (ctx.callers === "setup") {
+          const { owner } = await ctx.core.workflowEnablements.get({
+            identity,
+            enablementId: request.params.enablementId,
+          });
+          if (owner.type !== "project")
+            throw new PersonRequiredError(
+              'This automation is a member\'s own, and the setup identity is nobody: only that member runs it. If an older setup script enabled it, disable it and enable the workflow again with "owner": { "type": "project" }.',
+            );
+        }
+        const { run, enablement } = await ctx.core.runs.runEnablement({
+          identity,
+          projectId: request.params.projectId,
+          enablementId: request.params.enablementId,
+          ...(request.body.input === undefined
+            ? {}
+            : { input: request.body.input }),
+        });
+        return reply.status(201).send({
+          runId: run.id,
+          status: run.status,
+          workflowName: enablement.workflowName,
+          enablementId: enablement.id,
+          owner: enablement.owner,
+        });
+      } catch (error) {
+        return (
+          replyForTriggerError(error, reply) ??
+          handleEnablementError(error, reply)
+        );
+      }
+    },
+  });
+
+  typed.route({
+    method: "POST",
     url: "/projects/:projectId/workflow-enablements/:enablementId/update-deployment",
+    config: { setup: true },
     schema: {
       params: EnablementParamsSchema,
       body: z.object({ consentDigest: z.string().length(64) }),
@@ -342,6 +440,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/published-revisions",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       querystring: z.object({
@@ -453,10 +552,14 @@ export function handleEnablementError(error: unknown, reply: FastifyReply) {
     error instanceof EnvironmentNotFoundError ||
     error instanceof EnvironmentPolicyInvalidError ||
     error instanceof EnvironmentIncompatibleError ||
-    error instanceof EnvironmentBindingUnavailableError ||
-    error instanceof WorkflowEnablementSuspendedError
+    error instanceof EnvironmentBindingUnavailableError
   ) {
     return reply.status(409).send({ error: error.message });
+  }
+  if (error instanceof WorkflowEnablementSuspendedError) {
+    return reply
+      .status(409)
+      .send({ error: error.message, reason: error.reason });
   }
   throw error;
 }

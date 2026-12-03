@@ -996,7 +996,12 @@ export class CatamorphicCore {
         ? {
             // A member's own machine is no host's node: any host runs its
             // chats while its runner's lease is live (ADR 0192).
-            get: (args) => clientRunners.binding(args),
+            // Connected or not: nothing else can be said of it here, and
+            // admission judges its requirements against the binding.
+            get: async (args) => {
+              const binding = await clientRunners.binding(args);
+              return binding ? { kind: "placed", binding } : { kind: "absent" };
+            },
           }
         : undefined,
       {
@@ -1126,7 +1131,7 @@ export class CatamorphicCore {
         },
         onConnectionUnavailable: async ({ identity, connectionId }) => {
           if (this.workflowEnablements) {
-            await this.workflowEnablements.suspendForConnection({
+            await this.workflowEnablements.recheckConnection({
               identity,
               connectionId,
             });
@@ -1537,6 +1542,9 @@ export class CatamorphicCore {
       resolveMemberIdentity: this.resolveMember,
       // Constructed later; read per call.
       onConsented: (input) => this.publishedRevisions.retryAfterConsent(input),
+      events: this.projectEvents,
+      notifications: this.notifications,
+      automationManagers: (input) => this.automationManagers(input),
     });
     this.schedules = new SchedulesService(this.db, this.triggers);
 
@@ -1600,11 +1608,12 @@ export class CatamorphicCore {
       publishedHead: async ({ tenantId, projectId }) => {
         const remote = this.projectManager.remoteBackend;
         if (!remote) return null;
-        return remote
-          .withOrigin(tenantId, projectId, (origin) =>
-            origin.resolveRef("refs/heads/main"),
-          )
-          .catch(() => null);
+        // An origin without `main` answers null itself. A read that fails
+        // is thrown: taken for "no main", the revision would be dropped
+        // without a word and no automation would follow it.
+        return remote.withOrigin(tenantId, projectId, (origin) =>
+          origin.resolveRef("refs/heads/main"),
+        );
       },
       notifications: this.notifications,
       automationManagers: (input) => this.automationManagers(input),
