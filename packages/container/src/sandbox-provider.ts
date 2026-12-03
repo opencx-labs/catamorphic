@@ -38,6 +38,9 @@ import {
   pendingSignInHome,
   SANDBOX_CAPABILITIES,
   SANDBOX_VOLUME_KEY_PATTERN,
+  type SandboxesByLabel,
+  type SandboxLabel,
+  SandboxLabelLedger,
   SEPARATE_AGENT_DEFAULT_RESOURCES,
   SEPARATE_COMMANDS_SOCKET,
   SEPARATE_HARNESS,
@@ -466,6 +469,8 @@ export class ContainerSandboxProvider implements SandboxProvider {
   /** The images this machine pulled itself, which are its to remove. */
   private readonly pulledImages: VolumeUsageLog;
   private readonly creations: CreationRegistry;
+  /** Its creates in flight and the labels it answered `none` for (ADR 0373). */
+  private readonly labelled = new SandboxLabelLedger();
   private readonly owner: string;
   private readonly records = new Map<string, SandboxRecord>();
   private readonly proxies = new Map<string, Promise<EgressProxy>>();
@@ -591,6 +596,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
         : []),
       ...(this.nested ? [SANDBOX_CAPABILITIES.containers] : []),
       SANDBOX_CAPABILITIES.volumes,
+      SANDBOX_CAPABILITIES.sandboxesByLabel,
       // Read-only mounts the sandbox's root cannot remount (ADR 0334). A
       // machine that runs privileged runc containers could, so it offers
       // none, and createSandbox refuses them in such a sandbox anyway.
@@ -782,6 +788,47 @@ export class ContainerSandboxProvider implements SandboxProvider {
   }
 
   async createSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
+    // Begun before anything is made, an image build included (ADR 0373):
+    // a label answered `none` refuses it, and while it runs its labels
+    // answer `creating`.
+    const end = this.labelled.begin(opts.labels);
+    try {
+      return await this.makeSandbox(opts);
+    } finally {
+      end();
+    }
+  }
+
+  /**
+   * The sandboxes carrying a label, and whether a create with it runs here
+   * (ADR 0373), from their containers' labels. A companion agent container
+   * carries its sandbox's labels too; only sandboxes are named. Read after
+   * the sandboxes an earlier process left half made are removed.
+   */
+  sandboxesByLabel(label: SandboxLabel): Promise<SandboxesByLabel> {
+    return this.labelled.answer({
+      label,
+      find: async ({ key, value }) => {
+        await this.reclaimed;
+        const found = await this.docker.listContainers({
+          label: [
+            `${SANDBOX_LABEL}=1`,
+            `${OWNER_LABEL}=${this.owner}`,
+            `${key}=${value}`,
+          ],
+        });
+        return found.flatMap((container) => {
+          const names = container.Names;
+          const name = Array.isArray(names)
+            ? String(names[0] ?? "").replace(/^\//, "")
+            : "";
+          return name ? [name] : [];
+        });
+      },
+    });
+  }
+
+  private async makeSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
     if (opts.resources?.storageMb !== undefined)
       throw new Error(
         "The container backend cannot limit a sandbox's disk ('storageMb'); place the Environment on a machine that does, or remove the limit",
