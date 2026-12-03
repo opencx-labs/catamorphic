@@ -914,7 +914,6 @@ export class CatamorphicCore {
       }),
       environmentsCapability({
         // Constructed further down; resolved per call.
-        cacheFills: () => this.cacheFills,
         machinePreparations: () => this.machinePreparations,
         authorize: (context) => this.authorizeWorkflowHostCall(context),
       }),
@@ -1037,7 +1036,6 @@ export class CatamorphicCore {
       projectManager: this.projectManager,
       projectEnvironments: this.projectEnvironments,
       executionEnvironments: this.executionEnvironments,
-      executionAllocations: this.executionAllocations,
       // Constructed further down; resolved per call.
       secrets: () => this.secrets,
       // A fill's sandbox fetches its base where a chat's does (ADR 0366).
@@ -1048,7 +1046,6 @@ export class CatamorphicCore {
           : undefined;
       },
       retentionDays: config.caches?.retentionDays ?? 30,
-      wakeups: this.wakeups,
     });
     this.machinePreparations = new MachinePreparationsService({
       db: this.db,
@@ -1379,6 +1376,7 @@ export class CatamorphicCore {
       executionJobs,
       executionEnvironments: this.executionEnvironments,
       executionAllocations: this.executionAllocations,
+      cacheFills: this.cacheFills,
       connectionAdmission: this.connectionAdmission,
       executionWorker,
       runtimeEvents,
@@ -1669,6 +1667,7 @@ export class CatamorphicCore {
         nativeAgentCheckout: config.nativeAgentCheckout,
         executionEnvironments: this.executionEnvironments,
         executionAllocations: this.executionAllocations,
+        cacheFills: this.cacheFills,
         connectionAdmission: this.connectionAdmission,
         connectionGrants: this.connectionGrants,
         connectionMcpUrl: config.connectionMcpUrl,
@@ -1853,9 +1852,10 @@ export class CatamorphicCore {
         console.warn("[catamorphic] Project cleanups did not run", error);
         return 0;
       });
-    // Environment cache fills start in the background (ADR 0334).
+    // Cache fills are made as work is prepared (ADR 0372); a pass evicts
+    // unused copies and removes what stopped fills left (ADR 0334).
     const filling = await this.cacheFills.dispatch().catch((error: unknown) => {
-      console.warn("[catamorphic] Cache fills did not dispatch", error);
+      console.warn("[catamorphic] Cache fills did not sweep", error);
       return 0;
     });
     // Machines are prepared for their Environments the same way (ADR 0360).

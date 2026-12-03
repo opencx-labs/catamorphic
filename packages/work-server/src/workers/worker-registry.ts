@@ -1742,7 +1742,7 @@ export class WorkWorkerRegistry {
       ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
     });
     // Its volumes are gone, cache copies included (ADR 0334): none is
-    // mounted again, and the next workspace there queues a fill.
+    // mounted again, and the next work prepared there makes them (ADR 0372).
     await this.deps.db
       .updateTable("environment_cache_fills")
       .set({ status: "evicted" })

@@ -74,6 +74,14 @@ describe("an attempt records how long each part of its preparation took (ADR 035
   let projectManager: ProjectManager;
   let sessions: AgentSessionsService;
   let uploading: AgentSessionsService;
+  /** A chat whose Environment's caches are made as it is prepared. */
+  let caching: AgentSessionsService;
+  /** What its caches' preparation saw when it was asked. */
+  const cacheCalls: Array<{
+    reason: string;
+    allocationId: string;
+    sandboxBefore: string | null;
+  }> = [];
   let actions: SessionOperationsService;
   let machine: LocalProcessSandboxProvider;
   let gateway: Awaited<ReturnType<typeof startCheckoutGateway>>;
@@ -270,8 +278,14 @@ describe("an attempt records how long each part of its preparation took (ADR 035
     };
     const checkouts = new WorkspaceCheckoutsService(db, { projectManager });
     gateway = await startCheckoutGateway(() => checkouts);
-    const service = (gatewayUrl: string | undefined) =>
+    const service = (
+      gatewayUrl: string | undefined,
+      cacheFills?: ConstructorParameters<
+        typeof AgentSessionsService
+      >[1]["cacheFills"],
+    ) =>
       new AgentSessionsService(db, {
+        ...(cacheFills ? { cacheFills } : {}),
         hostId: "attempt-phases-host",
         projectManager,
         executionEnvironments: new ExecutionEnvironmentsService(
@@ -308,6 +322,26 @@ describe("an attempt records how long each part of its preparation took (ADR 035
     sessions = service(gateway.url);
     // A host that serves no gateway: its sandboxes get their base uploaded.
     uploading = service(undefined);
+    // Its caches' copies are made first, timed as the attempt's phase (ADR
+    // 0372); the stand-in records what it was asked and makes one.
+    caching = service(gateway.url, {
+      fillWaitMs: async () => 0,
+      prepareCaches: async ({ allocation, reason, phases }) => {
+        const owner = await db
+          .selectFrom("agent_sessions")
+          .select("sandbox_id")
+          .where("allocation_id", "=", allocation.id)
+          .executeTakeFirst();
+        cacheCalls.push({
+          reason,
+          allocationId: allocation.id,
+          sandboxBefore: owner?.sandbox_id ?? null,
+        });
+        const end = await phases?.start("cache.fill", { cache: "deps" });
+        await end?.({ outcome: "filled" });
+        return [{ cache: "deps", outcome: "filled" }];
+      },
+    });
     actions = new SessionOperationsService(db, sessions, {
       watchers: () => undefined,
       chatOwner: async (input: { caller: Identity }) => input.caller,
@@ -319,6 +353,7 @@ describe("an attempt records how long each part of its preparation took (ADR 035
       [
         () => sessions?.stopLocalTurns(),
         () => uploading?.stopLocalTurns(),
+        () => caching?.stopLocalTurns(),
         () => ownedSandboxes.cleanup(),
         () => gateway?.close(),
         () => db.destroy(),
@@ -354,6 +389,44 @@ describe("an attempt records how long each part of its preparation took (ADR 035
         turnId: turns[0]?.id ?? "",
       }),
     ).toEqual([first]);
+  }, 60_000);
+
+  it("makes a new workspace's caches before its sandbox, under its Allocation, and records each as a phase with its outcome (ADR 0372)", async () => {
+    cacheCalls.length = 0;
+    const chat = await caching.create(identity, projectId, {});
+    const first = await turn({ sessionId: chat.id, service: caching });
+    expect(names(first)).toEqual([
+      "cache.fill",
+      "sandbox.create",
+      "workspace.checkout",
+      "workspace.restore",
+      "setup.environment",
+      "harness.start",
+      "harness.first-output",
+    ]);
+    expect(first.phases[0]).toMatchObject({
+      phase: "cache.fill",
+      cache: "deps",
+      outcome: "filled",
+    });
+    expectTimeline(first);
+    const session = await db
+      .selectFrom("agent_sessions")
+      .select("allocation_id")
+      .where("id", "=", chat.id)
+      .executeTakeFirstOrThrow();
+    // Asked once, for the chat's own Allocation, before it had a sandbox.
+    expect(cacheCalls).toEqual([
+      {
+        reason: "chat",
+        allocationId: session.allocation_id,
+        sandboxBefore: null,
+      },
+    ]);
+    // A later turn in the same sandbox makes nothing.
+    const later = await turn({ sessionId: chat.id, service: caching });
+    expect(names(later)).toEqual(["harness.start", "harness.first-output"]);
+    expect(cacheCalls).toHaveLength(1);
   }, 60_000);
 
   it("returns the phases to a workflow that reads a turn's attempts", async () => {

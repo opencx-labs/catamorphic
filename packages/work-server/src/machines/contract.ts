@@ -82,7 +82,7 @@ export interface DesiredMachine {
   for?: readonly MachinePrincipal[];
   /**
    * A spare for one project's chats (ADR 0360): `for` names that project
-   * alone. It takes the project's cache fills and preparations, and the
+   * alone. It takes the project's machine preparations, and the
    * first chat with a chat key placed on it takes the machine: as Work
    * places that chat, under the machine's lock, it narrows `for` to that
    * key, so no second key is placed there. Nothing is reset. Plan it for
@@ -306,11 +306,12 @@ export interface WaitingWork {
   /** The chat's, run's or sign-in's id. */
   id: string;
   /**
-   * A chat, a workflow run, a cache fill, or a member's sign-in begun on a
-   * stopped machine of their own (ADR 0363), which needs that machine
-   * running and no workspace on it.
+   * A chat, a workflow run, or a member's sign-in begun on a stopped
+   * machine of their own (ADR 0363), which needs that machine running and
+   * no workspace on it. A cache's copy is made as the work that needs it is
+   * prepared (ADR 0372), and never waits for a machine of its own.
    */
-  kind: "chat" | "run" | "fill" | "sign-in";
+  kind: "chat" | "run" | "sign-in";
   project: string;
   /** The member whose work it is; null for the project's own. */
   user: string | null;
@@ -697,7 +698,7 @@ export function servesNobody(
 
 /**
  * Whether a machine for `principals` takes this waiting work. A spare takes
- * only its project's chats that have a key, and its cache fills.
+ * only its project's chats that have a key.
  */
 export function principalsTake(args: {
   for: readonly MachinePrincipal[] | null;
@@ -711,7 +712,7 @@ export function principalsTake(args: {
     return args.for.some(
       (principal) => "user" in principal && principal.user === work.user,
     );
-  if (args.spare && work.kind !== "fill" && work.key === null) return false;
+  if (args.spare && work.key === null) return false;
   return args.for.some((principal) => {
     if ("user" in principal) return work.user === principal.user;
     if (work.user !== null || principal.project !== work.project) return false;

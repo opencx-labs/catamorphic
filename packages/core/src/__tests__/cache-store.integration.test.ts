@@ -370,9 +370,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       projectManager,
       projectEnvironments,
       executionEnvironments: environments,
-      executionAllocations: allocations(),
       retentionDays: 30,
-      claimRenewMs: 50,
     };
     fills = new CacheFillsService({ ...fillDeps, archives });
     plainFills = new CacheFillsService(fillDeps);
@@ -392,7 +390,6 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
   beforeEach(async () => {
     await db!.deleteFrom("machine_preparations").execute();
     await db!.deleteFrom("environment_cache_fills").execute();
-    await db!.deleteFrom("environment_cache_requests").execute();
     await db!.deleteFrom("environment_cache_archives").execute();
     machines.clear();
     others.clear();
@@ -410,8 +407,8 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  /** A review chat's workspace on a machine: its Allocation and sandbox. */
-  const workspace = async (node: string) => {
+  /** A review chat's Allocation on a machine. */
+  const admitted = async (node: string) => {
     const admission = await environments.admit({
       identity: projectPrincipalIdentity({
         tenantId,
@@ -424,9 +421,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       workerNodeId: node,
       requirements: { workload: "agent", topology: "controller" },
     });
-    const entry = machines.get(node);
-    if (!entry) throw new Error("no machine");
-    const allocation = await allocations().create({
+    return allocations().create({
       identity: ada,
       projectId,
       environmentName: "review",
@@ -435,6 +430,20 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       workerNodeId: node,
       policy: admissionPolicy({ admission, connections: [] }),
     });
+  };
+
+  /**
+   * A review chat's workspace on a machine, prepared as a chat's is (ADR
+   * 0372): its caches' copies made first, then its sandbox.
+   */
+  const workspace = async (node: string) => {
+    const entry = machines.get(node);
+    if (!entry) throw new Error("no machine");
+    const allocation = await admitted(node);
+    const prepared = await fills.prepareCaches({
+      allocation,
+      reason: "chat",
+    });
     const provider = allocationSandboxProvider({
       db: db!,
       allocation,
@@ -442,7 +451,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       workerLeaseToken: entry.lease.token,
     });
     await provider.createSandbox({});
-    return { allocation, opts: entry.fake.created.at(-1)?.opts };
+    return { allocation, prepared, opts: entry.fake.created.at(-1)?.opts };
   };
 
   const fillRows = () =>
@@ -452,29 +461,27 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       .orderBy("created_at")
       .execute();
 
-  const run = async (service: CacheFillsService = fills) => {
-    await service.dispatch();
-    await service.drain();
-  };
-
   const filledOn = (fake: ReturnType<typeof machine>) =>
     fake.commands.filter((entry) => entry.command === FILL).length;
 
-  const request = (node: string, service: CacheFillsService = fills) =>
-    service.request({
-      identity: ada,
-      projectId,
-      environment: "review",
-      cache: "pnpm",
-      machine: node,
-      idempotencyKey: randomUUID(),
-    });
+  /** Make the machine's copy as a chat's preparation there would. */
+  const make = async (node: string, service: CacheFillsService = fills) => {
+    const allocation = await admitted(node);
+    try {
+      return await service.prepareCaches({ allocation, reason: "chat" });
+    } finally {
+      await allocations().release({
+        identity: ada,
+        allocationId: allocation.id,
+        reason: "retired",
+      });
+    }
+  };
 
   /** Machine A fills and saves; answers what the store keeps. */
   const filledAndSaved = async () => {
     const a = await addMachine("a");
-    await request(a.lease.id);
-    await run();
+    await make(a.lease.id);
     const saved = [...shared.kept.values()][0];
     if (!saved) throw new Error("nothing was saved");
     return { a, saved };
@@ -515,10 +522,13 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
   it("restores on a machine that lacks the cache instead of filling, and checks it as a filled one", async () => {
     const { saved } = await filledAndSaved();
     const b = await addMachine("b");
-    // First use on B: no copy there, so a fill is queued for it.
+    // The first chat on B: no copy there, so it is restored as the chat is
+    // prepared, and the chat's sandbox mounts it.
     const first = await workspace(b.lease.id);
-    expect(first.opts?.volumes ?? []).toEqual([]);
-    await run();
+    expect(first.prepared).toEqual([{ cache: "pnpm", outcome: "restored" }]);
+    expect(first.opts?.volumes).toMatchObject([
+      { path: "~/.pnpm-store", readOnly: true },
+    ]);
     // The fill command never ran on B, and no fill sandbox was made.
     expect(filledOn(b.fake)).toBe(0);
     expect(b.fake.transfers).toHaveLength(1);
@@ -536,7 +546,8 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     expect(copy).toMatchObject({
       status: "succeeded",
       commit_sha: published,
-      reason: "first-use",
+      reason: "chat",
+      allocation_id: first.allocation.id,
     });
     expect(copy?.restored_from).not.toBeNull();
     expect(
@@ -544,13 +555,6 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         (fill) => fill.machine === b.lease.id,
       ),
     ).toMatchObject({ restored: true, status: "succeeded" });
-    // It reserved its size while it was written, like a fill (ADR 0336).
-    const reserved = await db!
-      .selectFrom("execution_allocations")
-      .select("reserved_storage_mb")
-      .where("root_workload_id", "=", copy?.id ?? "")
-      .executeTakeFirstOrThrow();
-    expect(reserved.reserved_storage_mb).toBe(4);
     // The next workspace mounts the restored copy read only.
     const next = await workspace(b.lease.id);
     expect(next.opts?.volumes).toMatchObject([
@@ -568,8 +572,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       return damaged;
     };
     const b = await addMachine("b");
-    await request(b.lease.id);
-    await run();
+    await make(b.lease.id);
     expect(b.fake.transfers.some((entry) => entry.startsWith("restore"))).toBe(
       true,
     );
@@ -592,8 +595,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     await filledAndSaved();
     shared.behavior.tamper = (saved) => saved.subarray(0, saved.byteLength - 9);
     const b = await addMachine("b");
-    await request(b.lease.id);
-    await run();
+    await make(b.lease.id);
     expect(filledOn(b.fake)).toBe(1);
     expect(
       (await fillRows()).find((row) => row.worker_node_id === b.lease.id),
@@ -604,8 +606,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     await filledAndSaved();
     shared.kept.clear();
     const b = await addMachine("b");
-    await request(b.lease.id);
-    await run();
+    await make(b.lease.id);
     expect(filledOn(b.fake)).toBe(1);
     // B's own fill was offered in its place.
     expect([...shared.kept.values()][0]?.toString()).toContain(
@@ -622,8 +623,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
   it("keeps the cache when the store fails to save, and records no archive", async () => {
     shared.behavior.failSave = true;
     const a = await addMachine("a");
-    await request(a.lease.id);
-    await run();
+    await make(a.lease.id);
     expect(await fillRows()).toMatchObject([{ status: "succeeded" }]);
     expect(
       await db!.selectFrom("environment_cache_archives").selectAll().execute(),
@@ -631,8 +631,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     // With nothing saved, another machine fills.
     shared.behavior.failSave = false;
     const b = await addMachine("b");
-    await request(b.lease.id);
-    await run();
+    await make(b.lease.id);
     expect(filledOn(b.fake)).toBe(1);
   });
 
@@ -661,16 +660,34 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       })
       .execute();
     try {
-      // A scheduled request names the live revision: no archive of it yet.
+      // A machine with no copy takes whatever a trusted fill saved last:
+      // the older revision's, which is used as it is.
       const b = await addMachine("b");
-      await request(b.lease.id);
-      await run();
+      expect(await make(b.lease.id)).toEqual([
+        { cache: "pnpm", outcome: "restored" },
+      ]);
+      expect(filledOn(b.fake)).toBe(0);
+      expect(
+        (await fillRows()).find((row) => row.worker_node_id === b.lease.id),
+      ).toMatchObject({ status: "succeeded", commit_sha: published });
+      expect(await make(b.lease.id)).toEqual([
+        { cache: "pnpm", outcome: "kept" },
+      ]);
+      // Made again once it is a day old, it restores the live revision's
+      // alone: there is none yet, so it fills and saves its own.
+      await db!
+        .updateTable("environment_cache_fills")
+        .set({ finished_at: sql<Date>`now() - interval '25 hours'` })
+        .where("worker_node_id", "=", b.lease.id)
+        .execute();
+      expect(await make(b.lease.id)).toEqual([
+        { cache: "pnpm", outcome: "filled" },
+      ]);
       expect(filledOn(b.fake)).toBe(1);
       expect(shared.kept.size).toBe(2);
-      // A first use takes whatever a trusted fill saved last.
+      // The next machine with no copy restores that newest one.
       const c = await addMachine("c");
       await workspace(c.lease.id);
-      await run();
       expect(filledOn(c.fake)).toBe(0);
       expect(
         (await fillRows()).find((row) => row.worker_node_id === c.lease.id),
@@ -690,11 +707,9 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
 
   it("changes nothing with no store: every machine fills its own and nothing is streamed", async () => {
     const a = await addMachine("a");
-    await request(a.lease.id, plainFills);
-    await run(plainFills);
+    await make(a.lease.id, plainFills);
     const b = await addMachine("b");
-    await request(b.lease.id, plainFills);
-    await run(plainFills);
+    await make(b.lease.id, plainFills);
     expect([filledOn(a.fake), filledOn(b.fake)]).toEqual([1, 1]);
     expect([...a.fake.transfers, ...b.fake.transfers]).toEqual([]);
     expect(shared.calls).toEqual([]);
@@ -708,8 +723,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       (capability) => capability !== SANDBOX_CAPABILITIES.cacheArchives,
     );
     const a = await addMachine("a", plain);
-    await request(a.lease.id);
-    await run();
+    await make(a.lease.id);
     expect(filledOn(a.fake)).toBe(1);
     expect(a.fake.transfers).toEqual([]);
     expect(shared.calls).toEqual([]);
@@ -889,14 +903,13 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     shared.behavior.tamper = (kept) =>
       Buffer.concat([kept, Buffer.alloc(50 * kept.byteLength, 7)]);
     const b = await addMachine("b");
-    await request(b.lease.id);
     let most = 0;
     const set = b.fake.volumes.set.bind(b.fake.volumes);
     b.fake.volumes.set = (key, bytes) => {
       most = Math.max(most, bytes.byteLength);
       return set(key, bytes);
     };
-    await run();
+    await make(b.lease.id);
     // The machine never held more than the recorded size of the archive
     // before the stream failed; then it was emptied and filled.
     expect(most).toBeLessThanOrEqual(saved.byteLength);
@@ -909,7 +922,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     ).toMatchObject({ status: "succeeded", restored_from: null });
   });
 
-  it("refuses a machine kept for someone else exactly as one Work does not know, and queues nothing", async () => {
+  it("refuses a machine kept for someone else exactly as one Work does not know, and prepares nothing", async () => {
     const mine = await addMachine("mine");
     const theirs = await addMachine("theirs");
     others.add(theirs.lease.id);
@@ -928,15 +941,6 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       }
       throw new Error("It was not refused");
     };
-    const fillOn = (machine: string) => () =>
-      scopedFills.request({
-        identity: ada,
-        projectId,
-        environment: "review",
-        cache: "pnpm",
-        machine,
-        idempotencyKey: randomUUID(),
-      });
     const prepareOn = (machine: string) => () =>
       scopedPreparations.request({
         identity: ada,
@@ -947,21 +951,12 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     const unknown = "review-machine-that-never-was";
     // One answer, whichever it is: the caller learns nothing of machines
     // that are not its project's to use.
-    expect(await said(fillOn(theirs.lease.id))).toBe(
-      (await said(fillOn(unknown))).replace(unknown, theirs.lease.id),
-    );
     expect(await said(prepareOn(theirs.lease.id))).toBe(
       (await said(prepareOn(unknown))).replace(unknown, theirs.lease.id),
     );
     expect(await fillRows()).toEqual([]);
     expect(await scopedPreparations.list({ tenantId })).toEqual([]);
-    expect(
-      await db!.selectFrom("environment_cache_requests").selectAll().execute(),
-    ).toEqual([]);
     // Its own machine is taken as before.
-    expect((await fillOn(mine.lease.id)()).fills).toMatchObject([
-      { machine: mine.lease.id, status: "queued" },
-    ]);
     expect(await prepareOn(mine.lease.id)()).toMatchObject({
       status: "queued",
     });
@@ -970,20 +965,23 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
   it("evicts a restored copy nobody mounted for the retention period, as a filled one", async () => {
     await filledAndSaved();
     const b = await addMachine("b");
-    await request(b.lease.id);
-    await run();
+    await make(b.lease.id);
     await db!
       .updateTable("environment_cache_fills")
       .set({ last_used_at: sql<Date>`now() - interval '31 days'` })
       .where("worker_node_id", "=", b.lease.id)
       .execute();
-    await run();
+    await fills.dispatch();
     expect(
       (await fillRows()).find((row) => row.worker_node_id === b.lease.id),
     ).toMatchObject({ status: "evicted" });
-    // Never mounted again: the next workspace finds no copy.
+    // Never mounted again: the next workspace's preparation makes another.
     const next = await workspace(b.lease.id);
-    expect(next.opts?.volumes ?? []).toEqual([]);
+    expect(next.prepared).toEqual([{ cache: "pnpm", outcome: "restored" }]);
+    const rows = (await fillRows()).filter(
+      (row) => row.worker_node_id === b.lease.id,
+    );
+    expect(rows.map((row) => row.status)).toEqual(["evicted", "succeeded"]);
   });
 
   describe("preparing a machine", () => {
@@ -994,20 +992,15 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         environment: "review",
         machine: node,
       });
-    /** Passes of both services until the preparation settles. */
+    /** One pass, run to its end: the preparation as it then stands. */
     const settle = async (node: string) => {
-      for (let pass = 0; pass < 6; pass += 1) {
-        await preparations.dispatch();
-        await preparations.drain();
-        await run();
-        await preparations.dispatch();
-        const [state] = (await preparations.list({ tenantId })).filter(
-          (entry) => entry.machine === node,
-        );
-        if (state && state.status !== "queued" && state.status !== "running")
-          return state;
-      }
-      throw new Error("The preparation did not settle");
+      await preparations.dispatch();
+      await preparations.drain();
+      const [state] = (await preparations.list({ tenantId })).filter(
+        (entry) => entry.machine === node,
+      );
+      if (!state) throw new Error("No preparation");
+      return state;
     };
 
     it("builds the image and fills each cache there, so the first chat builds and fills nothing", async () => {
@@ -1028,15 +1021,23 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         error: null,
       });
       expect(state.imageAt).not.toBeNull();
-      // Its own sandbox of the Environment's image, with nothing mounted,
-      // made and removed.
+      // The cache's copy first, then its own sandbox of the Environment's
+      // image, mounting that copy read only, made and removed.
       const own = c.fake.created.find(
         (entry) => entry.opts.labels?.purpose === "machine-prepare",
+      );
+      const filler = c.fake.created.find(
+        (entry) => entry.opts.labels?.purpose === "cache-fill",
       );
       expect(own?.opts).toMatchObject({
         image: { kind: "oci", reference: IMAGE },
       });
-      expect(own?.opts.volumes ?? []).toEqual([]);
+      expect(c.fake.created.indexOf(filler ?? c.fake.created[0]!)).toBeLessThan(
+        c.fake.created.indexOf(own ?? c.fake.created[0]!),
+      );
+      expect(own?.opts.volumes).toMatchObject([
+        { path: "~/.pnpm-store", readOnly: true },
+      ]);
       expect(c.fake.destroyed).toContain(own?.id);
       expect(c.fake.behavior.imageBuilds).toBe(1);
       expect(filledOn(c.fake)).toBe(1);
@@ -1052,7 +1053,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
           .where("status", "=", "active")
           .execute(),
       ).toEqual([]);
-      // The first chat: no image build, its cache mounted, no fill queued.
+      // The first chat: no image build, its cache mounted, nothing filled.
       const before = (await fillRows()).length;
       const chat = await workspace(c.lease.id);
       expect(c.fake.behavior.imageBuilds).toBe(1);
@@ -1155,58 +1156,26 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       ).not.toBeNull();
     });
 
-    it("fails with the fill's error, starts again when asked, and is prepared once a later fill succeeds", async () => {
+    it("fails with the cache's error, and starts again when asked, trying the cache again at once", async () => {
       const c = await addMachine("c");
       c.fake.behavior.fillExit = 2;
       await prepare(c.lease.id);
       const failed = await settle(c.lease.id);
       expect(failed.status).toBe("failed");
-      expect(failed.error).toContain("Cache 'pnpm' could not be filled");
-      // The project's scheduled fill covers a machine being prepared.
+      expect(failed.error).toContain("Cache 'pnpm' could not be made");
+      expect(failed.error).toContain("The fill command exited 2");
+      // Asked again, it starts over; a preparation is not held back by a
+      // failure at this revision as a chat is (ADR 0372).
       c.fake.behavior.fillExit = 0;
-      const scheduled = await fills.request({
-        identity: ada,
-        projectId,
-        environment: "review",
-        cache: "pnpm",
-        idempotencyKey: randomUUID(),
-      });
-      expect(scheduled.fills.map((fill) => fill.machine)).toEqual([c.lease.id]);
-      await run();
-      await preparations.dispatch();
-      expect(
-        (await preparations.list({ tenantId })).map((entry) => entry.status),
-      ).toEqual(["succeeded"]);
-      // A failed one that is asked for again starts over.
-      await db!
-        .updateTable("machine_preparations")
-        .set({ status: "failed", error: "It failed" })
-        .execute();
       expect(await prepare(c.lease.id)).toMatchObject({
         status: "queued",
         error: null,
       });
+      expect((await settle(c.lease.id)).status).toBe("succeeded");
+      expect(filledOn(c.fake)).toBe(2);
     });
 
-    it("prepares a machine again when it lost a cache copy, and forgets a reset machine", async () => {
-      const c = await addMachine("c");
-      await prepare(c.lease.id);
-      expect((await settle(c.lease.id)).status).toBe("succeeded");
-      await db!
-        .updateTable("environment_cache_fills")
-        .set({ status: "evicted" })
-        .where("worker_node_id", "=", c.lease.id)
-        .execute();
-      await preparations.dispatch();
-      expect(
-        (await preparations.list({ tenantId })).map((entry) => entry.status),
-      ).toEqual(["running"]);
-      expect((await settle(c.lease.id)).status).toBe("succeeded");
-      await preparations.forgetMachine({ machine: c.lease.id });
-      expect(await preparations.list({ tenantId })).toEqual([]);
-    });
-
-    it("uses a prepared machine's image again before its machine would remove it", async () => {
+    it("makes a lost copy and every copy behind the live revision again as it uses its image again, and forgets a reset machine", async () => {
       const c = await addMachine("c");
       await prepare(c.lease.id);
       expect((await settle(c.lease.id)).status).toBe("succeeded");
@@ -1215,20 +1184,87 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
           (entry) => entry.opts.labels?.purpose === "machine-prepare",
         ).length;
       expect(made()).toBe(1);
+      // Nothing due: a pass does nothing.
       await preparations.dispatch();
       await preparations.drain();
       expect(made()).toBe(1);
+      // The machine lost its copy; eight hours on, the image is used again
+      // and the copy made again.
+      await db!
+        .updateTable("environment_cache_fills")
+        .set({ status: "evicted" })
+        .where("worker_node_id", "=", c.lease.id)
+        .execute();
       await db!
         .updateTable("machine_preparations")
         .set({ image_at: sql<Date>`now() - interval '9 hours'` })
         .execute();
-      await preparations.dispatch();
-      await preparations.drain();
+      const copies = async () =>
+        (await fillRows()).filter(
+          (row) => row.worker_node_id === c.lease.id && row.status !== "failed",
+        );
+      expect((await settle(c.lease.id)).status).toBe("succeeded");
       expect(made()).toBe(2);
-      // It stayed prepared throughout.
-      expect(
-        (await preparations.list({ tenantId })).map((entry) => entry.status),
-      ).toEqual(["succeeded"]);
+      // Restored from what the first fill saved in the store.
+      expect(await copies()).toMatchObject([
+        { status: "evicted", restored_from: null },
+        { status: "succeeded", restored_from: expect.any(String) },
+      ]);
+      // A copy merely behind the live revision is made again there too,
+      // where a chat would mount it as it is.
+      await db!
+        .updateTable("environment_cache_fills")
+        .set({ commit_sha: "f".repeat(40) })
+        .where("worker_node_id", "=", c.lease.id)
+        .where("status", "=", "succeeded")
+        .execute();
+      await db!
+        .updateTable("machine_preparations")
+        .set({ image_at: sql<Date>`now() - interval '9 hours'` })
+        .execute();
+      expect((await settle(c.lease.id)).status).toBe("succeeded");
+      expect((await copies()).map((row) => row.status)).toEqual([
+        "evicted",
+        "succeeded",
+        "succeeded",
+      ]);
+      expect((await copies())[2]?.commit_sha).toBe(published);
+      await preparations.forgetMachine({ machine: c.lease.id });
+      expect(await preparations.list({ tenantId })).toEqual([]);
+    });
+
+    it("gives back what is rooted at a preparation only while no run holds its claim, in the statement that releases it", async () => {
+      const c = await addMachine("c");
+      const { id } = await prepare(c.lease.id);
+      const rooted = await allocations().create({
+        identity: ada,
+        projectId,
+        environmentName: "review",
+        workloadKind: "agent",
+        rootWorkloadId: id,
+        workerNodeId: c.lease.id,
+        policy: (await admitted(c.lease.id)).policy,
+      });
+      const claim = (held: boolean) =>
+        db!
+          .updateTable("machine_preparations")
+          .set({
+            claimed_until: held ? sql<Date>`now() + interval '1 minute'` : null,
+          })
+          .where("id", "=", id)
+          .execute();
+      const release = () =>
+        allocations().releaseRooted({
+          tenantId,
+          rootWorkloadId: id,
+          unlessRootHeld: "machine_preparations",
+        });
+      await claim(true);
+      expect(await release()).toEqual([]);
+      await claim(false);
+      expect(await release()).toEqual([
+        { id: rooted.id, sandboxProviderId: null },
+      ]);
     });
 
     it("refuses an Environment the live revision does not declare, and a machine Work does not know", async () => {
@@ -1242,9 +1278,6 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         }),
       ).rejects.toBeInstanceOf(CacheFillRefusedError);
       await expect(prepare("worker.unknown")).rejects.toBeInstanceOf(
-        CacheFillRefusedError,
-      );
-      await expect(request("worker.unknown")).rejects.toBeInstanceOf(
         CacheFillRefusedError,
       );
     });

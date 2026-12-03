@@ -287,7 +287,6 @@ export function defineTrigger(
 export const WORKFLOW_PACKAGE_VERSION = packageJson.version;
 
 export type {
-  CacheFill,
   EnvironmentHostOperations,
   MachinePreparation,
 } from "./environment-operations.js";

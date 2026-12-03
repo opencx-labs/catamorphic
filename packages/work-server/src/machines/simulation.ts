@@ -709,7 +709,7 @@ export class SimulatedWork {
       taker.holding.push({ work, state: "busy", quietAt: null });
       // A spare is handed to the first chat key placed on it, in the step
       // that places the chat (ADR 0360): no second key lands there.
-      if (taker.spare && work.key !== null && work.kind !== "fill") {
+      if (taker.spare && work.key !== null) {
         taker.for = [{ project: work.project, key: work.key }];
         taker.spare = false;
       }

@@ -675,6 +675,19 @@ describe("waiting for another session's setup (ADRs 0322, 0324)", () => {
     ).toBeGreaterThan(10 * 2 + 5);
   });
 
+  it("waits for the holder's cache fills too, when it makes the workspace (ADR 0372)", () => {
+    expect(
+      minutes(
+        setupClaimWaitMs({
+          timeoutMinutes: 10,
+          command: "pnpm install",
+          personalAllowed: false,
+          cacheFillMs: 32 * 60_000,
+        }),
+      ),
+    ).toBe(25 + 32);
+  });
+
   it("waits no longer than the parts there are", () => {
     expect(
       minutes(

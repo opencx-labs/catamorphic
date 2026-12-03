@@ -901,7 +901,8 @@ export async function retireNodeWork(args: {
             )
             .execute();
         // Its volumes went with it, cache copies included (ADR 0334): none
-        // is mounted again, and the next workspace there queues a fill.
+        // is mounted again, and the next work prepared there makes them
+        // (ADR 0372).
         const evicted = await trx
           .updateTable("environment_cache_fills")
           .set({ status: "evicted" })

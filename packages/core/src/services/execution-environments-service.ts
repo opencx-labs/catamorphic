@@ -136,16 +136,16 @@ export interface EnvironmentAdmitArgs {
   harnessInSandbox?: boolean;
   /**
    * Admit as the program declares it at this published commit, Dockerfile
-   * included, instead of the newest `main` (ADR 0334): a cache fill builds
-   * its sandbox from the revision that went live.
+   * included, instead of the newest `main` (ADR 0334): a machine
+   * preparation builds its sandbox from the revision that went live.
    */
   commit?: string;
   /**
-   * A cache fill of this size (ADR 0334, 0336): placed only where it fits
-   * above the machine's full disk floor. Not a requirement, so a machine
-   * that reports no disk still takes it.
+   * A machine preparation (ADR 0360, 0372): the project's own trusted work
+   * on the machine it names, which a machine for one of the project's chat
+   * keys takes too, held to its full disk floor.
    */
-  fill?: { storageMb: number };
+  prepare?: boolean;
 }
 
 /** An Environment's checkout as admission reads it (ADR 0353). */
@@ -986,7 +986,7 @@ export class ExecutionEnvironmentsService {
     signIn?: SignInHarness;
     harnessInSandbox?: boolean;
     commit?: string;
-    fill?: { storageMb: number };
+    prepare?: boolean;
   }): Promise<
     | { admission: EnvironmentAdmission }
     /** No machine yet, and one may come; `unfit`: those online do not fit. */
@@ -1027,7 +1027,7 @@ export class ExecutionEnvironmentsService {
           clientRunnerId: args.identity.clientRunnerId,
           allocationBindingId: args.allocationBindingId,
           workerNodeId: args.workerNodeId,
-          ...(args.fill ? { fill: args.fill } : {}),
+          ...(args.prepare ? { prepare: true } : {}),
           environment: args.name,
         })
       : { kind: "absent" };
@@ -1137,6 +1137,22 @@ export class ExecutionEnvironmentsService {
         },
       },
     };
+  }
+
+  /**
+   * The image, containers and networks the project's own sandbox of an
+   * Environment gets as `definition` (read at the published `commit`)
+   * declares them: what a cache fill's sandbox is made with (ADR 0372),
+   * wherever the work it fills for was admitted from. Volumes and caches
+   * are the caller's.
+   */
+  async sandboxAt(args: {
+    identity: Identity;
+    projectId: string;
+    definition: ProjectEnvironmentDefinition;
+    commit: string;
+  }): Promise<EnvironmentSandbox | { reason: string }> {
+    return this.sandboxFor({ ...args, owner: null });
   }
 
   /**

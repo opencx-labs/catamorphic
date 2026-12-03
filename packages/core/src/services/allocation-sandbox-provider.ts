@@ -128,14 +128,13 @@ export function withAllocationSandboxPolicy(args: {
     !sandbox?.egress &&
     !sandbox?.volumes?.length &&
     !sandbox?.caches?.length &&
-    !sandbox?.fill &&
     !sandbox?.separateCommands &&
     !provider.widenEgress
   )
     return provider;
   const createSandbox = async (opts: CreateSandboxOpts) => {
     // The Environment's caches, read only at the machine's generation
-    // (ADR 0334), or a fill's one writable generation.
+    // (ADR 0334).
     const caches = await cacheMounts({
       db: args.db,
       allocation: args.allocation,
@@ -182,6 +181,13 @@ export function allocationSandboxProvider(args: {
    * remote node's provider fences its own operations (ADR 0192).
    */
   workerLeaseToken?: string | (() => string | undefined);
+  /**
+   * Make the copies of the Environment's caches the new sandbox mounts
+   * (ADR 0372), before it is made: work that makes its sandbox here, as a
+   * workflow run does, prepares its caches first. A chat prepares them
+   * itself, timed as its attempt's phase.
+   */
+  prepareCaches?: () => Promise<unknown>;
 }): SandboxProvider {
   const { db, allocation, provider } = args;
   const limits = allocation.policy.requirements.resources;
@@ -259,6 +265,8 @@ export function allocationSandboxProvider(args: {
         status: "started" as const,
       };
     }
+    // Its caches' copies are made before it is (ADR 0372).
+    await args.prepareCaches?.();
     const claimed = await db
       .updateTable("execution_allocations")
       .set({ sandbox_creation_started: true })
@@ -281,7 +289,7 @@ export function allocationSandboxProvider(args: {
     const sandbox = allocation.policy.sandbox;
     await retireVolumeHolders({ db, allocation, provider });
     // Its caches are read when it is made (ADR 0334): the generation its
-    // machine holds now, read only, or a fill's own writable one.
+    // machine holds now, read only, made first where it had none (ADR 0372).
     const caches = await cacheMounts({ db, allocation });
     requireCacheCapability({ provider, volumes: caches.volumes });
     const volumes = [
@@ -421,7 +429,12 @@ export function allocationSandboxProvider(args: {
  * The Allocation's row while it is active, its machine's lease (for a
  * local node) still held, and, given `sandboxId`, its sandbox that one.
  */
-async function requireActiveAllocation(args: {
+/**
+ * Fail unless the Allocation is active with its capacity held, and, with
+ * `workerLeaseToken`, its local machine still holds its lease; with
+ * `sandboxId`, unless that is the Allocation's sandbox.
+ */
+export async function requireActiveAllocation(args: {
   db: Kysely<DB>;
   allocation: ExecutionAllocation;
   workerLeaseToken?: string | (() => string | undefined);

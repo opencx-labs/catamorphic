@@ -260,7 +260,8 @@ export function planWorkspaceSetup(input: {
  * left running, the Environment's command, the runs of its setup event
  * (ADR 0355) and the owner's personal setup; five minutes more cover the
  * preparation around them. A command on its own network (ADR 0257) is the
- * same command, not another part.
+ * same command, not another part. A holder making the workspace may fill
+ * its Environment's caches first (ADR 0372): `cacheFillMs` is that time.
  */
 export function setupClaimWaitMs(input: {
   timeoutMinutes: number;
@@ -268,13 +269,15 @@ export function setupClaimWaitMs(input: {
   /** A project automation is bound to the setup's event. */
   hook?: boolean;
   personalAllowed: boolean;
+  /** The longest the holder's caches' fills may take. */
+  cacheFillMs?: number;
 }): number {
   const parts =
     1 +
     (input.command?.trim() ? 1 : 0) +
     (input.hook ? 1 : 0) +
     (input.personalAllowed ? 1 : 0);
-  return (input.timeoutMinutes * parts + 5) * 60_000;
+  return (input.timeoutMinutes * parts + 5) * 60_000 + (input.cacheFillMs ?? 0);
 }
 
 /**
