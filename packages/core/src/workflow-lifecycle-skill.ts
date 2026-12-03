@@ -194,11 +194,14 @@ workflow; a connection is gone or allows less. A failure that says none of
 these (the database, the network, a machine that is full or offline) fails that
 one start, and the next one checks again. A paused automation is not stuck: it
 is checked again every time something would start it and after every published
-revision, and it resumes by itself once the check passes. Only an automation a
-person turned off stays off. Work records \`project.automation-suspended\` and
-\`project.automation-resumed\` for the project, with the workflow, the reason
-and the cause in words in \`input.payload.detail\`; bind them in a project
-workflow to alert whoever runs the project and to close the alert.
+revision, and it resumes by itself once the check passes. Events and webhook
+requests that arrive meanwhile wait, and are delivered in order when it
+resumes. Only an automation a person turned off stays off. For the project's
+own automations Work records \`project.automation-suspended\` and
+\`project.automation-resumed\`, with the workflow, the reason and the cause in
+words in \`input.payload.detail\`; bind them in a project workflow to alert
+whoever runs the project and to close the alert. A member's own automation is
+told to that member alone.
 
 A project that keeps its own data (a database reached through a secret) has a
 deploy workflow: one that binds the \`project.deploy\` trigger in its own source.

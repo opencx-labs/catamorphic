@@ -1059,6 +1059,44 @@ export const inert = defineWorkflow(({ defineBoundary }) => ({
     expect(await listed()).toBe(false);
     expect((await fire("T-after")).runs).toHaveLength(others);
   });
+
+  it("answers that the trigger is not enabled when every enablement is suspended and stays denied", async () => {
+    // Every enablement of the project is suspended for a reason its check
+    // still answers: its time is up.
+    const suspended = await db
+      .updateTable("workflow_enablements")
+      .set({
+        status: "suspended",
+        suspension_reason: "expired",
+        expires_at: new Date(Date.now() - 1_000),
+      })
+      .where("project_id", "=", projectId)
+      .where("status", "=", "active")
+      .returning(["id", "expires_at"])
+      .execute();
+    expect(suspended.length).toBeGreaterThan(0);
+    try {
+      await expect(
+        core.triggers.fire({
+          identity,
+          projectId,
+          kind: "ticket.created",
+          payload: { ticketId: "T-none" },
+          workflows: ["escalateTicket"],
+        }),
+      ).rejects.toBeInstanceOf(TriggerNotEnabledError);
+    } finally {
+      await db
+        .updateTable("workflow_enablements")
+        .set({ status: "active", suspension_reason: null, expires_at: null })
+        .where(
+          "id",
+          "in",
+          suspended.map((row) => row.id),
+        )
+        .execute();
+    }
+  });
 });
 
 /** The host webhook kind, hand-rolled from core's config schema (ADR 0171). */

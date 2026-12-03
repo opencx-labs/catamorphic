@@ -180,6 +180,7 @@ describe("PGlite migrations", () => {
       "104_machine_project.sql",
       "106_sign_in_waits.sql",
       "108_attempt_fenced_model_grants.sql",
+      "112_suspension_checked_sequence.sql",
     ]);
 
     const rerun = await migrateToLatest({ db });
@@ -267,6 +268,7 @@ describe("PGlite migrations", () => {
         "104_machine_project.sql",
         "106_sign_in_waits.sql",
         "108_attempt_fenced_model_grants.sql",
+        "112_suspension_checked_sequence.sql",
       ]);
       const columns = await sql<{ count: number }>`
         SELECT COUNT(*)::int AS count

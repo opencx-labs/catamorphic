@@ -54,8 +54,6 @@ const automation = {
   enablementId: z.string(),
   workflowName: z.string(),
   environment: z.string(),
-  /** Whose automation it is: one member's, or the project's own. */
-  owner: z.enum(["member", "project"]),
 };
 
 /** A project event as a run receives it, around its `detail`. */
@@ -92,7 +90,7 @@ const AUTOMATION_SUSPENDED_KIND = defineTriggerKind({
   hostOnly: true,
   display: { label: "automation suspended", icon: "circle-pause" },
   description:
-    "Work suspended one of this project's automations: a check before a run answered that it may not or cannot run as it was turned on. input.payload.detail has enablementId, workflowName, environment, owner (member or project), reason (a code such as environment_not_found, environment_denied, environment_incompatible, environment_policy_invalid, connection_unavailable, permission_revoked, member_removed or expired) and message (the cause in words). Use it to alert whoever runs the project. A suspended automation is checked again each time something would start it and after each published revision, and resumes by itself once the check passes; project.automation-resumed says when. An automation never hears of its own suspension.",
+    "Work suspended one of this project's own automations: a check before a run answered that it may not or cannot run as it was turned on. input.payload.detail has enablementId, workflowName, environment, reason (a code such as environment_not_found, environment_denied, environment_incompatible, environment_policy_invalid, connection_unavailable, permission_revoked, member_removed or expired) and message (the cause in words). Use it to alert whoever runs the project. A suspended automation is checked again each time something would start it and after each published revision, and resumes by itself once the check passes; project.automation-resumed says when. An automation never hears of its own suspension, and a member's own automation is told to that member alone, never to the project.",
   payload: projectEvent(
     AUTOMATION_SUSPENDED_EVENT,
     z.object({ ...automation, reason: z.string(), message: z.string() }),
@@ -110,7 +108,7 @@ const AUTOMATION_RESUMED_KIND = defineTriggerKind({
   hostOnly: true,
   display: { label: "automation resumed", icon: "circle-play" },
   description:
-    "One of this project's automations that Work had suspended is active again: its check passed. input.payload.detail has enablementId, workflowName, environment, owner (member or project) and reason (what it had been suspended for, or null). Use it to close the alert its suspension raised.",
+    "One of this project's own automations that Work had suspended is active again: its check passed. input.payload.detail has enablementId, workflowName, environment and reason (what it had been suspended for, or null). Use it to close the alert its suspension raised.",
   payload: projectEvent(
     AUTOMATION_RESUMED_EVENT,
     z.object({ ...automation, reason: z.string().nullable() }),

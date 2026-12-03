@@ -5,7 +5,10 @@ import { type Kysely, sql } from "kysely";
 import { assertAgentSessionAccess } from "./agent-session-access.js";
 import type { TriggersService } from "./triggers-service.js";
 import type { WorkWakeups } from "./work-wakeups.js";
-import type { WorkflowEnablementsService } from "./workflow-enablements-service.js";
+import {
+  WorkflowEnablementSuspendedError,
+  type WorkflowEnablementsService,
+} from "./workflow-enablements-service.js";
 
 const tracer = getTracer("@catamorphic/core");
 const LEASE_SECONDS = 60;
@@ -28,53 +31,18 @@ export class ProjectEventDispatcher {
   async dispatch(input: { limit?: number } = {}): Promise<number> {
     return withSpan({ tracer, name: "project.events.dispatch" }, async () => {
       const limit = input.limit ?? 100;
+      await this.settleUnwaited();
+      await this.checkArrivals({ limit });
+      // Deliveries are made for active enablements only. What arrived for
+      // one that was suspended has none and waits; once it resumes, this
+      // makes its deliveries, oldest first (ADR 0368).
       await this.db
         .insertInto("project_event_deliveries")
         .columns(["activation_id", "event_id"])
-        .expression((query) =>
-          query
-            .selectFrom("workflow_enablement_triggers as activation")
-            .innerJoin(
-              "workflow_enablements as enablement",
-              "enablement.id",
-              "activation.enablement_id",
-            )
-            .innerJoin(
-              "trigger_definitions as definition",
-              "definition.id",
-              "activation.trigger_definition_id",
-            )
-            .innerJoin("project_events as event", (join) =>
-              join
-                .onRef("event.project_id", "=", "enablement.project_id")
-                .onRef("event.kind", "=", "definition.trigger_kind")
-                .onRef("event.received_at", ">=", "activation.created_at"),
-            )
+        .expression(() =>
+          this.undelivered()
             .select(["activation.id", "event.id"])
-            // An event delivered at a published revision is its emitter's
-            // to deliver, at that revision (a deploy, ADR 0355).
-            .where("event.at_commit", "is", null)
-            .where("activation.status", "=", "active")
-            // An event reaches a suspended enablement too: delivering it
-            // checks the enablement again, and it starts a run only if
-            // that passes (ADR 0368). Never a disabled one.
-            .where("enablement.status", "!=", "disabled")
-            .where(({ or, eb }) =>
-              or([
-                eb("enablement.expires_at", "is", null),
-                eb("enablement.expires_at", ">", sql<Date>`now()`),
-              ]),
-            )
-            .where(({ not, exists, selectFrom }) =>
-              not(
-                exists(
-                  selectFrom("project_event_deliveries as receipt")
-                    .select("receipt.event_id")
-                    .whereRef("receipt.event_id", "=", "event.id")
-                    .whereRef("receipt.activation_id", "=", "activation.id"),
-                ),
-              ),
-            )
+            .where("enablement.status", "=", "active")
             .orderBy("event.sequence")
             .limit(limit),
         )
@@ -105,6 +73,7 @@ export class ProjectEventDispatcher {
             "enablement.remote_branch",
             "enablement.environment_name",
             "enablement.owner_external_user_id",
+            "enablement.owner_kind",
             "projects.tenant_id",
           ])
           .where(({ or, and, eb }) =>
@@ -263,6 +232,24 @@ export class ProjectEventDispatcher {
           } catch (error) {
             const message =
               error instanceof Error ? error.message : String(error);
+            // The enablement's check answered a typed denial: it is
+            // suspended. That is no failed delivery and burns no attempt.
+            // The event goes back to waiting, and is delivered when the
+            // enablement resumes (ADR 0368). One a person disabled is not
+            // waited for: its delivery fails as it always did.
+            if (
+              error instanceof WorkflowEnablementSuspendedError &&
+              error.reason !== "disabled"
+            ) {
+              await this.hold({
+                activationId: row.activation_id,
+                enablementId: row.enablement_id,
+                eventId: row.id,
+                sequence: row.sequence,
+                gating: row.waited && row.owner_kind === "project",
+              });
+              continue;
+            }
             await this.db
               .updateTable("project_event_deliveries")
               .set({
@@ -292,7 +279,194 @@ export class ProjectEventDispatcher {
       }
     });
   }
+
+  /**
+   * Events an activation was made for and has no delivery of, joined to
+   * its enablement and definition. Not those delivered at a published
+   * revision, which are their emitter's to deliver there (a deploy, ADR
+   * 0355), nor those of a paused activation or an expired enablement.
+   */
+  private undelivered() {
+    return this.db
+      .selectFrom("workflow_enablement_triggers as activation")
+      .innerJoin(
+        "workflow_enablements as enablement",
+        "enablement.id",
+        "activation.enablement_id",
+      )
+      .innerJoin(
+        "trigger_definitions as definition",
+        "definition.id",
+        "activation.trigger_definition_id",
+      )
+      .innerJoin("project_events as event", (join) =>
+        join
+          .onRef("event.project_id", "=", "enablement.project_id")
+          .onRef("event.kind", "=", "definition.trigger_kind")
+          .onRef("event.received_at", ">=", "activation.created_at"),
+      )
+      .where("event.at_commit", "is", null)
+      .where("activation.status", "=", "active")
+      .where(({ or, eb }) =>
+        or([
+          eb("enablement.expires_at", "is", null),
+          eb("enablement.expires_at", ">", sql<Date>`now()`),
+        ]),
+      )
+      .where(({ not, exists, selectFrom }) =>
+        not(
+          exists(
+            selectFrom("project_event_deliveries as receipt")
+              .select("receipt.event_id")
+              .whereRef("receipt.event_id", "=", "event.id")
+              .whereRef("receipt.activation_id", "=", "activation.id"),
+          ),
+        ),
+      );
+  }
+
+  /**
+   * A waited event (ADR 0355) that finds a project automation suspended is
+   * settled at once, with no run: its emitter did not wait for that
+   * listener, so the listener never hears it later, after what it was
+   * meant to gate. The emitter's own listing was the event's check of the
+   * suspension. A member's own automation is never waited for, so for it a
+   * waited event is held like any other.
+   */
+  private async settleUnwaited(): Promise<void> {
+    await this.db
+      .insertInto("project_event_deliveries")
+      .columns(["activation_id", "event_id", "status", "error"])
+      .expression(() =>
+        this.undelivered()
+          .select([
+            "activation.id",
+            "event.id",
+            sql<string>`'completed'`.as("status"),
+            sql<string>`${NOT_WAITED_FOR}`.as("error"),
+          ])
+          .where("event.waited", "=", true)
+          .where("enablement.status", "=", "suspended")
+          .where("enablement.owner_kind", "=", "project"),
+      )
+      .onConflict((conflict) => conflict.doNothing())
+      .execute();
+  }
+
+  /**
+   * An event that arrived for a suspended enablement checks it again, once
+   * (ADR 0368): `suspension_checked_sequence` is the newest event whose
+   * arrival already did. One that passes is active, and its deliveries are
+   * made in this same pass. One still denied gets no delivery: its events
+   * wait, and the next arrival asks again. A check that could not run is
+   * logged and counts as this arrival's: the next arrival, firing or
+   * publish asks again.
+   */
+  private async checkArrivals(input: { limit: number }): Promise<void> {
+    const arrivals = await this.undelivered()
+      .select(["enablement.id", "enablement.tenant_id"])
+      .select((eb) => eb.fn.max("event.sequence").as("newest"))
+      .where("enablement.status", "=", "suspended")
+      .where((eb) =>
+        eb.or([
+          eb("enablement.suspension_checked_sequence", "is", null),
+          eb(
+            "event.sequence",
+            ">",
+            eb.ref("enablement.suspension_checked_sequence"),
+          ),
+        ]),
+      )
+      // A gating event is settled by `settleUnwaited`, never an arrival.
+      .where((eb) =>
+        eb.not(
+          eb.and([
+            eb("event.waited", "=", true),
+            eb("enablement.owner_kind", "=", "project"),
+          ]),
+        ),
+      )
+      .groupBy(["enablement.id", "enablement.tenant_id"])
+      .orderBy("enablement.id")
+      .limit(input.limit)
+      .execute();
+    for (const arrival of arrivals) {
+      const newest = String(arrival.newest);
+      // Taken before the check, so replicas do not each make it.
+      const taken = await this.db
+        .updateTable("workflow_enablements")
+        .set({ suspension_checked_sequence: newest })
+        .where("id", "=", arrival.id)
+        .where("status", "=", "suspended")
+        .where((eb) =>
+          eb.or([
+            eb("suspension_checked_sequence", "is", null),
+            eb("suspension_checked_sequence", "<", newest),
+          ]),
+        )
+        .executeTakeFirst();
+      if (taken.numUpdatedRows !== 1n) continue;
+      await this.enablements.recheck({
+        tenantId: arrival.tenant_id,
+        enablementId: arrival.id,
+      });
+    }
+  }
+
+  /**
+   * Put back a delivery whose enablement turned out suspended. An ordinary
+   * event's delivery is removed, so the event waits like one that arrived
+   * during the suspension and is delivered, in order, on resume; it has had
+   * its check, so it is no new arrival. A gating event's is settled with no
+   * run: its emitter stops waiting and the listener never hears it late.
+   */
+  private async hold(input: {
+    activationId: string;
+    enablementId: string;
+    eventId: string;
+    sequence: string;
+    gating: boolean;
+  }): Promise<void> {
+    const leased = this.db
+      .updateTable("project_event_deliveries")
+      .set({
+        status: "completed",
+        error: NOT_WAITED_FOR,
+        lease_owner: null,
+        lease_expires_at: null,
+      })
+      .where("activation_id", "=", input.activationId)
+      .where("event_id", "=", input.eventId)
+      .where("lease_owner", "=", this.workerId);
+    if (input.gating) {
+      await leased.execute();
+      this.wakeups?.notify("waited");
+      return;
+    }
+    await this.db
+      .deleteFrom("project_event_deliveries")
+      .where("activation_id", "=", input.activationId)
+      .where("event_id", "=", input.eventId)
+      .where("lease_owner", "=", this.workerId)
+      .execute();
+    await this.db
+      .updateTable("workflow_enablements")
+      .set({ suspension_checked_sequence: input.sequence })
+      .where("id", "=", input.enablementId)
+      .where("status", "=", "suspended")
+      .where((eb) =>
+        eb.or([
+          eb("suspension_checked_sequence", "is", null),
+          eb("suspension_checked_sequence", "<", input.sequence),
+        ]),
+      )
+      .execute();
+  }
 }
+
+/** Why a gating event's delivery to a suspended project automation has no run. */
+const NOT_WAITED_FOR =
+  "The automation was suspended when this event arrived, so nothing waited for it and it was not delivered";
 function object(value: Json): { [key: string]: Json | undefined } | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value

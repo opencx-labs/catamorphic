@@ -1117,7 +1117,7 @@ export class CatamorphicCore {
         },
         onConnectionUnavailable: async ({ identity, connectionId }) => {
           if (this.workflowEnablements) {
-            await this.workflowEnablements.suspendForConnection({
+            await this.workflowEnablements.recheckConnection({
               identity,
               connectionId,
             });

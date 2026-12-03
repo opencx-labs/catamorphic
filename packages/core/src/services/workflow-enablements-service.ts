@@ -601,9 +601,9 @@ export class WorkflowEnablementsService {
       throw new WorkflowEnablementSuspendedError(row.id, "disabled");
     // The checks every firing makes. A person turning it on is recorded as
     // theirs, not as Work resuming it.
-    const checked = await this.check(row);
+    const checked = await this.check({ row });
     if ("denial" in checked) {
-      await this.suspend(row, checked.denial);
+      await this.suspend({ row, denial: checked.denial });
       throw new WorkflowEnablementSuspendedError(row.id, checked.denial.reason);
     }
     const reenabled = await this.setStatus(input, "active", null, "reenabled");
@@ -1204,14 +1204,14 @@ export class WorkflowEnablementsService {
     if (row.status === "disabled") {
       throw new WorkflowEnablementSuspendedError(row.id, "disabled");
     }
-    const checked = await this.check(row);
+    const checked = await this.check({ row });
     if ("denial" in checked) {
-      await this.suspend(row, checked.denial);
+      await this.suspend({ row, denial: checked.denial });
       throw new WorkflowEnablementSuspendedError(row.id, checked.denial.reason);
     }
     return {
       enablement: await this.hydrate(
-        row.status === "suspended" ? await this.resume(row) : row,
+        row.status === "suspended" ? await this.resume({ row }) : row,
       ),
       ownerIdentity: checked.ownerIdentity,
     };
@@ -1227,44 +1227,72 @@ export class WorkflowEnablementsService {
     tenantId: string;
     projectId: string;
   }): Promise<number> {
-    const rows = await this.db
-      .selectFrom("workflow_enablements")
-      .select("id")
-      .where("tenant_id", "=", input.tenantId)
-      .where("project_id", "=", input.projectId)
-      .where("status", "=", "suspended")
-      .orderBy("created_at")
-      .execute();
-    let resumed = 0;
-    for (const row of rows) {
-      try {
-        await this.revalidate({
-          identity: {
-            tenantId: input.tenantId,
-            externalUserId: REVALIDATION_ACTOR,
-          },
-          enablementId: row.id,
-        });
-        resumed += 1;
-      } catch (error) {
-        if (error instanceof WorkflowEnablementSuspendedError) continue;
-        // A check that could not run says nothing: its next firing asks.
+    return withSpan(
+      {
+        tracer,
+        name: "workflow_enablement.recheck_suspended",
+        attributes: {
+          "catamorphic.tenant.id": input.tenantId,
+          "catamorphic.project.id": input.projectId,
+        },
+      },
+      async (span) => {
+        const rows = await this.db
+          .selectFrom("workflow_enablements")
+          .select("id")
+          .where("tenant_id", "=", input.tenantId)
+          .where("project_id", "=", input.projectId)
+          .where("status", "=", "suspended")
+          .orderBy("created_at")
+          .execute();
+        let resumed = 0;
+        for (const row of rows)
+          if (await this.recheck({ ...input, enablementId: row.id }))
+            resumed += 1;
+        span.setAttribute("catamorphic.enablement.suspended", rows.length);
+        span.setAttribute("catamorphic.enablement.resumed", resumed);
+        return resumed;
+      },
+    );
+  }
+
+  /**
+   * Check one suspended enablement again, as Work (ADR 0368). Returns
+   * whether it is active now. A denial that stands is an answer and a
+   * check that could not run says nothing: neither is thrown, so what
+   * asked (an arriving event, a publish, a saved sign-in) goes on.
+   */
+  async recheck(input: {
+    tenantId: string;
+    enablementId: string;
+  }): Promise<boolean> {
+    try {
+      await this.revalidate({
+        identity: {
+          tenantId: input.tenantId,
+          externalUserId: REVALIDATION_ACTOR,
+        },
+        enablementId: input.enablementId,
+      });
+      return true;
+    } catch (error) {
+      if (!(error instanceof WorkflowEnablementSuspendedError))
         console.warn(
-          `[catamorphic] Could not check suspended automation ${row.id} again`,
+          `[catamorphic] Could not check suspended automation ${input.enablementId} again`,
           error,
         );
-      }
+      return false;
     }
-    return resumed;
   }
 
   /**
    * The checks themselves: who the automation runs as, or the typed
    * denial. Writes nothing. Throws whatever is neither.
    */
-  private async check(
-    row: Selectable<DB["workflow_enablements"]>,
-  ): Promise<{ ownerIdentity: Identity } | { denial: Denial }> {
+  private async check(input: {
+    row: Selectable<DB["workflow_enablements"]>;
+  }): Promise<{ ownerIdentity: Identity } | { denial: Denial }> {
+    const { row } = input;
     if (row.expires_at && row.expires_at <= new Date()) {
       return { denial: { reason: "expired", detail: "It reached its expiry" } };
     }
@@ -1388,6 +1416,11 @@ export class WorkflowEnablementsService {
     return { ownerIdentity };
   }
 
+  /**
+   * A member's connection is ready again: turn their suspended automations
+   * back on where the check passes. One whose check still denies, or could
+   * not run, is left as it is and never fails the sign-in that asked.
+   */
   async reenableEligibleForMember(input: {
     identity: Identity;
   }): Promise<number> {
@@ -1405,65 +1438,83 @@ export class WorkflowEnablementsService {
         await this.reenable({ identity: input.identity, enablementId: row.id });
         reenabled += 1;
       } catch (error) {
-        if (
-          !(
-            error instanceof AuthenticationRequiredError ||
-            error instanceof WorkflowEnablementSuspendedError
-          )
-        ) {
-          throw error;
-        }
+        if (!(error instanceof WorkflowEnablementSuspendedError))
+          console.warn(
+            `[catamorphic] Could not check suspended automation ${row.id} again`,
+            error,
+          );
       }
     }
     return reenabled;
   }
 
-  async suspendForConnection(input: {
+  /**
+   * A connection changed (revoked, detached, refused at use): check every
+   * active enablement that uses it, and suspend those the check now denies.
+   * The check decides, never the caller, so a suspension is always a state
+   * the next check answers the same way and nothing flaps (ADR 0368).
+   * Returns how many were suspended. A check that could not run suspends
+   * nothing and never fails the act that asked.
+   */
+  async recheckConnection(input: {
     identity: Identity;
     connectionId: string;
   }): Promise<number> {
     const rows = await this.db
       .selectFrom("workflow_enablements as enablement")
-      .innerJoin(
-        "workflow_enablement_connections as selected",
-        "selected.enablement_id",
-        "enablement.id",
-      )
       .selectAll("enablement")
-      .select("selected.alias")
       .where("enablement.tenant_id", "=", input.identity.tenantId)
-      .where("selected.connection_id", "=", input.connectionId)
       .where("enablement.status", "=", "active")
+      .where(
+        "enablement.id",
+        "in",
+        this.db
+          .selectFrom("workflow_enablement_connections")
+          .select("enablement_id")
+          .where("connection_id", "=", input.connectionId),
+      )
+      .orderBy("enablement.created_at")
       .execute();
-    for (const { alias, ...row } of rows) {
-      await this.suspend(
-        row,
-        {
-          reason: "connection_unavailable",
-          detail: `Connection '${alias}' is unavailable`,
-        },
-        input.identity,
-      );
+    let suspended = 0;
+    for (const row of rows) {
+      try {
+        const checked = await this.check({ row });
+        if (!("denial" in checked)) continue;
+        await this.suspend({
+          row,
+          denial: checked.denial,
+          actor: input.identity,
+        });
+        suspended += 1;
+      } catch (error) {
+        console.warn(
+          `[catamorphic] Could not check automation ${row.id} after its connection changed`,
+          error,
+        );
+      }
     }
-    return rows.length;
+    return suspended;
   }
 
   /**
-   * Record a typed denial: an active enablement is suspended, a suspended
-   * one takes the new reason. One already suspended for this reason is
-   * left as it is, so a firing that meets the same answer again writes and
-   * says nothing. Never touches one a person disabled.
+   * Record a typed denial the check just answered: an active enablement is
+   * suspended, a suspended one takes the new reason. One already suspended
+   * for this reason is left as it is, so a firing that meets the same
+   * answer again writes and says nothing. Never touches one a person
+   * disabled.
    */
-  private async suspend(
-    row: Selectable<DB["workflow_enablements"]>,
-    denial: Denial,
+  private async suspend(input: {
+    row: Selectable<DB["workflow_enablements"]>;
+    denial: Denial;
     /** Whose act it followed from; Work's own check when omitted. */
-    actor: Identity = {
+    actor?: Identity;
+  }): Promise<void> {
+    const { row, denial } = input;
+    const actor = input.actor ?? {
       tenantId: row.tenant_id,
       externalUserId: REVALIDATION_ACTOR,
-    },
-  ): Promise<void> {
-    const changed = await this.db.transaction().execute(async (trx) => {
+    };
+    const transition = await this.db.transaction().execute(async (trx) => {
       const updated = await trx
         .updateTable("workflow_enablements")
         .set({
@@ -1482,27 +1533,30 @@ export class WorkflowEnablementsService {
           ]),
         )
         .executeTakeFirst();
-      if (updated.numUpdatedRows !== 1n) return false;
-      await this.recordEvent(trx, row.id, actor, "suspended", denial.reason, {
-        detail: denial.detail,
-      });
-      await this.deps.events.append({
-        ...automationEvent(row, AUTOMATION_SUSPENDED_EVENT),
-        payload: automationEventPayload({
-          row,
-          kind: AUTOMATION_SUSPENDED_EVENT,
-          detail: { reason: denial.reason, message: denial.detail },
-        }),
+      if (updated.numUpdatedRows !== 1n) return null;
+      const recorded = await this.recordEvent(
+        trx,
+        row.id,
+        actor,
+        "suspended",
+        denial.reason,
+        { detail: denial.detail },
+      );
+      await this.announce({
         transaction: trx,
+        row,
+        kind: AUTOMATION_SUSPENDED_EVENT,
+        detail: { reason: denial.reason, message: denial.detail },
       });
-      return true;
+      return recorded;
     });
-    if (!changed) return;
+    if (!transition) return;
     console.warn(
       `[catamorphic] Automation suspended: project ${row.project_id}, workflow ${row.workflow_name}, enablement ${row.id}, reason ${denial.reason} (${denial.detail})`,
     );
     await this.tell({
       row,
+      transition: transition.id,
       kind: "automation_suspended",
       title: `${row.workflow_name} is paused`,
       body:
@@ -1518,9 +1572,10 @@ export class WorkflowEnablementsService {
    * longer suspended is read again: another check resumed it, or a person
    * disabled it, which nothing here undoes.
    */
-  private async resume(
-    row: Selectable<DB["workflow_enablements"]>,
-  ): Promise<Selectable<DB["workflow_enablements"]>> {
+  private async resume(input: {
+    row: Selectable<DB["workflow_enablements"]>;
+  }): Promise<Selectable<DB["workflow_enablements"]>> {
+    const { row } = input;
     const resumed = await this.db.transaction().execute(async (trx) => {
       const updated = await trx
         .updateTable("workflow_enablements")
@@ -1534,23 +1589,20 @@ export class WorkflowEnablementsService {
         .returningAll()
         .executeTakeFirst();
       if (!updated) return null;
-      await this.recordEvent(
+      const recorded = await this.recordEvent(
         trx,
         row.id,
         { tenantId: row.tenant_id, externalUserId: REVALIDATION_ACTOR },
         "resumed",
         row.suspension_reason,
       );
-      await this.deps.events.append({
-        ...automationEvent(row, AUTOMATION_RESUMED_EVENT),
-        payload: automationEventPayload({
-          row,
-          kind: AUTOMATION_RESUMED_EVENT,
-          detail: { reason: row.suspension_reason },
-        }),
+      await this.announce({
         transaction: trx,
+        row,
+        kind: AUTOMATION_RESUMED_EVENT,
+        detail: { reason: row.suspension_reason },
       });
-      return updated;
+      return { row: updated, transition: recorded.id };
     });
     if (resumed) {
       console.info(
@@ -1558,11 +1610,12 @@ export class WorkflowEnablementsService {
       );
       await this.tell({
         row,
+        transition: resumed.transition,
         kind: "automation_resumed",
         title: `${row.workflow_name} is running again`,
         body: "The check that paused it passes now.",
       });
-      return resumed;
+      return resumed.row;
     }
     const current = await this.db
       .selectFrom("workflow_enablements")
@@ -1581,13 +1634,50 @@ export class WorkflowEnablementsService {
   }
 
   /**
+   * Record the project's own event for a suspension or its end, in the
+   * transition's transaction. Only for the project's own automations: a
+   * member's own is theirs, and is told to them alone.
+   */
+  private async announce(input: {
+    transaction: Transaction<DB>;
+    row: Selectable<DB["workflow_enablements"]>;
+    kind: string;
+    detail: { reason: string | null; message?: string };
+  }): Promise<void> {
+    const { row, kind } = input;
+    if (row.owner_kind !== "project") return;
+    await this.deps.events.append({
+      projectId: row.project_id,
+      source: PROJECT_EVENT_SOURCE,
+      kind,
+      externalId: `${kind}:${row.id}:${randomUUID()}`,
+      occurredAt: new Date().toISOString(),
+      // Its causation names the enablement, so an automation bound to the
+      // kind never runs for its own suspension.
+      payload: {
+        actor: { kind: "system", code: kind },
+        causation: [row.id],
+        detail: {
+          enablementId: row.id,
+          workflowName: row.workflow_name,
+          environment: row.environment_name,
+          ...input.detail,
+        },
+      },
+      transaction: input.transaction,
+    });
+  }
+
+  /**
    * Tell an automation's people: its member for their own, the members who
-   * manage the project's automations for the project's. One notice per
-   * enablement, replaced as its state changes. Failing to tell them never
-   * fails the check that changed it.
+   * manage the project's automations for the project's. Every transition
+   * is its own notice, keyed by the enablement event that recorded it.
+   * Failing to tell them never fails the check that changed it.
    */
   private async tell(input: {
     row: Selectable<DB["workflow_enablements"]>;
+    /** The id of the enablement event that recorded the transition. */
+    transition: string;
     kind: string;
     title: string;
     body: string;
@@ -1608,7 +1698,7 @@ export class WorkflowEnablementsService {
           title: input.title,
           body: input.body,
           route: `/?project=${encodeURIComponent(row.project_id)}`,
-          collapseKey: `automation_suspension:${row.id}`,
+          collapseKey: `automation_suspension:${row.id}:${input.transition}`,
           projectId: row.project_id,
         });
     } catch (error) {
@@ -1881,7 +1971,7 @@ export class WorkflowEnablementsService {
     eventType: string,
     reason: string | null,
     metadata: Record<string, string> = {},
-  ): Promise<unknown> {
+  ): Promise<{ id: string }> {
     return trx
       .insertInto("workflow_enablement_events")
       .values({
@@ -1891,7 +1981,8 @@ export class WorkflowEnablementsService {
         reason,
         metadata: toJson(metadata),
       })
-      .execute();
+      .returning("id")
+      .executeTakeFirstOrThrow();
   }
 }
 
@@ -1920,11 +2011,12 @@ export const FOLLOW_ACTOR = "work:follow";
 export const REVALIDATION_ACTOR = "work:revalidate";
 
 /**
- * `project.automation-suspended` (ADR 0368): a check answered that an
- * automation may not or cannot run as consented to, and Work suspended
- * it. `detail` has the enablement, its workflow, Environment and owner
- * kind, the typed `reason` and the cause in words (`message`). Recorded
- * once per suspension, and again only when the reason changes.
+ * `project.automation-suspended` (ADR 0368): a check answered that one of
+ * the project's own automations may not or cannot run as consented to,
+ * and Work suspended it. `detail` has the enablement, its workflow and
+ * Environment, the typed `reason` and the cause in words (`message`).
+ * Recorded once per suspension, and again only when the reason changes. A
+ * member's own automation is never announced to the project.
  */
 export const AUTOMATION_SUSPENDED_EVENT = "project.automation-suspended";
 
@@ -1934,43 +2026,6 @@ export const AUTOMATION_SUSPENDED_EVENT = "project.automation-suspended";
  * suspended for.
  */
 export const AUTOMATION_RESUMED_EVENT = "project.automation-resumed";
-
-/** Where and under which id one of the two events is recorded. */
-function automationEvent(
-  row: Selectable<DB["workflow_enablements"]>,
-  kind: string,
-) {
-  return {
-    projectId: row.project_id,
-    source: PROJECT_EVENT_SOURCE,
-    kind,
-    externalId: `${kind}:${row.id}:${randomUUID()}`,
-    occurredAt: new Date().toISOString(),
-  };
-}
-
-/**
- * What one of the two events says. Its causation names the enablement, so
- * an automation bound to the kind never runs for its own suspension.
- */
-function automationEventPayload(input: {
-  row: Selectable<DB["workflow_enablements"]>;
-  kind: string;
-  detail: { reason: string | null; message?: string };
-}) {
-  const { row } = input;
-  return {
-    actor: { kind: "system", code: input.kind },
-    causation: [row.id],
-    detail: {
-      enablementId: row.id,
-      workflowName: row.workflow_name,
-      environment: row.environment_name,
-      owner: row.owner_kind === "project" ? "project" : "member",
-      ...input.detail,
-    },
-  };
-}
 
 /**
  * The Environment answers that suspend an automation (ADR 0368): its

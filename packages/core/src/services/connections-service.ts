@@ -1954,6 +1954,33 @@ export class ConnectionsService {
       .catch(() => {});
   }
 
+  /**
+   * A provider refused the connection's saved authorization at use: it
+   * needs signing in again. Marked expired, the state a refused refresh
+   * leaves, so every check of an automation that uses it denies until then
+   * (ADR 0368), and those automations are checked now. `revision` is the
+   * one the refused call used: a connection signed in again since is left.
+   */
+  async authorizationRejected(args: {
+    identity: Identity;
+    connectionId: string;
+    revision: number;
+  }): Promise<void> {
+    const marked = await this.db
+      .updateTable("connections")
+      .set({ status: "expired", updated_at: new Date() })
+      .where("id", "=", args.connectionId)
+      .where("tenant_id", "=", args.identity.tenantId)
+      .where("revision", "=", args.revision)
+      .where("status", "=", "ready")
+      .executeTakeFirst();
+    if (marked.numUpdatedRows !== 1n) return;
+    await this.onConnectionUnavailable?.({
+      identity: args.identity,
+      connectionId: args.connectionId,
+    });
+  }
+
   private async markExpired(connection: ConnectionRow): Promise<void> {
     await this.db
       .updateTable("connections")

@@ -359,6 +359,63 @@ describe("schedule trigger dispatcher", () => {
     });
   });
 
+  it("lets a newer occurrence take the place of one that keeps failing, so a long failure does not end in a burst", async () => {
+    await db.deleteFrom("schedule_occurrences").execute();
+    await db.deleteFrom("schedule_bindings").execute();
+    binding.config = { cron: "* * * * *", timezone: "UTC" };
+    const schedules = new SchedulesService(db, dispatcher);
+    await schedules.tick({
+      identity,
+      projectId,
+      now: new Date("2028-03-01T10:00:01.000Z"),
+    });
+    const before = fired.length;
+    // The database does not answer for three occurrences in a row.
+    for (const minute of ["01", "02", "03"]) {
+      dispatcher.dispatchAtCommit.mockRejectedValueOnce(
+        new Error("terminating connection"),
+      );
+      expect(
+        await schedules.tick({
+          identity,
+          projectId,
+          now: new Date(`2028-03-01T10:${minute}:00.000Z`),
+        }),
+      ).toEqual({ enrolled: 0 });
+    }
+    const statuses = async () =>
+      (
+        await db
+          .selectFrom("schedule_occurrences")
+          .select(["scheduled_for", "status"])
+          .where("activation_id", "=", activationId)
+          .orderBy("scheduled_for")
+          .execute()
+      ).map(
+        (row) =>
+          `${row.scheduled_for.toISOString().slice(14, 16)}:${row.status}`,
+      );
+    expect(await statuses()).toEqual([
+      "01:skipped",
+      "02:skipped",
+      "03:pending",
+    ]);
+    // It answers again: the one occurrence that waits runs, once.
+    expect(
+      await schedules.tick({
+        identity,
+        projectId,
+        now: new Date("2028-03-01T10:03:30.000Z"),
+      }),
+    ).toEqual({ enrolled: 1 });
+    expect(fired).toHaveLength(before + 1);
+    expect(await statuses()).toEqual([
+      "01:skipped",
+      "02:skipped",
+      "03:enrolled",
+    ]);
+  });
+
   it("keeps trying a one-time schedule that meets a suspension, since no later occurrence will ask", async () => {
     await db.deleteFrom("schedule_occurrences").execute();
     await db.deleteFrom("schedule_bindings").execute();

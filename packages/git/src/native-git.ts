@@ -616,6 +616,34 @@ export async function hasLocalGit({
   );
 }
 
+/**
+ * The commit a ref names in the repository at `repoPath`, or null when it
+ * has no such ref (or is a plain folder with no Git at all). Only that is
+ * absence: Git says it by exiting 1 with nothing to print. Any other
+ * failure is thrown, so a ref that could not be read is never taken for
+ * one that does not exist.
+ */
+export async function refIfPresent(input: {
+  repoPath: string;
+  ref: string;
+}): Promise<string | null> {
+  if (!(await hasLocalGit({ path: input.repoPath }))) return null;
+  return nativeGit(input.repoPath, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    "--end-of-options",
+    input.ref,
+  ]).then(
+    (output) => output.trim() || null,
+    (error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === 1)
+        return null;
+      throw error;
+    },
+  );
+}
+
 /** Resolve subfolders, symlink aliases and linked worktrees without modifying the checkout. */
 export async function discoverLocalFolder(input: {
   path: string;

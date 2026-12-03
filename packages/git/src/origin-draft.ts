@@ -255,14 +255,20 @@ export class OriginDraftRepo {
     if (this.readable.has(sha)) return true;
     const { draft, main } = await this.tips(objects);
     const own = [draft, main].filter((tip): tip is string => tip !== null);
-    let reachable = await objects.isReachable({ sha, tips: own });
+    // A commit a ref names is readable without reading it. Were the walk
+    // asked, a tip the origin could not produce would answer "not
+    // reachable" and the program at `main` would read as empty; this way
+    // the read of the commit itself fails, as itself.
+    let reachable =
+      own.includes(sha) || (await objects.isReachable({ sha, tips: own }));
     if (!reachable) {
       const branches = (await objects.origin.listRefs(BRANCHES))
         .filter((entry) => !isPrivateRef(entry.ref) && entry.ref !== MAIN)
         .map((entry) => entry.sha);
       reachable =
-        branches.length > 0 &&
-        (await objects.isReachable({ sha, tips: branches }));
+        branches.includes(sha) ||
+        (branches.length > 0 &&
+          (await objects.isReachable({ sha, tips: branches })));
     }
     if (reachable) this.readable.add(sha);
     return reachable;

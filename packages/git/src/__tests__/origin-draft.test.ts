@@ -40,6 +40,48 @@ import {
   serializeTree,
 } from "../origin-objects.js";
 
+/** An origin whose read of an object fails with what `fail` answers. */
+function failingReads(
+  origin: RemoteBackend,
+  fail: (sha: string) => Error | null,
+): RemoteBackend {
+  return new Proxy(origin, {
+    get(backend, key) {
+      if (key !== "withOrigin") {
+        const value = Reflect.get(backend, key, backend);
+        return typeof value === "function" ? value.bind(backend) : value;
+      }
+      const withOrigin: RemoteBackend["withOrigin"] = (
+        tenantId,
+        projectId,
+        fn,
+      ) =>
+        backend.withOrigin(tenantId, projectId, (repo) =>
+          fn(
+            new Proxy(repo, {
+              get(inner, name) {
+                if (name === "readObject") {
+                  const readObject: typeof inner.readObject = async (
+                    sha,
+                    options,
+                  ) => {
+                    const error = fail(sha);
+                    if (error) throw error;
+                    return inner.readObject(sha, options);
+                  };
+                  return readObject;
+                }
+                const value = Reflect.get(inner, name, inner);
+                return typeof value === "function" ? value.bind(inner) : value;
+              },
+            }),
+          ),
+        );
+      return withOrigin;
+    },
+  });
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -702,43 +744,11 @@ for (const [label, makeOrigin] of [
       // The origin as a replica sees it while a read of it fails: once for
       // the commit `main` names, then as it is.
       let failures = 1;
-      const flaky = new Proxy(origin, {
-        get(backend, key) {
-          if (key !== "withOrigin") {
-            const value = Reflect.get(backend, key, backend);
-            return typeof value === "function" ? value.bind(backend) : value;
-          }
-          const withOrigin: RemoteBackend["withOrigin"] = (
-            tenantId,
-            projectId,
-            fn,
-          ) =>
-            backend.withOrigin(tenantId, projectId, (repo) =>
-              fn(
-                new Proxy(repo, {
-                  get(inner, name) {
-                    if (name === "readObject") {
-                      const readObject: typeof inner.readObject = async (
-                        sha,
-                        options,
-                      ) => {
-                        if (sha === main && failures-- > 0)
-                          throw new Error("The store did not answer");
-                        return inner.readObject(sha, options);
-                      };
-                      return readObject;
-                    }
-                    const value = Reflect.get(inner, name, inner);
-                    return typeof value === "function"
-                      ? value.bind(inner)
-                      : value;
-                  },
-                }),
-              ),
-            );
-          return withOrigin;
-        },
-      });
+      const flaky = failingReads(origin, (sha) =>
+        sha === main && failures-- > 0
+          ? new Error("The store did not answer")
+          : null,
+      );
       const published = () =>
         new ProjectManager(
           new FsBackend(path.join(dir, "replica")),
@@ -760,6 +770,24 @@ for (const [label, makeOrigin] of [
       expect(
         await (await published()).readFilesAtRef(absent, { prefix: "docs/" }),
       ).toEqual({});
+    });
+
+    it("reads the commit main names without first asking whether it is reachable", async () => {
+      const main = await (await draft()).resolveRef("main");
+      // The origin names the commit and cannot produce it.
+      const missing = failingReads(origin, (sha) =>
+        sha === main ? new ObjectNotFoundError(sha) : null,
+      );
+      const published = await new ProjectManager(
+        new FsBackend(path.join(dir, "replica")),
+        missing,
+      ).openPublished({ tenantId: TENANT, projectId: PROJECT });
+      // Before: the walk answered "not reachable", so the program at main
+      // read as empty and its manifest as absent.
+      await expect(
+        published.readFilesAtRef(main, { prefix: "docs/a.md" }),
+      ).rejects.toBeInstanceOf(ObjectNotFoundError);
+      await expect(published.resolveRef(main)).resolves.toBe(main);
     });
 
     it("throws a published branch it could not read back in a checkout, and answers null only for one the origin lacks", async () => {

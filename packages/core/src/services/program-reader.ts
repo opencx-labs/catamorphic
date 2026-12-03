@@ -6,6 +6,7 @@ import {
   PROGRAM_READER_ID,
   type ProjectDraft,
   type ProjectManager,
+  refIfPresent,
 } from "@catamorphic/git";
 import { publishedRef } from "@catamorphic/workflow/project-layout";
 
@@ -65,6 +66,25 @@ export function programRevision(
   return read;
 }
 
+/**
+ * The commit a project folder's program stands at: its published ref, else
+ * (unless only what is published counts) its `HEAD`, else null. Null only
+ * for a ref the folder does not have: a ref that could not be read is
+ * thrown, never taken for "nothing published", which would read the
+ * working tree or the default policy in its place.
+ */
+async function localRevision(input: {
+  repoPath: string;
+  publishedOnly?: boolean;
+}): Promise<string | null> {
+  return (
+    (await refIfPresent({ repoPath: input.repoPath, ref: publishedRef() })) ??
+    (input.publishedOnly
+      ? null
+      : refIfPresent({ repoPath: input.repoPath, ref: "HEAD" }))
+  );
+}
+
 async function readProgramRevision(
   projectManager: ProjectManager,
   tenantId: string,
@@ -73,9 +93,7 @@ async function readProgramRevision(
   if (await projectManager.localPath({ tenantId, projectId })) {
     const repo = await projectManager.open(tenantId, projectId);
     try {
-      return await repo
-        .resolveRef(publishedRef())
-        .catch(() => repo.resolveRef("HEAD").catch(() => null));
+      return await localRevision({ repoPath: repo.repoPath });
     } finally {
       await repo.dispose();
     }
@@ -102,14 +120,13 @@ export async function withProgram<T>(
     const repo = await projectManager.open(tenantId, projectId);
     try {
       if (options?.workingTree) return await fn(repo, null);
-      const ref = await repo
-        .resolveRef(publishedRef())
-        .catch(() =>
-          options?.publishedOnly
-            ? null
-            : repo.resolveRef("HEAD").catch(() => null),
-        );
-      return await fn(repo, ref);
+      return await fn(
+        repo,
+        await localRevision({
+          repoPath: repo.repoPath,
+          ...(options?.publishedOnly ? { publishedOnly: true } : {}),
+        }),
+      );
     } finally {
       await repo.dispose();
     }

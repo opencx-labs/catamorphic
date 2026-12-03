@@ -21,6 +21,7 @@ export {
   type NativeGitAuth,
   NativeGitUnavailableError,
   nativeGit,
+  refIfPresent,
 } from "./native-git.js";
 export { NativeProjectRepo } from "./native-project-repo.js";
 export {
