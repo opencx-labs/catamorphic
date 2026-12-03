@@ -259,17 +259,24 @@ describe("find in page", () => {
     await app.waitFor(`${count} === '1/3'`, { label: "matches again" });
   });
 
-  it("paints matches and selected text in the theme's accent, and a page's own colors over it", async () => {
+  it("paints matches and selected text in the theme's page accent, and a page's own colors over it", async () => {
     // What is painted, not computed: Chromium computes highlight styles it
     // never paints (a user-origin sheet's).
     const rgb = await app.eval<number[]>(`(async () => {
       const projectId = document.querySelector('[data-workspace-visible="true"]').dataset.projectRuntime;
       const theme = await window.catamorphicDesktop.getTheme(projectId);
+      // The page accent (renderer/lib/page-theme.ts): the accent with its
+      // lightness held mid-range, resolved by the engine that paints it.
+      const probe = document.createElement('div');
+      probe.style.color = 'oklch(from ' + theme.colors.accent + ' clamp(0.5, l, 0.65) c h)';
+      document.body.append(probe);
+      const pageAccent = getComputedStyle(probe).color;
+      probe.remove();
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 1;
       const context = canvas.getContext('2d');
       if (!context) throw new Error('No color probe context');
-      context.fillStyle = theme.colors.accent;
+      context.fillStyle = pageAccent;
       context.fillRect(0, 0, 1, 1);
       return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
     })()`);

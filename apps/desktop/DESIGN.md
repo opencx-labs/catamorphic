@@ -886,6 +886,17 @@ the historical log explains how it arrived here.
 
 ## Design log
 
+### 2026-12-03: Selected text shows on every page, whatever the accent
+
+Pages paint selected text and find matches in the theme's accent, at the
+strength the app selects its own text. A project whose accent was white showed
+no selection at all on white pages such as Gmail, though the text was selected
+and copied. A black accent did the same on black pages. A page can be white or
+black whatever the theme, so pages now get the accent's hue with its lightness
+held between 0.5 and 0.65 (OKLCH), which shows on both. The presets' accents
+already lie near that band and look as before. The app's own selection keeps
+the accent as it is, since the app knows its own background.
+
 ### 2026-12-01: A reset password updates its login; a passkey sheet follows Touch ID
 
 Reset and change forms rarely show a username field. A password saved from
@@ -3174,7 +3185,8 @@ neither covers the other.
 Selected text and find matches in pages took the system highlight and
 Chromium's yellow and orange. Each page now gets the accent through an author
 stylesheet (`::selection`, `::search-text`; Chromium paints highlights from
-author styles only), the same mix the app selects its own text in. The sheet
+author styles only), the same mix the app selects its own text in (its
+lightness held mid-range since 2026-12-03, so it shows on any page). The sheet
 comes first and in a cascade layer of its own, so a page that styles its own
 selection keeps it, layered or not. Matches inside embedded frames keep
 Chromium's colors.

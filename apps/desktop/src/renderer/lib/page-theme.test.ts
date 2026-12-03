@@ -10,12 +10,26 @@ it("gives pages the theme's accent for selection and find matches", () => {
     }),
   );
   expect(css).toContain(
-    "::selection { background-color: color-mix(in srgb, oklch(0.6 0.2 250) 30%, transparent); }",
+    "::selection { background-color: oklch(from oklch(0.6 0.2 250) clamp(0.5, l, 0.65) c h / 0.3); }",
   );
   expect(css).toContain(
-    "::search-text { background-color: color-mix(in srgb, oklch(0.6 0.2 250) 35%, transparent); color: inherit; }",
+    "::search-text { background-color: oklch(from oklch(0.6 0.2 250) clamp(0.5, l, 0.65) c h / 0.35); color: inherit; }",
   );
   expect(css).toContain(
-    "::search-text:current { background-color: oklch(0.6 0.2 250); color: #fafafa; }",
+    "::search-text:current { background-color: oklch(from oklch(0.6 0.2 250) clamp(0.5, l, 0.65) c h); color: #fafafa; }",
   );
+});
+
+it("keeps a white or black accent's selection visible on any page", () => {
+  // A white accent tinted nothing on a white page (Gmail), a black one
+  // nothing on a black page: the page accent's lightness stays mid-range.
+  for (const accent of ["#ffffff", "#000000"]) {
+    const css = pageThemeCss(
+      resolveTheme({ selection: "dark", overrides: { accent } }),
+    );
+    expect(css).toContain(
+      `::selection { background-color: oklch(from ${accent} clamp(0.5, l, 0.65) c h / 0.3); }`,
+    );
+    expect(css).not.toContain("color-mix");
+  }
 });
