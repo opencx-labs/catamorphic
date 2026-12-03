@@ -155,6 +155,13 @@ export function GitPanel({ projectId, modifiedFiles }: GitPanelProps) {
                   <span className="truncate">{c.message}</span>
                 </div>
               ))}
+              {commitsQuery.data.items
+                .slice(0, 5)
+                .some((c) => c.historyEnds) ? (
+                <div className="px-2 py-1 text-xs text-fg-faint">
+                  Earlier commits are in the repository on its code host.
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>

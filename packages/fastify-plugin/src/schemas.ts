@@ -1076,6 +1076,12 @@ export const CommitSchema = z.object({
   message: z.string(),
   author: z.object({ name: z.string(), email: z.string() }),
   timestamp: z.number(),
+  historyEnds: z
+    .literal(true)
+    .optional()
+    .describe(
+      "The list ends at this commit because the commits before it were not copied from the project's code host, which keeps them (ADR 0371)",
+    ),
 });
 
 export const SetRemoteSchema = z.object({

@@ -59,6 +59,15 @@ function fakeCore() {
         }),
       ),
       discardDraft: vi.fn(async () => ({})),
+      listCommits: vi.fn(async () => [
+        {
+          sha: "a".repeat(40),
+          message: "The tip of the branch\n",
+          author: { name: "Someone", email: "someone@example.test" },
+          timestamp: 1,
+          historyEnds: true as const,
+        },
+      ]),
     },
   };
 }
@@ -222,5 +231,16 @@ describe("program permissions on project routes (ADR 0158)", () => {
     });
     expect(refused.statusCode).toBe(409);
     expect(refused.json().error).toContain("pull request");
+  });
+
+  it("says where the list of commits ends because history was not copied (ADR 0371)", async () => {
+    const response = await appFor(member("program:read"), fakeCore()).inject({
+      method: "GET",
+      url: `/api/projects/${PROJECT_ID}/commits`,
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().items).toEqual([
+      expect.objectContaining({ sha: "a".repeat(40), historyEnds: true }),
+    ]);
   });
 });
