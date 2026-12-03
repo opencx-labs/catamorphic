@@ -23,6 +23,7 @@ export function registerEnvironmentRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/environments",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       querystring: EnvironmentListQuerySchema,
@@ -79,6 +80,7 @@ export function registerEnvironmentRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/environment-caches",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       response: {

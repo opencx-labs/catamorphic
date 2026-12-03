@@ -2,7 +2,11 @@ export { CheckoutRemoteBackend } from "./checkout-remote-backend.js";
 export { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 export { FsBackend } from "./fs-backend.js";
 export { FsOriginRepo, FsRemoteBackend } from "./fs-remote-backend.js";
-export { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
+export {
+  OBJECT_MAX_BYTES,
+  ObjectNotFoundError,
+  ObjectTooLargeError,
+} from "./git-objects.js";
 export { fetchRemote, PushNotFastForwardError, push } from "./git-sync.js";
 export { InMemoryObjectStore } from "./in-memory-object-store.js";
 export { migrateWorkflowToProject } from "./migrate-workflow.js";
@@ -17,6 +21,7 @@ export {
   type NativeGitAuth,
   NativeGitUnavailableError,
   nativeGit,
+  refIfPresent,
 } from "./native-git.js";
 export { NativeProjectRepo } from "./native-project-repo.js";
 export {
@@ -69,9 +74,11 @@ export {
   isPersonalFile,
 } from "./personal-files.js";
 export {
+  CommitNotPublishedError,
   PROGRAM_READER_ID,
   PROJECT_GITIGNORE,
   ProjectManager,
+  type PublishedCommit,
 } from "./project-manager.js";
 export { RefMovedError } from "./ref-moved-error.js";
 export {
@@ -121,6 +128,9 @@ export {
   mirrorChangedFiles,
   moveCheckoutBase,
   parseWorkspaceRef,
+  SEED_PART_BYTES,
+  type SeedPack,
+  type SeedPackPart,
   seedPackInstallScript,
   seedPackParts,
   shellQuote,

@@ -577,6 +577,7 @@ export {
   startProjectEventMonitorWorker,
 } from "./services/project-event-monitors-service.js";
 export {
+  PROJECT_EVENT_SOURCE,
   type ProjectEvent,
   ProjectEventsService,
 } from "./services/project-events-service.js";
@@ -627,7 +628,6 @@ export {
   DEPLOY_WORKFLOW_REMOVED,
   type DeployListener,
   PROJECT_DEPLOY_EVENT,
-  PROJECT_EVENT_SOURCE,
   type ProjectDeploy,
   type PublishedRevision,
   PublishedRevisionNotRetryableError,
@@ -659,16 +659,20 @@ export {
   RegistryItemSchema,
 } from "./services/registry-capability.js";
 export {
+  assertReceiptCarried,
   clientExecutor,
   EXECUTOR_RESTARTED_ERROR,
   ExecutorKeyMissingError,
   ExecutorNotConnectedError,
   executorKey,
+  fitCommandResult,
   forgetExecutorKey,
+  isCommandResult,
   nodeExecutor,
   OPERATION_NOT_OPENED_ERROR,
   OperationWakeups,
   openRemoteOperation,
+  REMOTE_OPERATION_MAX_BYTES,
   RETIRED_KEY_RETENTION_MS,
   type RemoteExecutorLease,
   RemoteExecutorLeaseLostError,
@@ -676,6 +680,7 @@ export {
   RemoteOperationQueue,
   RemoteOperationResultSchema,
   RemoteOperationSchema,
+  RemoteOperationTooLargeError,
   RemoteReceiptRefusedError,
   RemoteSandboxUnknownError,
   registerExecutorKey,
@@ -1091,6 +1096,11 @@ export type {
   WorkflowEnablementTrigger,
 } from "./services/workflow-enablement-types.js";
 export {
+  AUTOMATION_RESUMED_EVENT,
+  AUTOMATION_SUSPENDED_EVENT,
+  HAND_RUN_EVENT,
+  mayRunAutomationNow,
+  REVALIDATION_ACTOR,
   WorkflowEnablementConflictError,
   WorkflowEnablementConsentRequiredError,
   WorkflowEnablementFollowUnavailableError,

@@ -7,6 +7,7 @@ import { FsBackend, ProjectManager } from "@catamorphic/git";
 import type {
   EnvironmentProvider,
   EnvironmentRuntimeBinding,
+  EnvironmentUnfit,
 } from "@catamorphic/sandbox";
 import { PROJECT_MANIFEST_PATH } from "@catamorphic/workflow/project-layout";
 import { PGlite } from "@electric-sql/pglite";
@@ -21,6 +22,7 @@ import {
 import { projectChatIdentity } from "../services/chat-delivery.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
 import {
+  EnvironmentIncompatibleError,
   ExecutionEnvironmentsService,
   NoCompatibleEnvironmentError,
 } from "../services/execution-environments-service.js";
@@ -53,13 +55,31 @@ const binding: EnvironmentRuntimeBinding = {
   },
 };
 
-/** The deployment's machines: one with room, all full, or none online. */
-const machines = { state: "free" as "free" | "full" | "none" };
+/** Why the machine online cannot run the work, as a host judged it. */
+const unfit: EnvironmentUnfit = {
+  machine: { id: "worker.review-1", label: "review-1" },
+  machines: 1,
+  reasons: [
+    "It asks for 57,344 MB of memory and this machine offers 47,442 MB",
+  ],
+};
+
+/**
+ * The deployment's machines: one with room, all full, none online, one
+ * online that can never run the work (`unfit`), or such a one on a host
+ * that may still make one that fits (`unfit-for-now`).
+ */
+const machines = {
+  state: "free" as "free" | "full" | "none" | "unfit" | "unfit-for-now",
+};
 const environmentProvider: EnvironmentProvider = {
   get: () => {
     if (machines.state === "full")
-      throw new EnvironmentCapacityError("worker.review-1");
-    return machines.state === "none" ? undefined : binding;
+      return { kind: "full", machine: { id: "worker.review-1" } };
+    if (machines.state === "none") return { kind: "absent" };
+    if (machines.state === "unfit") return { kind: "incompatible", unfit };
+    if (machines.state === "unfit-for-now") return { kind: "absent", unfit };
+    return { kind: "placed", binding };
   },
 };
 
@@ -571,5 +591,118 @@ describe("chats waiting for a machine (ADR 0258)", () => {
       { timeout: 10_000 },
     );
     expect(await waitOf(chat.id)).toBeUndefined();
+  }, 30_000);
+
+  /** What the judged machine lacks, as every refusal and wait says it. */
+  const WHY =
+    "'review-1', the only machine online and open to this work, cannot run it: It asks for 57,344 MB of memory and this machine offers 47,442 MB";
+
+  it("fails work no online machine can ever run at once, saying why, and writes no wait (ADR 0369)", async () => {
+    machines.state = "unfit";
+    const waitsBefore = await db
+      .selectFrom("placement_waits")
+      .select("root_workload_id")
+      .execute();
+    // `review` lets work wait 30 minutes: there is nothing to wait for.
+    const refused = await sessions
+      .chatForKey(alice, projectId, { key: "pr-unfit", environment: "review" })
+      .catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(EnvironmentIncompatibleError);
+    expect(refused).toMatchObject({
+      message: `Environment 'review' cannot be placed: ${WHY}`,
+      unfit: { machine: { id: "worker.review-1", label: "review-1" } },
+    });
+    expect(
+      await db
+        .selectFrom("agent_sessions")
+        .select("id")
+        .where("chat_key", "=", "pr-unfit")
+        .execute(),
+    ).toEqual([]);
+    expect(
+      await db
+        .selectFrom("placement_waits")
+        .select("root_workload_id")
+        .execute(),
+    ).toEqual(waitsBefore);
+  });
+
+  it("ends a wait with the reason once the machine that came cannot run the work (ADR 0369)", async () => {
+    // No machine yet: a chat's own machine is made for its wait.
+    machines.state = "none";
+    const chat = await sessions.chatForKey(alice, projectId, {
+      key: "pr-own-machine",
+      environment: "review",
+    });
+    expect(await waitOf(chat.sessionId)).toMatchObject({
+      reason: "unavailable",
+      unfit: null,
+    });
+    await send(alice, chat.sessionId, "Review it");
+    // Its machine enrolled, and is too small for it: the answer is known.
+    machines.state = "unfit";
+    await retryNow(chat.sessionId);
+    await vi.waitFor(
+      async () =>
+        expect(
+          (await turnsOf(chat.sessionId)).map((turn) => turn.status),
+        ).toEqual(["failed"]),
+      { timeout: 10_000 },
+    );
+    const [turn] = await turnsOf(chat.sessionId);
+    expect(JSON.stringify(turn?.error)).toContain(
+      `Environment 'review' cannot be placed: ${WHY}`,
+    );
+    expect(await waitOf(chat.sessionId)).toBeUndefined();
+    await sessions.close(alice, projectId, chat.sessionId);
+  }, 30_000);
+
+  it("waits where a machine that fits may still come, saying why those online do not (ADR 0369)", async () => {
+    machines.state = "unfit-for-now";
+    const chat = await sessions.chatForKey(alice, projectId, {
+      key: "pr-sized",
+      environment: "review",
+    });
+    // What a host that sizes machines from waiting work reads is all
+    // there, and why the machines online do not fit beside it.
+    expect(await waitOf(chat.sessionId)).toMatchObject({
+      environment_name: "review",
+      pool: { pool: "review" },
+      owner: "alice",
+      requirements: { resources: {}, capabilities: ["review.tools"] },
+      reason: "unavailable",
+      unfit: WHY,
+    });
+    await send(alice, chat.sessionId, "Review it");
+    const [state] = await sessions.states(alice, {
+      sessions: [{ projectId, sessionId: chat.sessionId }],
+      detail: true,
+    });
+    expect(state?.waiting).toMatchObject({
+      reason: "unavailable",
+      message: `Waiting for a machine that can run it: ${WHY}`,
+    });
+    // None came: the turn's failure says why, not only that none did.
+    await db
+      .updateTable("placement_waits")
+      .set({
+        waiting_since: sql`now() - interval '31 minutes'`,
+        expires_at: sql`now() - interval '1 minute'`,
+        retry_at: sql`now()`,
+      })
+      .where("root_workload_id", "=", chat.sessionId)
+      .execute();
+    await vi.waitFor(
+      async () =>
+        expect(
+          (await turnsOf(chat.sessionId)).map((turn) => turn.status),
+        ).toEqual(["failed"]),
+      { timeout: 10_000 },
+    );
+    const [turn] = await turnsOf(chat.sessionId);
+    expect(JSON.stringify(turn?.error)).toContain(
+      `No machine that can run Environment 'review' came online for this chat within 30 minutes, so this turn did not run: ${WHY}.`,
+    );
+    await sessions.close(alice, projectId, chat.sessionId);
   }, 30_000);
 });

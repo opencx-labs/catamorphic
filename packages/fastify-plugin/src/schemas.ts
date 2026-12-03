@@ -709,6 +709,24 @@ export const TriggerRunSchema = z.object({
   onConflict: EnrollmentConflictPolicySchema.optional(),
 });
 
+/**
+ * Run an enabled automation once, now (ADR 0370). Nothing else: a key or a
+ * conflict policy would act on other runs with the owner's authority.
+ */
+export const RunEnablementSchema = z.strictObject({
+  input: JsonValueSchema.optional(),
+});
+
+/** The run an enabled automation started, and whose it is. */
+export const EnablementRunSchema = z.object({
+  runId: z.string().uuid(),
+  status: RunStatusSchema,
+  workflowName: z.string(),
+  enablementId: z.string().uuid(),
+  /** Who the run belongs to: the automation's owner, never the caller. */
+  owner: WorkflowEnablementOwnerSchema,
+});
+
 export const EnvironmentListQuerySchema = z.object({
   workload: z.enum(["agent", "workflow"]),
   agentId: z.string().min(1).optional(),

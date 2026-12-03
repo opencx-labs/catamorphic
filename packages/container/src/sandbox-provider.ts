@@ -2581,6 +2581,9 @@ export class ContainerSandboxProvider implements SandboxProvider {
    * path, which a worker in a container of its own does not.
    */
   private async diskPaths(): Promise<string[]> {
+    // There from a machine's first measurement, before anything was
+    // written to it: a new machine reports its disk when it connects.
+    fs.mkdirSync(this.config.stateDirectory, { recursive: true });
     const paths = [this.config.stateDirectory];
     const root = await this.docker
       .info()

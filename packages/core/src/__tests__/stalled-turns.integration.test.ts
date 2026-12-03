@@ -1109,11 +1109,6 @@ describe("stalled turns", () => {
         .where("id", "=", chat.sessionId)
         .execute();
     }
-    const turn = await db
-      .selectFrom("agent_turns")
-      .select("lease_token")
-      .where("id", "=", chat.turnId)
-      .executeTakeFirstOrThrow();
     await db
       .insertInto("connection_capability_grants")
       .values({
@@ -1127,7 +1122,6 @@ describe("stalled turns", () => {
         capabilities: JSON.stringify(["model"]),
         model_turn_id: chat.turnId,
         model_attempt_id: chat.attemptId,
-        model_lease_token: turn.lease_token,
         expires_at: new Date(Date.now() + 600_000),
         channel: "sandbox",
       })

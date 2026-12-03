@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
@@ -14,6 +15,7 @@ import {
 } from "../workspace-checkout.js";
 import {
   buildSeedPack,
+  SEED_PART_BYTES,
   seedPackInstallScript,
   seedPackParts,
 } from "../workspace-mirror.js";
@@ -67,7 +69,11 @@ describe("checkout sources (ADR 0353)", () => {
           });
           const body = advertise
             ? advertiseCheckout({ directory: source.directory })
-            : serveCheckout({ directory: source.directory, request });
+            : serveCheckout({
+                directory: source.directory,
+                commit: source.commit,
+                request,
+              });
           for await (const chunk of body) response.write(chunk);
         } finally {
           response.end();
@@ -214,6 +220,68 @@ describe("checkout sources (ADR 0353)", () => {
     expect(missing).toHaveLength(1);
   });
 
+  it("serves no blob or tree its commit does not reach, whatever id is asked for", async () => {
+    // The copy also holds work the served commit does not reach: another
+    // chat's checkpoint, a member's draft. Git's own check of a want is
+    // made for commits only, so a tree or a file asked for by its id is
+    // refused here, before Git is asked.
+    const other = await commit(
+      { "private/notes.txt": "another chat's work\n" },
+      "Other work",
+    );
+    const id = async (spec: string) =>
+      (await nativeGit(copy, ["rev-parse", "--verify", spec])).trim();
+    const unreachable = {
+      blob: await id(`${other}:private/notes.txt`),
+      tree: await id(`${other}^{tree}`),
+      commit: other,
+    };
+    const url = await serve(base);
+    const directory = await sandbox("wants", url);
+    const fetch = (...args: string[]) =>
+      execute("git", ["-C", directory, "fetch", "--no-tags", ...args], {
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      }).then(
+        () => ({ ok: true, text: "" }),
+        (error: { stderr?: string }) => ({
+          ok: false,
+          text: error.stderr ?? "",
+        }),
+      );
+    const holds = (object: string) =>
+      nativeGit(directory, ["cat-file", "-e", object]).then(
+        () => true,
+        () => false,
+      );
+    for (const [kind, object] of Object.entries(unreachable)) {
+      const refused = await fetch("--depth=1", "work", object);
+      expect(refused.ok, kind).toBe(false);
+      expect(refused.text, kind).toMatch(/not our ref/);
+      expect(await holds(object), kind).toBe(false);
+    }
+    // Beside a want that is the commit's own, too.
+    expect((await fetch("--depth=1", "work", base, unreachable.blob)).ok).toBe(
+      false,
+    );
+    expect(await holds(unreachable.blob)).toBe(false);
+    // What the commit reaches is still served by id, which is how a
+    // checkout that left blobs out reads one.
+    const reachable = await id(`${base}:data/big.bin`);
+    expect(await holds(reachable)).toBe(false);
+    expect((await fetch("work", reachable)).ok).toBe(true);
+    expect(await holds(reachable)).toBe(true);
+    // A filter that names an object of the server's own is refused: it
+    // would be read from the same borrowed store.
+    const sparse = await fetch(
+      "--depth=1",
+      `--filter=sparse:oid=${unreachable.blob}`,
+      "work",
+      base,
+    );
+    expect(sparse.ok).toBe(false);
+    expect(sparse.text).toMatch(/sparse:oid/);
+  });
+
   it("sends a receiver that holds an earlier base only what the new one adds", async () => {
     const first = await serve(base);
     const directory = await sandbox("moved", first);
@@ -267,35 +335,33 @@ describe("checkout sources (ADR 0353)", () => {
     // The session's commit, its two trees and its one file.
     expect(added.objects).toBe(4);
     expect(added.objects).toBeLessThan(whole.objects);
-    expect(added.pack.byteLength).toBeLessThan(whole.pack.byteLength);
+    expect(added.bytes).toBeLessThan(whole.bytes);
+    await whole.dispose();
     // Nothing added: nothing to send, with or without a saved tree.
     const tree = async (commit: string) =>
       (await nativeGit(copy, ["rev-parse", `${commit}^{tree}`])).trim();
-    for (const saved of [undefined, await tree(base)])
-      expect(
-        (
-          await buildSeedPack({
-            repoPath: copy,
-            head: base,
-            base,
-            ...(saved ? { tree: saved } : {}),
-            holdsBase: true,
-          })
-        ).objects,
-      ).toBe(0);
+    for (const saved of [undefined, await tree(base)]) {
+      const nothing = await buildSeedPack({
+        repoPath: copy,
+        head: base,
+        base,
+        ...(saved ? { tree: saved } : {}),
+        holdsBase: true,
+      });
+      expect(nothing.objects).toBe(0);
+      await nothing.dispose();
+    }
     // A head still on its base, with saved work it has not committed:
     // the two trees and the one file that differ, and no commit.
-    expect(
-      (
-        await buildSeedPack({
-          repoPath: copy,
-          head: base,
-          base,
-          tree: await tree(head),
-          holdsBase: true,
-        })
-      ).objects,
-    ).toBe(3);
+    const uncommitted = await buildSeedPack({
+      repoPath: copy,
+      head: base,
+      base,
+      tree: await tree(head),
+      holdsBase: true,
+    });
+    expect(uncommitted.objects).toBe(3);
+    await uncommitted.dispose();
 
     // A checkout that fetched the base takes the rest from the pack.
     const url = await serve(base);
@@ -308,8 +374,9 @@ describe("checkout sources (ADR 0353)", () => {
       "work",
       base,
     ]);
-    for (const part of seedPackParts({ pack: added.pack, name: "seed.b64" }))
+    for await (const part of added.parts({ name: "seed.b64" }))
       await fs.writeFile(path.join(dir, part.name), part.content);
+    await added.dispose();
     await execute(
       "bash",
       [
@@ -329,29 +396,119 @@ describe("checkout sources (ADR 0353)", () => {
   it("uploads a pack of any size as parts that decode joined", async () => {
     // Past two parts: each holds 3 MiB of the pack as 4 MiB of text.
     const pack = new Uint8Array(7 * 1024 * 1024).map((_, index) => index % 251);
-    const parts = seedPackParts({ pack, name: "seed.b64" });
-    expect(parts.map((part) => part.name)).toEqual([
-      "seed.b64.000000",
-      "seed.b64.000001",
-      "seed.b64.000002",
-    ]);
-    expect(parts.map((part) => part.content.length)).toEqual([
-      4 * 1024 * 1024,
-      4 * 1024 * 1024,
-      Math.ceil((1024 * 1024) / 3) * 4,
-    ]);
-    // As the sandbox reads them: in name order, through one decoder.
     const folder = await fs.mkdtemp(path.join(dir, "parts-"));
-    for (const part of parts)
+    const file = path.join(folder, "pack");
+    await fs.writeFile(file, pack);
+    const parts: { name: string; length: number }[] = [];
+    // As the sandbox reads them: in name order, through one decoder.
+    for await (const part of seedPackParts({ file, name: "seed.b64" })) {
+      parts.push({ name: part.name, length: part.content.length });
       await fs.writeFile(path.join(folder, part.name), part.content);
-    await fs.writeFile(path.join(folder, "pack"), pack);
+    }
+    expect(parts).toEqual([
+      { name: "seed.b64.000000", length: 4 * 1024 * 1024 },
+      { name: "seed.b64.000001", length: 4 * 1024 * 1024 },
+      { name: "seed.b64.000002", length: Math.ceil((1024 * 1024) / 3) * 4 },
+    ]);
     await execute(
       "bash",
       ["-c", `cat seed.b64.${"[0-9]".repeat(6)} | base64 -d | cmp - pack`],
       { cwd: folder },
     );
-    expect(seedPackParts({ pack: new Uint8Array(), name: "seed.b64" })).toEqual(
-      [],
+    // A pack that ends on a part's last byte has no empty part after it,
+    // and an empty file has no parts.
+    const exact = path.join(folder, "exact");
+    await fs.writeFile(exact, pack.subarray(0, 2 * SEED_PART_BYTES));
+    const names: string[] = [];
+    for await (const part of seedPackParts({ file: exact, name: "exact" }))
+      names.push(part.name);
+    expect(names).toEqual(["exact.000000", "exact.000001"]);
+    const empty = path.join(folder, "empty");
+    await fs.writeFile(empty, "");
+    for await (const part of seedPackParts({ file: empty, name: "empty" }))
+      names.push(part.name);
+    expect(names).toHaveLength(2);
+  });
+
+  it("reads a part from the pack only when it is asked for", async () => {
+    // Three parts. A part is read when it is pulled and not before: what
+    // the file holds beyond the part just yielded is changed, and the next
+    // part is what the file holds now. Nothing was read ahead, so nothing
+    // sized by the pack was ever held.
+    const folder = await fs.mkdtemp(path.join(dir, "lazy-"));
+    const file = path.join(folder, "pack");
+    await fs.writeFile(file, Buffer.alloc(3 * SEED_PART_BYTES, "a"));
+    const parts = seedPackParts({ file, name: "seed.b64" });
+    const first = await parts.next();
+    expect(first.done).toBe(false);
+    expect(Buffer.from(first.value?.content ?? "", "base64")).toEqual(
+      Buffer.alloc(SEED_PART_BYTES, "a"),
     );
+    const handle = await fs.open(file, "r+");
+    await handle.write(
+      Buffer.alloc(SEED_PART_BYTES, "b"),
+      0,
+      SEED_PART_BYTES,
+      SEED_PART_BYTES,
+    );
+    await handle.close();
+    const second = await parts.next();
+    expect(Buffer.from(second.value?.content ?? "", "base64")).toEqual(
+      Buffer.alloc(SEED_PART_BYTES, "b"),
+    );
+    // And the third likewise, after the second was handed over.
+    await fs.truncate(file, 2 * SEED_PART_BYTES + 3);
+    const third = await parts.next();
+    expect(third.value?.name).toBe("seed.b64.000002");
+    expect(Buffer.from(third.value?.content ?? "", "base64")).toEqual(
+      Buffer.alloc(3, "a"),
+    );
+    expect((await parts.next()).done).toBe(true);
+  });
+
+  it("builds a pack larger than one part on disk and hands it back in order", async () => {
+    // A base whose pack is several parts: random bytes do not compress.
+    const large = randomBytes(2 * SEED_PART_BYTES + 4096);
+    await fs.writeFile(path.join(copy, "large.bin"), large);
+    await nativeGit(copy, ["add", "-A"]);
+    await nativeGit(copy, [...author, "commit", "-q", "-m", "Large"]);
+    const head = (await nativeGit(copy, ["rev-parse", "HEAD"])).trim();
+    const pack = await buildSeedPack({ repoPath: copy, head, base: head });
+    expect(pack.bytes).toBeGreaterThan(2 * SEED_PART_BYTES);
+    const names: string[] = [];
+    for await (const part of pack.parts({ name: "seed.b64" })) {
+      names.push(part.name);
+      expect(part.content.length).toBeLessThanOrEqual(
+        (SEED_PART_BYTES / 3) * 4,
+      );
+      await fs.writeFile(path.join(dir, part.name), part.content);
+    }
+    expect(names).toEqual([
+      "seed.b64.000000",
+      "seed.b64.000001",
+      "seed.b64.000002",
+    ]);
+    const receiver = path.join(dir, "receiver");
+    await fs.mkdir(receiver);
+    await nativeGit(receiver, ["init", "-q", "-b", "main"]);
+    await execute(
+      "bash",
+      [
+        "-c",
+        `${seedPackInstallScript({ packFile: "../seed.b64", shallow: pack.shallow })} && git checkout -q -f --detach ${head}`,
+      ],
+      { cwd: receiver },
+    );
+    expect(await fs.readFile(path.join(receiver, "large.bin"))).toEqual(large);
+    // The pack is on disk until it is disposed of, and gone after.
+    await pack.dispose();
+    const none: string[] = [];
+    await expect(
+      (async () => {
+        for await (const part of pack.parts({ name: "gone" }))
+          none.push(part.name);
+      })(),
+    ).rejects.toThrow();
+    expect(none).toEqual([]);
   });
 });

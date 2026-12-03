@@ -70,6 +70,7 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
   let tmpDir: string;
   let projectId: string;
   let projectManager: ProjectManager;
+  let origins: FsRemoteBackend;
   let sessions: AgentSessionsService;
   let uploading: AgentSessionsService;
   let unreachable: AgentSessionsService;
@@ -222,9 +223,10 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
   beforeAll(async () => {
     await migrateToLatest({ db, schema });
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "workspace-checkout-"));
+    origins = new FsRemoteBackend(path.join(tmpDir, "origins"));
     projectManager = new ProjectManager(
       new FsBackend(path.join(tmpDir, "projects")),
-      new FsRemoteBackend(path.join(tmpDir, "origins")),
+      origins,
     );
     const projects = new ProjectsService(db, projectManager, [], {
       seedFiles: {},
@@ -268,8 +270,8 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
           {
             get: ({ allocationBindingId }) =>
               !allocationBindingId || allocationBindingId === "machine"
-                ? binding
-                : undefined,
+                ? { kind: "placed", binding }
+                : { kind: "absent" },
           },
         ),
         executionAllocations: allocations,
@@ -313,6 +315,81 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
       ],
       () => fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5 }),
     );
+  });
+
+  it("serves a project's checkout from its origin at a commit of main, and no chat's checkpoint or member's draft (ADR 0366)", async () => {
+    const earlier = await projectManager.mainCommit({
+      tenantId: identity.tenantId,
+      projectId,
+    });
+    const main = await environment();
+    // The same origin holds a chat's checkpoint and a member's draft.
+    const chat = await sessions.create(identity, projectId, {});
+    expect(
+      (
+        await turn({
+          sessionId: chat.id,
+          commands: "echo private > chat-work.txt",
+        })
+      ).status,
+    ).toBe("completed");
+    const draft = await projectManager.openDraft({
+      tenantId: identity.tenantId,
+      projectId,
+      externalUserId: identity.externalUserId,
+    });
+    await draft.writeFile("draft-work.txt", "private\n");
+    await draft.dispose();
+    const refs = await origins.withOrigin(
+      identity.tenantId,
+      projectId,
+      async (origin) => ({
+        checkpoint: await origin.resolveRef(`refs/heads/sessions/${chat.id}`),
+        draft: await origin.resolveRef(
+          `refs/work/drafts/${identity.externalUserId}`,
+        ),
+      }),
+    );
+    const checkpoint = refs.checkpoint ?? "";
+    const drafted = refs.draft ?? "";
+    expect(checkpoint).toMatch(/^[0-9a-f]{40}$/);
+    expect(drafted).toMatch(/^[0-9a-f]{40}$/);
+    expect(new Set([main, checkpoint, drafted]).size).toBe(3);
+
+    const project = (commit: string) =>
+      checkouts.issue({ tenantId: identity.tenantId, projectId, commit });
+    // The project at its main, with no session's copy in between.
+    const issued = await project(main);
+    expect(
+      await db
+        .selectFrom("workspace_checkouts")
+        .select(["session_id", "commit_sha"])
+        .where("id", "=", issued.id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ session_id: null, commit_sha: main });
+    const fetched = await fetch({ ...issued, commit: main });
+    expect(fetched).toMatchObject({ ok: true });
+    const show = async (spec: string) =>
+      (await execFileAsync("git", ["-C", fetched.into, ...spec.split(" ")]))
+        .stdout;
+    expect((await show("log --format=%H FETCH_HEAD")).trim()).toBe(main);
+    expect(await show("show FETCH_HEAD:apps/api/server.txt")).toBe("api\n");
+    // That commit alone: nothing before it, and nothing else by its id.
+    for (const other of [earlier, checkpoint, drafted])
+      expect((await fetch({ ...issued, commit: other })).ok).toBe(false);
+    // An earlier commit of main is main's too.
+    expect(
+      (await fetch({ ...(await project(earlier)), commit: earlier })).ok,
+    ).toBe(true);
+    // A checkout that names a checkpoint or a draft serves nothing, saying
+    // why: whatever its issuer named, the origin's main does not reach it.
+    for (const other of [checkpoint, drafted]) {
+      const refused = await fetch({ ...(await project(other)), commit: other });
+      expect(refused.ok).toBe(false);
+      expect(refused.text).toContain(
+        "not in the history of the project's published main",
+      );
+    }
   });
 
   it("serves one commit to the holder of a live token, and nobody else", async () => {

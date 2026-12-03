@@ -1,7 +1,9 @@
 import {
   MachineDiskSchema,
   REMOTE_EPOCH_PATTERN,
+  REMOTE_OPERATION_MAX_BYTES,
   RemoteExecutorLeaseLostError,
+  RemoteOperationTooLargeError,
   RemoteReceiptRefusedError,
 } from "@catamorphic/core";
 import { ExecutorPublicKeySchema } from "@catamorphic/sandbox";
@@ -31,6 +33,8 @@ const Poll = Session.extend({
   /** The worker's free slots: it takes up to this many at once. */
   max: z.number().int().min(1).max(64).default(1),
 });
+/** Room for a receipt's own fields around its response. */
+const RECEIPT_ENVELOPE_BYTES = 64 * 1024;
 const Completion = z.strictObject({
   session: z.string().uuid(),
   jobId: z.string().uuid(),
@@ -92,6 +96,19 @@ export function registerWorkerRoutes(
         error: error instanceof Error ? error.message : "Enrollment failed",
       });
     }
+  });
+
+  // A machine's install calls this first, before it installs anything, with
+  // its enrollment code (ADR 0369): Work then knows the machine has a route
+  // to the server, and tells "no route" from "slow install" when its worker
+  // does not connect. It consumes nothing and always answers 204, whatever
+  // the code, so it tells a caller nothing.
+  app.post("/api/workers/hello", async (request, reply) => {
+    const body = z
+      .object({ code: z.string().min(10).max(500) })
+      .safeParse(request.body);
+    if (body.success) await registry.hello(body.data).catch(() => undefined);
+    return reply.status(204).send();
   });
 
   app.post("/api/workers/connect", async (request, reply) => {
@@ -189,9 +206,14 @@ export function registerWorkerRoutes(
     }
   });
 
+  // A receipt holds one operation's answer, which the queue caps (ADR
+  // 0366): the body may be that, with room for its envelope, so a receipt
+  // just past the cap is refused by name and size below and one far past
+  // it is not read at all. Either way the worker reports the operation as
+  // failed instead.
   app.post(
     "/api/workers/complete",
-    { bodyLimit: 64 * 1024 * 1024 },
+    { bodyLimit: REMOTE_OPERATION_MAX_BYTES + RECEIPT_ENVELOPE_BYTES },
     async (request, reply) => {
       const worker = await authenticated(request, reply);
       if (!worker) return reply;
@@ -216,6 +238,8 @@ export function registerWorkerRoutes(
         if (error instanceof RemoteReceiptRefusedError) {
           return reply.status(409).send({ error: error.message });
         }
+        if (error instanceof RemoteOperationTooLargeError)
+          return reply.status(413).send({ error: error.message });
         throw error;
       }
     },

@@ -15,6 +15,7 @@ import {
 } from "./contract.js";
 import {
   lostAfterMsOf,
+  MachinePassFencedError,
   type MachinePassSummary,
   type MachinePhase,
   type MachineRecord,
@@ -113,6 +114,12 @@ interface SimulatedMachine {
   holding: HeldWorkspace[];
   lastReleasedAt: number | null;
   resets: number;
+  /** When its install said hello; null while nothing from it arrived. */
+  helloAt: number | null;
+  /** When Work said it has not connected; null before. */
+  unconnectedNotedAt: number | null;
+  /** Machines of its name before it, in a row, that never connected. */
+  replacedUnconnected: number;
 }
 
 /**
@@ -150,6 +157,11 @@ export interface SimulatedWorkOptions {
   isolation?: "process" | "sandbox";
   people?: readonly PersonFacts[];
   controlPlaneUrl?: string;
+  /**
+   * Whether another replica took the sequencer's claim, asked before every
+   * change a pass makes: true ends the pass there, as a moved claim does.
+   */
+  claimLost?: () => boolean;
 }
 
 /** The simulated Work: machines, work and people in memory, and a clock. */
@@ -158,6 +170,8 @@ export class SimulatedWork {
   readonly calls: SimulatedCall[] = [];
   /** Every machine event, in order. */
   readonly events: MachineEvent[] = [];
+  /** Every line a pass logged, in order. */
+  readonly log: string[] = [];
   /** What the latest plan failed with, or null. */
   planError: string | null = null;
   people: PersonFacts[];
@@ -178,6 +192,11 @@ export class SimulatedWork {
   private readonly neverConnect = new Set<string>();
   /** A create whose answer is lost on its way back, once. */
   private answerLost = false;
+  // Replica memory (single process): names whose machine never connected.
+  private readonly unconnected = new Map<
+    string,
+    { count: number; at: number }
+  >();
 
   constructor(private readonly options: SimulatedWorkOptions) {
     this.clock = Date.parse(options.start ?? "2026-01-01T00:00:00.000Z");
@@ -374,6 +393,43 @@ export class SimulatedWork {
     this.neverConnect.add(name);
   }
 
+  /** When Work recorded that a machine has not connected; null before. */
+  unconnectedSince(name: string): string | null {
+    const at = this.machines.get(name)?.unconnectedNotedAt ?? null;
+    return at === null ? null : iso(at);
+  }
+
+  /** Whatever kept machines of this name from connecting is fixed. */
+  mayConnect(name: string): void {
+    this.neverConnect.delete(name);
+    const machine = this.machines.get(name);
+    if (machine?.phase === "starting" && machine.ref !== null)
+      machine.connectsAt ??= this.clock + this.bootMs;
+  }
+
+  /**
+   * The machine's install reaches the server before it installs anything
+   * (ADR 0369): it has a route. Nothing for a machine that already connected.
+   */
+  hello(name: string): void {
+    const machine = this.require(name);
+    if (machine.phase === "starting") machine.helloAt ??= this.clock;
+  }
+
+  /**
+   * An operator revokes a machine (ADR 0369): one that never connected is
+   * destroyed by the next pass, and the plan makes it again.
+   */
+  revoke(name: string): void {
+    const machine = this.require(name);
+    if (!machine.managed || machine.phase !== "starting") return;
+    if (machine.ref !== null) machine.unconnectedNotedAt ??= this.clock;
+    machine.phase = "destroying";
+    machine.phaseSince = this.clock;
+    machine.destroyRequestedAt ??= this.clock;
+    machine.connectsAt = null;
+  }
+
   /** An operator disables or enables a machine. */
   setDisabled(name: string, disabled: boolean): void {
     this.require(name).disabledAt = disabled ? this.clock : null;
@@ -427,6 +483,10 @@ export class SimulatedWork {
       world: this.world(),
       verbTimeoutMs: 5_000,
       planTimeoutMs: 5_000,
+      log: (line) => this.log.push(line),
+      fence: async () => {
+        if (this.options.claimLost?.()) throw new MachinePassFencedError();
+      },
     });
     this.tick();
     return summary;
@@ -514,6 +574,9 @@ export class SimulatedWork {
       holding: [],
       lastReleasedAt: null,
       resets: 0,
+      helloAt: null,
+      unconnectedNotedAt: null,
+      replacedUnconnected: 0,
     };
   }
 
@@ -556,6 +619,8 @@ export class SimulatedWork {
         machine.alive = true;
         machine.connectsAt = null;
         machine.connectedPending = true;
+        machine.unconnectedNotedAt = null;
+        machine.replacedUnconnected = 0;
         this.emit(kind, machine);
       }
       if (this.live(machine)) machine.lastSeenAt = this.clock;
@@ -717,6 +782,7 @@ export class SimulatedWork {
             machine.startAskedAt === null
               ? null
               : this.clock - machine.startAskedAt,
+          phaseForMs: this.clock - machine.phaseSince,
         });
         const since =
           state === "unreachable" || state === "lost"
@@ -782,6 +848,7 @@ export class SimulatedWork {
           disk: null,
           isolation: connected ? (this.options.isolation ?? "sandbox") : null,
           signedIn: [],
+          replacedUnconnected: machine.replacedUnconnected,
           notice: machine.notice,
           lastError: machine.lastError
             ? {
@@ -809,6 +876,11 @@ export class SimulatedWork {
           lostAfterMinutes: machine.lostAfterMinutes,
           revoked: machine.revoked,
           connectedPending: machine.connectedPending,
+          helloAt: machine.helloAt === null ? null : iso(machine.helloAt),
+          unconnectedNotedAt:
+            machine.unconnectedNotedAt === null
+              ? null
+              : iso(machine.unconnectedNotedAt),
         };
       });
   }
@@ -963,6 +1035,11 @@ export class SimulatedWork {
           lostAfterMinutes: planned.lostAfterMinutes,
           reason: planned.reason,
         });
+        // What a machine of this name left behind, within a day.
+        const left = this.unconnected.get(planned.name);
+        this.unconnected.delete(planned.name);
+        if (left && this.clock - left.at < 24 * 60 * 60_000)
+          machine.replacedUnconnected = left.count;
         this.newEnrollment(machine);
         this.machines.set(planned.name, machine);
         return true;
@@ -980,6 +1057,9 @@ export class SimulatedWork {
         }),
       created: async ({ name, ref }) =>
         set(name, (machine) => {
+          // Starting on its platform from now (ADR 0369).
+          if (machine.phase === "starting" && machine.ref === null)
+            machine.phaseSince = this.clock;
           machine.ref = ref;
           machine.refused = null;
           if (machine.phase === "starting")
@@ -1115,18 +1195,32 @@ export class SimulatedWork {
         phase(machine, "resuming");
         return true;
       },
+      // Stopped on its platform, not by Work: resumed with what it holds.
+      resumeStopped: async ({ name }) => {
+        const machine = this.require(name);
+        if (machine.phase !== "running" || this.live(machine)) return false;
+        phase(machine, "resuming");
+        return true;
+      },
       startAsked: async ({ name }) =>
         set(name, (machine) => {
           machine.startAskedAt = this.clock;
           machine.connectsAt = this.clock + this.bootMs;
         }),
-      forget: async ({ name }) => {
+      forget: async ({ name, unconnected }) => {
         const machine = this.machines.get(name);
         if (machine) this.forgetStopped(machine);
         this.machines.delete(name);
+        if (unconnected !== undefined)
+          this.unconnected.set(name, { count: unconnected, at: this.clock });
       },
       note: async ({ name, notice }) =>
         set(name, (machine) => {
+          machine.notice = notice;
+        }),
+      unconnected: async ({ name, notice }) =>
+        set(name, (machine) => {
+          machine.unconnectedNotedAt = this.clock;
           machine.notice = notice;
         }),
       failed: async ({ name, verb, message }) =>

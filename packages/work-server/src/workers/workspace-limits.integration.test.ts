@@ -154,14 +154,16 @@ afterAll(async () => {
 });
 
 describe.skipIf(!db)("placement's ceiling (ADR 0362)", () => {
-  const place = (args: { lane: string; owner?: string }) =>
-    machine?.environmentProvider.get({
+  const place = async (args: { lane: string; owner?: string }) => {
+    const answer = await machine?.environmentProvider.get({
       tenantId,
       projectId,
       pool: { lane: args.lane },
       requirements: { workload: "agent" },
       ...(args.owner ? { ownerUserId: args.owner } : {}),
     });
+    return answer?.kind === "placed" ? answer.binding : undefined;
+  };
 
   it("offers a member's own machine's whole budget", async () => {
     expect(await place({ lane: "own", owner: "ada" })).toMatchObject({

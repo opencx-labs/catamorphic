@@ -26,6 +26,7 @@ import {
   servesNobody,
   servesOneOwner,
   spareProject,
+  UNCONNECTED_AFTER_MINUTES,
   type WaitingWork,
 } from "./contract.js";
 
@@ -77,6 +78,17 @@ export interface MachineRecord {
   revoked: boolean;
   /** Its worker connected, and the host's `onConnected` has not heard yet. */
   connectedPending: boolean;
+  /**
+   * When its install first called the server with its enrollment code,
+   * before it installed anything (ISO 8601): it has a route to the server.
+   * Null while nothing from it arrived.
+   */
+  helloAt: string | null;
+  /**
+   * When Work said that it was created and its worker has not connected
+   * (ISO 8601); null before, and again once it connects.
+   */
+  unconnectedNotedAt: string | null;
 }
 
 /** A desired machine with every default filled in. */
@@ -106,7 +118,8 @@ export interface MachineWorld {
   people(): Promise<PersonFacts[]>;
   /**
    * Record the intent to make a machine: its row and a new enrollment.
-   * False when the name is already known (another replica was first).
+   * False when the name is already known (another replica was first). It
+   * carries the count a machine of its name left behind with {@link forget}.
    */
   intend(args: { machine: PlannedMachine }): Promise<boolean>;
   /**
@@ -182,12 +195,30 @@ export interface MachineWorld {
   stopped(args: { name: string }): Promise<void>;
   /** Become `resuming`: its worker may connect again. */
   beginResume(args: { name: string; at: string }): Promise<boolean>;
+  /**
+   * Its platform stopped it though Work did not ask (ADR 0369): become
+   * `resuming` as it is, keeping everything it holds, only while its
+   * worker is still not connected. False when it called again meanwhile.
+   */
+  resumeStopped(args: { name: string; at: string }): Promise<boolean>;
   /** Its `start` answered done. */
   startAsked(args: { name: string }): Promise<void>;
-  /** Its platform confirmed it gone: Work knows it no more. */
-  forget(args: { name: string }): Promise<void>;
+  /**
+   * Its platform confirmed it gone: Work knows it no more. `unconnected`:
+   * it went having never connected in time (ADR 0369), the given number of
+   * its name in a row; the machine made next under that name, within a
+   * day, reads the count as `replacedUnconnected`.
+   */
+  forget(args: { name: string; unconnected?: number }): Promise<void>;
   /** Why Work cannot do what the plan asks yet, or null. */
   note(args: { name: string; notice: string | null }): Promise<void>;
+  /**
+   * It was created and its worker has not connected (ADR 0369): recorded
+   * now, with what its notice says, in one write, so "already said" never
+   * stands without its words. Also recorded, with the notice it had, when
+   * such a machine goes before anything was said.
+   */
+  unconnected(args: { name: string; notice: string | null }): Promise<void>;
   failed(args: {
     name: string;
     verb: MachineVerb;
@@ -268,14 +299,19 @@ export function machineStateOf(args: {
   lostAfterMs: number;
   /** Resuming: since its `start` answered done, in milliseconds; null before. */
   startAskedForMs: number | null;
+  /** Since its phase began, in milliseconds. */
+  phaseForMs: number;
 }): MachineState {
   if (args.phase === "destroying") return "destroying";
   if (args.phase === "stopping") return "stopping";
   if (args.phase === "stopped") return "stopped";
   if (args.phase === "starting") return "starting";
   if (args.phase === "resuming")
-    return args.startAskedForMs !== null &&
-      args.startAskedForMs >= args.lostAfterMs + RESUME_GRACE_MINUTES * 60_000
+    // From when its `start` answered done. With no answer at all (the
+    // hook's `start` throws on every pass), from when it began resuming:
+    // its chats do not wait on it for ever (ADR 0369).
+    return (args.startAskedForMs ?? args.phaseForMs) >=
+      args.lostAfterMs + RESUME_GRACE_MINUTES * 60_000
       ? "lost"
       : "resuming";
   if (args.disabled) return "disabled";
@@ -324,6 +360,7 @@ interface PassContext {
   verbTimeoutMs: number;
   now: string;
   defaultLostAfterMinutes: number | undefined;
+  log: (line: string) => void;
 }
 
 /**
@@ -372,6 +409,7 @@ export async function runMachinePass(args: {
     verbTimeoutMs: args.verbTimeoutMs ?? 120_000,
     now,
     defaultLostAfterMinutes: args.defaultLostAfterMinutes,
+    log: args.log ?? (() => {}),
   };
   const desired = new Map(
     planned.machines.map((machine) => [machine.name, machine]),
@@ -468,6 +506,10 @@ async function stepManaged(
   let phase = record.phase;
   let phaseSince = record.phaseSince;
   let notice: string | null = null;
+  /** Its platform reports it stopped, and Work did not stop it. */
+  let stoppedOutside = false;
+  /** It was created and never connected, as recorded or found in this pass. */
+  let unconnected = record.unconnectedNotedAt !== null;
   const lost = async (unseenForMs: number): Promise<boolean> => {
     await context.fence();
     if (!(await world.declareLost({ name, unseenForMs }))) return false;
@@ -501,6 +543,9 @@ async function stepManaged(
       });
       // The platform says it no longer exists: no need to wait out the limit.
       if (described?.state === "gone" && (await lost(0))) phase = "destroying";
+      // Someone stopped it on the platform: it is not lost, its disk and
+      // what it holds are still there (ADR 0369).
+      stoppedOutside = described?.state === "stopped";
     }
   }
   if (phase !== "destroying" && !wanted) {
@@ -510,12 +555,26 @@ async function stepManaged(
       summary.released.push(name);
       await emit(context, "machine.released", record);
     }
+    // Created, never connected, and going (ADR 0369): counted whether or
+    // not its notice was due yet, so a plan that replaces sooner than the
+    // notice is still bounded. Recorded before it is retired, since its
+    // destruction may end in a later pass.
+    if (
+      record.phase === "starting" &&
+      record.facts.ref !== null &&
+      !unconnected
+    ) {
+      await context.fence();
+      await world.unconnected({ name, notice: record.facts.notice });
+      unconnected = true;
+    }
     await context.fence();
     if (await world.retire({ name })) phase = "destroying";
     else
       notice = `The plan no longer names it. It takes no new work and is destroyed once its ${workspaces(record)} given back.`;
   }
-  if (phase === "destroying") return destroyStep(context, record);
+  if (phase === "destroying")
+    return destroyStep(context, record, { unconnected });
   if (!wanted) {
     await setNotice(context, record, notice);
     return "kept";
@@ -547,18 +606,23 @@ async function stepManaged(
         refused: record.refused,
         failedBefore: record.facts.lastError?.verb === "create",
       })) ?? notice;
+  // Created, and its worker has not connected: say so, once (ADR 0369).
+  if (phase === "starting" && record.facts.ref !== null)
+    notice = (await unconnectedStep(context, record)) ?? notice;
 
   if (phase === "running" && wanted.state === "stopped") {
     if (!hook.stop)
       notice =
         "The plan wants it stopped, but the machines hook has no stop: it keeps running.";
-    else if (record.facts.state === "serving") {
+    else if (record.facts.state === "serving" || stoppedOutside) {
       await context.fence();
       if (await world.beginStop({ name, at: context.now })) {
         phase = "stopping";
         phaseSince = context.now;
       } else
-        notice = `The plan wants it stopped. It stops once its ${workspaces(record)} quiet: no turn, terminal, preview or setup in use.`;
+        notice = stoppedOutside
+          ? `The plan wants it stopped, and its platform reports it stopped already, with its ${workspaces(record)} not saved first: Work cannot call it stopped, and it is lost once its limit passes.`
+          : `The plan wants it stopped. It stops once its ${workspaces(record)} quiet: no turn, terminal, preview or setup in use.`;
     }
   }
   if (phase === "stopping") {
@@ -584,6 +648,26 @@ async function stepManaged(
     }
   }
   let startAsked = record.startAsked;
+  // Stopped outside Work while the plan wants it running (ADR 0369): it is
+  // started, as one Work stopped would be, with everything it holds left
+  // as after a reboot. Destroying and remaking it would lose its disk.
+  if (phase === "running" && stoppedOutside && wanted.state === "running") {
+    if (!hook.start)
+      notice =
+        "Its platform reports it stopped, which Work did not ask for, and the machines hook has no start: start it on its platform. Otherwise it is lost once its limit passes, and made again.";
+    else {
+      await context.fence();
+      if (await world.resumeStopped({ name, at: context.now })) {
+        await emit(context, "machine.stopped", record);
+        context.log(
+          `Machine ${name} was stopped on its platform, not by Work: starting it again with what it holds`,
+        );
+        phase = "resuming";
+        phaseSince = context.now;
+        startAsked = false;
+      }
+    }
+  }
   if (phase === "stopped" && wanted.state === "running") {
     if (!hook.start)
       notice =
@@ -612,7 +696,7 @@ async function stepManaged(
       });
       if (answer && "gone" in answer) {
         // Nothing is left to resume: it is lost, and made again.
-        if (await lost(0)) return destroyStep(context, record);
+        if (await lost(0)) return destroyStep(context, record, { unconnected });
       } else if (answer?.done) {
         await context.fence();
         await world.startAsked({ name });
@@ -623,6 +707,76 @@ async function stepManaged(
   if (phase === "running") await connectedStep(context, record);
   await setNotice(context, record, notice ?? isolationNotice(record, wanted));
   return "kept";
+}
+
+/**
+ * A machine that was created and whose worker has not connected for
+ * {@link UNCONNECTED_AFTER_MINUTES} (ADR 0369): its notice says so, with
+ * what its platform reports and what to check, and one line is logged. Said
+ * once: again only when its install's hello arrives afterwards, which
+ * changes what to check. Later passes keep the notice as it is.
+ */
+async function unconnectedStep(
+  context: PassContext,
+  record: MachineRecord,
+): Promise<string | null> {
+  const { hook, world } = context;
+  const { name, since } = record.facts;
+  const waitedMs = Date.parse(context.now) - Date.parse(since);
+  if (waitedMs < UNCONNECTED_AFTER_MINUTES * 60_000) return null;
+  const { helloAt, unconnectedNotedAt } = record;
+  if (
+    unconnectedNotedAt !== null &&
+    (helloAt === null || Date.parse(unconnectedNotedAt) > Date.parse(helloAt))
+  )
+    return record.facts.notice;
+  const describe = hook.describe;
+  const described = describe
+    ? await verb(context, {
+        record,
+        verb: "describe",
+        schema: MachineDescribeResultSchema,
+        expected: '{ state: "running" | "stopped" | "gone" | "unknown" }',
+        call: () => describe(targetOf(record)),
+      })
+    : undefined;
+  const platform =
+    described === undefined
+      ? ""
+      : described.state === "unknown"
+        ? " Its platform cannot say where it stands."
+        : ` Its platform reports it ${described.state}.`;
+  const url = world.controlPlaneUrl;
+  const route =
+    helloAt === null
+      ? `Nothing from it has reached this server. Its install calls ${url}/api/workers/hello before it installs anything, so the machine most likely has no route to ${url}. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. An image with neither curl nor wget, or an install script of your own that does not make that call, sends nothing either.`
+      : `Its install reached this server at ${clock(helloAt)}, so its route to ${url} works: the install is slow, or failed after that (Docker, the sandbox backend, or pulling the worker image). Read its boot log on the machine.`;
+  const before =
+    record.facts.replacedUnconnected > 0
+      ? ` The machine made before it under this name never connected either${
+          record.facts.replacedUnconnected > 1
+            ? ` (${record.facts.replacedUnconnected} in a row)`
+            : ""
+        }, so one made the same way would fail the same way.`
+      : "";
+  const notice = `Created at ${clock(since)}, and its worker has not connected. ${route}${platform}${before} Once the cause is fixed, revoke this machine and Work makes it again.`;
+  // The marker and its words in one write: a pass that ends here never
+  // leaves "already said" with nothing said.
+  await context.fence();
+  await world.unconnected({ name, notice });
+  context.log(
+    `Machine ${name} was created ${Math.floor(waitedMs / 60_000)} minutes ago and its worker has not connected. ${
+      helloAt === null
+        ? `Nothing from it has reached this server: it must be able to reach ${url}.`
+        : `Its install reached this server, so its route works: the install is slow or failed.`
+    }${platform}${before}`,
+  );
+  return notice;
+}
+
+/** A time as a notice says it: 2026-12-03 10:12 UTC. */
+function clock(time: string): string {
+  return `${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
 /**
@@ -837,6 +991,8 @@ async function createStep(
 async function destroyStep(
   context: PassContext,
   record: MachineRecord,
+  /** It was created and never connected, as its step knows it now. */
+  args: { unconnected: boolean },
 ): Promise<"gone" | "kept"> {
   const { world, summary, hook } = context;
   const { name } = record.facts;
@@ -856,7 +1012,14 @@ async function destroyStep(
     return "kept";
   }
   await context.fence();
-  await world.forget({ name });
+  await world.forget({
+    name,
+    // It never connected in time: the machine made in its place carries
+    // the count, so a plan can stop replacing (ADR 0369).
+    ...(args.unconnected
+      ? { unconnected: record.facts.replacedUnconnected + 1 }
+      : {}),
+  });
   summary.destroyed.push(name);
   await emit(context, "machine.destroyed", record);
   return "gone";

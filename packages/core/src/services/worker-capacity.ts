@@ -1,6 +1,7 @@
 import type { DB } from "@catamorphic/db";
 import {
   DISK_REPORT_FRESH_MS,
+  type DiskShortfall,
   diskBudgetMb,
   type EnvironmentResourcePolicy,
   formatBytes,
@@ -44,16 +45,7 @@ export const WorkerResourceDefaultsSchema = z.strictObject({
   memoryMb: z.number().int().positive().optional(),
 });
 
-/**
- * Why a machine's disk refused work (ADR 0336): its report, what the work
- * reserves of it, and the floor that held it (the critical floor for a
- * workflow run).
- */
-export interface DiskShortfall {
-  disk: MachineDisk;
-  storageMb?: number;
-  floorBytes: number;
-}
+export type { DiskShortfall };
 
 export class EnvironmentCapacityError extends Error {
   /** The machine's disk report when its disk refused the work. */

@@ -9,7 +9,12 @@ interface Workflow {
 }
 
 export interface WorkflowMachinesConfig {
-  /** The host's scoped SDK client, authorized to use the selected enablements. */
+  /**
+   * The host's SDK client, allowed to start the selected automations (ADR
+   * 0370): bound to an identity with no scope, or to one that reaches each
+   * workflow and holds `automations:write`. Each automation is owned by
+   * the project.
+   */
   client: Pick<ScopedClient, "runs">;
   projectId: string;
   create: Workflow;

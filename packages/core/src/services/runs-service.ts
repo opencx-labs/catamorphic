@@ -26,6 +26,7 @@ import {
   PROJECT_WORKFLOWS_PACKAGE_PATH,
   publishedRef,
 } from "@catamorphic/workflow/project-layout";
+import type { Span } from "@opentelemetry/api";
 import { type Kysely, type Selectable, sql, type Transaction } from "kysely";
 import {
   assertTokenScope,
@@ -101,6 +102,7 @@ import {
 import { EnvironmentCapacityError } from "./worker-capacity.js";
 import type { WorkflowEnablement } from "./workflow-enablement-types.js";
 import {
+  mayRunAutomationNow,
   WorkflowEnablementNotFoundError,
   WorkflowEnablementSuspendedError,
   type WorkflowEnablementsService,
@@ -561,6 +563,9 @@ interface QueuedHead {
   queue_attempts: number;
   tenant_id: string;
 }
+
+/** What sets a hand-run's delivery key apart from Work's own (ADR 0370). */
+export const HAND_RUN_DELIVERY_PREFIX = "manual:";
 
 function dispatchFacts(dispatch: HostDispatch | undefined): RunInternalFacts {
   if (!dispatch) return {};
@@ -1439,6 +1444,119 @@ export class RunsService {
     dispatch?: HostDispatch,
   ): Promise<Run> {
     return this.triggerEnabled(args, dispatchFacts(dispatch));
+  }
+
+  /**
+   * Start a run of an enabled automation now, as the automation itself
+   * (ADR 0370). The run belongs to the enablement exactly as a scheduled or
+   * event firing of it would: its owner's identity (the project principal
+   * for a project automation), unattended, at the commit and Environment it
+   * was consented to, whoever asked. Allowed to a member for their own
+   * automation and, for the project's, to whoever manages project
+   * automations (`automations:write`); either must also be allowed to run
+   * its workflow. A workflow bound to a host-only kind still starts only by
+   * the host's dispatch (ADR 0327).
+   */
+  async runEnablement(args: {
+    identity: Identity;
+    projectId: string;
+    enablementId: string;
+    /** When given, the enablement must be of this workflow. */
+    workflowName?: string;
+    input?: Json;
+    correlationKey?: string;
+    onConflict?: EnrollmentConflictPolicy;
+    /**
+     * One request's identity: it starts at most one run (ADR 0325). Kept
+     * apart from the keys of schedule occurrences and event deliveries.
+     */
+    deliveryKey?: string;
+  }): Promise<{ run: Run; enablement: WorkflowEnablement }> {
+    return withSpan(
+      {
+        tracer,
+        name: "workflow_enablement.run",
+        attributes: {
+          "catamorphic.tenant.id": args.identity.tenantId,
+          "user.id": args.identity.externalUserId,
+          "catamorphic.project.id": args.projectId,
+          "catamorphic.workflow_enablement.id": args.enablementId,
+        },
+      },
+      async (span) => {
+        const service = this.deps.workflowEnablements?.();
+        if (!service)
+          throw new Error("Workflow enablements are not configured");
+        try {
+          return await this.runEnablementOnce(args, service, span);
+        } catch (error) {
+          // A published revision moved the automation between reading it
+          // and writing the run. It is read and checked again, once, and
+          // runs at the revision it is at now.
+          if (!(error instanceof EnablementMovedError)) throw error;
+          return this.runEnablementOnce(args, service, span);
+        }
+      },
+    );
+  }
+
+  private async runEnablementOnce(
+    args: Parameters<RunsService["runEnablement"]>[0],
+    service: WorkflowEnablementsService,
+    span: Span,
+  ): Promise<{ run: Run; enablement: WorkflowEnablement }> {
+    const enablement = await service.get({
+      identity: args.identity,
+      enablementId: args.enablementId,
+    });
+    if (enablement.projectId !== args.projectId)
+      throw new WorkflowEnablementNotFoundError();
+    if (
+      args.workflowName !== undefined &&
+      args.workflowName !== enablement.workflowName
+    )
+      throw new Error(
+        "Workflow enablement does not match the requested workflow",
+      );
+    span.setAttribute("catamorphic.workflow.name", enablement.workflowName);
+    // A member's own automation runs with their connections, so only
+    // they start it by hand; the project's takes managing its
+    // automations.
+    if (
+      !mayRunAutomationNow({
+        identity: args.identity,
+        projectId: enablement.projectId,
+        owner: enablement.owner,
+      })
+    )
+      throw new AccessDeniedError();
+    await this.assertTriggerAccess({
+      identity: args.identity,
+      projectId: enablement.projectId,
+      workflowName: enablement.workflowName,
+      commitSha: enablement.commitSha,
+    });
+    const run = await this.triggerEnabled(
+      {
+        ...args,
+        workflowName: enablement.workflowName,
+        // A caller's key never meets a schedule occurrence's or an
+        // event delivery's, which share the workflow's keys.
+        ...(args.deliveryKey === undefined
+          ? {}
+          : {
+              deliveryKey: `${HAND_RUN_DELIVERY_PREFIX}${args.deliveryKey}`,
+            }),
+      },
+      {},
+    );
+    // Who asked, since the run itself is the automation's.
+    await service.recordHandRun({
+      identity: args.identity,
+      enablementId: enablement.id,
+      runId: run.id,
+    });
+    return { run, enablement };
   }
 
   private async triggerEnabled(

@@ -17,11 +17,7 @@ import {
   parseCheckpointMessage,
   sessionBranchName,
 } from "../session-checkpoint.js";
-import {
-  buildSeedPack,
-  seedPackInstallScript,
-  seedPackParts,
-} from "../workspace-mirror.js";
+import { buildSeedPack, seedPackInstallScript } from "../workspace-mirror.js";
 import {
   assertSavedTree,
   ReceivedPack,
@@ -518,18 +514,20 @@ describe("the commits a save brings (ADR 0344)", () => {
       })
     ).stdout.trim();
 
-    const { pack, shallow } = await buildSeedPack({
+    const pack = await buildSeedPack({
       repoPath: sandbox,
       head,
       base,
       tree,
     });
+    const { shallow } = pack;
     expect(shallow).toEqual([base]);
     const restored = path.join(dir, "restored");
     await fs.mkdir(restored);
     await git(restored, ["init", "-q", "-b", "main"]);
-    for (const part of seedPackParts({ pack, name: "seed.b64" }))
+    for await (const part of pack.parts({ name: "seed.b64" }))
       await fs.writeFile(path.join(dir, part.name), part.content);
+    await pack.dispose();
     await execute(
       "bash",
       [

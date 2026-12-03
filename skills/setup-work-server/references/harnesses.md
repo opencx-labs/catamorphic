@@ -254,6 +254,14 @@ provider retrying, until the agent's next output. On a server
 the ACP command needs no member's approval: it runs in the sandbox, which
 is the boundary, wherever the machine isolates; on a trusted local-process
 worker it runs on that machine itself.
+A change to an agent's definition takes effect the next time a turn of it
+starts or restarts (ADR 0367): a turn already running keeps the definition
+it started with to its end, a lowered `sandboxing`, a denied tool and the
+agent's removal included, and it never gains anything from an edit. To stop
+a running turn now, interrupt it, or remove the access it uses (a role, a
+membership, a connection, an automation's enablement), which is read at
+every call.
+
 `sandboxing` works as for every agent: the sandbox is the boundary, and core
 decides what leaves it (ADR 0182). The harness's own permission mode is a
 separate `harnessPermissions` field in its native values:

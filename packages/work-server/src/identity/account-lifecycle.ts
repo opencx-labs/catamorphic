@@ -545,7 +545,9 @@ export class AccountLifecycle {
       .where("enablement.tenant_id", "=", this.deps.tenantId)
       .where("definition.trigger_kind", "in", [...DIRECTORY_EVENT_KINDS])
       .where("activation.status", "=", "active")
-      .where("enablement.status", "=", "active")
+      // A suspended automation still subscribes: its events are recorded
+      // and wait for it to resume (ADR 0368). Never a disabled one.
+      .where("enablement.status", "!=", "disabled")
       .execute();
     return rows.flatMap((row) =>
       row.config && typeof row.config === "object" && "groups" in row.config

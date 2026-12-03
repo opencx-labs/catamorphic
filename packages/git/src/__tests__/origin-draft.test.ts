@@ -18,12 +18,14 @@ import {
   InvalidRefNameError,
   isValidRefName,
   NoDraftError,
+  ObjectNotFoundError,
   OriginDraftRepo,
   PROGRAM_READER_ID,
   PreconditionFailedError,
   ProjectManager,
   RefMovedError,
   type RemoteBackend,
+  refreshPublished,
 } from "../index.js";
 import { nativeGit, nativeGitBytes } from "../native-git.js";
 import {
@@ -37,6 +39,48 @@ import {
   parseTree,
   serializeTree,
 } from "../origin-objects.js";
+
+/** An origin whose read of an object fails with what `fail` answers. */
+function failingReads(
+  origin: RemoteBackend,
+  fail: (sha: string) => Error | null,
+): RemoteBackend {
+  return new Proxy(origin, {
+    get(backend, key) {
+      if (key !== "withOrigin") {
+        const value = Reflect.get(backend, key, backend);
+        return typeof value === "function" ? value.bind(backend) : value;
+      }
+      const withOrigin: RemoteBackend["withOrigin"] = (
+        tenantId,
+        projectId,
+        fn,
+      ) =>
+        backend.withOrigin(tenantId, projectId, (repo) =>
+          fn(
+            new Proxy(repo, {
+              get(inner, name) {
+                if (name === "readObject") {
+                  const readObject: typeof inner.readObject = async (
+                    sha,
+                    options,
+                  ) => {
+                    const error = fail(sha);
+                    if (error) throw error;
+                    return inner.readObject(sha, options);
+                  };
+                  return readObject;
+                }
+                const value = Reflect.get(inner, name, inner);
+                return typeof value === "function" ? value.bind(inner) : value;
+              },
+            }),
+          ),
+        );
+      return withOrigin;
+    },
+  });
+}
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -693,6 +737,100 @@ for (const [label, makeOrigin] of [
             .tree,
       );
       await expect(reader.resolveRef(tree)).rejects.toThrow("Unknown ref");
+    });
+
+    it("throws a read that fails instead of answering that a commit is not there", async () => {
+      const main = await (await draft()).resolveRef("main");
+      // The origin as a replica sees it while a read of it fails: once for
+      // the commit `main` names, then as it is.
+      let failures = 1;
+      const flaky = failingReads(origin, (sha) =>
+        sha === main && failures-- > 0
+          ? new Error("The store did not answer")
+          : null,
+      );
+      const published = () =>
+        new ProjectManager(
+          new FsBackend(path.join(dir, "replica")),
+          flaky,
+        ).openPublished({ tenantId: TENANT, projectId: PROJECT });
+      // Before: the failed read made the commit unreachable, so the program
+      // at it read as empty and its manifest as absent.
+      await expect(
+        (await published()).readFilesAtRef(main, { prefix: "docs/a.md" }),
+      ).rejects.toThrow("The store did not answer");
+      expect(
+        await (await published()).readFilesAtRef(main, { prefix: "docs/a.md" }),
+      ).toEqual({ "docs/a.md": "a" });
+      // A commit the origin does not hold is still an answer, not an error.
+      const absent = "0".repeat(40);
+      await expect(
+        origin.withOrigin(TENANT, PROJECT, (repo) => repo.readObject(absent)),
+      ).rejects.toBeInstanceOf(ObjectNotFoundError);
+      expect(
+        await (await published()).readFilesAtRef(absent, { prefix: "docs/" }),
+      ).toEqual({});
+    });
+
+    it("reads the commit main names without first asking whether it is reachable", async () => {
+      const main = await (await draft()).resolveRef("main");
+      // The origin names the commit and cannot produce it.
+      const missing = failingReads(origin, (sha) =>
+        sha === main ? new ObjectNotFoundError(sha) : null,
+      );
+      const published = await new ProjectManager(
+        new FsBackend(path.join(dir, "replica")),
+        missing,
+      ).openPublished({ tenantId: TENANT, projectId: PROJECT });
+      // Before: the walk answered "not reachable", so the program at main
+      // read as empty and its manifest as absent.
+      await expect(
+        published.readFilesAtRef(main, { prefix: "docs/a.md" }),
+      ).rejects.toBeInstanceOf(ObjectNotFoundError);
+      await expect(published.resolveRef(main)).resolves.toBe(main);
+    });
+
+    it("throws a published branch it could not read back in a checkout, and answers null only for one the origin lacks", async () => {
+      const checkout = await manager.open(TENANT, PROJECT);
+      try {
+        const main = await refreshPublished({
+          repo: checkout,
+          remote: origin,
+          tenantId: TENANT,
+          projectId: PROJECT,
+        });
+        expect(main).toMatch(/^[0-9a-f]{40}$/);
+        expect(
+          await refreshPublished({
+            repo: checkout,
+            remote: origin,
+            tenantId: TENANT,
+            projectId: PROJECT,
+            branch: "no-such-branch",
+          }),
+        ).toBeNull();
+        // The checkout as it is when Git cannot answer for it.
+        const failing = new Proxy(checkout, {
+          get(repo, key) {
+            if (key === "resolveRef")
+              return async () => {
+                throw new Error("Git did not answer");
+              };
+            const value = Reflect.get(repo, key, repo);
+            return typeof value === "function" ? value.bind(repo) : value;
+          },
+        });
+        await expect(
+          refreshPublished({
+            repo: failing,
+            remote: origin,
+            tenantId: TENANT,
+            projectId: PROJECT,
+          }),
+        ).rejects.toThrow("Git did not answer");
+      } finally {
+        await checkout.dispose();
+      }
     });
 
     it("accepts a publish base only from the published history", async () => {

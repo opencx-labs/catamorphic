@@ -24,7 +24,7 @@ export function testEnvironmentProvider(
     get: ({ allocationBindingId, pool }) =>
       (!allocationBindingId || allocationBindingId === binding.descriptor.id) &&
       Object.keys(pool).length === 0
-        ? binding
-        : undefined,
+        ? { kind: "placed", binding }
+        : { kind: "absent" },
   };
 }

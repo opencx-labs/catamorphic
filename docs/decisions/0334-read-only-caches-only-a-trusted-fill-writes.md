@@ -1,6 +1,6 @@
 # 0334: Read-only caches that only a trusted fill writes
 
-- **Status:** Accepted (amends 0208, 0257; amended by [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md): a host's cache store keeps what a trusted fill wrote and a machine restores it, a fill names a machine, and a machine kept for one chat key takes its project's fills)
+- **Status:** Accepted (amends 0208, 0257; amended by [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md): a host's cache store keeps what a trusted fill wrote and a machine restores it, a fill names a machine, and a machine kept for one chat key takes its project's fills; amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): a fill's sandbox fetches its revision by Git on the Environment's network and widens to the setup's for its command alone, and a fill gives back every Allocation it holds when an attempt begins and on every ending)
 - **Date:** 2026-11-18
 - **Refines:** 0173, 0176, 0258, 0330, 0331
 
@@ -50,9 +50,13 @@ Dockerfile, `containers` and network), never a newer `main` whose deploy is
 pending or failed. The fill gets its own
 Allocation on the machine, owned by the project and charged like any work:
 a fresh sandbox of the Environment's image, holding the revision's checkout
-alone, on the setup's network (the Environment's own when it has none), with
-no grants and no secrets but the ones `setup.secrets` names, and the cache
-mounted writable as a new empty generation. On exit 0 Work writes
+alone, with no grants and no secrets but the ones `setup.secrets` names, and
+the cache mounted writable as a new empty generation. Since ADR 0366 the
+sandbox is made on the Environment's own network, fetches the revision from
+the checkout gateway as a chat's workspace does (with the Environment's own
+`checkout` command at that revision), and is widened to the setup's network
+for the fill command alone; where it cannot fetch, the revision is uploaded
+in parts. On exit 0 Work writes
 `.work-cache.json` (cache, commit, fill, time) into the cache's root and
 removes the sandbox, so nothing the command left running writes later. Then a
 fresh helper sandbox of the machine's own image, which mounts the generation
@@ -124,7 +128,10 @@ that `demand.min` keeps idle stay warm.
 per cache and machine. A request while one is queued joins it. Replicas
 claim fills with `SKIP LOCKED` on the dispatch pass, and a claim that lapses
 is retried with a new generation, at most 3 times; the last one releases the
-Allocation its attempt left, so the machine's cleanup frees its reservation. A
+Allocation its attempt left, so the machine's cleanup frees its reservation.
+Since ADR 0366 every attempt first releases what an earlier one left, and
+every ending of a fill (failed, published, waited out) releases whatever is
+still rooted at it. A
 fill that finds no room on its machine backs off. One still queued an hour
 after it last joined the queue fails, never counting time behind a running
 fill of the same cache.

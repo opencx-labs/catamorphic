@@ -25,6 +25,7 @@ import {
 } from "../identity.js";
 import {
   allocationSandboxProvider,
+  cleanupWorkerAllocations,
   replaceAllocationSandbox,
 } from "../services/allocation-sandbox-provider.js";
 import { AccessDeniedError } from "../services/artifact-scope.js";
@@ -41,6 +42,7 @@ import {
 } from "../services/execution-environments-service.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
+import { EnvironmentCapacityError } from "../services/worker-capacity.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
 
 /**
@@ -96,8 +98,10 @@ function machine(
     env?: Record<string, string>;
   }> = [];
   const destroyed: string[] = [];
-  /** Creations and removals, in order. */
+  /** Creations, network switches and removals, in order. */
   const events: string[] = [];
+  /** Each widening asked of the machine, with the network it named. */
+  const widenings: Array<{ sandboxId: string; allow: readonly string[] }> = [];
   const uploads: Array<{
     sandboxId: string;
     files: Record<string, string>;
@@ -168,8 +172,29 @@ function machine(
     downloadFile: async () => "",
     gitClone: async () => {},
     gitCheckout: async () => {},
+    // A setup's network (ADR 0257): a fill's sandbox is widened to it for
+    // its command alone (ADR 0366).
+    widenEgress: async ({ sandboxId, egress }) => {
+      widenings.push({
+        sandboxId,
+        allow: egress.mode === "allowlist" ? egress.allow : ["*"],
+      });
+      events.push(`widen ${sandboxId}`);
+    },
+    narrowEgress: async ({ sandboxId }) => {
+      events.push(`narrow ${sandboxId}`);
+    },
   };
-  return { provider, created, commands, destroyed, events, uploads, behavior };
+  return {
+    provider,
+    created,
+    commands,
+    destroyed,
+    events,
+    uploads,
+    widenings,
+    behavior,
+  };
 }
 
 describeIf("Environment caches (ADR 0334)", () => {
@@ -220,8 +245,16 @@ describeIf("Environment caches (ADR 0334)", () => {
       defaultEnvironment: "review",
     });
 
-  /** Where the fake places an unpinned fill, and the sizes it was told. */
-  const fillPlacement: { on?: string; seen: Array<{ storageMb: number }> } = {
+  /**
+   * Where the fake places an unpinned fill, and the sizes it was told.
+   * `full` says a machine has no room for a fill now, as a host's
+   * placement does of one whose disk is spoken for.
+   */
+  const fillPlacement: {
+    on?: string;
+    seen: Array<{ storageMb: number }>;
+    full?: (node: string) => Promise<boolean>;
+  } = {
     seen: [],
   };
   const addMachine = async (
@@ -287,9 +320,11 @@ describeIf("Environment caches (ADR 0334)", () => {
       projectManager,
     );
     environments = new ExecutionEnvironmentsService(projectEnvironments, {
-      get: ({ requirements, workerNodeId, fill }) => {
+      get: async ({ requirements, workerNodeId, fill }) => {
         const entries = [...machines.values()];
         if (fill) fillPlacement.seen.push(fill);
+        if (fill && workerNodeId && (await fillPlacement.full?.(workerNodeId)))
+          throw new EnvironmentCapacityError(workerNodeId);
         const chosen = workerNodeId
           ? machines.get(workerNodeId)
           : fill && fillPlacement.on
@@ -302,7 +337,7 @@ describeIf("Environment caches (ADR 0334)", () => {
                     requirements,
                   ).compatible,
               );
-        if (!chosen) return undefined;
+        if (!chosen) return { kind: "absent" };
         const binding: EnvironmentRuntimeBinding = {
           descriptor: {
             ...descriptor,
@@ -313,7 +348,7 @@ describeIf("Environment caches (ADR 0334)", () => {
           workerLeaseToken: chosen.lease.token,
           sandboxProvider: chosen.fake.provider,
         };
-        return binding;
+        return { kind: "placed", binding };
       },
     });
     fillDeps = {
@@ -338,6 +373,7 @@ describeIf("Environment caches (ADR 0334)", () => {
   }, 120_000);
 
   beforeEach(async () => {
+    delete fillPlacement.full;
     await db!.deleteFrom("environment_cache_fills").execute();
     await db!.deleteFrom("environment_cache_requests").execute();
     for (const { fake } of machines.values()) {
@@ -353,6 +389,7 @@ describeIf("Environment caches (ADR 0334)", () => {
       fake.behavior.scanFinds = "";
       fake.events.length = 0;
       fake.uploads.length = 0;
+      fake.widenings.length = 0;
     }
   });
 
@@ -462,7 +499,8 @@ describeIf("Environment caches (ADR 0334)", () => {
     const generation = Number(filled?.generation);
 
     // The fill's own sandbox: the cache writable at its new generation and
-    // nothing else, on the setup's network as its own, the published
+    // nothing else, made on the Environment's own network and widened to
+    // the setup's for its command alone (ADR 0366), the published
     // program's command, no secrets, and removed before publishing.
     const fillSandbox = fake.created.find(
       (entry) => entry.opts.labels?.purpose === "cache-fill",
@@ -483,6 +521,8 @@ describeIf("Environment caches (ADR 0334)", () => {
     expect(helper?.opts.image).toBeUndefined();
     expect(fake.events).toEqual([
       `create ${fillSandbox?.id}`,
+      `widen ${fillSandbox?.id}`,
+      `narrow ${fillSandbox?.id}`,
       `destroy ${fillSandbox?.id}`,
       `create ${helper?.id}`,
       `destroy ${helper?.id}`,
@@ -496,8 +536,11 @@ describeIf("Environment caches (ADR 0334)", () => {
     ]);
     expect(fillSandbox?.opts.egress).toEqual({
       mode: "allowlist",
-      allow: ["registry.npmjs.org"],
+      allow: ["api.example.com"],
     });
+    expect(fake.widenings).toEqual([
+      { sandboxId: fillSandbox?.id, allow: ["registry.npmjs.org"] },
+    ]);
     expect(fillSandbox?.opts.image).toEqual({
       kind: "oci",
       reference: "node:22",
@@ -505,6 +548,28 @@ describeIf("Environment caches (ADR 0334)", () => {
     const ran = fake.commands.filter(
       (command) => command.sandboxId === fillSandbox?.id,
     );
+    // The base was there before the network widened, and the command ran
+    // only while it was wide. This host serves its sandboxes no gateway,
+    // so the base was uploaded, in parts.
+    const order = fake.commands
+      .filter((command) => command.sandboxId === fillSandbox?.id)
+      .map((command) =>
+        command.command === FILL
+          ? "fill"
+          : command.command.includes("git checkout -q -f --detach")
+            ? "base"
+            : "other",
+      );
+    expect(order.indexOf("base")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("base")).toBeLessThan(order.indexOf("fill"));
+    const seeded = fake.uploads.filter(
+      (upload) => upload.sandboxId === fillSandbox?.id,
+    );
+    expect(seeded.length).toBeGreaterThan(0);
+    for (const upload of seeded)
+      expect(Object.keys(upload.files)).toEqual([
+        expect.stringMatching(/^seed-.*\.pack\.b64\.\d{6}$/),
+      ]);
     // Only the secrets the setup names, never in a command line.
     expect(ran.find((command) => command.command === FILL)?.env).toEqual({
       NPM_TOKEN: TOKEN,
@@ -993,6 +1058,200 @@ describeIf("Environment caches (ADR 0334)", () => {
     ).toBe("released");
   });
 
+  /** The Allocations rooted at a fill that still hold its machine. */
+  const heldBy = async (fillId: string) =>
+    (
+      await db!
+        .selectFrom("execution_allocations")
+        .select("id")
+        .where("root_workload_id", "=", fillId)
+        .where("status", "in", ["active", "stopped"])
+        .execute()
+    ).map((row) => row.id);
+
+  /**
+   * What a machine's quiet reading stands on (ADR 0361): every Allocation
+   * whose room was not given back yet is one that is still held. A
+   * released one waits for the machine's cleanup, which is run here.
+   */
+  const holdsOnlyWhatIsLive = async (on: {
+    lease: { id: string; token: string };
+    fake: { provider: SandboxProvider };
+  }) => {
+    await cleanupWorkerAllocations({
+      db: db!,
+      workerNode: on.lease,
+      provider: on.fake.provider,
+    });
+    const rows = await db!
+      .selectFrom("execution_allocations")
+      .select(["status", "capacity_released_at"])
+      .where("worker_node_id", "=", on.lease.id)
+      .execute();
+    return (
+      rows.filter((row) => row.capacity_released_at === null).length ===
+      rows.filter((row) => row.status !== "released").length
+    );
+  };
+
+  it("ends a fill that fails on its second attempt holding nothing, though its first attempt left an Allocation (ADR 0366)", async () => {
+    const entry = await addMachine("second-fails");
+    const { lease, fake } = entry;
+    await workspace(lease.id);
+    const [queued] = await rowsOf(lease.id);
+    const fillId = queued?.id ?? "";
+    // The first attempt is held inside its fill command, its Allocation
+    // active, on a replica that never renews its claim in time.
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let entered = () => {};
+    const inCommand = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let commands = 0;
+    fake.behavior.duringFill = async () => {
+      commands += 1;
+      if (commands > 1) return;
+      entered();
+      await gate;
+    };
+    const stalled = new CacheFillsService({
+      ...fillDeps,
+      claimRenewMs: 60 * 60_000,
+    });
+    await stalled.dispatch();
+    await inCommand;
+    const first = await heldBy(fillId);
+    expect(first).toHaveLength(1);
+
+    // Its claim lapses. Another replica takes the fill, and its attempt
+    // fails: its command exits 1.
+    await db!
+      .updateTable("environment_cache_fills")
+      .set({ claimed_until: sql<Date>`now() - interval '1 minute'` })
+      .where("id", "=", fillId)
+      .execute();
+    fake.behavior.fillExit = 1;
+    await fillAll();
+    expect(commands).toBe(2);
+    const [failed] = await rowsOf(lease.id);
+    expect(failed).toMatchObject({
+      id: fillId,
+      status: "failed",
+      attempts: 2,
+      error: expect.stringContaining("The fill command exited 1"),
+    });
+    // Nothing rooted at the fill holds the machine: not the Allocation the
+    // first attempt left, which is still inside its command, nor the
+    // second's own.
+    expect(await heldBy(fillId)).toEqual([]);
+    expect(await holdsOnlyWhatIsLive(entry)).toBe(true);
+
+    // The first attempt wakes into a fill that ended: it publishes nothing
+    // and holds nothing.
+    open();
+    await stalled.drain();
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      id: fillId,
+      status: "failed",
+    });
+    expect(await heldBy(fillId)).toEqual([]);
+    expect(await holdsOnlyWhatIsLive(entry)).toBe(true);
+  });
+
+  it("gives back what a dead attempt reserved before its retry asks for room, and when a fill ends waiting (ADR 0366)", async () => {
+    const { lease } = await addMachine("reserved");
+    // A replica's run took a fill and stopped, leaving its Allocation with
+    // the fill's reservation on the machine.
+    const left = async (generation: string) => {
+      const [row] = await db!
+        .insertInto("environment_cache_fills")
+        .values({
+          tenant_id: tenantId,
+          project_id: projectId,
+          environment_name: "review",
+          cache_name: "pnpm",
+          worker_node_id: lease.id,
+          commit_sha: published,
+          reason: "requested",
+          status: "running",
+          attempts: 1,
+          generation,
+          claimed_until: sql<Date>`now() - interval '1 minute'`,
+        })
+        .returning("id")
+        .execute();
+      await allocations().create({
+        identity: ada,
+        projectId,
+        environmentName: "review",
+        workloadKind: "agent",
+        rootWorkloadId: row?.id ?? "",
+        workerNodeId: lease.id,
+        policy: {
+          binding: descriptor,
+          requirements: { workload: "agent" },
+          sandbox: {
+            fill: {
+              name: "pnpm",
+              path: "~/.pnpm-store",
+              key: key(Number(generation)),
+              sizeMb: 4,
+            },
+          },
+        },
+      });
+      return row?.id ?? "";
+    };
+    const fillId = await left("902");
+    // The machine has room for one fill: placement refuses another while
+    // any fill's Allocation is live there.
+    fillPlacement.full = async (node) =>
+      (
+        await db!
+          .selectFrom("execution_allocations")
+          .select("id")
+          .where("worker_node_id", "=", node)
+          .where("status", "=", "active")
+          .where(sql<boolean>`policy_snapshot->'sandbox'->'fill' IS NOT NULL`)
+          .execute()
+      ).length > 0;
+    expect(await fillPlacement.full(lease.id)).toBe(true);
+    // The retry is not kept out by its own dead attempt.
+    await fillAll();
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      id: fillId,
+      status: "succeeded",
+      attempts: 2,
+    });
+    expect(await heldBy(fillId)).toEqual([]);
+
+    // A fill that went back to the queue and waits out its limit ends
+    // holding nothing, whatever a run left before it was requeued.
+    await db!.deleteFrom("environment_cache_fills").execute();
+    const waiting = await left("903");
+    await db!
+      .updateTable("environment_cache_fills")
+      .set({
+        status: "queued",
+        claimed_until: null,
+        queued_at: sql<Date>`now() - interval '61 minutes'`,
+        retry_at: sql<Date>`now() + interval '1 hour'`,
+      })
+      .where("id", "=", waiting)
+      .execute();
+    expect(await heldBy(waiting)).toHaveLength(1);
+    await fillAll();
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      id: waiting,
+      status: "failed",
+      error: expect.stringContaining("Waited 60 minutes"),
+    });
+    expect(await heldBy(waiting)).toEqual([]);
+  });
+
   it("forgets a copy its machine lost and fills the machine again, telling the agent", async () => {
     const { lease, fake } = await addMachine("j");
     await workspace(lease.id);
@@ -1467,8 +1726,14 @@ describeIf("Environment caches (ADR 0334)", () => {
       kind: "oci",
       reference: "node:22",
     });
+    // Its own network as the live revision declares it, and the live
+    // revision's setup network for its command, never main's.
     expect(fillSandbox?.opts.egress).toEqual({
       mode: "allowlist",
+      allow: ["api.example.com"],
+    });
+    expect(fake.widenings.at(-1)).toEqual({
+      sandboxId: fillSandbox?.id,
       allow: ["registry.npmjs.org"],
     });
   });

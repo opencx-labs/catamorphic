@@ -6,6 +6,7 @@ import {
   cacheVolumeKey,
   dockerfileDigest,
   dockerfileImageReference,
+  measureDisk,
   volumeKey,
 } from "@catamorphic/sandbox";
 import { afterEach, describe, expect, it } from "vitest";
@@ -937,9 +938,14 @@ describe("ContainerSandboxProvider without Docker", () => {
       const unseen = await setup(undefined, {
         dockerRootDir: "/var/lib/docker-not-here",
       });
-      expect(await unseen.provider().disk.paths()).toEqual([
-        unseen.stateDirectory,
-      ]);
+      // A machine that has written nothing yet: its state folder is there
+      // to measure all the same, so its first offer reports its disk.
+      fs.rmSync(unseen.stateDirectory, { recursive: true, force: true });
+      const paths = await unseen.provider().disk.paths();
+      expect(paths).toEqual([unseen.stateDirectory]);
+      expect(measureDisk({ paths })).toMatchObject({
+        path: unseen.stateDirectory,
+      });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

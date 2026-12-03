@@ -10,7 +10,11 @@ import {
 import { FsBackend } from "./fs-backend.js";
 import { closeObjectReaders } from "./git-objects.js";
 import { fetchRemote, push } from "./git-sync.js";
-import { discoverLocalFolder, nativeGit } from "./native-git.js";
+import {
+  discoverLocalFolder,
+  initManagedRepository,
+  nativeGit,
+} from "./native-git.js";
 import { NativeProjectRepo } from "./native-project-repo.js";
 import { cloneFromRemote } from "./network.js";
 import {
@@ -126,6 +130,24 @@ async function resetSessionCheckout(repoPath: string, commit: string) {
 
 /** How long writing a large repository's files into a copy may take. */
 const CHECKOUT_TIMEOUT_MS = 30 * 60_000;
+
+/** A commit that the project's published `main` does not reach. */
+export class CommitNotPublishedError extends Error {
+  constructor(commit: string) {
+    super(
+      `Commit ${commit.slice(0, 12)} is not in the history of this project's main`,
+    );
+    this.name = "CommitNotPublishedError";
+  }
+}
+
+/** A repository that reads one published commit; see {@link ProjectManager.openPublishedCommit}. */
+export interface PublishedCommit {
+  /** The bare repository, on this machine. */
+  repoPath: string;
+  /** Remove it. Safe to call again. */
+  dispose(): Promise<void>;
+}
 
 export class ProjectManager {
   /** Origin objects this process has read; safe to lose. */
@@ -396,6 +418,72 @@ export class ProjectManager {
       return repo;
     } catch (error) {
       await cleanup();
+      throw error;
+    }
+  }
+
+  /**
+   * A repository made for the caller that reads one commit of the project's
+   * published `main` and holds no files (ADR 0366): bare, in the temp
+   * folder, borrowing the origin's objects where they are on this machine,
+   * as a session's copy and the project's mirror do, and removed on
+   * disposal. A commit is served or packed from it without a working tree
+   * ever being checked out. The commit must be in the history of the
+   * origin's `main`: the origin also holds other chats' checkpoints and
+   * members' drafts, and none of those is the project's to hand out,
+   * whatever commit a caller names. Where the origin's recorded history
+   * ends, the walk ends: a commit not found by then is refused like any
+   * other that `main` does not reach.
+   */
+  async openPublishedCommit(args: {
+    tenantId: string;
+    projectId: string;
+    commit: string;
+  }): Promise<PublishedCommit> {
+    const remote = this.remote;
+    if (!remote)
+      throw new Error("A published commit requires durable project storage");
+    assertObjectId(args.commit);
+    const directory = await fs.mkdtemp(path.join(tmpdir(), "work-published-"));
+    const dispose = () => fs.rm(directory, { recursive: true, force: true });
+    try {
+      await initManagedRepository({
+        path: directory,
+        bare: true,
+        objectFormat: args.commit.length === 64 ? "sha256" : "sha1",
+      });
+      const main = await remote.withOrigin(
+        args.tenantId,
+        args.projectId,
+        async (origin) => {
+          const tip = await origin.resolveRef("refs/heads/main");
+          if (tip)
+            await origin.send({
+              repoPath: directory,
+              commit: tip,
+              borrow: true,
+            });
+          return tip;
+        },
+      );
+      const published =
+        main !== null &&
+        (main === args.commit ||
+          (await nativeGit(directory, [
+            "merge-base",
+            "--is-ancestor",
+            args.commit,
+            main,
+          ]).then(
+            () => true,
+            // Not an ancestor, not a commit, or not found before the
+            // recorded history ended: none of them is `main`'s.
+            () => false,
+          )));
+      if (!published) throw new CommitNotPublishedError(args.commit);
+      return { repoPath: directory, dispose };
+    } catch (error) {
+      await dispose();
       throw error;
     }
   }

@@ -601,6 +601,15 @@ export class WorkWorkerRegistry {
   }
 
   /**
+   * A machine's install says it reached the server, with its enrollment
+   * code, before it installs anything (ADR 0369). It consumes nothing and
+   * answers nothing: see {@link MachineStore.hello}.
+   */
+  hello(args: { code: string }): Promise<void> {
+    return this.machines.hello(args);
+  }
+
+  /**
    * Worker: exchange a one-time code for a machine credential, registering
    * the public key its operations will be sealed to (ADR 0207).
    */
@@ -895,16 +904,22 @@ export class WorkWorkerRegistry {
       description: `Run on worker ${args.name}`,
       trust: "managed",
       isolation: args.offer.isolation,
-      // Workflow runs carry project secrets; they stay on the control plane.
-      workloads: ["agent"],
+      workloads: [...WORKER_WORKLOADS],
       agentTopologies: ["controller"],
       capabilities: [
         "network.egress",
         ...args.offer.capabilities.filter(
-          (capability) => capability !== MACHINE_CAPABILITIES.disk,
+          (capability) =>
+            capability !== MACHINE_CAPABILITIES.disk &&
+            capability !== MACHINE_CAPABILITIES.diskPending,
         ),
-        // It reports its disk, so admission reserves storage here (ADR 0336).
-        ...(args.offer.disk ? [MACHINE_CAPABILITIES.disk] : []),
+        // It reports its disk, so admission reserves storage here (ADR
+        // 0336); or it will, with its first measurement (ADR 0369).
+        ...(args.offer.disk
+          ? [MACHINE_CAPABILITIES.disk]
+          : args.offer.capabilities.includes(MACHINE_CAPABILITIES.diskPending)
+            ? [MACHINE_CAPABILITIES.diskPending]
+            : []),
       ],
       resources: {
         ...(args.offer.capacity.cpuMillis
@@ -1270,7 +1285,8 @@ export class WorkWorkerRegistry {
    * Operator: end a worker's authority now. Its credential, any rotated one
    * still pending, and its key stop working. A machine enrolled by hand is
    * known no more; one the machines hook made is destroyed by the next
-   * pass, and made again if the plan still names it.
+   * pass, and made again if the plan still names it, whether or not its
+   * worker ever enrolled.
    */
   async revoke(args: { name: string }): Promise<boolean> {
     const row = await this.deps.db.transaction().execute(async (trx) => {
@@ -1313,7 +1329,20 @@ export class WorkWorkerRegistry {
         await this.machines.forget({ name, transaction: trx });
       return worker;
     });
-    if (!row) return false;
+    if (!row) {
+      // A machine the hook made whose worker never enrolled has no
+      // authority to end: it is taken out of service all the same, so the
+      // next pass destroys it and the plan makes it again (ADR 0369).
+      const machine = await this.machines.row({ name: args.name });
+      if (!machine?.managed || machine.phase !== "starting") return false;
+      // Created and never connected: the machine made in its place knows.
+      if (machine.ref !== null && machine.unconnected_noted_at === null)
+        await this.machines.unconnected({
+          name: args.name,
+          notice: machine.notice,
+        });
+      return this.retireMachine({ name: args.name });
+    }
     await this.retireRevoked({ name: args.name, nodeId: row.node_id });
     return true;
   }
@@ -1552,6 +1581,47 @@ export class WorkWorkerRegistry {
   }
 
   /**
+   * A machine someone stopped on its platform is started again (ADR 0369):
+   * it becomes `resuming` as it is, keeping its worker, its credential and
+   * every Allocation it holds, as after a reboot, and takes no new work
+   * until its worker connects. Under its node's row lock, and only while
+   * its worker is still not connected: one that called again meanwhile is
+   * running after all. False when it was kept as it is.
+   */
+  async resumeStoppedOutside(args: {
+    name: string;
+    at: string;
+  }): Promise<boolean> {
+    const nodeId = `${WORKER_NODE_PREFIX}${args.name}`;
+    return this.deps.db.transaction().execute(async (trx) => {
+      const node = await trx
+        .selectFrom("worker_nodes")
+        .select(sql<boolean>`enabled AND lease_expires_at > now()`.as("live"))
+        .where("id", "=", nodeId)
+        .where("tenant_id", "=", this.deps.tenantId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!node || node.live) return false;
+      const moved = await this.machines.setPhase({
+        name: args.name,
+        phase: "resuming",
+        from: ["running"],
+        at: args.at,
+        transaction: trx,
+      });
+      if (!moved) return false;
+      await trx
+        .updateTable("worker_nodes")
+        .set({ admission_revision: null })
+        .where("id", "=", nodeId)
+        .where("tenant_id", "=", this.deps.tenantId)
+        .where("authority_id", "=", this.deps.authorityId)
+        .execute();
+      return true;
+    });
+  }
+
+  /**
    * Allocations still holding a machine's capacity that are in use: live
    * workspaces, and ones given back whose sandboxes are not destroyed yet.
    * Stopped workspaces (ADR 0361) are kept, not in use.
@@ -1753,6 +1823,14 @@ function sameHash(expected: string, actual: string): boolean {
   const b = Buffer.from(actual, "hex");
   return a.length === b.length && timingSafeEqual(a, b);
 }
+
+/**
+ * The kinds of work a worker takes. Workflow runs carry project secrets;
+ * they stay on the control plane. Placement reads this too (ADR 0369): a
+ * machine the host makes is a worker, so it can come only for these.
+ */
+export const WORKER_WORKLOADS: readonly EnvironmentBinding["workloads"][number][] =
+  ["agent"];
 
 export function isWorkerNode(nodeId: string): boolean {
   return nodeId.startsWith(WORKER_NODE_PREFIX);

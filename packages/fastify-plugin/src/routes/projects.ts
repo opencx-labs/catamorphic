@@ -81,6 +81,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "GET",
     url: "/projects",
+    config: { setup: true },
     schema: {
       querystring: PaginationQuerySchema,
       response: { 200: ListSchema(ProjectSchema) },
@@ -99,6 +100,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "GET",
     url: "/projects/:projectId",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       response: {

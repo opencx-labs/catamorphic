@@ -56,6 +56,17 @@ for (const dir of ["/usr/bin", "/bin"]) {
   }
 }
 
+/** The same machine with neither curl nor wget: a bare baked image. */
+const bare = path.join(root, "bare");
+fs.mkdirSync(bare);
+for (const name of fs.readdirSync(system)) {
+  if (/^(curl|wget)$/.test(name)) continue;
+  fs.symlinkSync(
+    fs.readlinkSync(path.join(system, name)),
+    path.join(bare, name),
+  );
+}
+
 function write(name: string, content: string): string {
   const file = path.join(root, name);
   fs.writeFileSync(file, content, { mode: 0o755 });
@@ -114,6 +125,10 @@ describe("the worker install script", () => {
     script?: string;
     /** Root's Docker configuration directory, for `--registry ecr`. */
     dockerConfig?: string;
+    /** The machine has no route to the Work server. */
+    withoutRoute?: boolean;
+    /** The image has no curl: only wget, or neither. */
+    onlyTool?: "wget" | "none";
   }): {
     status: number | null;
     stdout: string;
@@ -151,9 +166,15 @@ describe("the worker install script", () => {
     else fs.writeFileSync(path.join(stubs, "docker"), docker, { mode: 0o755 });
     // Downloads write what the URL serves to the -o file; Docker's install
     // script installs the docker stub.
+    if (args.withoutRoute)
+      fs.writeFileSync(path.join(args.state, "no-route"), "");
     stub(
       "curl",
       [
+        // The hello answers nothing; with no route, curl fails to connect.
+        'case "$*" in',
+        '  */api/workers/hello*) [ ! -f "$STUB_STATE/no-route" ] || exit 7; exit 0 ;;',
+        "esac",
         'out=""',
         'while [ "$#" -gt 0 ]; do',
         '  if [ "$1" = "-o" ]; then out=$2; shift; fi',
@@ -188,11 +209,16 @@ describe("the worker install script", () => {
       "sleep",
     ])
       stub(name);
+    if (args.onlyTool) {
+      fs.rmSync(path.join(stubs, "curl"), { force: true });
+      fs.rmSync(path.join(stubs, "wget"), { force: true });
+      if (args.onlyTool === "wget") stub("wget");
+    }
     const file = args.script ?? write("run.sh", workerInstallScript(target));
     const result = spawnSync(shell, [file, ...args.argv], {
       encoding: "utf8",
       env: {
-        PATH: `${stubs}:${system}`,
+        PATH: `${stubs}:${args.onlyTool ? bare : system}`,
         STUB_LOG: log,
         STUB_STATE: args.state,
         FAKE_UID: String(args.uid ?? 0),
@@ -237,7 +263,12 @@ describe("the worker install script", () => {
     expect(first.log).toContain(`chmod 0700 ${dataDir}`);
     expect(first.log).toContain(`docker pull ${target.image}`);
     // Docker is present: nothing installs it.
-    expect(first.log.some((call) => call.startsWith("curl"))).toBe(false);
+    expect(
+      first.log.filter(
+        (call) =>
+          call.startsWith("curl") && !call.includes("/api/workers/hello"),
+      ),
+    ).toEqual([]);
     const kvm = usableKvm();
     const runCall = first.log.find((call) => call.startsWith("docker run"));
     expect(runCall).toBeDefined();
@@ -468,7 +499,9 @@ describe("the worker install script", () => {
     });
     expect(installed.stderr).toBe("");
     expect(installed.status).toBe(0);
-    const download = installed.log.find((call) => call.startsWith("curl"));
+    const download = installed.log.find(
+      (call) => call.startsWith("curl") && !call.includes("/api/workers/hello"),
+    );
     expect(download).toContain("https://get.docker.com -o ");
     expect(installed.stdout).toContain(
       "Waiting for another package installation to finish",
@@ -479,6 +512,78 @@ describe("the worker install script", () => {
     ]);
     // The script ran and Docker is there.
     expect(installed.log).toContain(`docker pull ${target.image}`);
+  });
+
+  it("says hello to the server with its code before it installs anything (ADR 0369)", () => {
+    const state = fs.mkdtempSync(path.join(root, "hello-"));
+    const installed = run({
+      argv: ["--code", "wke_hello-1", "--data-dir", path.join(state, "data")],
+      state,
+      withoutDocker: true,
+    });
+    expect(installed.status).toBe(0);
+    // The first thing it does on the machine's network, before Docker's
+    // install script is fetched or any package is installed.
+    const network = installed.log.filter(
+      (call) => call.startsWith("curl") || call.startsWith("apt-get"),
+    );
+    expect(network[0]).toBe(
+      `curl -fsS --max-time 20 -X POST -H content-type: application/json --data {"code":"wke_hello-1"} ${target.controlPlaneUrl}/api/workers/hello`,
+    );
+    expect(network.length).toBeGreaterThan(1);
+    expect(installed.stdout).not.toContain("Could not reach");
+  });
+
+  it("goes on installing, and says so on the machine, when the server cannot be reached", () => {
+    const state = fs.mkdtempSync(path.join(root, "no-route-"));
+    const installed = run({
+      argv: ["--code", "wke_x", "--data-dir", path.join(state, "data")],
+      state,
+      withoutRoute: true,
+    });
+    expect(installed.status).toBe(0);
+    expect(installed.stdout).toContain(
+      `Could not reach ${target.controlPlaneUrl} from this machine`,
+    );
+    // The worker is started all the same: its own retries connect it once
+    // the route is there.
+    expect(installed.log.some((call) => call.startsWith("docker run "))).toBe(
+      true,
+    );
+    // An image with wget and no curl says hello with wget.
+    const wgetState = fs.mkdtempSync(path.join(root, "wget-"));
+    const withWget = run({
+      argv: ["--code", "wke_w", "--data-dir", path.join(wgetState, "data")],
+      state: wgetState,
+      onlyTool: "wget",
+    });
+    expect(withWget.status).toBe(0);
+    expect(withWget.log).toContain(
+      `wget -q -T 20 -O /dev/null --header content-type: application/json --post-data {"code":"wke_w"} ${target.controlPlaneUrl}/api/workers/hello`,
+    );
+    // One with neither says so, where a person reading its boot log sees
+    // it, and installs all the same.
+    const bareState = fs.mkdtempSync(path.join(root, "bare-"));
+    const withNeither = run({
+      argv: ["--code", "wke_n", "--data-dir", path.join(bareState, "data")],
+      state: bareState,
+      onlyTool: "none",
+    });
+    expect(withNeither.status).toBe(0);
+    expect(withNeither.stdout).toContain(
+      `This machine has neither curl nor wget, so it could not tell ${target.controlPlaneUrl} that it started`,
+    );
+    expect(withNeither.log.some((call) => call.startsWith("docker run "))).toBe(
+      true,
+    );
+    // A code that is not one of Work's is never put into the request.
+    const odd = run({
+      argv: ["--code", 'x"y$(z)', "--data-dir", path.join(state, "odd")],
+      state: fs.mkdtempSync(path.join(root, "odd-")),
+    });
+    expect(odd.log.some((call) => call.includes("/api/workers/hello"))).toBe(
+      false,
+    );
   });
 
   it("gives up waiting for apt after ten minutes", () => {

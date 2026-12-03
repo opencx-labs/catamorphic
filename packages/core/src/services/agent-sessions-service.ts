@@ -142,7 +142,10 @@ import {
   type AgentDefinition,
   AgentDefinitionsService,
   type AgentDelegationPolicy,
+  type CommittedAgentSource,
+  committedAgentEntry,
   formatProjectAgentId,
+  parseCommittedAgentSource,
   parseProjectAgentId,
 } from "./agent-definitions-service.js";
 import {
@@ -179,7 +182,10 @@ import {
   type RegisteredCodingAgent,
 } from "./coding-agent-registry.js";
 import type { ConnectionAdmissionService } from "./connection-admission.js";
-import type { ConnectionCapabilityGrantsService } from "./connection-capability-grants.js";
+import type {
+  ConnectionCapabilityGrantsService,
+  ModelGrantFence,
+} from "./connection-capability-grants.js";
 import type { ModelApi } from "./connection-providers.js";
 import {
   connectionMcpServerName,
@@ -245,11 +251,7 @@ import {
   readProgramFile,
   withProgram,
 } from "./program-reader.js";
-import {
-  DEFAULT_CHECKOUT_COMMAND,
-  DEFAULT_CHECKOUT_TIMEOUT_MINUTES,
-  DEFAULT_SETUP_TIMEOUT_MINUTES,
-} from "./project-environments-service.js";
+import { DEFAULT_SETUP_TIMEOUT_MINUTES } from "./project-environments-service.js";
 import { requireTenantProject } from "./projects-service.js";
 import {
   NothingToProposeError,
@@ -265,15 +267,14 @@ import {
   takeReplicaClaim,
   withReplicaClaim,
 } from "./replica-claims.js";
+import { toJson } from "./run-coordinator.js";
 import {
-  checkoutSandboxBase,
   configureSandboxGateway,
   removeSandboxGateway,
   removeSessionCredentials,
   SESSION_DIRECTORY,
   sandboxGrantDirectory,
   sandboxProjectDirectory,
-  seedSandboxBase,
   seedSandboxRepository,
 } from "./sandbox-git.js";
 import {
@@ -448,6 +449,12 @@ import type {
 } from "./waited-events.js";
 import { PollPacer, type WorkWakeups } from "./work-wakeups.js";
 import { EnvironmentCapacityError } from "./worker-capacity.js";
+import {
+  CHECKOUT_NEEDS_GATEWAY,
+  type CheckoutGateway,
+  deliverSandboxBase,
+  fetchSandboxBase,
+} from "./workspace-base.js";
 import type { WorkspaceCheckoutsService } from "./workspace-checkouts.js";
 import {
   type PendingSessionEvent,
@@ -1704,6 +1711,14 @@ export class AgentSessionsService {
    * for its host tools and the host's after-turn hook (never persisted).
    */
   private readonly workingDirectories = new Map<string, string>();
+  /**
+   * Replica memory (a): the agent each turn's running attempt started with
+   * (ADR 0367), read once per attempt here from what the attempt keeps.
+   */
+  private readonly attemptAgents = new Map<
+    string,
+    { attemptId: string; agent: Promise<RegisteredCodingAgent> }
+  >();
   private readonly plugins?: PluginsService;
   private readonly pluginResolver?: PluginResolver;
   private readonly onTurnSettled?: AgentSessionsDeps["onTurnSettled"];
@@ -1740,51 +1755,76 @@ export class AgentSessionsService {
 
   /**
    * Stop this process's turns before its machine goes away (ADRs 0190,
-   * 0198). It claims no more. A turn whose runner lives in a sandbox that
-   * outlives this process (on a worker or a member's machine) is handed
-   * back at once and continues where another replica claims it; the rest
-   * are asked to stop and settle here within `timeoutMs` (default 15 s).
+   * 0198, 0367). It claims no more. A turn whose runner lives in a sandbox
+   * that outlives this process (on a worker or a member's machine) keeps
+   * being served while the rest settle and `serveUntil` is pending, then
+   * is handed back at a moment with no tool call in flight and continues
+   * where another replica claims it; one still preparing on such a
+   * workspace is handed back at once. The rest are asked to stop and
+   * settle here. All of it within `timeoutMs` (default 15 s): what is
+   * still held then is handed back, never left for its lease to lapse.
    * `handBack: "all"` is for a host that starts again (a desktop
-   * restarting to update, ADR 0246): every turn is handed back, and the
-   * next process continues one whose runner went with this one, as after
-   * a crash (ADR 0198).
+   * restarting to update, ADR 0246): every turn is handed back at once,
+   * with no time served (nobody could take it meanwhile, and a restart
+   * never waits on work), and the next process continues one whose runner
+   * went with this one, as after a crash (ADR 0198).
    */
   async stopLocalTurns(
-    input: { timeoutMs?: number; handBack?: "reattachable" | "all" } = {},
+    input: {
+      timeoutMs?: number;
+      handBack?: "reattachable" | "all";
+      /**
+       * Something this process finishes while it still answers its turns
+       * (open model calls, ADR 0367): turns are not handed back before it.
+       */
+      serveUntil?: Promise<unknown>;
+    } = {},
   ): Promise<void> {
     this.stoppingTurns = true;
     const localNode = this.workerNode?.id;
-    const remoteAllocations = new Set(
-      (
-        await this.db
-          .selectFrom("execution_allocations")
-          .leftJoin(
-            "worker_nodes",
-            "worker_nodes.id",
-            "execution_allocations.worker_node_id",
-          )
-          .select("execution_allocations.id")
-          .where("execution_allocations.status", "=", "active")
-          .where((eb) =>
-            eb.or([
-              eb("worker_nodes.remote", "is not", null),
-              eb.and([
-                eb("execution_allocations.worker_node_id", "is", null),
-                eb("execution_allocations.binding_id", "like", "client:%"),
-              ]),
-            ]),
-          )
-          .execute()
-          .catch(() => [])
-      ).map((row) => row.id),
+    const remote = await this.db
+      .selectFrom("execution_allocations")
+      .leftJoin(
+        "worker_nodes",
+        "worker_nodes.id",
+        "execution_allocations.worker_node_id",
+      )
+      .leftJoin(
+        "agent_sessions",
+        "agent_sessions.allocation_id",
+        "execution_allocations.id",
+      )
+      .select(["execution_allocations.id", "agent_sessions.id as sessionId"])
+      .where("execution_allocations.status", "=", "active")
+      .where((eb) =>
+        eb.or([
+          eb("worker_nodes.remote", "is not", null),
+          eb.and([
+            eb("execution_allocations.worker_node_id", "is", null),
+            eb("execution_allocations.binding_id", "like", "client:%"),
+          ]),
+        ]),
+      )
+      .execute()
+      .catch(() => []);
+    const remoteAllocations = new Set(remote.map((row) => row.id));
+    // Sessions whose workspace is on such a machine: a turn of theirs that
+    // is still preparing has no runner yet to name it.
+    const remoteSessions = new Set(
+      remote.flatMap((row) => (row.sessionId ? [row.sessionId] : [])),
     );
     await this.engine.stop({
       timeoutMs: input.timeoutMs ?? 15_000,
-      handBack: (location) =>
+      handBack: ({ sessionId, location }) =>
         input.handBack === "all" ||
-        (location?.kind === "sandbox_process" &&
-          remoteAllocations.has(location.allocationId) &&
-          localNode !== undefined),
+        (localNode !== undefined &&
+          (location
+            ? location.kind === "sandbox_process" &&
+              remoteAllocations.has(location.allocationId)
+            : remoteSessions.has(sessionId))),
+      // Only where another process can take a turn while this one stops.
+      serve: input.handBack !== "all",
+      ...(input.serveUntil ? { serveUntil: input.serveUntil } : {}),
     });
     this.feed.close();
   }
@@ -6467,6 +6507,7 @@ export class AgentSessionsService {
       released: ({ sessionId, turnId }) => {
         this.stopGrantRenewal(sessionId);
         this.workingDirectories.delete(turnId);
+        this.attemptAgents.delete(turnId);
       },
       // A turn whose agent was removed while it ran ends saying so.
       failureOf: (error) =>
@@ -6827,10 +6868,11 @@ export class AgentSessionsService {
     answerTripMs?: number;
     stopWaiting: AbortSignal;
   }): Promise<HostToolResult> {
-    const agent = await this.resolveAgent(
-      input.session.agent_id,
-      input.session.project_id,
-    );
+    const agent = await this.attemptAgent({
+      session: input.session,
+      turnId: input.turn.id,
+      attemptId: input.attempt.id,
+    });
     // A harness whose client gives a tool call up after its own timeout
     // loses the answer of a wait that outlasts it: every wait in the tool
     // ends before then, as it ends when something reaches the chat (ADRs
@@ -6991,7 +7033,6 @@ export class AgentSessionsService {
     session: SessionRow;
     turn: Turn;
     attempt: Attempt;
-    leaseToken: string;
     location: Extract<RunnerLocation, { kind: "sandbox_process" }>;
   }): Promise<RunnerChannel | undefined> {
     const allocation = await this.executionAllocations.get({
@@ -7049,13 +7090,14 @@ export class AgentSessionsService {
         modelTurn: {
           turnId: input.turn.id,
           attemptId: input.attempt.id,
-          leaseToken: input.leaseToken,
         },
       };
-      // The runner survived its holder, but its old model grant did not.
-      // Refresh the exact new claim before answering or reading it again.
-      await this.configureSandboxGateway(grantInput);
-      this.startGrantRenewal(grantInput);
+      // The runner survived its holder and so did its attempt's model
+      // grant (ADR 0367): nothing is issued before it is read again. Only
+      // a holder renews, so this one starts, at once and unawaited: a turn
+      // whose holders change more often than grants are renewed still
+      // gets its next one before the last runs out.
+      this.startGrantRenewal(grantInput, { now: true });
       await this.keepConnectionGrants(input.session.id);
     }
     return sandboxChannel({ provider, location: input.location });
@@ -7073,7 +7115,6 @@ export class AgentSessionsService {
     session: SessionRow;
     turn: Turn;
     attempt: Attempt;
-    leaseToken: string;
     signal: AbortSignal;
   }): Promise<PreparedAttempt> {
     const { identity, turn } = input;
@@ -7091,7 +7132,17 @@ export class AgentSessionsService {
       attemptId: input.attempt.id,
     });
     await phases.begin({ allocationId: session.allocation_id });
-    const agent = await this.resolveAgent(session.agent_id, projectId);
+    const { agent, source: agentSource } = await this.resolveAgentSource({
+      agentId: session.agent_id,
+      projectId,
+    });
+    // The attempt runs with this definition to its end (ADR 0367), on
+    // whichever host holds its turn.
+    await this.db
+      .updateTable("agent_turn_attempts")
+      .set({ agent_source: agentSource ? toJson(agentSource) : null })
+      .where("id", "=", input.attempt.id)
+      .execute();
     await this.resumeDelegation({ session, turn });
     const runtime = await this.resolveExecutionRuntime(
       identity,
@@ -7336,7 +7387,6 @@ export class AgentSessionsService {
         modelTurn: {
           turnId: turn.id,
           attemptId: input.attempt.id,
-          leaseToken: input.leaseToken,
         },
         provider,
         sandboxProviderId: wanted.build,
@@ -7593,7 +7643,6 @@ export class AgentSessionsService {
           modelTurn: {
             turnId: turn.id,
             attemptId: input.attempt.id,
-            leaseToken: input.leaseToken,
           },
           provider: runtime.provider,
           sandboxProviderId,
@@ -7826,7 +7875,6 @@ export class AgentSessionsService {
             modelTurn: {
               turnId: turn.id,
               attemptId: input.attempt.id,
-              leaseToken: input.leaseToken,
             },
             provider: runtime.provider,
             sandboxProviderId,
@@ -7911,6 +7959,10 @@ export class AgentSessionsService {
         if (changed) break;
       }
     } else await prepareWorkspace();
+    // Handed back meanwhile (a stopping holder, a lost lease): what follows
+    // issues the attempt's connection grants, ending the ones before, and
+    // the next holder prepares the same attempt and issues its own.
+    input.signal.throwIfAborted();
 
     const workingDirectory = workspace.workingDirectory;
     this.workingDirectories.set(turn.id, workingDirectory);
@@ -7991,6 +8043,9 @@ export class AgentSessionsService {
         ownPolicies,
         callerLayers ? { ...callerLayers } : undefined,
       ) ?? {};
+    // Handed back meanwhile: issuing this attempt's connection grants ends
+    // the ones before them, which by now may be its next holder's.
+    input.signal.throwIfAborted();
     const mcpServers: Record<string, AgentMcpServerConfig> = {
       ...(agent.harness.placement === "host"
         ? agent.harness.mcpServers?.(context)
@@ -8204,7 +8259,15 @@ export class AgentSessionsService {
     const projectId = session.project_id;
     const sessionId = session.id;
     this.stopGrantRenewal(sessionId);
-    const agent = await this.resolveAgent(session.agent_id, projectId);
+    // The turn ends as the agent its attempt ran with (ADR 0367): a
+    // definition changed meanwhile is the next attempt's.
+    const agent = turn.activeAttemptId
+      ? await this.attemptAgent({
+          session,
+          turnId: turn.id,
+          attemptId: turn.activeAttemptId,
+        })
+      : await this.resolveAgent(session.agent_id, projectId);
     const runtime = await this.resolveExecutionRuntime(
       identity,
       projectId,
@@ -9288,112 +9351,28 @@ export class AgentSessionsService {
   private checkoutGateway(input: {
     projectId: string;
     sessionId: string;
-  }): string | undefined {
+  }): CheckoutGateway | undefined {
     if (!this.checkouts) return undefined;
     const gateway = this.sandboxGateway?.url(input)?.replace(/\/+$/, "");
-    return gateway ? `${gateway}/checkout` : undefined;
+    return gateway
+      ? { checkouts: this.checkouts, url: `${gateway}/checkout` }
+      : undefined;
   }
 
   /**
    * Whether a workspace's base is fetched by its sandbox (ADR 0353) rather
-   * than uploaded with the session's work. An Environment that names a
-   * checkout command needs it: refused, saying why, where the host cannot
-   * serve one.
+   * than uploaded with the session's work, and from where. An Environment
+   * that names a checkout command needs it: refused, saying why, where the
+   * host cannot serve one.
    */
   private fetchesBase(input: {
     projectId: string;
     sessionId: string;
     checkout?: AdmittedCheckout;
-  }): boolean {
-    if (this.checkoutGateway(input)) return true;
-    if (input.checkout)
-      throw new Error(
-        "This Environment names a checkout command (`checkout` in .work/project.json), and this host serves its sandboxes no gateway to fetch from. Remove `checkout` and Work uploads the base instead.",
-      );
-    return false;
-  }
-
-  /**
-   * Bring a workspace's base into its sandbox with the Environment's
-   * checkout command, or Work's own (ADR 0353): the commit is served from
-   * the session's copy for as long as the command runs, and no longer.
-   * Answers whether the sandbox holds its base now. A command the
-   * Environment names decides that alone, and its failure is the turn's.
-   * Work's own fetch failing (a host that names a gateway its sandboxes do
-   * not reach) answers false, and the base is uploaded as it is where no
-   * gateway is served.
-   */
-  private async fetchSandboxBase(input: {
-    tenantId: string;
-    projectId: string;
-    /** The session whose copy holds the base (ADR 0322). */
-    sessionId: string;
-    base: string;
-    provider: SandboxProvider;
-    sandboxProviderId: string;
-    checkout?: AdmittedCheckout;
-  }): Promise<boolean> {
+  }): CheckoutGateway | undefined {
     const gateway = this.checkoutGateway(input);
-    if (!this.checkouts || !gateway)
-      throw new Error("This host serves no checkouts");
-    const timeoutSeconds =
-      (input.checkout?.timeoutMinutes ?? DEFAULT_CHECKOUT_TIMEOUT_MINUTES) * 60;
-    const issued = await this.checkouts.issue({
-      tenantId: input.tenantId,
-      projectId: input.projectId,
-      sessionId: input.sessionId,
-      commit: input.base,
-      // A little past the command: its last request may still be answered.
-      ttlSeconds: timeoutSeconds + 60,
-    });
-    try {
-      await withSpan(
-        {
-          tracer,
-          name: "agent.session.workspace.checkout",
-          attributes: {
-            "catamorphic.tenant.id": input.tenantId,
-            "catamorphic.project.id": input.projectId,
-            "catamorphic.agent.session.id": input.sessionId,
-            // Whether the Environment names the command, or Work's runs.
-            "catamorphic.workspace.checkout.named": Boolean(input.checkout),
-          },
-        },
-        () =>
-          checkoutSandboxBase({
-            provider: input.provider,
-            sandboxId: input.sandboxProviderId,
-            projectDir: this.projectDir(input.provider),
-            base: input.base,
-            checkout: {
-              url: `${gateway}/${issued.id}`,
-              token: issued.token,
-              command: input.checkout?.command ?? DEFAULT_CHECKOUT_COMMAND,
-              timeoutSeconds,
-            },
-          }),
-      );
-      return true;
-    } catch (error) {
-      if (input.checkout) throw error;
-      console.warn(
-        "[catamorphic] A sandbox could not fetch its base from the gateway; uploading it instead",
-        {
-          sessionId: input.sessionId,
-          reason: (error instanceof Error ? error.message : String(error))
-            .slice(-500)
-            .trim(),
-        },
-      );
-      return false;
-    } finally {
-      // Whatever the command did, nothing fetches with its token again.
-      await this.checkouts
-        .revoke({ id: issued.id })
-        .catch((error: unknown) =>
-          console.warn("[catamorphic] Could not end a checkout", error),
-        );
-    }
+    if (!gateway && input.checkout) throw new Error(CHECKOUT_NEEDS_GATEWAY);
+    return gateway;
   }
 
   /**
@@ -9405,7 +9384,7 @@ export class AgentSessionsService {
     identity: Identity;
     projectId: string;
     sessionId: string;
-    modelTurn?: { turnId: string; attemptId: string; leaseToken: string };
+    modelTurn?: ModelGrantFence;
     provider: SandboxProvider;
     sandboxProviderId: string;
     /** The sandbox holds its base and what a setup made on it (ADR 0257). */
@@ -9426,6 +9405,11 @@ export class AgentSessionsService {
     const base = await this.workspaceBaseOf(row);
     // A shared subsession's checkout is its workspace session's (ADR 0322).
     const copyId = workspaceCopyId(row);
+    const gateway = this.fetchesBase({
+      projectId: input.projectId,
+      sessionId: copyId,
+      checkout: input.checkout,
+    });
     const copy = await this.projectManager.openSession({
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
@@ -9452,22 +9436,20 @@ export class AgentSessionsService {
         ...(input.afterSetup ? { afterSetup: true } : {}),
         // The base is fetched where the sandbox can reach Work (ADR 0353);
         // only what the session added to it is uploaded.
-        ...(this.fetchesBase({
-          projectId: input.projectId,
-          sessionId: copyId,
-          checkout: input.checkout,
-        })
+        ...(gateway
           ? {
               fetchBase: () =>
                 phases.run("workspace.checkout", () =>
-                  this.fetchSandboxBase({
+                  fetchSandboxBase({
+                    gateway,
                     tenantId: input.identity.tenantId,
                     projectId: input.projectId,
                     sessionId: copyId,
                     base: base.commit,
                     provider: input.provider,
-                    sandboxProviderId: input.sandboxProviderId,
-                    checkout: input.checkout,
+                    sandboxId: input.sandboxProviderId,
+                    projectDir: this.projectDir(input.provider),
+                    ...(input.checkout ? { checkout: input.checkout } : {}),
                   }),
                 ),
             }
@@ -9521,7 +9503,7 @@ export class AgentSessionsService {
      */
     workspaceSessionId?: string;
     allocationId: string;
-    modelTurn?: { turnId: string; attemptId: string; leaseToken: string };
+    modelTurn?: ModelGrantFence;
     provider: SandboxProvider;
     sandboxProviderId: string;
     renewOnly: boolean;
@@ -9698,11 +9680,13 @@ export class AgentSessionsService {
   /** Keep a running turn's sandbox grants fresh (ADRs 0175, 0180). */
   private startGrantRenewal(
     input: Parameters<AgentSessionsService["configureSandboxGateway"]>[0],
+    /** Renew once now too, without anyone waiting (a takeover, ADR 0367). */
+    options: { now?: boolean } = {},
   ): void {
     const previous = this.grantRenewals.get(input.sessionId);
     if (previous) clearInterval(previous);
     let renewing = false;
-    const timer = setInterval(() => {
+    const renew = () => {
       if (renewing) return;
       renewing = true;
       void this.configureSandboxGateway({ ...input, renewOnly: true })
@@ -9715,9 +9699,11 @@ export class AgentSessionsService {
         .finally(() => {
           renewing = false;
         });
-    }, GRANT_RENEWAL_MS);
+    };
+    const timer = setInterval(renew, GRANT_RENEWAL_MS);
     timer.unref?.();
     this.grantRenewals.set(input.sessionId, timer);
+    if (options.now) renew();
   }
 
   private stopGrantRenewal(sessionId: string): void {
@@ -10636,42 +10622,33 @@ export class AgentSessionsService {
     // The workspace session's copy holds the base (ADR 0322): a shared
     // subsession whose turn makes the workspace has none of its own.
     const copyId = workspaceCopyId(session);
-    await input.phases.run("workspace.checkout", async () => {
-      // Fetched while the sandbox still reaches only the gateway, with a
-      // token that ends before its network widens (ADR 0353).
-      const fetched =
-        this.fetchesBase({
-          projectId,
-          sessionId: copyId,
-          checkout: input.runtime.checkout,
-        }) &&
-        (await this.fetchSandboxBase({
-          tenantId: identity.tenantId,
-          projectId,
-          sessionId: copyId,
-          base: input.base,
-          provider,
-          sandboxProviderId: input.sandboxProviderId,
-          checkout: input.runtime.checkout,
-        }));
-      if (fetched) return;
-      const copy = await this.projectManager.openSession({
+    // Fetched while the sandbox still reaches only the gateway, with a
+    // token that ends before its network widens (ADR 0353); uploaded where
+    // it cannot fetch.
+    const gateway = this.fetchesBase({
+      projectId,
+      sessionId: copyId,
+      checkout: input.runtime.checkout,
+    });
+    await input.phases.run("workspace.checkout", () =>
+      deliverSandboxBase({
+        ...(gateway ? { gateway } : {}),
         tenantId: identity.tenantId,
         projectId,
         sessionId: copyId,
-      });
-      try {
-        await seedSandboxBase({
-          provider,
-          sandboxId: input.sandboxProviderId,
-          projectDir: this.projectDir(provider),
-          sessionCopyPath: copy.repoPath,
-          base: input.base,
-        });
-      } finally {
-        await copy.dispose();
-      }
-    });
+        base: input.base,
+        provider,
+        sandboxId: input.sandboxProviderId,
+        projectDir: this.projectDir(provider),
+        ...(input.runtime.checkout ? { checkout: input.runtime.checkout } : {}),
+        holding: () =>
+          this.projectManager.openSession({
+            tenantId: identity.tenantId,
+            projectId,
+            sessionId: copyId,
+          }),
+      }),
+    );
     await removeSessionCredentials({
       provider,
       sandboxId: input.sandboxProviderId,
@@ -16952,40 +16929,113 @@ export class AgentSessionsService {
     agentId: string | null,
     projectId?: string,
   ): Promise<RegisteredCodingAgent> {
-    const id = agentId ?? this.codingAgents.defaultAgentId(projectId);
+    return (await this.resolveAgentSource({ agentId, projectId })).agent;
+  }
+
+  /**
+   * The agent, and for a project's agent the committed files it was made
+   * from. With `kept`, the files an attempt started with (ADR 0367), the
+   * project's stored files are not read.
+   */
+  private async resolveAgentSource(input: {
+    agentId: string | null;
+    projectId?: string;
+    kept?: CommittedAgentSource;
+  }): Promise<{ agent: RegisteredCodingAgent; source?: CommittedAgentSource }> {
+    const id =
+      input.kept?.agentId ??
+      input.agentId ??
+      this.codingAgents.defaultAgentId(input.projectId);
     if (!id) throw new AgentNotConfiguredError(undefined);
     const projectAgent = parseProjectAgentId(id);
     if (projectAgent && this.codingAgents.projectAgent) {
-      if (projectAgent.projectId !== projectId) throw new AccessDeniedError();
-      const project = await this.db
-        .selectFrom("projects")
-        .select("tenant_id")
-        .where("id", "=", projectAgent.projectId)
-        .executeTakeFirstOrThrow();
-      const definitions = new AgentDefinitionsService(
-        this.db,
-        this.projectManager,
-      );
-      const entry = (
-        await definitions.listCommitted({
-          tenantId: project.tenant_id,
-          projectId: projectAgent.projectId,
-        })
-      ).find((entry) => entry.slug === projectAgent.slug);
+      if (projectAgent.projectId !== input.projectId)
+        throw new AccessDeniedError();
+      const source: CommittedAgentSource =
+        input.kept?.slug === projectAgent.slug
+          ? input.kept
+          : {
+              agentId: id,
+              ...(await this.committedAgentSource(projectAgent)),
+            };
+      const entry = committedAgentEntry({ source });
       // Hosts may provide a built-in, project-qualified assistant without a
       // source definition. A present but invalid definition must still fail.
       if (!entry) {
         const builtin = this.codingAgents.get(id);
-        if (builtin) return builtin;
+        if (builtin) return { agent: builtin, source };
         throw new AgentNotConfiguredError(id);
       }
       if (!entry.definition) throw new AgentNotConfiguredError(id, "invalid");
       const resolved = await this.codingAgents.projectAgent({ id, entry });
       if (!resolved) throw new AgentNotConfiguredError(id);
-      return withDefinitionPolicy(resolved, entry.definition);
+      return {
+        agent: withDefinitionPolicy(resolved, entry.definition),
+        source,
+      };
     }
     const agent = this.codingAgents.get(id);
     if (!agent) throw new AgentNotConfiguredError(id);
+    return { agent };
+  }
+
+  /** A project agent's committed files, read from the project now. */
+  private async committedAgentSource(agent: {
+    projectId: string;
+    slug: string;
+  }): Promise<Omit<CommittedAgentSource, "agentId">> {
+    const project = await this.db
+      .selectFrom("projects")
+      .select("tenant_id")
+      .where("id", "=", agent.projectId)
+      .executeTakeFirstOrThrow();
+    return new AgentDefinitionsService(
+      this.db,
+      this.projectManager,
+    ).committedSource({
+      tenantId: project.tenant_id,
+      projectId: agent.projectId,
+      slug: agent.slug,
+    });
+  }
+
+  /**
+   * The agent an attempt runs with: the definition it started with (ADR
+   * 0367). A change to the definition takes effect at the next attempt, and
+   * whoever holds the turn answers this one's tool calls without reading
+   * the project's stored files. Only the definition is kept: what the agent
+   * may reach (roles, connections, grants) is read as it stands at each
+   * call. An attempt that kept nothing (an agent that is not a project's,
+   * or one prepared before attempts kept theirs) is resolved as it is now.
+   */
+  private async attemptAgent(input: {
+    session: SessionRow;
+    turnId: string;
+    attemptId: string;
+  }): Promise<RegisteredCodingAgent> {
+    const held = this.attemptAgents.get(input.turnId);
+    if (held?.attemptId === input.attemptId) return held.agent;
+    const agent = (async () => {
+      const row = await this.db
+        .selectFrom("agent_turn_attempts")
+        .select("agent_source")
+        .where("id", "=", input.attemptId)
+        .executeTakeFirst();
+      const kept = parseCommittedAgentSource(row?.agent_source);
+      return (
+        await this.resolveAgentSource({
+          agentId: input.session.agent_id,
+          projectId: input.session.project_id,
+          ...(kept ? { kept } : {}),
+        })
+      ).agent;
+    })();
+    this.attemptAgents.set(input.turnId, { attemptId: input.attemptId, agent });
+    // A failure is not kept: the next call asks again.
+    agent.catch(() => {
+      if (this.attemptAgents.get(input.turnId)?.agent === agent)
+        this.attemptAgents.delete(input.turnId);
+    });
     return agent;
   }
 
@@ -18368,12 +18418,30 @@ export class AgentSessionsService {
     // A read-only chat acts as contained: capabilities and connections it
     // reaches only read (ADR 0271).
     if (session.read_only) return "contained";
+    // A chat at work acts as the definition its running attempt started
+    // with (ADR 0367), read from what that attempt keeps on whichever
+    // replica is asked: a connection or capability call never waits on, or
+    // fails with, the project's stored files. Between turns the definition
+    // is read as it stands.
+    const running = await this.db
+      .selectFrom("agent_turns as turn")
+      .innerJoin(
+        "agent_turn_attempts as attempt",
+        "attempt.id",
+        "turn.active_attempt_id",
+      )
+      .select("attempt.agent_source")
+      .where("turn.session_id", "=", args.sessionId)
+      .where("turn.status", "in", [...ACTIVE_TURN_STATUSES])
+      .executeTakeFirst();
+    const kept = parseCommittedAgentSource(running?.agent_source);
     // An agent that no longer resolves cannot act; the narrowest level holds.
-    const agent = await this.resolveAgent(
-      session.agent_id,
-      args.projectId,
-    ).catch(() => undefined);
-    return agent ? agent.sandboxing : "contained";
+    const resolved = await this.resolveAgentSource({
+      agentId: session.agent_id,
+      projectId: args.projectId,
+      ...(kept ? { kept } : {}),
+    }).catch(() => undefined);
+    return resolved ? resolved.agent.sandboxing : "contained";
   }
 
   /** Ownership check without loading messages: throws when the session
@@ -18916,7 +18984,10 @@ function placementWaitExpired(wait: PlacementWait): string {
   const span = `${minutes} minute${minutes === 1 ? "" : "s"}`;
   return wait.reason === "capacity"
     ? `No machine for Environment '${wait.environmentName}' had room for this chat within ${span}, so this turn did not run. The next message waits again.`
-    : `No machine for Environment '${wait.environmentName}' came online for this chat within ${span}, so this turn did not run. The next message waits again.`;
+    : wait.unfit
+      ? // Machines were online and none could run it (ADR 0369).
+        `No machine that can run Environment '${wait.environmentName}' came online for this chat within ${span}, so this turn did not run: ${wait.unfit}. The next message waits again.`
+      : `No machine for Environment '${wait.environmentName}' came online for this chat within ${span}, so this turn did not run. The next message waits again.`;
 }
 
 function toPlacementJson(placement: SessionPlacement): Json {
