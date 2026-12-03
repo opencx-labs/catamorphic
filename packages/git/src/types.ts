@@ -321,6 +321,16 @@ export interface OriginRepo {
   /** The commits recorded with `history`. Few: one per origin, as a rule. */
   mainHistories(): Promise<string[]>;
   /**
+   * Whether `ancestor` is `descendant` or in its recorded history, asked
+   * of the Git program: exact, whatever the history's length or its
+   * commits' dates. Only an origin that is a repository on this machine's
+   * disk has it; others are walked in this process, within bounds.
+   */
+  isAncestor?(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean>;
+  /**
    * Take `commit` and everything it reaches from the repository at
    * `repoPath` on this machine. Only what the origin lacks travels, in
    * packs, with memory that does not grow with the history. `ref` names

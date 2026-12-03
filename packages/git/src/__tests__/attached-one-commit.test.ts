@@ -1216,5 +1216,53 @@ describe.each<Kind>(["filesystem", "object-store"])(
       },
       180_000,
     );
+
+    it("answers whether a commit was published exactly where Git can, and within its stated bounds where it cannot", async () => {
+      const created = await fixture.manager.create(TENANT, PROJECT, {
+        name: "dated",
+      });
+      await created.dispose();
+      // Main gains a commit, then one authored long before it (a rebase
+      // keeps the date a commit was first written).
+      const copy = path.join(fixture.temp, "dated");
+      await initManagedRepository({ path: copy });
+      const repo = new NativeProjectRepo(PROJECT, copy, async () => {}, {
+        managed: true,
+      });
+      const fetched = await fetchRemote({
+        dev: repo,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      await git(copy, ["reset", "--quiet", "--hard", fetched.sha ?? ""]);
+      await repo.writeFile("recent.md", "recent\n");
+      const recent = await repo.commit("Recent", AUTHOR);
+      await git(copy, [
+        ...person,
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--date=2020-01-01T00:00:00Z",
+        "-m",
+        "Written long ago",
+      ]);
+      const tip = await repo.resolveRef("HEAD");
+      await push({
+        dev: repo,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        localSha: tip,
+      });
+      // On disk, Git decides. In an object store the walk does not look
+      // behind a commit authored more than a day before the one it seeks,
+      // so it does not find this one: it refuses, and never grants.
+      expect(
+        await origin(fixture.backend, (origin) =>
+          isPublishedCommit({ origin, commit: recent }),
+        ),
+      ).toBe(kind === "filesystem");
+    }, 120_000);
   },
 );

@@ -317,6 +317,25 @@ export class FsOriginRepo implements OriginRepo {
     );
   }
 
+  async isAncestor(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean> {
+    if (!isObjectId(input.ancestor) || !isObjectId(input.descendant))
+      return false;
+    if (input.ancestor === input.descendant) return true;
+    return nativeGit(this.gitdir, [
+      "merge-base",
+      "--is-ancestor",
+      input.ancestor,
+      input.descendant,
+    ]).then(
+      () => true,
+      // Not an ancestor, or a commit this repository does not hold.
+      () => false,
+    );
+  }
+
   /**
    * Read off the repository's files, with no Git started: this is asked
    * on the way to reading a commit by its id, which every workflow

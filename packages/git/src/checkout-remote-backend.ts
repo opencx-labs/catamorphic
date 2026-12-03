@@ -175,6 +175,25 @@ class CheckoutOrigin implements OriginRepo {
     return (await this.boundary()).has(commit);
   }
 
+  async isAncestor(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean> {
+    if (!isObjectId(input.ancestor) || !isObjectId(input.descendant))
+      return false;
+    if (input.ancestor === input.descendant) return true;
+    return nativeGit(this.root, [
+      "merge-base",
+      "--is-ancestor",
+      input.ancestor,
+      input.descendant,
+    ]).then(
+      () => true,
+      // Not an ancestor, or a commit this repository does not hold.
+      () => false,
+    );
+  }
+
   /** A person's folder follows nothing: its history is its own record. */
   async recordMain(): Promise<void> {}
 

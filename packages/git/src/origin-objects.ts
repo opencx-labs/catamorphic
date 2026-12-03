@@ -790,6 +790,13 @@ export class OriginObjects {
  * the heads of pull requests chats started from); none of it is published,
  * and none of it answers true here. Reachability ends where the recorded
  * history does: a commit beyond it is not known to be published.
+ *
+ * An origin on this machine's disk is asked through Git, which is exact.
+ * An origin in an object store is walked in this process, and that walk
+ * has two limits a caller must know: it gives up after 20,000 commits, and
+ * it does not look behind a commit authored more than a day before the one
+ * it seeks. A commit past either answers "not published", which refuses a
+ * base or a read; it never grants one.
  */
 export async function isPublishedCommit(input: {
   origin: OriginRepo;
@@ -801,13 +808,17 @@ export async function isPublishedCommit(input: {
   const main = await origin.resolveRef("refs/heads/main");
   if (main === commit || (await origin.wasMain(commit))) return true;
   const tips = [...(main ? [main] : []), ...(await origin.mainHistories())];
-  return (
-    tips.length > 0 &&
-    new OriginObjects(origin, input.cache ?? new GitObjectCache()).isReachable({
-      sha: commit,
-      tips,
-    })
-  );
+  if (tips.length === 0) return false;
+  if (origin.isAncestor) {
+    for (const tip of tips)
+      if (await origin.isAncestor({ ancestor: commit, descendant: tip }))
+        return true;
+    return false;
+  }
+  return new OriginObjects(
+    origin,
+    input.cache ?? new GitObjectCache(),
+  ).isReachable({ sha: commit, tips });
 }
 
 /**
