@@ -518,6 +518,7 @@ export interface ConnectionCapabilityGrants {
   expires_at: Timestamp;
   id: Generated<string>;
   model_attempt_id: string | null;
+  model_lease_token: string | null;
   model_turn_id: string | null;
   project_id: string;
   publication_revision: Generated<Int8>;

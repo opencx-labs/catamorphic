@@ -288,6 +288,50 @@ describeIf("the model gateway's store (ADR 0180)", () => {
     });
   });
 
+  it("accepts a grant the previous release issued under its lease, through a hand-back (a rolling deploy)", async () => {
+    const store = dbModelGatewayStore(db);
+    const queue = new TurnQueue(db, new SessionLog(db));
+    const fixture = await grant();
+    // As a process of the previous release writes it: with the lease token.
+    const token = crypto.randomUUID();
+    await db
+      .insertInto("connection_capability_grants")
+      .values({
+        tenant_id: tenantId,
+        project_id: projectId,
+        allocation_id: fixture.allocationId,
+        agent_session_id: fixture.sessionId,
+        alias: "anthropic",
+        connection_id: connectionId,
+        token_hash: hashBearer(token),
+        capabilities: JSON.stringify(["model"]),
+        model_turn_id: fixture.turnId,
+        model_attempt_id: fixture.attemptId,
+        model_lease_token: fixture.leaseToken,
+        expires_at: new Date(Date.now() + 60_000),
+        channel: "sandbox",
+      })
+      .execute();
+    expect(await store.liveGrant({ token })).toMatchObject({
+      attemptId: fixture.attemptId,
+    });
+    await queue.handBack({
+      turnId: fixture.turnId,
+      leaseToken: fixture.leaseToken,
+    });
+    await queue.claim({ workerId: "replica-2", sessionId: fixture.sessionId });
+    expect(await store.liveGrant({ token })).toMatchObject({
+      attemptId: fixture.attemptId,
+    });
+    // And this release's own grants carry none.
+    const own = await db
+      .selectFrom("connection_capability_grants")
+      .select("model_lease_token")
+      .where("token_hash", "=", hashBearer(fixture.token))
+      .executeTakeFirstOrThrow();
+    expect(own.model_lease_token).toBeNull();
+  });
+
   it("refuses a superseded attempt's grant at once, whoever holds the turn (ADR 0367)", async () => {
     const store = dbModelGatewayStore(db);
     const fixture = await grant();
