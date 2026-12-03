@@ -559,6 +559,12 @@ export async function borrowObjects(opts: {
   objects: string;
   /** What the repository is about to read from its lender. */
   commits?: readonly string[];
+  /**
+   * Commits of the lender whose own histories are whole: nothing they
+   * reach is where a history ends, so the walk that looks for such
+   * commits stops at them. Asked only when a walk is needed.
+   */
+  whole?: () => Promise<readonly string[]>;
 }): Promise<void> {
   if (/[\n"]/.test(opts.objects))
     throw new Error("That folder's path cannot be borrowed from");
@@ -575,6 +581,7 @@ export async function borrowObjects(opts: {
     objects: own,
     lender: opts.objects,
     ...(opts.commits ? { commits: opts.commits } : {}),
+    ...(opts.whole ? { whole: opts.whole } : {}),
   });
 }
 
@@ -587,6 +594,7 @@ async function learnBoundary(input: {
   objects: string;
   lender: string;
   commits?: readonly string[];
+  whole?: () => Promise<readonly string[]>;
 }): Promise<void> {
   const known = await readBoundary(boundaryFileBeside(input.lender));
   if (known.size === 0) return;
@@ -601,12 +609,27 @@ async function learnBoundary(input: {
     if (known.has(commit)) ends.add(commit);
     return !known.has(commit);
   });
-  if (walked.length > 0)
+  if (walked.length > 0) {
+    // The walk costs the commits between what is read and where its
+    // history ends, or where a history known to be whole begins: a chat
+    // standing in a history of many thousand commits costs its own.
+    const whole = (await input.whole?.()) ?? [];
+    for (const id of [...walked, ...whole])
+      if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(id))
+        throw new Error(`'${id}' is not a commit to read a history from`);
     for await (const line of nativeGitLines({
       cwd: path.dirname(input.lender),
-      args: ["rev-list", "--end-of-options", ...walked],
+      args: [
+        "rev-list",
+        // A whole history this lender has not gathered is not one the
+        // walk can enter.
+        "--ignore-missing",
+        ...walked,
+        ...(whole.length > 0 ? ["--not", ...whole] : []),
+      ],
     }))
       if (known.has(line.trim())) ends.add(line.trim());
+  }
   await addBoundary({ file, commits: ends });
 }
 

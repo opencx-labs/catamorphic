@@ -442,6 +442,7 @@ export class FsOriginRepo implements OriginRepo {
             repoPath: input.repoPath,
             objects: path.join(await fs.realpath(this.gitdir), "objects"),
             commits: [input.commit],
+            whole: () => this.mainHistories(),
           });
           return;
         }

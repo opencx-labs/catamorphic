@@ -717,6 +717,7 @@ export class ObjectOriginRepo implements OriginRepo {
             repoPath: input.repoPath,
             objects: await this.cache.objects(),
             commits: [input.commit],
+            whole: () => this.mainHistories(),
           });
           return;
         }
