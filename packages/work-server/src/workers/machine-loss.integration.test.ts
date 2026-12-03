@@ -162,6 +162,11 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
                 ...environment({ class: "desk" }),
                 personalCredentials: true,
               },
+              // More than a desk offers: memory its sandboxes cannot limit.
+              big: {
+                ...environment({ class: "desk" }),
+                requirements: { resources: { memoryMb: 57_344 } },
+              },
             },
             defaultEnvironment: "desk",
           }),
@@ -169,7 +174,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
             version: 1,
             name: "Member",
             agents: ["*"],
-            environments: ["desk", "burst", "bench", "kept", "own"],
+            environments: ["desk", "burst", "bench", "kept", "own", "big"],
           }),
         },
       },
@@ -1566,4 +1571,69 @@ it.skipIf(!process.env.DATABASE_URL)(
       });
     }),
   180_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a chat its person's own machine can never run waits on a server that makes machines, and the plan's next pass reads what it needs (ADR 0369)",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const desk = {
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "desk" },
+      };
+      const seen: { work: MachinePlanFacts["work"] } = { work: [] };
+      await fleet.plan(() => [desk]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      await fleet.worker({ name, code: create.code });
+
+      // Her desk is online and can never run `big`. It is her own machine,
+      // not one made for this chat: the plan may make one that fits, so
+      // the chat starts waiting instead of failing.
+      const chat = await fleet.chat("big");
+      const wait = await fleet.db
+        .selectFrom("placement_waits")
+        .select([
+          "environment_name",
+          "owner",
+          "reason",
+          "requirements",
+          "unfit",
+        ])
+        .where("root_workload_id", "=", chat)
+        .executeTakeFirstOrThrow();
+      // The demand a plan sizes a machine from, and why the desk does not do.
+      expect(wait).toMatchObject({
+        environment_name: "big",
+        owner: fleet.userId,
+        reason: "unavailable",
+        requirements: { resources: { memoryMb: 57_344 } },
+      });
+      expect(wait.unfit).toBe(
+        `'${name}', the only machine online and open to this work, cannot run it: It sets memory (memoryMb), which this machine's sandboxes cannot limit`,
+      );
+      // A message for it is work with no machine: the next pass reads it.
+      await fleet.send(chat, "run true");
+      await fleet.plan((facts) => {
+        seen.work = facts.work;
+        return [desk];
+      });
+      expect(seen.work).toEqual([
+        expect.objectContaining({
+          id: chat,
+          kind: "chat",
+          user: fleet.userId,
+          environment: "big",
+          pool: { class: "desk" },
+          reason: "unavailable",
+          requirements: expect.objectContaining({
+            resources: { memoryMb: 57_344 },
+          }),
+        }),
+      ]);
+      await fleet.close(chat);
+    }),
+  120_000,
 );

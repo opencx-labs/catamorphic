@@ -56,6 +56,7 @@ const NO_STORAGE =
 /** A worker of 47,442 MB whose container backend reserves no storage. */
 const descriptor = (args: {
   name: string;
+  lane: string;
   memoryMb?: number;
   capabilities?: readonly string[];
 }): EnvironmentBinding => ({
@@ -68,7 +69,8 @@ const descriptor = (args: {
   capabilities: ["network.egress", ...(args.capabilities ?? [])],
   resourceLimits: ["cpuMillis", "memoryMb"],
   resources: { cpuMillis: 8_000, memoryMb: args.memoryMb ?? 47_442 },
-  labels: { node: `worker.${args.name}`, plane: "worker" },
+  // As a worker's connection stores them: its placement's labels too.
+  labels: { lane: args.lane, node: `worker.${args.name}`, plane: "worker" },
 });
 
 async function server(args: { machinesOnDemand: boolean }) {
@@ -104,6 +106,13 @@ async function server(args: { machinesOnDemand: boolean }) {
       memoryMb?: number;
       capabilities?: readonly string[];
       leaving?: boolean;
+      /** A spare of its project no chat key has taken (ADR 0360). */
+      spare?: boolean;
+      /**
+       * Revoked, to be enrolled again: Work keeps its node and last offer,
+       * and no placement until an operator issues its new code.
+       */
+      revoked?: boolean;
     }) => {
       const binding = descriptor(worker);
       const memoryMb = binding.resources.memoryMb ?? 0;
@@ -117,6 +126,14 @@ async function server(args: { machinesOnDemand: boolean }) {
           defaults: { cpuMillis: 1_000, memoryMb: 1_024 },
         }),
       );
+      if (worker.revoked) {
+        await db
+          .updateTable("worker_nodes")
+          .set({ enabled: false })
+          .where("id", "=", binding.id)
+          .execute();
+        return;
+      }
       policies.set(binding.id, {
         labels: { lane: worker.lane },
         for: worker.for,
@@ -124,6 +141,7 @@ async function server(args: { machinesOnDemand: boolean }) {
         accepting: !worker.leaving,
         leaving: worker.leaving ?? false,
         admissionRevision: null,
+        ...(worker.spare ? { spare: true } : {}),
       });
     },
     place: (work: {
@@ -255,6 +273,75 @@ describe.skipIf(!db)("placement says why (ADR 0369)", () => {
     });
   });
 
+  it("waits when a project's pool has only a small machine online: the server may make one sized for the wait", async () => {
+    const made = await server({ machinesOnDemand: true });
+    // An on-demand pool for the project's own work: for one principal, and
+    // not the machine made for this chat.
+    await made.worker({
+      name: "pool-1",
+      lane: "project-pool",
+      for: [{ project: projectId }],
+    });
+    for (const chatKey of ["pr-9", undefined])
+      expect(
+        await made.place({
+          lane: "project-pool",
+          requirements: TOO_MUCH,
+          ...(chatKey ? { chatKey } : {}),
+        }),
+      ).toEqual({
+        kind: "absent",
+        unfit: {
+          machine: { id: "worker.pool-1", label: "pool-1" },
+          machines: 1,
+          reasons: [NO_STORAGE, NO_MEMORY],
+        },
+      });
+  });
+
+  it("waits when the only machine online is a per-key policy's spare", async () => {
+    const made = await server({ machinesOnDemand: true });
+    await made.worker({
+      name: "pr-spare-1",
+      lane: "spares",
+      for: [{ project: projectId }],
+      spare: true,
+    });
+    // The spare is too small for this chat: one of its own may be made.
+    expect(
+      await made.place({
+        lane: "spares",
+        chatKey: "pr-10",
+        requirements: TOO_MUCH,
+      }),
+    ).toMatchObject({
+      kind: "absent",
+      unfit: { machine: { id: "worker.pr-spare-1" }, machines: 1 },
+    });
+  });
+
+  it("waits when a person's own small machine sits beside a shared pool that may grow", async () => {
+    const made = await server({ machinesOnDemand: true });
+    await made.worker({
+      name: "desk-ada",
+      lane: "team",
+      for: [{ user: "ada" }],
+    });
+    await made.worker({ name: "team-1", lane: "team", for: null });
+    // Not strict: her work may run on a shared machine made for it.
+    expect(
+      await made.place({ lane: "team", owner: "ada", requirements: TOO_MUCH }),
+    ).toEqual({
+      kind: "absent",
+      unfit: {
+        // Said of the machine nearest to her work: her own.
+        machine: { id: "worker.desk-ada", label: "desk-ada" },
+        machines: 2,
+        reasons: [NO_STORAGE, NO_MEMORY],
+      },
+    });
+  });
+
   it("fails at once on a server that makes no machines, judged against the closest of its machines", async () => {
     const fixed = await server({ machinesOnDemand: false });
     await fixed.worker({ name: "fixed-small", lane: "ci", for: null });
@@ -319,6 +406,46 @@ describe.skipIf(!db)("placement says why (ADR 0369)", () => {
     ).toMatchObject({
       kind: "incompatible",
       unfit: { machine: { id: "worker.going-small" }, machines: 1 },
+    });
+  });
+
+  it("waits for a worker that was revoked to be enrolled again, when its last offer could run the work", async () => {
+    const fixed = await server({ machinesOnDemand: false });
+    await fixed.worker({ name: "kept-small", lane: "batch", for: null });
+    await fixed.worker({
+      name: "rekeyed-large",
+      lane: "batch",
+      for: null,
+      memoryMb: 65_536,
+      revoked: true,
+    });
+    const asks: EnvironmentRequirements = {
+      workload: "agent",
+      resources: { memoryMb: 57_344 },
+    };
+    // Not enrolled now, and known: it may be back, so this is not "never".
+    expect(await fixed.place({ lane: "batch", requirements: asks })).toEqual({
+      kind: "absent",
+      unfit: {
+        machine: { id: "worker.kept-small", label: "kept-small" },
+        machines: 1,
+        reasons: [NO_MEMORY],
+      },
+    });
+    // One whose last offer could not run it either changes nothing.
+    const none = await server({ machinesOnDemand: false });
+    await none.worker({ name: "only-small", lane: "batch", for: null });
+    await none.worker({
+      name: "rekeyed-small",
+      lane: "batch",
+      for: null,
+      revoked: true,
+    });
+    expect(
+      await none.place({ lane: "batch", requirements: asks }),
+    ).toMatchObject({
+      kind: "incompatible",
+      unfit: { machine: { id: "worker.only-small" }, machines: 1 },
     });
   });
 
