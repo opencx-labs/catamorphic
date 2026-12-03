@@ -215,9 +215,10 @@ export async function registerWorkMachine(args: {
               ...(fill ? { fill: true } : {}),
             });
       // Every machine Work knows that is for this work: of the
-      // Environment's pool, taking its kind of work, and for its owner. Each is judged against what
-      // the work needs. What a machine is does not change while it is that
-      // machine, so one with reasons can never run this work.
+      // Environment's pool, taking its kind of work, and for its owner.
+      // Each is judged against what the work needs. What a machine is does
+      // not change while it is that machine, so one with reasons can never
+      // run this work.
       const judged = described.flatMap((entry) => {
         const { node, policy, worker, labels } = entry;
         if (

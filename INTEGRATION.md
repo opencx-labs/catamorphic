@@ -1096,11 +1096,22 @@ that person or their groups, using `accessTier` and `placementOrder` from
 its host-owned realization, and an Allocation is the immutable decision for
 one root session or workflow run. Machine selection is never a project choice.
 
-When the provider has no machine for a chat (it throws
-`EnvironmentCapacityError`, or answers nothing), an Environment with
+`EnvironmentProvider.get` answers one of four things (ADR 0369): `placed` on
+a binding; `absent`, when no machine online and open to the work can take it
+yet and one may come; `full`, when one that can run it has no room now; or
+`incompatible`, when the machines open to it are online, none can ever run
+it, and no other will come. `absent` and `incompatible` may carry `unfit`:
+the machine judged and each requirement it does not meet, in words.
+`placeAmong` from `@catamorphic/sandbox` gives a fixed set of bindings that
+answer, and `defineStaticEnvironments` uses it. A scheduler that makes
+machines for waiting work answers `absent` with `unfit` while a machine that
+fits may still be made, so the wait row it reads is written.
+
+When the provider answers `absent` or `full`, an Environment with
 `"waitMinutes": n` starts the chat without an Allocation and its turns wait
 up to `n` minutes; a chat whose Allocation was released waits as long as it
-is queued. Core records each piece of waiting work in `placement_waits`
+is queued. `incompatible` never waits: admission throws
+`EnvironmentIncompatibleError` naming the machine and what it lacks. Core records each piece of waiting work in `placement_waits`
 (Environment, pool, owner, needs, on the database clock), deletes it in the
 transaction that creates the Allocation and when the chat's queued work is
 withdrawn (close, archive), and exposes
