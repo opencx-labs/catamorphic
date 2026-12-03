@@ -217,15 +217,9 @@ export interface SessionAttemptPhase {
   /**
    * What came of a `cache.fill`, once it ended: `restored` from the host's
    * store, `filled`, `joined` (other work made it), or, with no cache
-   * mounted, `failed`, `no-room` or `waited-out`.
+   * mounted, `failed` or `no-room`.
    */
-  outcome?:
-    | "restored"
-    | "filled"
-    | "joined"
-    | "failed"
-    | "no-room"
-    | "waited-out";
+  outcome?: "restored" | "filled" | "joined" | "failed" | "no-room";
 }
 /**
  * Where a chat's workspace starts (ADR 0178): a branch, tag, commit, or

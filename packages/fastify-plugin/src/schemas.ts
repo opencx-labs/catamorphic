@@ -2268,14 +2268,7 @@ export const TurnAttemptsSchema = z.object({
           endedAt: z.string().nullable(),
           cache: z.string().optional(),
           outcome: z
-            .enum([
-              "restored",
-              "filled",
-              "joined",
-              "failed",
-              "no-room",
-              "waited-out",
-            ])
+            .enum(["restored", "filled", "joined", "failed", "no-room"])
             .optional(),
         }),
       ),

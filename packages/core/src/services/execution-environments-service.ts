@@ -516,6 +516,13 @@ export class ExecutionEnvironmentsService {
      * resolves only for their work (ADR 0167).
      */
     owner?: string | null;
+    /**
+     * Resolve it as a machine preparation of this project is placed there
+     * (ADR 0372): the project's own trusted work with no key, which a
+     * machine for one of its chat keys serves alone. A cache fill under
+     * another work's Allocation is judged so.
+     */
+    prepare?: { projectId: string };
   }): Promise<EnvironmentRuntimeBinding | undefined> {
     const answer = await this.provider.get({
       tenantId: args.identity.tenantId,
@@ -523,6 +530,9 @@ export class ExecutionEnvironmentsService {
       allocationBindingId: args.bindingId,
       ...(args.workerNodeId ? { workerNodeId: args.workerNodeId } : {}),
       ...(args.owner ? { ownerUserId: args.owner } : {}),
+      ...(args.prepare
+        ? { projectId: args.prepare.projectId, prepare: true }
+        : {}),
     });
     return answer.kind === "placed" ? answer.binding : undefined;
   }

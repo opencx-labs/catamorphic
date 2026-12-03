@@ -27236,8 +27236,7 @@
                                     "filled",
                                     "joined",
                                     "failed",
-                                    "no-room",
-                                    "waited-out"
+                                    "no-room"
                                   ]
                                 }
                               },

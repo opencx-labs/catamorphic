@@ -277,6 +277,9 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
     expect(await answer({ workerNodeId: "worker.keyed-1" })).toEqual({
       kind: "absent",
     });
+    // Nor does keyless work that only says it prepares, naming no machine
+    // (ADR 0372).
+    expect(await place({ prepare: true })).toBeUndefined();
     // Nor another project's preparation.
     expect(
       await place({

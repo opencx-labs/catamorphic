@@ -882,12 +882,14 @@ describe("subagents of a server agent (ADR 0322)", () => {
     const service = new AgentSessionsService(db, {
       ...sessionDeps,
       cacheFills: {
-        fillWaitMs: async () => 60_000,
         prepareCaches: async ({ phases }) => {
           filling.calls += 1;
           if (!filling.hold) return [];
           filling.hold = false;
-          const end = await phases?.start("cache.fill", { cache: "deps" });
+          const end = await phases?.start({
+            phase: "cache.fill",
+            fields: { cache: "deps" },
+          });
           await filling.opened;
           await end?.({ outcome: "filled" });
           return [{ cache: "deps", outcome: "filled" }];

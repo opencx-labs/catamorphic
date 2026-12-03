@@ -43,6 +43,7 @@ import {
   admissionPolicy,
   ExecutionEnvironmentsService,
 } from "../services/execution-environments-service.js";
+import { retireNodeWork } from "../services/node-recovery-service.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
 import type {
@@ -96,10 +97,26 @@ const descriptor: EnvironmentBinding = {
 };
 
 /** A machine recording each sandbox, command and removal. */
+/** A promise and the function that settles it. */
+function deferred() {
+  let open: () => void = () => {};
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open, opened };
+}
+
+/**
+ * A machine recording each sandbox, command and removal. With `processes`,
+ * the fill command runs as a process that never exits until it is killed:
+ * its start and its kill can be waited for.
+ */
 function machine(
   name: string,
-  options: { capabilities?: typeof capabilities } = {},
+  options: { capabilities?: typeof capabilities; processes?: boolean } = {},
 ) {
+  /** The fill command run as a process: started, then killed. */
+  const fillProcess = { started: deferred(), killed: deferred(), dead: false };
   const created: Array<{ id: string; opts: CreateSandboxOpts }> = [];
   const commands: Array<{
     sandboxId: string;
@@ -131,6 +148,18 @@ function machine(
     onCommand: async (_sandboxId: string, _command: string) => {},
   };
   let sequence = 0;
+  const running = (sandboxId: string, command: string) => ({
+    processId: "fill-process",
+    sandboxId,
+    command,
+    cwd: "/workspace/project",
+    status: "running" as const,
+    exitCode: null,
+    signal: null,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    outputBytes: 0,
+  });
   const provider: SandboxProvider = {
     workspaceRoot: "/workspace",
     capabilities: options.capabilities ?? capabilities,
@@ -193,8 +222,49 @@ function machine(
     narrowEgress: async ({ sandboxId }) => {
       events.push(`narrow ${sandboxId}`);
     },
+    ...(options.processes
+      ? {
+          processes: {
+            startProcess: async ({ sandboxId, command }) => {
+              commands.push({ sandboxId, command });
+              fillProcess.started.open();
+              return running(sandboxId, command);
+            },
+            // A read blocks as a machine's does, briefly, until output or
+            // the end: this process has none until it is killed.
+            readProcessOutput: async ({ processId, waitMs }) => {
+              if (!fillProcess.dead && (waitMs ?? 0) > 0)
+                await new Promise((resolve) =>
+                  setTimeout(resolve, Math.min(waitMs ?? 0, 20)),
+                );
+              return {
+                processId,
+                chunk: "",
+                cursor: 0,
+                nextCursor: 0,
+                more: false,
+                outputBytes: 0,
+                status: fillProcess.dead
+                  ? ("exited" as const)
+                  : ("running" as const),
+                exitCode: null,
+                signal: fillProcess.dead ? ("SIGKILL" as const) : null,
+              };
+            },
+            signalProcess: async ({ sandboxId }) => {
+              fillProcess.dead = true;
+              events.push(`kill ${sandboxId}`);
+              fillProcess.killed.open();
+              return running(sandboxId, FILL);
+            },
+            listProcesses: async () => [],
+            writeProcessInput: async () => {},
+          },
+        }
+      : {}),
   };
   return {
+    fillProcess,
     provider,
     created,
     commands,
@@ -215,14 +285,14 @@ function recorder() {
   let onStart: (phase: AttemptPhaseName) => void = () => {};
   const timer: PhaseTimer = {
     run: async (phase, work) => {
-      const end = await timer.start(phase);
+      const end = await timer.start({ phase });
       try {
         return await work();
       } finally {
         await end();
       }
     },
-    start: async (phase, fields) => {
+    start: async ({ phase, fields }) => {
       const entry = { phase, ended: false, ...fields };
       entries.push(entry);
       onStart(phase);
@@ -322,8 +392,20 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       lease: { id: string; token: string };
       fake: ReturnType<typeof machine>;
       trust: EnvironmentBinding["trust"];
+      /** How it isolates sandboxes; `sandbox` by default. */
+      isolation: EnvironmentBinding["isolation"];
+      /**
+       * Kept for one of the project's chat keys, as placement serves a
+       * preparation (the project's own keyless work) there alone.
+       */
+      keyed: boolean;
     }
   >();
+  /** Machines that do not take the project's own trusted work. */
+  const untrusted = new Set<string>();
+  /** What the host's placement answers when asked about one. */
+  const trustedness = (machine: string) => !untrusted.has(machine);
+  const admission = { check: trustedness };
   let fills: CacheFillsService;
   let environments: ExecutionEnvironmentsService;
   const allocations = () => new ExecutionAllocationsService(db!);
@@ -388,6 +470,9 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
     options: {
       trust?: EnvironmentBinding["trust"];
       capabilities?: typeof capabilities;
+      processes?: boolean;
+      isolation?: EnvironmentBinding["isolation"];
+      keyed?: boolean;
     } = {},
   ) => {
     const lease = await nodes.register({
@@ -404,6 +489,8 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       lease,
       fake,
       trust: options.trust ?? descriptor.trust,
+      isolation: options.isolation ?? descriptor.isolation,
+      keyed: options.keyed ?? false,
     });
     return { lease, fake };
   };
@@ -429,7 +516,12 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       projectManager,
     );
     environments = new ExecutionEnvironmentsService(projectEnvironments, {
-      get: async ({ requirements, workerNodeId }) => {
+      get: async ({
+        requirements,
+        workerNodeId,
+        prepare,
+        projectId: asked,
+      }) => {
         const entries = [...machines.values()];
         const chosen = workerNodeId
           ? machines.get(workerNodeId)
@@ -442,15 +534,22 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
                 ).compatible,
             );
         if (!chosen) return { kind: "absent" };
+        // As placement answers: a machine kept for one of the project's
+        // chat keys serves its preparation alone (ADR 0360).
+        const servesOnlyOwner = Boolean(
+          prepare && workerNodeId && asked === projectId && chosen.keyed,
+        );
         const binding: EnvironmentRuntimeBinding = {
           descriptor: {
             ...descriptor,
             id: `${descriptor.id}-${chosen.lease.id}`,
             trust: chosen.trust,
+            isolation: chosen.isolation,
           },
           workerNodeId: chosen.lease.id,
           workerLeaseToken: chosen.lease.token,
           sandboxProvider: chosen.fake.provider,
+          ...(servesOnlyOwner ? { servesOnlyOwner } : {}),
         };
         return { kind: "placed", binding };
       },
@@ -470,11 +569,16 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
         }),
       }),
       retentionDays: 30,
+      machineAdmits: ({ machine }) => admission.check(machine),
+      claimSeconds: 2,
+      allocationCheckMs: 50,
     });
   }, 120_000);
 
   beforeEach(async () => {
     await db!.deleteFrom("environment_cache_fills").execute();
+    untrusted.clear();
+    admission.check = trustedness;
     for (const { fake } of machines.values()) {
       fake.created.length = 0;
       fake.commands.length = 0;
@@ -605,8 +709,9 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       commit_sha: published,
       allocation_id: chat.allocation.id,
       size_bytes: String(2048 * 1024),
+      // Its sandbox was made and is gone: nothing about it is unanswered.
       sandbox_id: null,
-      sandbox_creation_started: true,
+      sandbox_creation_started: false,
       declaration_digest: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     const generation = Number(filled?.generation);
@@ -1007,6 +1112,14 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       .execute();
     const chat = await workspace(lease.id);
     expect(chat.prepared[0]).toMatchObject({ outcome: "no-room" });
+    // The agent is told why.
+    expect(
+      await cacheNote({
+        db: db!,
+        allocation: chat.allocation,
+        prepared: chat.prepared,
+      }),
+    ).toContain("no room for the cache's 4 MiB");
     expect(await rowsOf(lease.id)).toEqual([]);
     expect(fake.created).toHaveLength(1);
   });
@@ -1348,13 +1461,277 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
     }
   });
 
-  it("answers the wait a shared workspace's sessions add for its caches' fills", async () => {
+  it("fills nothing on a machine that does not take the project's own work, such as a member's (ADR 0372)", async () => {
+    const { lease, fake } = await addMachine("member");
+    untrusted.add(lease.id);
+    const chat = await workspace(lease.id);
+    expect(chat.prepared).toEqual([
+      {
+        cache: "pnpm",
+        outcome: "failed",
+        error: expect.stringContaining("does not take the project's own work"),
+      },
+    ]);
+    // No fill sandbox, no command, nothing written that the store could
+    // be offered.
     expect(
-      await fills.fillWaitMs({ tenantId, projectId, environment: "review" }),
-    ).toBe(30 * 60_000 + 2 * 60_000);
+      fake.created.filter(
+        (entry) => entry.opts.labels?.purpose === "cache-fill",
+      ),
+    ).toEqual([]);
+    expect(fake.commands.some((command) => command.command === FILL)).toBe(
+      false,
+    );
     expect(
-      await fills.fillWaitMs({ tenantId, projectId, environment: "none" }),
-    ).toBe(0);
+      (await rowsOf(lease.id)).filter((row) => row.status === "succeeded"),
+    ).toEqual([]);
+  });
+
+  it("gives a machine kept for a chat key the setup's secrets for its fill, though it runs plain containers", async () => {
+    const { lease, fake } = await addMachine("keyed-runc", {
+      isolation: "process",
+      keyed: true,
+    });
+    expect(outcomes((await workspace(lease.id)).prepared)).toEqual(["filled"]);
+    expect(
+      fake.commands.find((command) => command.command === FILL)?.env,
+    ).toEqual({ NPM_TOKEN: TOKEN });
+    // One shared by others' work gets none.
+    const shared = await addMachine("shared-runc", { isolation: "process" });
+    expect(outcomes((await workspace(shared.lease.id)).prepared)).toEqual([
+      "filled",
+    ]);
+    expect(
+      shared.fake.commands.find((command) => command.command === FILL)?.env ??
+        {},
+    ).toEqual({});
+  });
+
+  it("answers only once a fill whose claim was lost has ended and its sandbox is gone", async () => {
+    const { lease, fake } = await addMachine("lost", { processes: true });
+    const allocation = await admitted(lease.id);
+    let settled = false;
+    let settledAtDestroy: boolean | undefined;
+    fake.behavior.onDestroy = async (id) => {
+      if (id === fillSandbox()?.id) settledAtDestroy = settled;
+    };
+    const fillSandbox = () =>
+      fake.created.find((entry) => entry.opts.labels?.purpose === "cache-fill");
+    const preparing = fills
+      .prepareCaches({ allocation, reason: "chat" })
+      .finally(() => {
+        settled = true;
+      });
+    // Another replica takes the claim while the fill command runs.
+    await fake.fillProcess.started.opened;
+    await db!
+      .updateTable("replica_claims")
+      .set({
+        holder: "another-replica",
+        expires_at: sql<Date>`now() + interval '1 hour'`,
+      })
+      .where("name", "like", "cache-fill:%")
+      .where("name", "like", `%:${lease.id}`)
+      .execute();
+    await fake.fillProcess.killed.opened;
+    expect(await preparing).toEqual([
+      { cache: "pnpm", outcome: "failed", error: CACHE_FILL_STOPPED },
+    ]);
+    // The command was stopped and the fill's sandbox removed before the
+    // work could make its own.
+    expect(settledAtDestroy).toBe(false);
+    expect(fake.destroyed).toContain(fillSandbox()?.id);
+    await db!
+      .deleteFrom("replica_claims")
+      .where("holder", "=", "another-replica")
+      .execute();
+  });
+
+  it("stops a fill's command once the work gives its Allocation back, without waiting for the command's next step", async () => {
+    const { lease, fake } = await addMachine("released", { processes: true });
+    const allocation = await admitted(lease.id);
+    const preparing = fills.prepareCaches({ allocation, reason: "run" });
+    await fake.fillProcess.started.opened;
+    await allocations().release({
+      identity: ada,
+      allocationId: allocation.id,
+      reason: "retired",
+    });
+    await fake.fillProcess.killed.opened;
+    expect(await preparing).toEqual([
+      { cache: "pnpm", outcome: "failed", error: CACHE_FILL_STOPPED },
+    ]);
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      status: "failed",
+      reason: "run",
+      error: CACHE_FILL_STOPPED,
+    });
+  });
+
+  it("waits while another holder makes the copy, and stops waiting when its own work ends", async () => {
+    const { lease, fake } = await addMachine("waits");
+    // Another holder, alive, keeps the claim.
+    await db!
+      .insertInto("replica_claims")
+      .values({
+        name: `cache-fill:${projectId}:review:pnpm:${lease.id}`,
+        holder: "another-replica",
+        expires_at: sql<Date>`now() + interval '1 hour'`,
+      })
+      .execute();
+    try {
+      const stop = new AbortController();
+      const phases = recorder();
+      const waiting = gate();
+      phases.hear(() => waiting.open());
+      const preparing = fills.prepareCaches({
+        allocation: await admitted(lease.id),
+        reason: "chat",
+        phases: phases.timer,
+        signal: stop.signal,
+      });
+      await waiting.opened;
+      stop.abort(new Error("The turn was cancelled"));
+      await expect(preparing).rejects.toThrow("The turn was cancelled");
+      expect(phases.entries).toEqual([
+        { phase: "cache.fill", cache: "pnpm", outcome: "failed", ended: true },
+      ]);
+      expect(await rowsOf(lease.id)).toEqual([]);
+      expect(fake.created).toEqual([]);
+    } finally {
+      await db!
+        .deleteFrom("replica_claims")
+        .where("holder", "=", "another-replica")
+        .execute();
+    }
+  });
+
+  it("costs only the cache when something unexpected fails, and ends its phase", async () => {
+    const { lease, fake } = await addMachine("unexpected");
+    admission.check = () => {
+      throw new Error("The placement service did not answer");
+    };
+    const phases = recorder();
+    const chat = await workspace(lease.id, { phases: phases.timer });
+    expect(chat.prepared).toEqual([
+      {
+        cache: "pnpm",
+        outcome: "failed",
+        error: "The placement service did not answer",
+      },
+    ]);
+    expect(phases.entries).toEqual([
+      { phase: "cache.fill", cache: "pnpm", outcome: "failed", ended: true },
+    ]);
+    // The chat's sandbox was made all the same.
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it("keeps a fill whose sandbox's create was never answered, for the machine to be asked about it", async () => {
+    const { lease } = await addMachine("unanswered");
+    const old = sql<Date>`now() - interval '40 days'`;
+    await db!
+      .insertInto("environment_cache_fills")
+      .values([
+        {
+          tenant_id: tenantId,
+          project_id: projectId,
+          environment_name: "review",
+          cache_name: "pnpm",
+          worker_node_id: lease.id,
+          reason: "chat",
+          status: "failed",
+          generation: "970",
+          sandbox_creation_started: true,
+          finished_at: old,
+          created_at: old,
+        },
+        {
+          tenant_id: tenantId,
+          project_id: projectId,
+          environment_name: "review",
+          cache_name: "pnpm",
+          worker_node_id: lease.id,
+          reason: "chat",
+          status: "failed",
+          generation: "971",
+          finished_at: old,
+          created_at: old,
+        },
+      ])
+      .execute();
+    await fills.dispatch();
+    expect((await rowsOf(lease.id)).map((row) => row.generation)).toEqual([
+      "970",
+    ]);
+  });
+
+  it("sweeps the rows tried longest ago first, so machines that do not answer hold no others back", async () => {
+    const away = await addMachine("away");
+    const here = await addMachine("here");
+    const row = (
+      node: string,
+      sandbox: string,
+      generation: string,
+      sweptMinutesAgo: number,
+    ) => ({
+      tenant_id: tenantId,
+      project_id: projectId,
+      environment_name: "review",
+      cache_name: "pnpm",
+      worker_node_id: node,
+      reason: "chat",
+      status: "failed",
+      generation,
+      sandbox_id: sandbox,
+      sandbox_creation_started: true,
+      swept_at: sql<Date>`now() - make_interval(mins => ${sweptMinutesAgo})`,
+    });
+    // Eight rows a machine that does not answer left, tried a minute ago,
+    // and one an answering machine left, tried longer ago.
+    await db!
+      .insertInto("environment_cache_fills")
+      .values([
+        ...Array.from({ length: 8 }, (_, index) =>
+          row(away.lease.id, `away-${index}`, String(980 + index), 1),
+        ),
+        row(here.lease.id, "here-left", "990", 10),
+      ])
+      .execute();
+    const entry = machines.get(away.lease.id);
+    machines.delete(away.lease.id);
+    try {
+      await fills.dispatch();
+      expect(here.fake.destroyed).toContain("here-left");
+    } finally {
+      if (entry) machines.set(away.lease.id, entry);
+    }
+  });
+
+  it("ends a retired machine's running fills and forgets their sandboxes", async () => {
+    const { lease } = await addMachine("retired");
+    await db!
+      .insertInto("environment_cache_fills")
+      .values({
+        tenant_id: tenantId,
+        project_id: projectId,
+        environment_name: "review",
+        cache_name: "pnpm",
+        worker_node_id: lease.id,
+        reason: "chat",
+        status: "running",
+        generation: "995",
+        sandbox_id: "retired-fill",
+        sandbox_creation_started: true,
+      })
+      .execute();
+    await retireNodeWork({ db: db!, nodeId: lease.id, reason: "lost" });
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      status: "failed",
+      error: CACHE_FILL_STOPPED,
+      sandbox_id: null,
+      sandbox_creation_started: false,
+    });
   });
 
   it("asks a workflow for caches:write to prepare a machine, and offers no fill of its own", async () => {

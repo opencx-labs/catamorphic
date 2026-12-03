@@ -376,6 +376,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     plainFills = new CacheFillsService(fillDeps);
     scopedFills = new CacheFillsService({
       ...fillDeps,
+      archives,
       machineAdmits: ({ machine }) => !others.has(machine),
     });
     preparations = new MachinePreparationsService({
@@ -465,6 +466,11 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     fake.commands.filter((entry) => entry.command === FILL).length;
 
   /** Make the machine's copy as a chat's preparation there would. */
+  /**
+   * Make the machine's copy as a chat's preparation there would, then let
+   * a pass offer what was filled to the store, as it does off the chat's
+   * path (ADR 0372).
+   */
   const make = async (node: string, service: CacheFillsService = fills) => {
     const allocation = await admitted(node);
     try {
@@ -475,6 +481,8 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         allocationId: allocation.id,
         reason: "retired",
       });
+      await service.dispatch();
+      await service.drain();
     }
   };
 
@@ -517,6 +525,105 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     expect(
       await db!.selectFrom("environment_cache_transfers").selectAll().execute(),
     ).toEqual([]);
+  });
+
+  it("offers what a fill wrote to the store only once the work's preparation answered, off its path (ADR 0372)", async () => {
+    const a = await addMachine("a");
+    const allocation = await admitted(a.lease.id);
+    expect(await fills.prepareCaches({ allocation, reason: "chat" })).toEqual([
+      { cache: "pnpm", outcome: "filled" },
+    ]);
+    // The chat's sandbox may start: nothing was streamed to the store yet.
+    expect(shared.calls.filter((call) => call.verb === "save")).toEqual([]);
+    expect(a.fake.transfers).toEqual([]);
+    await fills.dispatch();
+    await fills.drain();
+    expect(shared.calls.filter((call) => call.verb === "save")).toHaveLength(1);
+    expect(shared.kept.size).toBe(1);
+    // Offered once: a later pass finds it saved.
+    await fills.dispatch();
+    await fills.drain();
+    expect(shared.calls.filter((call) => call.verb === "save")).toHaveLength(1);
+  });
+
+  it("gives a restored copy the age of the fill that saved it, never the restore's", async () => {
+    const { a } = await filledAndSaved();
+    await db!
+      .updateTable("environment_cache_fills")
+      .set({ filled_at: sql<Date>`now() - interval '5 hours'` })
+      .where("worker_node_id", "=", a.lease.id)
+      .execute();
+    const [original] = (await fillRows()).filter(
+      (row) => row.worker_node_id === a.lease.id,
+    );
+    const b = await addMachine("b");
+    expect(await make(b.lease.id)).toEqual([
+      { cache: "pnpm", outcome: "restored" },
+    ]);
+    const restored = (await fillRows()).find(
+      (row) => row.worker_node_id === b.lease.id,
+    );
+    expect(restored?.filled_at?.getTime()).toBe(original?.filled_at?.getTime());
+    expect(restored?.declaration_digest).toBe(original?.declaration_digest);
+  });
+
+  it("fills a machine with no copy rather than restore an archive a day old, or one filled from another declaration", async () => {
+    const { a } = await filledAndSaved();
+    // A day old: every short-lived machine would restore it, mount it as
+    // fresh, and nothing would ever fill a newer one.
+    await db!
+      .updateTable("environment_cache_fills")
+      .set({ filled_at: sql<Date>`now() - interval '25 hours'` })
+      .where("worker_node_id", "=", a.lease.id)
+      .execute();
+    const b = await addMachine("b");
+    expect(await make(b.lease.id)).toEqual([
+      { cache: "pnpm", outcome: "filled" },
+    ]);
+    expect(b.fake.transfers.some((entry) => entry.startsWith("restore"))).toBe(
+      false,
+    );
+    // Recent, but filled from another declaration of the cache.
+    await db!.deleteFrom("environment_cache_archives").execute();
+    shared.kept.clear();
+    await make((await addMachine("c")).lease.id);
+    await db!
+      .updateTable("environment_cache_fills")
+      .set({ declaration_digest: "another-declaration" })
+      .where("status", "=", "succeeded")
+      .execute();
+    const d = await addMachine("d");
+    expect(await make(d.lease.id)).toEqual([
+      { cache: "pnpm", outcome: "filled" },
+    ]);
+    expect(filledOn(d.fake)).toBe(1);
+  });
+
+  it("restores at most on a machine that does not take the project's own work, and never fills or saves there", async () => {
+    await filledAndSaved();
+    const theirs = await addMachine("theirs");
+    others.add(theirs.lease.id);
+    expect(await make(theirs.lease.id, scopedFills)).toEqual([
+      { cache: "pnpm", outcome: "restored" },
+    ]);
+    // With nothing in the store, nothing is made there at all.
+    await db!.deleteFrom("environment_cache_archives").execute();
+    shared.kept.clear();
+    shared.calls.length = 0;
+    const another = await addMachine("another");
+    others.add(another.lease.id);
+    const [made] = await make(another.lease.id, scopedFills);
+    expect(made).toMatchObject({
+      outcome: "failed",
+      error: expect.stringContaining("does not take the project's own work"),
+    });
+    expect(filledOn(another.fake)).toBe(0);
+    // Neither machine ever streamed a save; what the store keeps came from
+    // the machine that takes the project's work.
+    for (const machine of [theirs, another])
+      expect(
+        machine.fake.transfers.filter((entry) => entry.startsWith("save")),
+      ).toEqual([]);
   });
 
   it("restores on a machine that lacks the cache instead of filling, and checks it as a filled one", async () => {
@@ -1179,6 +1286,9 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       const c = await addMachine("c");
       await prepare(c.lease.id);
       expect((await settle(c.lease.id)).status).toBe("succeeded");
+      // A pass offers what it filled to the store.
+      await fills.dispatch();
+      await fills.drain();
       const made = () =>
         c.fake.created.filter(
           (entry) => entry.opts.labels?.purpose === "machine-prepare",

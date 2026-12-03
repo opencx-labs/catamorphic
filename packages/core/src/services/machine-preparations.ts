@@ -639,9 +639,7 @@ export class MachinePreparationsService {
         signal,
       });
       const failures = prepared.flatMap((entry) =>
-        entry.outcome === "failed" ||
-        entry.outcome === "no-room" ||
-        entry.outcome === "waited-out"
+        entry.outcome === "failed" || entry.outcome === "no-room"
           ? [
               `Cache '${entry.cache}' could not be made: ${entry.error ?? entry.outcome}`,
             ]

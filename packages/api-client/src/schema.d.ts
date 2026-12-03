@@ -8598,7 +8598,7 @@ export interface paths {
                                     endedAt: string | null;
                                     cache?: string;
                                     /** @enum {string} */
-                                    outcome?: "restored" | "filled" | "joined" | "failed" | "no-room" | "waited-out";
+                                    outcome?: "restored" | "filled" | "joined" | "failed" | "no-room";
                                 }[];
                             }[];
                         };

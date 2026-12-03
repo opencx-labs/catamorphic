@@ -2630,6 +2630,7 @@ export class RunsService {
         const selected = await this.runtimeForAllocation({
           identity: args.identity,
           allocationId: args.allocationId,
+          ...(args.signal ? { signal: args.signal } : {}),
         });
         const provider = selected.provider;
         const deploymentRuntime = selected.runtime;
@@ -2769,6 +2770,8 @@ export class RunsService {
   private async runtimeForAllocation(args: {
     identity: Identity;
     allocationId: string;
+    /** The run's: a cache fill made for its sandbox stops with it. */
+    signal?: AbortSignal;
   }): Promise<{
     provider: SandboxProvider;
     runtime: DeploymentRuntimeService;
@@ -2803,6 +2806,7 @@ export class RunsService {
                     this.deps.cacheFills?.prepareCaches({
                       allocation,
                       reason: "run",
+                      ...(args.signal ? { signal: args.signal } : {}),
                     }) ?? Promise.resolve([]),
                 }
               : {}),

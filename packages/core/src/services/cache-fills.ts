@@ -16,7 +16,15 @@ import { PROJECT_MANIFEST_PATH } from "@catamorphic/workflow/project-layout";
 import { type Kysely, sql } from "kysely";
 import { type Identity, projectPrincipalIdentity } from "../identity.js";
 import { requireActiveAllocation } from "./allocation-sandbox-provider.js";
-import { CACHE_PROVENANCE_FILE, machineCopies } from "./cache-mounts.js";
+import {
+  CACHE_FILL_STOPPED,
+  CACHE_PROVENANCE_FILE,
+  type MachineCopy,
+  machineCopies,
+} from "./cache-mounts.js";
+
+export { CACHE_FILL_STOPPED };
+
 import {
   type CacheArchivesService,
   cacheArchiveLimitBytes,
@@ -41,13 +49,10 @@ import {
   type ProjectEnvironmentsService,
   parseProjectEnvironmentPolicy,
 } from "./project-environments-service.js";
-import {
-  ReplicaClaimBusyError,
-  ReplicaClaimLostError,
-  withReplicaClaim,
-} from "./replica-claims.js";
+import { ReplicaClaimLostError, withReplicaClaim } from "./replica-claims.js";
 import type { SecretsService } from "./secrets-service.js";
 import type {
+  AttemptPhaseFields,
   CacheFillOutcome,
   PhaseTimer,
 } from "./sessions/attempt-phases.js";
@@ -77,12 +82,6 @@ export const CACHE_FILL_RETRY_MINUTES = 30;
  */
 export const CACHE_REFRESH_HOURS = 24;
 
-/**
- * How long past a fill's own timeout the work waiting behind it waits for
- * it: the fill's sandbox is made, seeded and checked besides its command.
- */
-const FILL_WAIT_GRACE_MS = 2 * 60_000;
-
 /** How long a running fill's claim lasts without renewing. */
 const FILL_CLAIM_SECONDS = 60;
 
@@ -93,11 +92,15 @@ const FILL_WAIT_POLL_MS = 1_000;
 const SWEEP_LIMIT = 8;
 
 /**
- * The error of a fill whose work ended (or whose replica stopped) before it
- * did. Not the fill's own failure: the next work tries again at once.
+ * How often a running fill proves the work it fills for still holds its
+ * Allocation; once it does not, the fill's command is stopped.
  */
-export const CACHE_FILL_STOPPED =
-  "Stopped before it finished: the work it was made for ended, or its replica stopped";
+const ALLOCATION_CHECK_MS = 15_000;
+
+/** An error's words. */
+function said(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 /** Lines of a failed fill's output kept with its error. */
 const LOG_TAIL_CHARS = 4_000;
@@ -331,6 +334,11 @@ interface FillPlan {
   workerLeaseToken: string | undefined;
   /** Where the project's work is isolated, so the setup's secrets may go. */
   isolated: boolean;
+  /**
+   * The machine takes the project's own trusted work: only there does a
+   * fill run (a restore from the store is all any other machine gets).
+   */
+  trusted: boolean;
   live: string;
   definition: ProjectEnvironmentDefinition;
   shape: EnvironmentSandbox;
@@ -343,6 +351,19 @@ interface FillPlan {
    */
   restoreCommit: string | null;
   signal: AbortSignal | undefined;
+}
+
+/** What making an Allocation's caches reads once. */
+interface PrepareContext {
+  identity: Identity;
+  live: string;
+  definition: ProjectEnvironmentDefinition;
+  machine: SandboxProvider;
+  workerLeaseToken: string | undefined;
+  isolated: boolean;
+  trusted: boolean;
+  shape: EnvironmentSandbox | { reason: string };
+  copies: Map<string, MachineCopy>;
 }
 
 /**
@@ -391,8 +412,23 @@ export class CacheFillsService {
         projectId: string;
         machine: string;
       }) => Promise<boolean> | boolean;
+      /** How long a cache's claim lasts without renewing; 60 s by default. */
+      claimSeconds?: number;
+      /**
+       * How often a running fill checks the Allocation it runs under;
+       * 15 s by default.
+       */
+      allocationCheckMs?: number;
     },
   ) {}
+
+  /**
+   * Saves of filled copies to the host's store this process runs, off the
+   * work's path (ADR 0372). Replica memory (a): each is a save this
+   * replica began; one a stopped replica left is taken over by the next
+   * pass once the store's record of it is stale (ADR 0360).
+   */
+  private readonly saving = new Map<string, Promise<void>>();
 
   /**
    * Make the copies an Allocation's sandbox is about to mount (ADR 0372),
@@ -404,8 +440,11 @@ export class CacheFillsService {
    * copy merely some revisions behind is mounted as it is; a preparation
    * (`refresh: "stale"`) makes every such copy again. One cache's copy on
    * one machine is made by one work at a time: other work that needs it
-   * waits and mounts it. A copy that cannot be made is an optimization
-   * lost: the work starts without it, and says so.
+   * waits while that work holds it, and mounts what it made. Only a machine
+   * that takes the project's own trusted work fills; any other restores
+   * from the store at most. A copy that cannot be made is an optimization
+   * lost: the work starts without it, and says so. Only the work's own
+   * ending is thrown.
    */
   async prepareCaches(args: {
     allocation: ExecutionAllocation;
@@ -413,7 +452,7 @@ export class CacheFillsService {
     refresh?: "changed" | "stale";
     /** Records each copy made as a `cache.fill` phase (ADR 0354). */
     phases?: PhaseTimer;
-    /** The work's own: it ending stops a fill it is making. */
+    /** The work's own: it ending stops a fill it is making or waits for. */
     signal?: AbortSignal;
   }): Promise<CachePreparation[]> {
     const { allocation } = args;
@@ -432,110 +471,95 @@ export class CacheFillsService {
         },
       },
       async (span) => {
-        const identity = projectPrincipalIdentity({
-          tenantId: await this.tenantOf(allocation),
-          projectId: allocation.projectId,
-          environment: allocation.environmentName,
-        });
-        // No revision went live yet: nothing may fill, whatever is there
-        // is mounted.
-        const live = await this.liveRevision({
-          tenantId: identity.tenantId,
-          projectId: allocation.projectId,
-        }).catch((error: unknown) => {
-          if (error instanceof CacheFillRefusedError) return undefined;
-          throw error;
-        });
-        if (!live) return [];
-        const definition = await this.declaredAt({
-          tenantId: identity.tenantId,
-          projectId: allocation.projectId,
-          environment: allocation.environmentName,
-          commit: live,
-        });
-        if (!definition?.caches) return [];
-        const binding = await this.deps.executionEnvironments.getRuntimeBinding(
-          {
-            identity,
-            bindingId: allocation.bindingId,
-            workerNodeId: node,
-          },
-        );
-        const machine = binding?.sandboxProvider;
-        // A machine that cannot keep a cache read only mounts none, and
-        // the Allocation's sandbox refuses one (ADR 0334).
-        if (
-          !binding ||
-          !machine?.capabilities?.includes(SANDBOX_CAPABILITIES.caches)
-        )
-          return [];
-        const shape = await this.deps.executionEnvironments.sandboxAt({
-          identity,
-          projectId: allocation.projectId,
-          definition,
-          commit: live,
-        });
-        const copies = await machineCopies({
-          db: this.deps.db,
-          projectId: allocation.projectId,
-          environment: allocation.environmentName,
-          node,
-        });
         const prepared: CachePreparation[] = [];
+        /** One cache that could not be made, its phase recorded and ended. */
+        const failed = async (name: string, error: unknown) => {
+          const end = await args.phases?.start({
+            phase: "cache.fill",
+            fields: { cache: name },
+          });
+          await end?.({ outcome: "failed" });
+          prepared.push({ cache: name, outcome: "failed", error: said(error) });
+        };
+        let context: PrepareContext | undefined;
+        try {
+          context = await this.contextFor({ allocation, node });
+        } catch (error) {
+          if (args.signal?.aborted) throw error;
+          for (const { name } of caches) await failed(name, error);
+          return prepared;
+        }
+        if (!context) return [];
         for (const { name } of caches) {
-          const cache = definition.caches[name];
           // The live revision does not declare it: nothing may fill it.
+          const cache = context.definition.caches?.[name];
           if (!cache) continue;
-          if ("reason" in shape) {
-            prepared.push({
-              cache: name,
-              outcome: "failed",
-              error: shape.reason,
-            });
-            continue;
-          }
-          const digest = cacheDeclarationDigest({
-            cache,
-            image: shape.image,
-            checkout: definition.checkout?.command,
-          });
-          const copy = copies.get(name);
-          const need = copyNeed({
-            copy,
-            live,
-            digest,
-            refresh: args.refresh ?? "changed",
-          });
-          if (need !== "make") {
-            prepared.push({ cache: name, outcome: need });
-            continue;
-          }
-          const end = await (args.phases?.start("cache.fill", {
-            cache: name,
-          }) ?? Promise.resolve(undefined));
-          const made = await this.makeCopy({
-            plan: {
-              allocation,
-              identity,
-              reason: args.reason,
-              machine,
-              workerLeaseToken: binding.workerLeaseToken,
-              isolated: isolatesProjectWork({ binding, definition }),
-              live,
-              definition,
-              shape,
-              name,
+          let end: ((fields?: AttemptPhaseFields) => Promise<void>) | undefined;
+          try {
+            const { shape } = context;
+            if ("reason" in shape) {
+              await failed(name, shape.reason);
+              continue;
+            }
+            const digest = cacheDeclarationDigest({
               cache,
+              image: shape.image,
+              checkout: context.definition.checkout?.command,
+            });
+            const copy = context.copies.get(name);
+            const need = copyNeed({
+              copy,
+              live: context.live,
               digest,
-              // A copy made again takes the live revision's archive; a
-              // machine with none takes the newest (ADR 0360).
-              restoreCommit: copy ? live : null,
-              signal: args.signal,
-            },
-            before: copy?.generation,
-          });
-          await end?.({ outcome: made.outcome });
-          prepared.push({ cache: name, ...made });
+              refresh: args.refresh ?? "changed",
+            });
+            if (need !== "make") {
+              prepared.push({ cache: name, outcome: need });
+              continue;
+            }
+            end = await args.phases?.start({
+              phase: "cache.fill",
+              fields: { cache: name },
+            });
+            const made = await this.makeCopy({
+              plan: {
+                allocation,
+                identity: context.identity,
+                reason: args.reason,
+                machine: context.machine,
+                workerLeaseToken: context.workerLeaseToken,
+                isolated: context.isolated,
+                trusted: context.trusted,
+                live: context.live,
+                definition: context.definition,
+                shape,
+                name,
+                cache,
+                digest,
+                // A copy made again takes the live revision's archive; a
+                // machine with none takes the newest (ADR 0360). Either
+                // only when filled from this declaration a day ago at most.
+                restoreCommit: copy ? context.live : null,
+                signal: args.signal,
+              },
+              before: copy?.generation,
+            });
+            await end?.({ outcome: made.outcome });
+            end = undefined;
+            prepared.push({ cache: name, ...made });
+          } catch (error) {
+            await end?.({ outcome: "failed" });
+            // The work's own ending is the work's; anything else costs
+            // this cache alone.
+            if (args.signal?.aborted) throw error;
+            if (end)
+              prepared.push({
+                cache: name,
+                outcome: "failed",
+                error: said(error),
+              });
+            else await failed(name, error);
+          }
         }
         span.setAttribute(
           "catamorphic.cache.outcomes",
@@ -547,29 +571,83 @@ export class CacheFillsService {
   }
 
   /**
-   * How long work that shares a workspace may wait for the work making it
-   * (ADR 0372), besides its own wait: the fill timeouts of the caches the
-   * Environment declares at the live revision, since that work may fill
-   * each of them while it prepares.
+   * What making an Allocation's caches reads once: the live revision and
+   * the Environment it declares, the machine and whether it takes the
+   * project's own trusted work, and the copies it holds. Undefined when
+   * there is nothing to make: no revision went live, the revision declares
+   * no cache, or the machine cannot keep a cache read only (its sandbox
+   * then refuses one, ADR 0334).
    */
-  async fillWaitMs(args: {
-    tenantId: string;
-    projectId: string;
-    environment: string;
-  }): Promise<number> {
-    const live = await this.liveRevision(args).catch(() => undefined);
-    if (!live) return 0;
-    const definition = await this.declaredAt({ ...args, commit: live }).catch(
-      () => undefined,
-    );
-    return Object.values(definition?.caches ?? {}).reduce(
-      (total, cache) =>
-        total +
-        (cache.fill.timeoutMinutes ?? DEFAULT_CACHE_FILL_TIMEOUT_MINUTES) *
-          60_000 +
-        FILL_WAIT_GRACE_MS,
-      0,
-    );
+  private async contextFor(args: {
+    allocation: ExecutionAllocation;
+    node: string;
+  }): Promise<PrepareContext | undefined> {
+    const { allocation, node } = args;
+    const identity = projectPrincipalIdentity({
+      tenantId: await this.tenantOf(allocation),
+      projectId: allocation.projectId,
+      environment: allocation.environmentName,
+    });
+    const live = await this.liveRevision({
+      tenantId: identity.tenantId,
+      projectId: allocation.projectId,
+    }).catch((error: unknown) => {
+      if (error instanceof CacheFillRefusedError) return undefined;
+      throw error;
+    });
+    if (!live) return undefined;
+    const definition = await this.declaredAt({
+      tenantId: identity.tenantId,
+      projectId: allocation.projectId,
+      environment: allocation.environmentName,
+      commit: live,
+    });
+    if (!definition?.caches) return undefined;
+    // Resolved as a machine preparation is placed, the project's own work
+    // with no key: whether it isolates that work is what lets the setup's
+    // secrets reach a fill (ADR 0206).
+    const binding = await this.deps.executionEnvironments.getRuntimeBinding({
+      identity,
+      bindingId: allocation.bindingId,
+      workerNodeId: node,
+      prepare: { projectId: allocation.projectId },
+    });
+    const machine = binding?.sandboxProvider;
+    if (
+      !binding ||
+      !machine?.capabilities?.includes(SANDBOX_CAPABILITIES.caches)
+    )
+      return undefined;
+    // A machine kept for a member, say, runs that member's work on a host
+    // they control: it never fills, so it never writes what the store
+    // gives every machine (ADR 0334).
+    const trusted =
+      (await this.deps.machineAdmits?.({
+        tenantId: identity.tenantId,
+        projectId: allocation.projectId,
+        machine: node,
+      })) ?? true;
+    return {
+      identity,
+      live,
+      definition,
+      machine,
+      workerLeaseToken: binding.workerLeaseToken,
+      isolated: isolatesProjectWork({ binding, definition }),
+      trusted,
+      shape: await this.deps.executionEnvironments.sandboxAt({
+        identity,
+        projectId: allocation.projectId,
+        definition,
+        commit: live,
+      }),
+      copies: await machineCopies({
+        db: this.deps.db,
+        projectId: allocation.projectId,
+        environment: allocation.environmentName,
+        node,
+      }),
+    };
   }
 
   private async tenantOf(allocation: ExecutionAllocation): Promise<string> {
@@ -582,13 +660,18 @@ export class CacheFillsService {
   }
 
   /**
-   * Make one cache's copy on the machine under its claim: work that finds
-   * the claim held waits for it, then mounts what that work made. Under
-   * the claim, a copy made meanwhile is joined; a fill that failed at this
-   * revision a moment ago is not tried again by a chat or a run (a machine
-   * preparation, which is asked for, tries again); a fill an earlier holder left
-   * running is ended, its sandbox removed; then the store is asked, and
-   * the fill runs.
+   * Make one cache's copy on the machine under its claim. Work that finds
+   * the claim held waits for as long as a live holder keeps it (a holder
+   * renews it, every step it runs has its own bound, and a dead holder's
+   * lapses within a minute), or until its own work ends; then it reads
+   * again. Under the claim, a copy made meanwhile is joined; a fill that
+   * failed at this revision a moment ago is not tried again by a chat or a
+   * run (a machine preparation, which is asked for, tries again); a fill
+   * an earlier holder left running is ended, its sandbox removed; then the
+   * store is asked, and the fill runs. A claim lost mid-fill stops the
+   * fill, and this answers only once the fill has ended and its sandbox is
+   * gone, so the work's sandbox never runs beside it and no new holder
+   * fills beside it.
    */
   private async makeCopy(args: {
     plan: FillPlan;
@@ -607,61 +690,79 @@ export class CacheFillsService {
     const timeoutMs =
       (plan.cache.fill.timeoutMinutes ?? DEFAULT_CACHE_FILL_TIMEOUT_MINUTES) *
       60_000;
+    let operation: Promise<FillResult> | undefined;
     try {
       return await withReplicaClaim({
         db: this.deps.db,
         name: fillClaimName(where),
-        ttlSeconds: FILL_CLAIM_SECONDS,
-        waitMs: timeoutMs + FILL_WAIT_GRACE_MS,
+        ttlSeconds: this.deps.claimSeconds ?? FILL_CLAIM_SECONDS,
+        waitMs: Number.POSITIVE_INFINITY,
         pollMs: FILL_WAIT_POLL_MS,
-        operation: async ({ signal: claim }) => {
-          const signal = plan.signal
-            ? AbortSignal.any([claim, plan.signal])
-            : claim;
-          const now = (
-            await machineCopies({
-              db: this.deps.db,
-              projectId: where.projectId,
-              environment: where.environment,
-              node,
-            })
-          ).get(plan.name);
-          if (
-            now &&
-            (args.before === undefined || now.generation > args.before)
-          )
-            return { outcome: "joined" as const };
-          // A machine preparation is asked for, by an operator or the
-          // host's policy, and tries whatever failed before (ADR 0372).
-          const failed =
-            plan.reason === "prepare"
-              ? undefined
-              : await this.recentFailure({ ...where, commit: plan.live });
-          if (failed)
-            return {
-              outcome: "failed" as const,
-              error: failed,
-            };
-          await this.endLeftovers({ ...where, plan });
-          const sizeMb = plan.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
-          if (!(await this.roomFor({ node, sizeMb })))
-            return {
-              outcome: "no-room" as const,
-              error: `The machine has no room for the cache's ${sizeMb} MiB above the space Work keeps free on it`,
-            };
-          return this.fill({ plan, signal, timeoutMs });
+        ...(plan.signal ? { signal: plan.signal } : {}),
+        operation: ({ signal: claim }) => {
+          operation = this.underClaim({
+            plan,
+            where,
+            before: args.before,
+            timeoutMs,
+            signal: plan.signal ? AbortSignal.any([claim, plan.signal]) : claim,
+          });
+          return operation;
         },
       });
     } catch (error) {
-      if (error instanceof ReplicaClaimBusyError)
-        return {
-          outcome: "waited-out",
-          error: `Other work on this machine was still making it after ${Math.round((timeoutMs + FILL_WAIT_GRACE_MS) / 60_000)} minutes`,
-        };
-      if (error instanceof ReplicaClaimLostError)
+      if (error instanceof ReplicaClaimLostError) {
+        // The claim's signal stopped the fill; it ends as it ends.
+        await operation?.catch(() => undefined);
         return { outcome: "failed", error: CACHE_FILL_STOPPED };
+      }
       throw error;
     }
+  }
+
+  /** What one holder of a cache's claim on a machine does. */
+  private async underClaim(args: {
+    plan: FillPlan;
+    where: {
+      projectId: string;
+      environment: string;
+      cache: string;
+      node: string;
+    };
+    before: number | undefined;
+    timeoutMs: number;
+    signal: AbortSignal;
+  }): Promise<FillResult> {
+    const { plan, where } = args;
+    const now = (
+      await machineCopies({
+        db: this.deps.db,
+        projectId: where.projectId,
+        environment: where.environment,
+        node: where.node,
+      })
+    ).get(plan.name);
+    if (now && (args.before === undefined || now.generation > args.before))
+      return { outcome: "joined" };
+    // A machine preparation is asked for, by an operator or the host's
+    // policy, and tries whatever failed before (ADR 0372).
+    const failed =
+      plan.reason === "prepare"
+        ? undefined
+        : await this.recentFailure({ ...where, commit: plan.live });
+    if (failed) return { outcome: "failed", error: failed };
+    await this.endLeftovers({ ...where, plan });
+    const sizeMb = plan.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
+    if (!(await this.roomFor({ node: where.node, sizeMb })))
+      return {
+        outcome: "no-room",
+        error: `This machine has no room for the cache's ${sizeMb} MiB above the space Work keeps free on it`,
+      };
+    return this.fill({
+      plan,
+      signal: args.signal,
+      timeoutMs: args.timeoutMs,
+    });
   }
 
   /**
@@ -770,7 +871,7 @@ export class CacheFillsService {
   }): Promise<void> {
     await this.deps.db
       .updateTable("environment_cache_fills")
-      .set({ sandbox_id: null })
+      .set({ sandbox_id: null, sandbox_creation_started: false })
       .where("id", "=", args.fillId)
       .where("sandbox_id", "=", args.sandboxId)
       .execute();
@@ -785,6 +886,35 @@ export class CacheFillsService {
    * held. Published only once its sandbox is gone and the checks passed.
    */
   private async fill(args: {
+    plan: FillPlan;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }): Promise<FillResult> {
+    const { plan } = args;
+    const { allocation } = plan;
+    // The work gave its Allocation back, or its machine lost its lease:
+    // the fill's command stops then, not when its next step begins.
+    const held = new AbortController();
+    const signal = AbortSignal.any([args.signal, held.signal]);
+    const checking = setInterval(() => {
+      void requireActiveAllocation({
+        db: this.deps.db,
+        allocation,
+        ...(plan.workerLeaseToken
+          ? { workerLeaseToken: plan.workerLeaseToken }
+          : {}),
+      }).catch((error: unknown) => held.abort(error));
+    }, this.deps.allocationCheckMs ?? ALLOCATION_CHECK_MS);
+    checking.unref?.();
+    try {
+      return await this.fillHeld({ ...args, signal });
+    } finally {
+      clearInterval(checking);
+    }
+  }
+
+  /** {@link fill}, its signal including the Allocation's own checks. */
+  private async fillHeld(args: {
     plan: FillPlan;
     signal: AbortSignal;
     timeoutMs: number;
@@ -859,6 +989,8 @@ export class CacheFillsService {
           signal.throwIfAborted();
           // Published in one statement, once its sandbox is gone: every
           // sandbox made from now on mounts this generation.
+          // A restored copy is as old as the fill that saved it: a restore
+          // never makes a copy look new.
           const published = await mine()
             .set({
               status: "succeeded",
@@ -866,6 +998,7 @@ export class CacheFillsService {
               commit_sha: outcome.commit,
               declaration_digest: outcome.digest,
               finished_at: sql<Date>`now()`,
+              filled_at: outcome.filledAt ?? sql<Date>`now()`,
               last_used_at: sql<Date>`now()`,
               error: null,
               restored_from: outcome.restoredFrom ?? null,
@@ -873,16 +1006,8 @@ export class CacheFillsService {
             .executeTakeFirst();
           if (Number(published.numUpdatedRows) === 0)
             return { outcome: "failed", error: CACHE_FILL_STOPPED };
-          // What a trusted fill wrote is offered to the host's store (ADR
-          // 0360); what came from the store is already there.
-          if (outcome.restoredFrom === undefined)
-            await this.save({
-              fill,
-              commit: outcome.commit,
-              sizeMb: plan.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB,
-              machine: plan.machine,
-              key: outcome.key,
-            });
+          // What a trusted fill wrote is offered to the host's store by a
+          // later pass, off the work's path and outside the claim.
           span.setAttribute(
             "catamorphic.cache.restored",
             outcome.restoredFrom !== undefined,
@@ -936,10 +1061,11 @@ export class CacheFillsService {
   }): Promise<{
     sizeBytes: number;
     commit: string;
-    /** Null when the archive's revision no longer reads. */
-    digest: string | null;
+    digest: string;
     key: string;
     restoredFrom?: string;
+    /** When the restored archive's own fill ended. */
+    filledAt?: Date;
   }> {
     const { plan, fill, signal } = args;
     const { machine, cache, allocation } = plan;
@@ -991,17 +1117,18 @@ export class CacheFillsService {
         ...helped,
         fill,
         commit: plan.restoreCommit,
+        digest: plan.digest,
         cache,
         secrets,
       }),
     );
-    if (restored) {
-      const digest =
-        restored.commit === plan.live
-          ? plan.digest
-          : ((await this.digestAt({ plan, commit: restored.commit })) ?? null);
-      return { ...restored, digest, key };
-    }
+    if (restored) return { ...restored, digest: plan.digest, key };
+    // Only a machine that takes the project's own trusted work fills: what
+    // it writes may be saved for every machine (ADR 0334).
+    if (!plan.trusted)
+      throw new CacheFillRefusedError(
+        "This machine does not take the project's own work, so Work fills no cache on it; it restores one from the host's cache store at most",
+      );
     const provider = fillSandboxProvider({
       machine,
       allocation,
@@ -1131,36 +1258,6 @@ export class CacheFillsService {
     }
   }
 
-  /** The declaration digest of the plan's cache as `commit` declared it. */
-  private async digestAt(args: {
-    plan: FillPlan;
-    commit: string;
-  }): Promise<string | undefined> {
-    const { plan } = args;
-    const definition = await this.declaredAt({
-      tenantId: plan.identity.tenantId,
-      projectId: plan.allocation.projectId,
-      environment: plan.allocation.environmentName,
-      commit: args.commit,
-    }).catch(() => undefined);
-    const cache = definition?.caches?.[plan.name];
-    if (!definition || !cache) return undefined;
-    const shape = await this.deps.executionEnvironments
-      .sandboxAt({
-        identity: plan.identity,
-        projectId: plan.allocation.projectId,
-        definition,
-        commit: args.commit,
-      })
-      .catch(() => undefined);
-    if (!shape || "reason" in shape) return undefined;
-    return cacheDeclarationDigest({
-      cache,
-      image: shape.image,
-      checkout: definition.checkout?.command,
-    });
-  }
-
   /**
    * Fail unless `machine` is a machine of this tenant that takes this
    * project's own work. One answer for a machine Work does not know and
@@ -1248,15 +1345,115 @@ export class CacheFillsService {
 
   /**
    * One pass (ADR 0334): evict copies nobody used, end fills whose work
-   * stopped holding their claim, and remove the sandboxes stopped fills
-   * left. Answers how many sandboxes it removed.
+   * stopped holding their claim, remove the sandboxes stopped fills left,
+   * and offer what trusted fills wrote to the host's store (ADR 0360), in
+   * the background: {@link drain} waits for those saves. Answers how many
+   * sandboxes it removed and saves it began.
    */
   async dispatch(): Promise<number> {
     await this.evict();
     await this.endAbandoned();
     const removed = await this.reclaimSandboxes();
     await this.deps.archives?.sweep().catch(() => {});
-    return removed;
+    return removed + (await this.offerUnsaved());
+  }
+
+  /** Wait for the saves this process began. */
+  async drain(): Promise<void> {
+    while (this.saving.size > 0) await Promise.all([...this.saving.values()]);
+  }
+
+  /**
+   * Offer to the store what trusted fills wrote and nobody saved yet: a
+   * filled (never restored) copy of a revision the store holds no archive
+   * of, streamed from its machine. Off the work's path: the fill published
+   * and its claim was given back before this begins.
+   */
+  private async offerUnsaved(): Promise<number> {
+    if (!this.deps.archives) return 0;
+    const rows = await this.deps.db
+      .selectFrom("environment_cache_fills as fill")
+      .leftJoin(
+        "execution_allocations as allocation",
+        "allocation.id",
+        "fill.allocation_id",
+      )
+      .select([
+        "fill.id",
+        "fill.tenant_id",
+        "fill.project_id",
+        "fill.environment_name",
+        "fill.cache_name",
+        "fill.worker_node_id",
+        "fill.commit_sha",
+        "fill.generation",
+        "allocation.binding_id",
+      ])
+      .where("fill.status", "=", "succeeded")
+      .where("fill.restored_from", "is", null)
+      .where("fill.commit_sha", "is not", null)
+      .where(({ not, exists, selectFrom }) =>
+        not(
+          exists(
+            selectFrom("environment_cache_archives as archive")
+              .select("archive.id")
+              .whereRef("archive.project_id", "=", "fill.project_id")
+              .whereRef(
+                "archive.environment_name",
+                "=",
+                "fill.environment_name",
+              )
+              .whereRef("archive.cache_name", "=", "fill.cache_name")
+              .whereRef("archive.commit_sha", "=", "fill.commit_sha"),
+          ),
+        ),
+      )
+      .orderBy("fill.finished_at", "desc")
+      .limit(SWEEP_LIMIT)
+      .execute();
+    let began = 0;
+    for (const row of rows) {
+      const commit = row.commit_sha;
+      if (this.saving.has(row.id) || !commit || row.generation === null)
+        continue;
+      const identity = projectPrincipalIdentity({
+        tenantId: row.tenant_id,
+        projectId: row.project_id,
+        environment: row.environment_name,
+      });
+      const binding = await this.deps.executionEnvironments
+        .getRuntimeBinding({
+          identity,
+          bindingId: row.binding_id ?? row.worker_node_id,
+          workerNodeId: row.worker_node_id,
+        })
+        .catch(() => undefined);
+      const machine = binding?.sandboxProvider;
+      if (!machine || binding.workerNodeId !== row.worker_node_id) continue;
+      const declared = await this.declaredAt({
+        tenantId: row.tenant_id,
+        projectId: row.project_id,
+        environment: row.environment_name,
+        commit,
+      }).catch(() => undefined);
+      const sizeMb =
+        declared?.caches?.[row.cache_name]?.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
+      const save = this.save({
+        fill: row,
+        commit,
+        sizeMb,
+        machine,
+        key: cacheVolumeKey({
+          projectId: row.project_id,
+          environment: row.environment_name,
+          name: row.cache_name,
+          generation: Number(row.generation),
+        }),
+      }).finally(() => this.saving.delete(row.id));
+      this.saving.set(row.id, save);
+      began += 1;
+    }
+    return began;
   }
 
   /**
@@ -1340,11 +1537,14 @@ export class CacheFillsService {
       .execute();
     // A fill whose sandbox or helper is not yet removed stays until it is:
     // its row is the only record of them (ADR 0334).
+    // So does one whose sandbox's create was asked and never answered: the
+    // machine is asked about it (ADR 0373).
     await this.deps.db
       .deleteFrom("environment_cache_fills")
       .where("status", "in", ["failed", "evicted"])
       .where("check_sandbox_id", "is", null)
       .where("sandbox_id", "is", null)
+      .where("sandbox_creation_started", "=", false)
       .where(
         sql<boolean>`coalesce(finished_at, created_at) < now() - make_interval(days => ${days})`,
       )
@@ -1414,11 +1614,19 @@ export class CacheFillsService {
           eb("fill.check_sandbox_id", "is not", null),
         ]),
       )
+      // Those tried longest ago first, so rows whose machine does not
+      // answer never hold the rest back.
+      .orderBy(sql`fill.swept_at NULLS FIRST`)
       .limit(SWEEP_LIMIT)
       .execute();
     let removed = 0;
     for (const row of left) {
       const node = row.worker_node_id;
+      await this.deps.db
+        .updateTable("environment_cache_fills")
+        .set({ swept_at: sql<Date>`now()` })
+        .where("id", "=", row.id)
+        .execute();
       try {
         const binding = await this.deps.executionEnvironments.getRuntimeBinding(
           {
@@ -1484,11 +1692,19 @@ export class CacheFillsService {
     machine: SandboxProvider;
     key: string;
     commit: string | null;
+    /** The live declaration's: an archive filled from another is not taken. */
+    digest: string;
     guard: () => Promise<void>;
     cache: EnvironmentCache;
     secrets: () => Promise<Record<string, string>>;
   }): Promise<
-    { sizeBytes: number; commit: string; restoredFrom: string } | undefined
+    | {
+        sizeBytes: number;
+        commit: string;
+        restoredFrom: string;
+        filledAt: Date;
+      }
+    | undefined
   > {
     const { fill, machine } = args;
     const archives = this.deps.archives;
@@ -1506,6 +1722,17 @@ export class CacheFillsService {
       commit: args.commit,
     });
     if (!archive) return undefined;
+    // Only an archive filled from the declaration the work would fill from,
+    // and recently enough that the copy needs no refresh: one older, or of
+    // another declaration, would be mounted stale and restored again by
+    // every new machine, and no fill would ever bring the store forward.
+    const filledAt = archive.filledAt;
+    if (
+      archive.declarationDigest !== args.digest ||
+      !filledAt ||
+      Date.now() - filledAt.getTime() > CACHE_REFRESH_HOURS * 3_600_000
+    )
+      return undefined;
     // An archive its cache could not hold was saved under another limit:
     // it is not brought onto a machine that reserved less.
     const limitMb = args.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
@@ -1547,6 +1774,7 @@ export class CacheFillsService {
               sizeBytes,
               commit: archive.commit,
               restoredFrom: archive.id,
+              filledAt,
             };
           } catch (error) {
             refusal = error instanceof Error ? error.message : String(error);

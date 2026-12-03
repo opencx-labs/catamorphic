@@ -108,7 +108,8 @@ export interface HeldReplicaClaim {
  * {@link ReplicaClaimLostError}, even if the operation ignores the signal.
  * Operations check the signal before each write that must stay exclusive.
  * `onWait` is called once when the claim is found held, and the function
- * it answers with once the wait is over, however it ended.
+ * it answers with once the wait is over, however it ended. `signal` ends a
+ * wait early with its reason: the caller's own work ended.
  */
 export async function withReplicaClaim<T>(input: {
   db: Kysely<DB>;
@@ -116,6 +117,7 @@ export async function withReplicaClaim<T>(input: {
   ttlSeconds?: number;
   waitMs?: number;
   pollMs?: number;
+  signal?: AbortSignal;
   onWait?: () => Promise<() => Promise<void>>;
   operation: (claim: HeldReplicaClaim) => Promise<T>;
 }): Promise<T> {
@@ -140,6 +142,7 @@ export async function withReplicaClaim<T>(input: {
             ttlSeconds,
           }))
         ) {
+          input.signal?.throwIfAborted();
           if (Date.now() >= deadline)
             throw new ReplicaClaimBusyError(input.name);
           if (!waited) waitOver = await input.onWait?.();

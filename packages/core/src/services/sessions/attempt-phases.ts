@@ -60,9 +60,8 @@ export type AttemptPhaseName = (typeof ATTEMPT_PHASES)[number];
 
 /**
  * What came of making a cache's copy (ADR 0372): `restored` from the host's
- * store, `filled` by its command, `joined` other work that made it,
- * `failed` (none is mounted), `no-room` on the machine's disk, or
- * `waited-out` behind other work making it.
+ * store, `filled` by its command, `joined` other work that made it, or,
+ * with none mounted, `failed` or `no-room` on the machine's disk.
  */
 export const CACHE_FILL_OUTCOMES = [
   "restored",
@@ -70,7 +69,6 @@ export const CACHE_FILL_OUTCOMES = [
   "joined",
   "failed",
   "no-room",
-  "waited-out",
 ] as const;
 
 export type CacheFillOutcome = (typeof CACHE_FILL_OUTCOMES)[number];
@@ -99,10 +97,10 @@ export interface PhaseTimer {
    * Start `phase` now, with `fields`. The function it answers with ends it,
    * adding the fields it is given.
    */
-  start(
-    phase: AttemptPhaseName,
-    fields?: AttemptPhaseFields,
-  ): Promise<(fields?: AttemptPhaseFields) => Promise<void>>;
+  start(args: {
+    phase: AttemptPhaseName;
+    fields?: AttemptPhaseFields;
+  }): Promise<(fields?: AttemptPhaseFields) => Promise<void>>;
 }
 
 /** What preparation that belongs to no attempt is timed with. */
@@ -244,10 +242,11 @@ export class AttemptPhases implements PhaseTimer {
       .catch(unrecorded);
   }
 
-  async start(
-    phase: AttemptPhaseName,
-    fields?: AttemptPhaseFields,
-  ): Promise<(fields?: AttemptPhaseFields) => Promise<void>> {
+  async start(args: {
+    phase: AttemptPhaseName;
+    fields?: AttemptPhaseFields;
+  }): Promise<(fields?: AttemptPhaseFields) => Promise<void>> {
+    const { phase, fields } = args;
     const { db, attemptId } = this.deps;
     await db
       .updateTable("agent_turn_attempts")
@@ -278,7 +277,7 @@ export class AttemptPhases implements PhaseTimer {
   }
 
   async run<T>(phase: AttemptPhaseName, work: () => Promise<T>): Promise<T> {
-    const end = await this.start(phase);
+    const end = await this.start({ phase });
     try {
       return await work();
     } finally {

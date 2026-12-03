@@ -6,6 +6,13 @@ import type { ExecutionAllocation } from "./execution-allocations-service.js";
 /** Written into each cache's root by its fill: what it holds (ADR 0334). */
 export const CACHE_PROVENANCE_FILE = ".work-cache.json";
 
+/**
+ * The error of a fill whose work ended (or whose replica stopped) before it
+ * did. Not the fill's own failure: the next work tries again at once.
+ */
+export const CACHE_FILL_STOPPED =
+  "Stopped before it finished: the work it was made for ended, or its replica stopped";
+
 /** The most generations one mount names to retire. */
 const RETIRE_LIMIT = 100;
 
@@ -190,11 +197,14 @@ export async function machineCopies(args: {
 /**
  * What a new workspace's agent is told of its caches (ADR 0334): each
  * one's commit and fill time, or that its machine has none, and why when
- * the work's own preparation could not make it (ADR 0372).
+ * the work's own preparation could not make it (ADR 0372): what that
+ * preparation said, else the last fill there that failed.
  */
 export async function cacheNote(args: {
   db: Kysely<DB>;
   allocation: ExecutionAllocation;
+  /** What this workspace's own preparation came to, cache by cache. */
+  prepared?: ReadonlyArray<{ cache: string; outcome: string; error?: string }>;
 }): Promise<string | undefined> {
   const caches = args.allocation.policy.sandbox?.caches ?? [];
   const node = args.allocation.workerNodeId;
@@ -211,6 +221,13 @@ export async function cacheNote(args: {
     if (copy) {
       lines.push(
         `- ${cache.name} at ${cache.path}: filled from main at ${copy.commit?.slice(0, 12) ?? "its head"}${copy.filledAt ? ` on ${copy.filledAt.toISOString()}` : ""}`,
+      );
+      continue;
+    }
+    const own = args.prepared?.find((entry) => entry.cache === cache.name);
+    if (own?.error) {
+      lines.push(
+        `- ${cache.name} at ${cache.path}: not in this workspace, since this machine has no copy and Work could not make one as it prepared it: ${own.error.split("\n")[0]?.slice(0, 300)}. Installs use the network; the next workspace prepared here tries again`,
       );
       continue;
     }

@@ -696,11 +696,7 @@ export class ExecutionAllocationsService {
                 exists(
                   selectFrom("machine_preparations")
                     .select("machine_preparations.id")
-                    .where(
-                      sql<string>`machine_preparations.id::text`,
-                      "=",
-                      args.rootWorkloadId,
-                    )
+                    .where("machine_preparations.id", "=", args.rootWorkloadId)
                     .where(
                       "machine_preparations.claimed_until",
                       "is not",

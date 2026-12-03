@@ -91,6 +91,12 @@ export interface SavedCacheArchive {
   commit: string;
   digest: string;
   sizeBytes: number;
+  /**
+   * The declaration digest of the fill that saved it (ADR 0372), and when
+   * that fill ended: null once that fill's record is gone.
+   */
+  declarationDigest: string | null;
+  filledAt: Date | null;
 }
 
 function hashOf(token: string): string {
@@ -133,11 +139,14 @@ export class CacheArchivesService {
   }): Promise<SavedCacheArchive | undefined> {
     const row = await this.deps.db
       .selectFrom("environment_cache_archives as archive")
+      .leftJoin("environment_cache_fills as fill", "fill.id", "archive.fill_id")
       .select([
         "archive.id",
         "archive.commit_sha",
         "archive.digest",
         "archive.size_bytes",
+        "fill.declaration_digest",
+        "fill.filled_at",
       ])
       .where("archive.project_id", "=", args.projectId)
       .where("archive.environment_name", "=", args.environment)
@@ -164,6 +173,8 @@ export class CacheArchivesService {
       commit: row.commit_sha,
       digest: row.digest,
       sizeBytes: Number(row.size_bytes),
+      declarationDigest: row.declaration_digest,
+      filledAt: row.filled_at,
     };
   }
 

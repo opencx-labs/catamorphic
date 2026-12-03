@@ -325,7 +325,6 @@ describe("an attempt records how long each part of its preparation took (ADR 035
     // Its caches' copies are made first, timed as the attempt's phase (ADR
     // 0372); the stand-in records what it was asked and makes one.
     caching = service(gateway.url, {
-      fillWaitMs: async () => 0,
       prepareCaches: async ({ allocation, reason, phases }) => {
         const owner = await db
           .selectFrom("agent_sessions")
@@ -337,7 +336,10 @@ describe("an attempt records how long each part of its preparation took (ADR 035
           allocationId: allocation.id,
           sandboxBefore: owner?.sandbox_id ?? null,
         });
-        const end = await phases?.start("cache.fill", { cache: "deps" });
+        const end = await phases?.start({
+          phase: "cache.fill",
+          fields: { cache: "deps" },
+        });
         await end?.({ outcome: "filled" });
         return [{ cache: "deps", outcome: "filled" }];
       },
