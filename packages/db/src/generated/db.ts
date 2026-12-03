@@ -1631,6 +1631,13 @@ export interface WorkMachinePlans {
   tenant_id: string;
 }
 
+export interface WorkMachineUnconnected {
+  at: Generated<Timestamp>;
+  count: number;
+  name: string;
+  tenant_id: string;
+}
+
 export interface WorkMachines {
   connect_pending: Generated<boolean>;
   created_at: Generated<Timestamp>;
@@ -1877,6 +1884,7 @@ export interface DB {
   work_directory_grants: WorkDirectoryGrants;
   work_github_app_registrations: WorkGithubAppRegistrations;
   work_machine_plans: WorkMachinePlans;
+  work_machine_unconnected: WorkMachineUnconnected;
   work_machines: WorkMachines;
   work_project_access_requests: WorkProjectAccessRequests;
   work_project_admission_policies: WorkProjectAdmissionPolicies;

@@ -51,7 +51,10 @@ the projects it is for.
 
 The Work server detects loss and replaces a managed machine your plan still
 names. `replaceNeverEnrolled` limits how long an unconnected machine can
-stay in the plan.
+stay in the plan, and replaces it once (`attempts`, default 1): when its
+replacement does not connect either, it is kept, and its notice says what
+to check (most often the machine has no route to the server's public URL).
+Fix the cause, then revoke the machine and it is made again.
 
 ## Warm spares
 

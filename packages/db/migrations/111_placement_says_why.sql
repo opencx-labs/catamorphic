@@ -17,6 +17,20 @@ ALTER TABLE work_machines
     -- not connected. Said again after a hello arrives later than this.
     ADD COLUMN unconnected_noted_at timestamp with time zone,
     -- Machines of this name, in a row before this one, that were destroyed
-    -- after their worker never connected in time. Carried from such a
-    -- machine to the one made in its place, so a plan stops replacing.
+    -- after their worker never connected in time: read from what the last
+    -- of them left behind (below), so a plan stops replacing.
     ADD COLUMN replaced_unconnected integer DEFAULT 0 NOT NULL;
+
+-- What a machine leaves behind when it is destroyed after its worker never
+-- connected in time: its name, and how many of that name in a row that
+-- makes. A machine's row goes when its platform confirmed it gone, and the
+-- plan names it again only in a later pass, so the count waits here. The
+-- machine made next under the name takes it; one nobody made within a day
+-- is forgotten.
+CREATE TABLE work_machine_unconnected (
+    tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    count integer NOT NULL,
+    at timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY (tenant_id, name)
+);

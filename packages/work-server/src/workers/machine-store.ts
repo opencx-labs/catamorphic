@@ -165,6 +165,17 @@ export class MachineStore {
         .where("revoked_at", "is", null)
         .executeTakeFirst();
       if (enrolled) return false;
+      // What a machine of this name left behind when it went having never
+      // connected in time (ADR 0369): this one carries the count.
+      const left = await trx
+        .deleteFrom("work_machine_unconnected")
+        .where("tenant_id", "=", this.deps.tenantId)
+        .where("name", "=", machine.name)
+        .returning([
+          "count",
+          sql<boolean>`at > now() - interval '1 day'`.as("recent"),
+        ])
+        .executeTakeFirst();
       const nonce = randomBytes(16).toString("hex");
       const key = hash(this.code({ name: machine.name, nonce }));
       await trx
@@ -184,6 +195,7 @@ export class MachineStore {
           lost_after_minutes: machine.lostAfterMinutes,
           reason: machine.reason,
           phase: "starting",
+          replaced_unconnected: left?.recent ? left.count : 0,
         })
         .execute();
       await this.insertEnrollment({
@@ -279,7 +291,42 @@ export class MachineStore {
       ref: args.ref,
       refused_count: 0,
       refused_at: null,
+      // It is starting on its platform from now (ADR 0369): how long its
+      // worker has not connected is counted from its creation, not from
+      // the first time Work asked for it.
+      phase_since: sql<Date>`CASE WHEN phase = 'starting' AND ref IS NULL THEN now() ELSE phase_since END`,
     });
+  }
+
+  /**
+   * A machine's install called with its enrollment code before installing
+   * anything (ADR 0369): the machine has a route to the server. Recorded
+   * once, only for the code of a machine that is still starting; any other
+   * code changes nothing and the caller is told nothing.
+   */
+  async hello(args: { code: string }): Promise<void> {
+    const { db, tenantId } = this.deps;
+    await db
+      .updateTable("work_machines")
+      .set({ hello_at: sql`now()` })
+      .where("tenant_id", "=", tenantId)
+      .where("phase", "=", "starting")
+      .where("hello_at", "is", null)
+      .where("name", "in", (eb) =>
+        eb
+          .selectFrom("work_worker_enrollments")
+          .select("work_worker_enrollments.name")
+          .where("work_worker_enrollments.tenant_id", "=", tenantId)
+          .where("work_worker_enrollments.code_hash", "=", hash(args.code))
+          .where("work_worker_enrollments.used_at", "is", null)
+          .where("work_worker_enrollments.expires_at", ">", sql<Date>`now()`),
+      )
+      .execute();
+  }
+
+  /** Work said, now, that the machine was created and has not connected. */
+  async notedUnconnected(args: { name: string }): Promise<void> {
+    await this.update(args.name, { unconnected_noted_at: sql<Date>`now()` });
   }
 
   /**
@@ -490,10 +537,13 @@ export class MachineStore {
             }
           : {}),
         ...(args.lost ? { lost_at: sql<Date>`coalesce(lost_at, now())` } : {}),
-        // Its worker connected: the host's `onConnected` is owed a call.
+        // Its worker connected: the host's `onConnected` is owed a call,
+        // and nothing of a name that never connected applies to it.
         ...(args.phase === "running"
           ? {
               lost_at: null,
+              unconnected_noted_at: null,
+              replaced_unconnected: 0,
               connect_pending: sql<boolean>`CASE WHEN phase IN ('starting', 'resuming') THEN true ELSE connect_pending END`,
             }
           : {}),
@@ -519,12 +569,38 @@ export class MachineStore {
       .execute();
   }
 
-  /** Its platform confirmed it gone: Work knows it no more. */
+  /**
+   * Its platform confirmed it gone: Work knows it no more. `unconnected`:
+   * it went having never connected in time (ADR 0369), that many of its
+   * name in a row, which the machine made next under the name carries.
+   */
   async forget(args: {
     name: string;
+    unconnected?: number;
     transaction?: Transaction<DB>;
   }): Promise<void> {
     const db = args.transaction ?? this.deps.db;
+    if (args.unconnected !== undefined)
+      await db
+        .insertInto("work_machine_unconnected")
+        .values({
+          tenant_id: this.deps.tenantId,
+          name: args.name,
+          count: args.unconnected,
+        })
+        .onConflict((conflict) =>
+          conflict.columns(["tenant_id", "name"]).doUpdateSet({
+            count: args.unconnected,
+            at: sql`now()`,
+          }),
+        )
+        .execute();
+    // A name no machine was made under again is forgotten after a day.
+    await db
+      .deleteFrom("work_machine_unconnected")
+      .where("tenant_id", "=", this.deps.tenantId)
+      .where("at", "<", sql<Date>`now() - interval '1 day'`)
+      .execute();
     await db
       .deleteFrom("work_machines")
       .where("tenant_id", "=", this.deps.tenantId)
@@ -960,6 +1036,7 @@ export class MachineStore {
         disk: everConnected && node?.disk ? diskFacts(node) : null,
         isolation: everConnected ? isolationOf(node) : null,
         signedIn: signedInOf(node),
+        replacedUnconnected: row.replaced_unconnected,
         notice: row.notice,
         lastError:
           row.last_error && row.last_error_at
@@ -990,6 +1067,8 @@ export class MachineStore {
         lostAfterMinutes: row.lost_after_minutes,
         revoked: Boolean(worker?.revoked_at),
         connectedPending: row.connect_pending,
+        helloAt: row.hello_at?.toISOString() ?? null,
+        unconnectedNotedAt: row.unconnected_noted_at?.toISOString() ?? null,
       };
     });
   }

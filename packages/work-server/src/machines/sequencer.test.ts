@@ -747,6 +747,181 @@ describe("the sequencer (ADR 0349)", () => {
   });
 });
 
+describe("a machine that does not connect, or was stopped by hand (ADR 0369)", () => {
+  const unconnected = (sim: SimulatedWork, name: string) =>
+    sim.log.filter(
+      (line) => line.includes(name) && line.includes("has not connected"),
+    );
+
+  it("says once that a created machine's worker has not connected, with what its platform reports", async () => {
+    const { sim, verbs } = setup(() => [{ name: "pr-4761" }]);
+    sim.neverConnects("pr-4761");
+    await sim.pass();
+    expect(sim.machine("pr-4761")).toMatchObject({
+      state: "starting",
+      ref: "memory-1",
+      notice: null,
+    });
+    // A healthy machine connects within this: nothing is said yet.
+    sim.advance({ minutes: 4 });
+    await sim.pass();
+    expect(sim.machine("pr-4761")?.notice).toBeNull();
+    expect(verbs("describe")).toHaveLength(0);
+    expect(unconnected(sim, "pr-4761")).toEqual([]);
+
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    const notice = sim.machine("pr-4761")?.notice ?? "";
+    expect(notice).toBe(
+      "Created at 2026-01-01 00:00 UTC, and its worker has not connected. Nothing from it has reached this server. Its install calls https://work.example.test/api/workers/hello before it installs anything, so the machine most likely has no route to https://work.example.test. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. Its platform reports it running. Once the cause is fixed, revoke this machine and Work makes it again.",
+    );
+    expect(unconnected(sim, "pr-4761")).toEqual([
+      "Machine pr-4761 was created 5 minutes ago and its worker has not connected. Nothing from it has reached this server: it must be able to reach https://work.example.test. Its platform reports it running.",
+    ]);
+    expect(verbs("describe", "pr-4761")).toHaveLength(1);
+
+    // Said once: later passes keep the notice, and ask and log nothing more.
+    for (let pass = 0; pass < 5; pass += 1) {
+      sim.advance({ minutes: 1 });
+      await sim.pass();
+    }
+    expect(sim.machine("pr-4761")?.notice).toBe(notice);
+    expect(unconnected(sim, "pr-4761")).toHaveLength(1);
+    expect(verbs("describe", "pr-4761")).toHaveLength(1);
+
+    // It connects after all: the notice goes.
+    sim.mayConnect("pr-4761");
+    sim.advance({ minutes: 2 });
+    await sim.pass();
+    expect(sim.machine("pr-4761")).toMatchObject({
+      state: "serving",
+      notice: null,
+      replacedUnconnected: 0,
+    });
+  });
+
+  it("counts from when the machine was created, not from when Work first asked for it", async () => {
+    const { sim, cloud } = setup(() => [{ name: "pr-4796" }]);
+    sim.neverConnects("pr-4796");
+    cloud.refusals.push("no capacity in this zone");
+    await sim.pass();
+    expect(sim.machine("pr-4796")?.ref).toBeNull();
+    // Its platform refused for a while; then it made the machine.
+    sim.advance({ minutes: 10 });
+    await sim.pass();
+    expect(sim.machine("pr-4796")?.ref).toBe("memory-1");
+    sim.advance({ minutes: 4 });
+    await sim.pass();
+    expect(sim.machine("pr-4796")?.notice).toBeNull();
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    expect(sim.machine("pr-4796")?.notice).toContain(
+      "its worker has not connected",
+    );
+  });
+
+  it("tells a machine with no route from one whose install is slow, by its hello", async () => {
+    const { sim, verbs } = setup(() => [
+      { name: "no-route" },
+      { name: "slow-install" },
+    ]);
+    sim.neverConnects("no-route");
+    sim.neverConnects("slow-install");
+    await sim.pass();
+    // One machine's install reaches the server before it installs anything.
+    sim.advance({ minutes: 1 });
+    sim.hello("slow-install");
+    sim.advance({ minutes: 4 });
+    await sim.pass();
+    const silent = sim.machine("no-route")?.notice ?? "";
+    const slow = sim.machine("slow-install")?.notice ?? "";
+    expect(silent).toContain("Nothing from it has reached this server");
+    expect(silent).toContain("most likely has no route");
+    expect(slow).toBe(
+      "Created at 2026-01-01 00:00 UTC, and its worker has not connected. Its install reached this server at 2026-01-01 00:01 UTC, so its route to https://work.example.test works: the install is slow, or failed after that (Docker, the sandbox backend, or pulling the worker image). Read its boot log on the machine. Its platform reports it running. Once the cause is fixed, revoke this machine and Work makes it again.",
+    );
+    expect(unconnected(sim, "slow-install")).toEqual([
+      "Machine slow-install was created 5 minutes ago and its worker has not connected. Its install reached this server, so its route works: the install is slow or failed. Its platform reports it running.",
+    ]);
+
+    // A hello that arrives after the notice changes what to check: said
+    // again, once.
+    sim.hello("no-route");
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    expect(sim.machine("no-route")?.notice).toContain(
+      "Its install reached this server at 2026-01-01 00:05 UTC",
+    );
+    expect(unconnected(sim, "no-route")).toHaveLength(2);
+    expect(verbs("describe", "no-route")).toHaveLength(2);
+    expect(verbs("describe", "slow-install")).toHaveLength(1);
+  });
+
+  it("starts a machine someone stopped on its platform, with what it holds, instead of replacing it", async () => {
+    const { sim, cloud, settle, verbs } = setup(() => [
+      { name: "desk-ada", for: [{ user: "ada" }], lostAfterMinutes: 3 },
+    ]);
+    await settle();
+    const chat = sim.addWork({ project: PROJECT, user: "ada" });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+
+    // Stopped by hand on the platform: its worker stops calling.
+    cloud.stop("memory-1");
+    sim.lose("desk-ada");
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    // Its platform says stopped, the plan wants it running: it is started.
+    expect(sim.machine("desk-ada")?.state).toBe("resuming");
+    expect(verbs("start", "desk-ada")).toHaveLength(1);
+    expect(sim.log).toContain(
+      "Machine desk-ada was stopped on its platform, not by Work: starting it again with what it holds",
+    );
+    // Well past its loss limit, it is still the same machine coming back.
+    sim.advance({ minutes: 4 });
+    await settle();
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "serving",
+      ref: "memory-1",
+      holding: { workspaces: 1 },
+    });
+    expect(sim.placedOn(chat.id)).toBe("desk-ada");
+    expect(verbs("create", "desk-ada")).toHaveLength(1);
+    expect(verbs("destroy")).toEqual([]);
+    expect(sim.events.map((event) => event.kind)).toEqual([
+      "machine.created",
+      "machine.connected",
+      "machine.stopped",
+      "machine.started",
+    ]);
+  });
+
+  it("says that a machine stopped by hand cannot be started when the hook has no start, and replaces it once lost", async () => {
+    const { sim, cloud, settle, verbs } = setup(
+      () => [{ name: "desk-ada", for: [{ user: "ada" }], lostAfterMinutes: 3 }],
+      { stoppable: false },
+    );
+    await settle();
+    cloud.stop("memory-1");
+    sim.lose("desk-ada");
+    sim.advance({ minutes: 1 });
+    await sim.pass();
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "unreachable",
+      notice:
+        "Its platform reports it stopped, which Work did not ask for, and the machines hook has no start: start it on its platform. Otherwise it is lost once its limit passes, and made again.",
+    });
+    sim.advance({ minutes: 3 });
+    await settle();
+    expect(sim.machine("desk-ada")).toMatchObject({
+      state: "serving",
+      ref: "memory-2",
+    });
+    expect(verbs("destroy", "desk-ada").length).toBeGreaterThan(0);
+  });
+});
+
 describe("machine states", () => {
   const base = {
     dropped: false,
