@@ -4,6 +4,11 @@ export interface CommitInfo {
   message: string;
   author: { name: string; email: string };
   timestamp: number;
+  /**
+   * The log ends at this commit because what came before it was never
+   * copied from the code host (ADR 0371), not because nothing did.
+   */
+  historyEnds?: true;
 }
 
 export interface GitCredentials {
@@ -296,11 +301,45 @@ export interface OriginRepo {
   }): Promise<string>;
   log(ref: string, maxCount?: number): Promise<CommitInfo[]>;
   /**
+   * Whether `commit` is where recorded history ends (ADR 0371): it was
+   * read from a code host as a snapshot, and its parents were never
+   * copied. Set when the commit first arrives here; it only ever goes, when
+   * the commit's parents arrive and are stored with it. A commit held with
+   * its parents stays a commit with parents.
+   */
+  isBoundary(commit: string): Promise<boolean>;
+  /**
+   * Record that the project's `main` stood on `commit` because the code
+   * host's branch did (ADR 0371). A later `main` is a snapshot that does
+   * not reach it, so this record is what says the commit was published.
+   * With `history`, the commit is one `main` left whose own history is
+   * held here (an origin written when whole histories were copied):
+   * everything it reaches stays published too.
+   */
+  recordMain(input: { commit: string; history?: boolean }): Promise<void>;
+  /** Whether {@link recordMain} recorded `commit`. One lookup. */
+  wasMain(commit: string): Promise<boolean>;
+  /** The commits recorded with `history`. Few: one per origin, as a rule. */
+  mainHistories(): Promise<string[]>;
+  /**
+   * Whether `ancestor` is `descendant` or in its recorded history, asked
+   * of the Git program: exact, whatever the history's length or its
+   * commits' dates. An origin on this machine's disk asks its repository;
+   * an object store asks its cache once both commits are gathered there.
+   * An origin without it is walked in this process, within bounds.
+   */
+  isAncestor?(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean>;
+  /**
    * Take `commit` and everything it reaches from the repository at
    * `repoPath` on this machine. Only what the origin lacks travels, in
    * packs, with memory that does not grow with the history. `ref` names
    * the ref about to move to `commit`, which helps an origin tell what it
    * already holds. The ref itself is moved by {@link updateRef}, after.
+   * Where the repository's history ends at a boundary, the origin's ends
+   * there too, for the commits it did not already hold.
    */
   receive(input: {
     repoPath: string;
@@ -313,7 +352,8 @@ export interface OriginRepo {
    * origin that keeps its objects on this machine lends them instead of
    * copying them (Git alternates), so a copy of a large history costs only
    * what the copy itself adds; otherwise what the repository lacks is
-   * copied, as a pack.
+   * copied, as a pack. Either way the repository learns where the
+   * origin's recorded history ends.
    */
   send(input: {
     repoPath: string;

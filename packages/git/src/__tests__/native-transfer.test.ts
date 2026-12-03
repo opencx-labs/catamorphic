@@ -284,6 +284,7 @@ describe("values that reach Git are what they claim to be", () => {
         url: address,
         ref: "main",
         pin: "refs/sessions/x",
+        history: "none",
       }),
     ).rejects.toThrow(/Could not fetch/);
     await expect(
@@ -414,6 +415,7 @@ describe.each([
         url: upstream.url,
         ref: "feature",
         pin,
+        history: "none",
       });
       await on.setSessionBase({
         tenantId: TENANT,
@@ -421,29 +423,33 @@ describe.each([
         sessionId: SESSION,
         pin,
         commit,
+        history: "none",
       });
       return commit;
     }
 
-    it("publishes the cloned history to the origin, whole", async () => {
+    it("stores the tip of the branch in the origin, and none of its history (ADR 0371)", async () => {
       await remote.withOrigin(TENANT, PROJECT, async (origin) => {
         expect(await origin.resolveRef("refs/heads/main")).toBe(upstream.main);
         expect(await origin.hasObject(upstream.main)).toBe(true);
         expect((await origin.readObject(upstream.main)).type).toBe("commit");
+        // The code host keeps the six commits; the origin holds the last.
+        expect(await origin.log("refs/heads/main", 3)).toMatchObject([
+          { sha: upstream.main, historyEnds: true },
+        ]);
         expect(
-          (await origin.log("refs/heads/main", 3)).map((c) => c.sha),
-        ).toEqual(
-          (await git(upstream.url, ["rev-list", "-3", upstream.main])).split(
-            "\n",
+          await origin.hasObject(
+            await git(upstream.url, ["rev-parse", `${upstream.main}~1`]),
           ),
-        );
+        ).toBe(false);
       });
-      // A history is stored as a pack, never object by object.
+      // A large snapshot is stored as a pack, never object by object:
+      // one of its seven hundred files is in the pack alone.
       if (store) {
         expect(await packsStored()).toBe(1);
         expect(
           await store.has(
-            `origins/${TENANT}/${PROJECT}/objects/${upstream.main}`,
+            `origins/${TENANT}/${PROJECT}/objects/${await git(upstream.url, ["rev-parse", `${upstream.main}:src/group-1/file-1.ts`])}`,
           ),
         ).toBe(false);
       }
@@ -462,12 +468,14 @@ describe.each([
         // The copy stands on the branch with its files written out.
         expect(await copy.readFile("src/feature.ts")).toBe("export {};\n");
         expect((await copy.status()).dirty).toBe(false);
-        // It borrows the history instead of holding it: what it keeps
+        // It borrows the snapshot instead of holding it: what it keeps
         // itself is the pull request and its checkpoint, not 700 files.
         expect(await ownObjects(copy.repoPath)).toBeLessThan(50);
+        // The chat stands on one commit of the repository: its history
+        // is its checkpoint, then the pull request's head, and ends there.
         expect(
-          Number(await git(copy.repoPath, ["rev-list", "--count", "HEAD"])),
-        ).toBeGreaterThan(6);
+          (await git(copy.repoPath, ["rev-list", "HEAD"])).split("\n"),
+        ).toEqual([await copy.resolveRef("HEAD"), upstream.feature]);
         await git(copy.repoPath, ["fsck", "--connectivity-only"]);
         const checkpoint = await copy.resolveRef("HEAD");
         await remote.withOrigin(TENANT, PROJECT, async (origin) => {
@@ -514,6 +522,7 @@ describe.each([
           url: upstream.url,
           ref: theirs ?? "",
           pin: "refs/sessions/other",
+          history: "none",
         }),
       ).rejects.toThrow(/Could not fetch/);
       expect(
@@ -526,19 +535,33 @@ describe.each([
           url: path.join(directory, "gone.git"),
           ref: upstream.feature,
           pin: "refs/sessions/again",
+          history: "none",
         }),
       ).toEqual({ commit: upstream.feature });
-      // So is a commit of the project's own main, and one the remote
-      // vouches for though no ref of the mirror holds it yet.
+      // A commit the repository holds and Work never read is asked of the
+      // remote by its id, and arrives alone: its history ends at it.
       const older = await git(upstream.url, ["rev-parse", "main~2"]);
-      expect(
-        await fetchIntoMirror({
+      await expect(
+        fetchIntoMirror({
           mirrorPath,
           url: path.join(directory, "gone.git"),
           ref: older,
           pin: "refs/sessions/older",
+          history: "none",
+        }),
+      ).rejects.toThrow(/Could not fetch/);
+      expect(
+        await fetchIntoMirror({
+          mirrorPath,
+          url: upstream.url,
+          ref: older,
+          pin: "refs/sessions/older",
+          history: "none",
         }),
       ).toEqual({ commit: older });
+      expect(await git(mirrorPath, ["rev-list", "refs/sessions/older"])).toBe(
+        older,
+      );
       // And a session is not put on a base that is not in what was fetched.
       await expect(
         manager.setSessionBase({
@@ -547,6 +570,7 @@ describe.each([
           sessionId: "0a1b2c3d-4e5f-6789-abcd-ef0123456790",
           pin: "refs/sessions/again",
           commit: theirs ?? "",
+          history: "none",
         }),
       ).rejects.toThrow(/is not in the project's history/);
     });
@@ -555,13 +579,16 @@ describe.each([
       await deliver();
       const project = path.join(directory, "one", "projects", TENANT, PROJECT);
       const copy = path.join(project, "dev", `session-${SESSION}`);
-      const before = {
-        main: await git(project, ["rev-parse", "refs/heads/main"]),
-        head: await git(project, ["rev-parse", "HEAD"]),
+      // The project's own copy: empty on a host with an origin (ADR 0371),
+      // and a repository all the same, above the chat's folder.
+      const state = async () => ({
+        head: await fs.readFile(path.join(project, ".git", "HEAD"), "utf8"),
+        refs: await git(project, ["for-each-ref"]),
         status: await git(project, ["status", "--porcelain"]),
-        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
-      };
-      expect(before.main).toBe(upstream.main);
+        files: (await fs.readdir(project)).sort(),
+      });
+      const before = await state();
+      expect(before.refs).toBe("");
       // The chat's folder outlives its repository: a removal that stopped
       // half way. It sits inside the project's own copy.
       await fs.rm(path.join(copy, ".git"), { recursive: true, force: true });
@@ -570,12 +597,7 @@ describe.each([
         /not a git repository/i,
       );
       const commit = await deliver();
-      expect({
-        main: await git(project, ["rev-parse", "refs/heads/main"]),
-        head: await git(project, ["rev-parse", "HEAD"]),
-        status: await git(project, ["status", "--porcelain"]),
-        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
-      }).toEqual(before);
+      expect(await state()).toEqual(before);
       // The copy was made again, and stands on the branch.
       const again = await manager.openSession({
         tenantId: TENANT,
@@ -690,6 +712,7 @@ describe.each([
             to: base,
             update: "rebase",
             timeoutMs: 250,
+            history: "none",
           }),
         ).rejects.toThrow(/took too long and was stopped/);
       } finally {
@@ -801,10 +824,13 @@ describe.each([
         await expect(
           origin.updateRef({ ref, sha: upstream.main, expected: null }),
         ).rejects.toBeInstanceOf(RefMovedError);
-        const parent = await git(upstream.url, [
-          "rev-parse",
-          `${upstream.main}~1`,
-        ]);
+        // Another commit the origin holds: one written on top of its main.
+        const parent = await origin.writeObject({
+          type: "commit",
+          data: new TextEncoder().encode(
+            `tree ${await git(upstream.url, ["rev-parse", `${upstream.main}^{tree}`])}\nparent ${upstream.main}\nauthor A <a@example.test> 1 +0000\ncommitter A <a@example.test> 1 +0000\n\nAnother\n`,
+          ),
+        });
         await expect(
           origin.updateRef({ ref, sha: parent, expected: parent }),
         ).rejects.toBeInstanceOf(RefMovedError);
@@ -861,15 +887,21 @@ describe("an origin in an object store (ADR 0356)", () => {
       await repo.writeFile(`data/${index % 25}/${index}.txt`, `row ${index}\n`);
     const large = await repo.commit("Large", AUTHOR);
     await push({ dev: repo, remote, tenantId: TENANT, projectId: PROJECT });
+    // A file of the large commit: only the pack holds it. The commit and
+    // the project's program are stored singly as well (ADR 0371).
+    const packed = await git(repo.repoPath, [
+      "rev-parse",
+      `${large}:data/7/7.txt`,
+    ]);
     await repo.dispose();
-    return { small, large };
+    return { small, large, packed };
   }
 
   it("stores a small save as single objects and a large one as a pack on top of them", async () => {
-    const { small, large } = await mixedHistory();
+    const { small, packed } = await mixedHistory();
     const keys = await store.list(`${TENANT}/${PROJECT}/`);
     expect(keys).toContain(`${TENANT}/${PROJECT}/objects/${small}`);
-    expect(keys).not.toContain(`${TENANT}/${PROJECT}/objects/${large}`);
+    expect(keys).not.toContain(`${TENANT}/${PROJECT}/objects/${packed}`);
     expect(keys.filter((key) => key.includes("/packs/"))).toHaveLength(1);
     expect(
       keys.filter((key) => key.includes("/pack-parts/")).length,
@@ -894,7 +926,9 @@ describe("an origin in an object store (ADR 0356)", () => {
   });
 
   it("gives a reader that waited behind another's refill of a cold cache the object", async () => {
-    const { large } = await mixedHistory();
+    // A file only the pack holds: a commit of `main` is stored singly too
+    // (ADR 0371), and reading it would never reach the pack.
+    const { packed } = await mixedHistory();
     const refilling = gate();
     const secondLooked = gate();
     const release = gate();
@@ -918,7 +952,7 @@ describe("an origin in an object store (ADR 0356)", () => {
       cachePath: path.join(directory, "cold"),
     });
     const read = () =>
-      cold.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+      cold.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(packed));
     const first = read();
     await refilling.opened;
     // The second reader looks while the pack is still arriving: the cache
@@ -928,8 +962,8 @@ describe("an origin in an object store (ADR 0356)", () => {
     await secondLooked.opened;
     release.open();
     const [one, two] = await Promise.all([first, second]);
-    expect(one.type).toBe("commit");
-    expect(two.type).toBe("commit");
+    expect(one.type).toBe("blob");
+    expect(two.type).toBe("blob");
   });
 
   it("finds an object another reader's refill brought while it looked", async () => {
@@ -1021,10 +1055,12 @@ describe("an origin in an object store (ADR 0356)", () => {
   });
 
   it("never makes its cache again because the cache could not be looked at", async () => {
-    const { large } = await mixedHistory();
+    // A file only the pack holds, so the read makes the cache: a commit of
+    // `main` is stored singly too (ADR 0371) and is read without it.
+    const { packed } = await mixedHistory();
     const reader = backend("reader");
     const read = () =>
-      reader.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+      reader.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(packed));
     await read();
     const folder = path.join(directory, "reader", TENANT, PROJECT);
     const generations = async () =>
@@ -1043,15 +1079,15 @@ describe("an origin in an object store (ADR 0356)", () => {
     expect(await generations()).toEqual(held);
     await fs.rm(current);
     await fs.writeFile(current, named);
-    expect((await read()).type).toBe("commit");
+    expect((await read()).type).toBe("blob");
     expect(await generations()).toEqual(held);
   });
 
   it("brings a pack again when its file is gone, though its mark says it arrived", async () => {
-    const { large } = await mixedHistory();
+    const { large, packed } = await mixedHistory();
     const reader = backend("reader");
     await reader.withOrigin(TENANT, PROJECT, (origin) =>
-      origin.readObject(large),
+      origin.readObject(packed),
     );
     // Something removed the pack from under the cache: a cleaner, a
     // restore that skipped large files.
@@ -1141,7 +1177,7 @@ describe("an origin in an object store (ADR 0356)", () => {
     await store.put(abandoned, new Uint8Array([1]));
     await store.put(underWay, new Uint8Array([1]));
     // The first large save to this origin from this process clears them.
-    await mixedHistory();
+    const { packed } = await mixedHistory();
     expect(await store.has(abandoned)).toBe(false);
     expect(await store.has(underWay)).toBe(true);
     expect((await store.list(`${base}/pack-parts/`)).length).toBeGreaterThan(1);
@@ -1149,10 +1185,9 @@ describe("an origin in an object store (ADR 0356)", () => {
     // On disk: scratch and a temporary pack from a transfer that died,
     // in a cache this process has not worked in yet.
     const reader = backend("sweeper");
-    await reader.withOrigin(TENANT, PROJECT, async (origin) => {
-      const tip = await origin.resolveRef("refs/heads/main");
-      await origin.readObject(tip ?? "");
-    });
+    await reader.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.readObject(packed),
+    );
     const caches: string[] = [];
     for await (const found of fs.glob(
       path.join(directory, "sweeper", "**", "*.git"),
@@ -1345,7 +1380,6 @@ describe("Git in a repository Work manages runs with Work's environment, not the
       name: "attached",
       cloneFrom: { url: upstream },
     });
-    expect(await repo.readFile("data.txt")).toBe("data\n");
     await repo.dispose();
     await manager.setSessionBase({
       tenantId: TENANT,
@@ -1355,12 +1389,15 @@ describe("Git in a repository Work manages runs with Work's environment, not the
         tenantId: TENANT,
         projectId: PROJECT,
       }),
+      history: "none",
     });
     const copy = await manager.openSession({
       tenantId: TENANT,
       projectId: PROJECT,
       sessionId: SESSION,
     });
+    // Checked out in the chat's copy: where a filter would have run.
+    expect(await copy.readFile("data.txt")).toBe("data\n");
     await copy.writeFile("data.txt", "changed\n");
     await copy.commit("Change it", AUTHOR);
     expect((await copy.status()).dirty).toBe(false);
@@ -1555,9 +1592,15 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
           url: upstream,
           ref: "feature",
           pin,
+          history: "none",
         });
         await timed("deliver", () =>
-          manager.setSessionBase({ ...args, pin, commit: base }),
+          manager.setSessionBase({
+            ...args,
+            pin,
+            commit: base,
+            history: "none",
+          }),
         );
         const copy = await manager.openSession(args);
         expect((await timed("list", () => copy.listFiles())).length).toBe(
@@ -1581,6 +1624,7 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
           url: upstream,
           ref: "main",
           pin: `refs/sessions/${SESSION}-move`,
+          history: "none",
         });
         const moved = await timed("move", () =>
           manager.moveSessionBase({
@@ -1590,6 +1634,7 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
             to,
             update: "rebase",
             author: AUTHOR,
+            history: "none",
           }),
         );
         expect(moved.status).toBe("moved");

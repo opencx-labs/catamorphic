@@ -8,6 +8,11 @@ import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import { nativeGit } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+import {
+  GitObjectCache,
+  isPublishedCommit,
+  OriginObjects,
+} from "../origin-objects.js";
 import { CommitNotPublishedError, ProjectManager } from "../project-manager.js";
 
 /** A folder for an object-store origin's packs on this machine. */
@@ -160,7 +165,24 @@ describe("ProjectManager", () => {
         await repo.dispose();
       }
       await expect(fs.access(repo.repoPath)).rejects.toThrow();
-      // Any commit main reaches, and nothing else the origin holds or not.
+      // A project that follows no repository keeps its whole history, and
+      // the answer is ancestry: any commit main reaches, and nothing else
+      // the origin holds or not.
+      const published = (commit: string) =>
+        remote.withOrigin(TENANT, PROJECT, (origin) =>
+          isPublishedCommit({ origin, commit }),
+        );
+      expect(await published(second)).toBe(true);
+      expect(await published(first)).toBe(true);
+      expect(await published(drafted ?? "")).toBe(false);
+      expect(await published("e".repeat(40))).toBe(false);
+      expect(
+        await remote.withOrigin(
+          TENANT,
+          "f1e2d3c4-b5a6-7890-dcba-fedcba987655",
+          (origin) => isPublishedCommit({ origin, commit: second }),
+        ),
+      ).toBe(false);
       const earlier = await manager.openPublishedCommit({
         ...args,
         commit: first,
@@ -170,6 +192,85 @@ describe("ProjectManager", () => {
         await expect(
           manager.openPublishedCommit({ ...args, commit }),
         ).rejects.toBeInstanceOf(CommitNotPublishedError);
+    },
+  );
+
+  it.each(["filesystem", "object-store"] as const)(
+    "says exactly that a commit of main is published under a rebased commit with an old author date (%s origin)",
+    async (kind) => {
+      const remote =
+        kind === "filesystem"
+          ? new FsRemoteBackend(path.join(tmpDir, "origins"))
+          : new ObjectRemoteBackend({
+              cachePath: originCache(),
+              store: new InMemoryObjectStore(),
+            });
+      manager = new ProjectManager(
+        new FsBackend(path.join(tmpDir, "copies")),
+        remote,
+      );
+      const args = { tenantId: TENANT, projectId: PROJECT };
+      const created = await manager.create(TENANT, PROJECT, { name: "P" });
+      await created.dispose();
+      const done = await manager.publishFiles({
+        ...args,
+        files: { "README.md": "first\n" },
+        message: "first",
+        author: { name: "Test", email: "test@example.com" },
+      });
+      if (done.status !== "deployed") throw new Error("not published");
+      const first = done.commitSha;
+      // A commit rebased onto it keeps an author date three days older;
+      // its committer date is the rebase's.
+      const now = Math.floor(Date.now() / 1000);
+      const rebased = await remote.withOrigin(
+        TENANT,
+        PROJECT,
+        async (origin) => {
+          const objects = new OriginObjects(origin, new GitObjectCache());
+          const tree = (await objects.commit(first)).tree;
+          const sha = await origin.writeObject({
+            type: "commit",
+            data: new TextEncoder().encode(
+              `tree ${tree}\nparent ${first}\n` +
+                `author Test <test@example.com> ${now - 3 * 86_400} +0000\n` +
+                `committer Test <test@example.com> ${now} +0000\n\nRebased\n`,
+            ),
+          });
+          // Then one imported as it was made years ago, both dates old.
+          const imported = await origin.writeObject({
+            type: "commit",
+            data: new TextEncoder().encode(
+              `tree ${tree}\nparent ${sha}\n` +
+                "author Test <test@example.com> 1577836800 +0000\n" +
+                "committer Test <test@example.com> 1577836800 +0000\n\nImported\n",
+            ),
+          });
+          await origin.updateRef({
+            ref: "refs/heads/main",
+            sha: imported,
+            expected: first,
+          });
+          return sha;
+        },
+      );
+      await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+        // Git decides: no date of a commit after it matters.
+        expect(await isPublishedCommit({ origin, commit: first })).toBe(true);
+        // The walk in this process stops by when a commit was made, which
+        // a rebase sets anew.
+        expect(
+          await new OriginObjects(origin, new GitObjectCache()).isReachable({
+            sha: first,
+            tips: [rebased],
+          }),
+        ).toBe(true);
+      });
+      const repo = await manager.openPublishedCommit({
+        ...args,
+        commit: first,
+      });
+      await repo.dispose();
     },
   );
 
@@ -260,7 +361,7 @@ it("moves session checkpoints between machine caches without publishing or mixin
     });
     const base = await main.resolveRef("HEAD");
     await main.dispose();
-    await a.setSessionBase({ ...args, commit: base });
+    await a.setSessionBase({ ...args, commit: base, history: "whole" });
     const first = await a.openSession(args);
     await first.writeFile("notes.md", "first turn");
     await first.dispose();

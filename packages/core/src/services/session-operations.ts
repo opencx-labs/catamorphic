@@ -46,6 +46,7 @@ import {
   CHANGED_PATHS_LIMIT,
   COMMIT_ID_PATTERN,
   changedPaths,
+  holdsCommit,
 } from "./sessions/changed-paths.js";
 import { SessionCommandRejectedError } from "./sessions/session-log.js";
 import { SessionInputNotFoundError } from "./sessions/session-results.js";
@@ -810,6 +811,20 @@ export class SessionOperationsService {
        * `session_changed_paths`. A host that connects none refuses it.
        */
       projectManager?: Pick<ProjectManager, "openSession">;
+      /**
+       * Makes a commit of the project's repository readable in a chat's
+       * copy, where the project has one and the code host serves it. A
+       * chat on a repository Work follows holds the commit it stands on,
+       * not the commits around it (ADR 0371). `sessionId` is the session
+       * that owns the copy; its connection bindings sign the fetch.
+       */
+      bringCommit?: (input: {
+        identity: Identity;
+        projectId: string;
+        sessionId: string;
+        commit: string;
+        repoPath: string;
+      }) => Promise<void>;
     },
   ) {}
 
@@ -1476,13 +1491,36 @@ export class SessionOperationsService {
       sessionId: session.workspace_session_id ?? session.id,
     });
     try {
-      return json(
-        await changedPaths({
+      const compare = () =>
+        changedPaths({
           repoPath: copy.repoPath,
           from: args.from,
           to: args.to,
-        }),
-      );
+        });
+      const held = await compare();
+      const bring = this.deps.bringCommit;
+      if (held.complete || !bring) return json(held);
+      // The copy lacks one of the two: a commit of the repository the
+      // chat does not stand on (a pull request's base). It is asked of
+      // the code host by its id; one that cannot be had leaves the answer
+      // as it was, not complete.
+      const copyOwner = session.workspace_session_id ?? session.id;
+      for (const commit of [args.from, args.to]) {
+        if (await holdsCommit({ repoPath: copy.repoPath, commit })) continue;
+        await bring({
+          identity: input.identity,
+          projectId,
+          sessionId: copyOwner,
+          commit,
+          repoPath: copy.repoPath,
+        }).catch((error: unknown) =>
+          console.warn(
+            `[catamorphic] Could not fetch ${commit.slice(0, 12)} to compare it in session ${copyOwner}`,
+            error,
+          ),
+        );
+      }
+      return json(await compare());
     } finally {
       await copy.dispose();
     }

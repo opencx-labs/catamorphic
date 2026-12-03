@@ -22,7 +22,6 @@ import {
   AGENT_COMMIT_AUTHOR,
   appWorkspaceName,
   hasProjectLockfile,
-  isProjectSourcePath,
   PROJECT_APPS_DIR,
   PROJECT_WORKFLOWS_PACKAGE_PATH,
   PROJECT_WORKSPACE_ROOT,
@@ -51,6 +50,7 @@ import type { DevSandboxService } from "./dev-sandbox-service.js";
 import { requireTenantProject } from "./projects-service.js";
 import { toJson } from "./run-coordinator.js";
 import type { SessionArtifactsService } from "./session-artifacts-service.js";
+import { PROGRAM_READ_OPTIONS } from "./workflow-source-files.js";
 
 const tracer = getTracer("@catamorphic/core");
 
@@ -1261,10 +1261,8 @@ export class AppsService {
     });
     try {
       return args.kind === "published" && args.commitSha
-        ? await repo.readAllFilesAtRef(args.commitSha, {
-            filter: isProjectSourcePath,
-          })
-        : await repo.readAllFiles({ filter: isProjectSourcePath });
+        ? await repo.readAllFilesAtRef(args.commitSha, PROGRAM_READ_OPTIONS)
+        : await repo.readAllFiles(PROGRAM_READ_OPTIONS);
     } finally {
       await repo.dispose();
     }

@@ -71,7 +71,7 @@ export async function changedPaths(input: {
 }
 
 /** Whether the repository holds this commit. */
-async function holdsCommit(input: {
+export async function holdsCommit(input: {
   repoPath: string;
   commit: string;
 }): Promise<boolean> {

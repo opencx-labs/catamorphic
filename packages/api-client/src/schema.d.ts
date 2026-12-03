@@ -675,6 +675,11 @@ export interface paths {
                                     email: string;
                                 };
                                 timestamp: number;
+                                /**
+                                 * @description The list ends at this commit because the commits before it were not copied from the project's code host, which keeps them (ADR 0371)
+                                 * @enum {boolean}
+                                 */
+                                historyEnds?: true;
                             }[];
                             total: number;
                         };

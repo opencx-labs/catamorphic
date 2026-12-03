@@ -14,9 +14,15 @@ import {
   writeWrappedObject,
 } from "./git-objects.js";
 import {
+  addBoundary,
+  readBoundary,
+  removeBoundary,
+} from "./history-boundary.js";
+import {
   gitErrorText,
   initManagedRepository,
   nativeGit,
+  nativeGitLines,
   nativeGitStream,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
@@ -66,6 +72,12 @@ interface PackManifest {
   bases: string[];
   /** The commit the pack was built for. */
   tip?: string;
+  /**
+   * The commits in the pack where recorded history ends (ADR 0371): a
+   * replica that installs the pack learns them from here, with no listing
+   * of the origin's marks.
+   */
+  shallow?: string[];
 }
 
 function parseManifest(data: Uint8Array): PackManifest {
@@ -76,6 +88,7 @@ function parseManifest(data: Uint8Array): PackManifest {
   const bytes = "bytes" in value ? value.bytes : undefined;
   const bases = "bases" in value ? value.bases : undefined;
   const tip = "tip" in value ? value.tip : undefined;
+  const shallow = "shallow" in value ? value.shallow : undefined;
   if (
     typeof parts !== "number" ||
     !Number.isSafeInteger(parts) ||
@@ -93,6 +106,14 @@ function parseManifest(data: Uint8Array): PackManifest {
         typeof base === "string" && OBJECT_ID.test(base),
     ),
     ...(typeof tip === "string" && OBJECT_ID.test(tip) ? { tip } : {}),
+    ...(Array.isArray(shallow)
+      ? {
+          shallow: shallow.filter(
+            (commit): commit is string =>
+              typeof commit === "string" && OBJECT_ID.test(commit),
+          ),
+        }
+      : {}),
   };
 }
 
@@ -159,6 +180,15 @@ async function withCacheLock<T>(
  * `objects/<id>` (what drafts and small saves write), and packs under
  * `packs/<pack>.json` with their bytes in `pack-parts/<pack>/<number>`
  * (what a large history arrives as).
+ *
+ * Where the origin's recorded history ends (ADR 0371) is kept in the store
+ * as one mark per commit, `shallow/<id>`, written before the commit's
+ * objects. The cache writes those of the commits it installs into its own
+ * `shallow` file before it places them, so Git here never finds a commit
+ * whose parents are missing without knowing they were never copied, and a
+ * repository that borrows from the cache learns the same from that file. A
+ * commit listed there whose mark the store no longer has had its parents
+ * stored since: gathering through it brings them, and the line goes.
  */
 export class ObjectOriginCache {
   private readonly store: ObjectStore;
@@ -179,6 +209,20 @@ export class ObjectOriginCache {
   objectKey(sha: string): string {
     if (!OBJECT_ID.test(sha)) throw new Error(`Invalid object sha: ${sha}`);
     return `${this.basePath}/objects/${sha}`;
+  }
+
+  /** The mark that says `sha` was recorded without its parents. */
+  boundaryKey(sha: string): string {
+    if (!OBJECT_ID.test(sha)) throw new Error(`Invalid object sha: ${sha}`);
+    return `${this.basePath}/shallow/${sha}`;
+  }
+
+  /** Record in this cache's repository that history ends at `commits`. */
+  private async endHistoryAt(
+    directory: string,
+    commits: readonly string[],
+  ): Promise<void> {
+    await addBoundary({ file: path.join(directory, "shallow"), commits });
   }
 
   private manifestKey(id: string): string {
@@ -296,7 +340,12 @@ export class ObjectOriginCache {
     // left behind goes first.
     const present = await this.exists();
     if (present) await this.sweepScratch(present);
-    if (await this.has(commit)) return;
+    if (
+      present &&
+      (await this.has(commit)) &&
+      !(await this.reopened({ directory: present, commit }))
+    )
+      return;
     const directory = await this.ensure();
     await withCacheLock(directory, async () => {
       await this.materializeLocked({
@@ -424,6 +473,8 @@ export class ObjectOriginCache {
       // first, so nothing here is ever found without what it reaches.
       for (const base of manifest.bases)
         await this.materializeLocked({ directory, commit: base, installing });
+      // Where the pack's history ends is known here before the pack is.
+      await this.endHistoryAt(directory, manifest.shallow ?? []);
       const store = this.store;
       const partKey = (part: number) => this.partKey(id, part);
       async function* parts(): AsyncGenerator<Uint8Array> {
@@ -471,9 +522,10 @@ export class ObjectOriginCache {
     pack: string;
     tip?: string;
   }): Promise<void> {
-    // A ref at the history a pack brought: a repository that borrows from
-    // this cache then tells a remote it already has it, and is sent only
-    // what is new.
+    // A ref at what a pack brought, so that Git here keeps it. It tells
+    // no borrower anything: a repository that borrows from this cache
+    // knows only its own refs (ADR 0371), and names what it already has
+    // to a remote with a ref of its own.
     if (input.tip)
       await nativeGit(input.directory, [
         "update-ref",
@@ -485,6 +537,80 @@ export class ObjectOriginCache {
     await fs.writeFile(path.join(folder, input.id), `${input.pack}\n`);
   }
 
+  /**
+   * Whether `commit`, which this cache holds and records as where a
+   * history ends, has had its parents stored since (ADR 0371): its mark is
+   * gone from the store, so this cache gathers them and stops ending the
+   * history there. One look at the store, and only for a commit this
+   * cache lists.
+   */
+  private async reopened(input: {
+    directory: string;
+    commit: string;
+  }): Promise<boolean> {
+    const cut = await readBoundary(path.join(input.directory, "shallow"));
+    return (
+      cut.has(input.commit) &&
+      !(await this.store.has(this.boundaryKey(input.commit)))
+    );
+  }
+
+  /**
+   * Gather the parents of the commits this cache ends a history at, below
+   * `commit`, whose marks the store no longer has (ADR 0371): what a
+   * repository fetching or borrowing `commit` from here is about to be
+   * told. A cache that already held what stands on such a commit (it
+   * gathered that before the commit was made ordinary, or a pack written
+   * before then said so) would tell it a history ends there. The walk
+   * stops at `whole`, histories held whole; one mark is looked up per line
+   * it meets.
+   */
+  async reopenBelow(input: {
+    commit: string;
+    /** Asked only when a walk is needed. */
+    whole: () => Promise<readonly string[]>;
+  }): Promise<void> {
+    const directory = await this.exists();
+    if (!directory) return;
+    const cut = await readBoundary(path.join(directory, "shallow"));
+    if (cut.size === 0) return;
+    const whole = await input.whole();
+    const lifted: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: directory,
+      args: [
+        "rev-list",
+        "--ignore-missing",
+        input.commit,
+        ...(whole.length > 0 ? ["--not", ...whole] : []),
+      ],
+    })) {
+      const commit = line.trim();
+      if (
+        commit !== input.commit &&
+        cut.has(commit) &&
+        !(await this.store.has(this.boundaryKey(commit)))
+      )
+        lifted.push(commit);
+    }
+    for (const commit of lifted) await this.materialize(commit);
+  }
+
+  /** The parents a commit this cache holds names, whatever its `shallow` says. */
+  private async namedParents(input: {
+    directory: string;
+    commit: string;
+  }): Promise<string[]> {
+    const object = await objectContent({
+      gitdir: input.directory,
+      name: input.commit,
+    });
+    if (object?.type !== "commit") return [];
+    return parseCommit(object.data).parents.filter((oid) =>
+      OBJECT_ID.test(oid),
+    );
+  }
+
   private async materializeLocked(input: {
     directory: string;
     commit: string;
@@ -493,12 +619,26 @@ export class ObjectOriginCache {
     const { directory, commit } = input;
     const held = async (oid: string) =>
       (await objectHeader({ gitdir: directory, name: oid })) !== null;
-    if (await held(commit)) return;
+    /** Held commits this cache ended a history at, whose parents are stored now. */
+    const reopened: string[] = [];
+    /**
+     * What a held object leads the walk to: nothing, unless it is a
+     * commit whose history this cache ended and the store no longer does.
+     */
+    const beyond = async (oid: string): Promise<string[]> => {
+      if (!(await this.reopened({ directory, commit: oid }))) return [];
+      reopened.push(oid);
+      return this.namedParents({ directory, commit: oid });
+    };
+    if ((await held(commit)) && !(await this.reopened({ directory, commit })))
+      return;
     const scratch = await fs.mkdtemp(path.join(directory, "incoming-"));
     try {
       await initManagedRepository({ path: scratch, bare: true });
       const objects = path.join(scratch, "objects");
       const fetched: string[] = [];
+      /** The gathered commits whose parents were never copied. */
+      const ends: string[] = [];
       const seen = new Set<string>([commit]);
       let refreshed: Promise<void> | undefined;
       let frontier = [commit];
@@ -507,7 +647,7 @@ export class ObjectOriginCache {
           frontier,
           OBJECT_CONCURRENCY,
           async (oid) => {
-            if (await held(oid)) return [];
+            if (await held(oid)) return beyond(oid);
             const stored = await this.store.get(this.objectKey(oid));
             if (!stored) {
               // Not a single object: it is in a pack this machine lacks.
@@ -516,7 +656,7 @@ export class ObjectOriginCache {
                 installing: input.installing,
               });
               await refreshed;
-              if (await held(oid)) return [];
+              if (await held(oid)) return beyond(oid);
               throw new Error(
                 `The project's origin store is missing object ${oid}, which ${commit.slice(0, 12)} needs`,
               );
@@ -531,7 +671,18 @@ export class ObjectOriginCache {
               wrapped: stored.data,
             });
             fetched.push(oid);
-            return referencedObjects(unwrapObject(stored.data));
+            const object = unwrapObject(stored.data);
+            // A commit recorded as a snapshot names parents nobody
+            // holds: its mark was stored before it was, so it is found.
+            if (
+              object.type === "commit" &&
+              (await this.store.has(this.boundaryKey(oid)))
+            ) {
+              ends.push(oid);
+              const { tree } = parseCommit(object.data);
+              return OBJECT_ID.test(tree) ? [tree] : [];
+            }
+            return referencedObjects(object);
           },
         );
         frontier = [];
@@ -541,7 +692,11 @@ export class ObjectOriginCache {
           frontier.push(oid);
         }
       }
-      if (fetched.length === 0) return;
+      const file = path.join(directory, "shallow");
+      if (fetched.length === 0) {
+        await removeBoundary({ file, commits: reopened });
+        return;
+      }
       // One pack, placed whole: an object is never here without what it
       // reaches, whatever stops this part way.
       const pack = await writePack({
@@ -550,7 +705,10 @@ export class ObjectOriginCache {
         input: `${fetched.join("\n")}\n`,
         into: scratch,
       });
+      await this.endHistoryAt(directory, ends);
       await placePack({ directory, pack });
+      // Their parents are here now, with what they reach.
+      await removeBoundary({ file, commits: reopened });
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });
     }
@@ -559,12 +717,14 @@ export class ObjectOriginCache {
   /**
    * Store what `commit` reaches beyond `bases` as one pack, built by Git in
    * the repository at `repoPath` and written in parts, so neither side
-   * ever holds it in memory. The pack is kept here too.
+   * ever holds it in memory. The pack is kept here too. `shallow` names
+   * the commits in it where recorded history ends.
    */
   async uploadPack(input: {
     repoPath: string;
     commit: string;
     bases: readonly string[];
+    shallow?: readonly string[];
   }): Promise<{ bytes: number }> {
     const directory = await this.ensure();
     await this.sweepScratch(directory);
@@ -574,8 +734,8 @@ export class ObjectOriginCache {
     try {
       const pack = await writePack({
         repoPath: input.repoPath,
-        args: ["--revs", "--delta-base-offset"],
-        input: `${[input.commit, ...input.bases.map((base) => `^${base}`)].join("\n")}\n`,
+        args: ["--delta-base-offset"],
+        input: objectLines(input),
         into: scratch,
       });
       const { size } = await fs.stat(pack.pack);
@@ -614,6 +774,7 @@ export class ObjectOriginCache {
         bytes: size,
         bases: [...input.bases],
         tip: input.commit,
+        ...(input.shallow?.length ? { shallow: [...input.shallow] } : {}),
       };
       await this.store.put(
         this.manifestKey(id),
@@ -623,6 +784,7 @@ export class ObjectOriginCache {
         const installing = new Set([id]);
         for (const base of input.bases)
           await this.materializeLocked({ directory, commit: base, installing });
+        await this.endHistoryAt(directory, input.shallow ?? []);
         await placePack({ directory, pack });
         await this.markInstalled({
           directory,
@@ -649,6 +811,55 @@ export class ObjectOriginCache {
   }
 }
 
+/**
+ * The objects `commit` reaches that `bases` do not, as `git rev-list`
+ * lists them (`<id> <path>`), one line at a time. A base's tree and files
+ * are left out even when no parent of the walked commits leads to it
+ * (`--objects-edge-aggressive`, as Git's own server lists for a client
+ * whose history is cut): a commit recorded as a snapshot has no parents to
+ * walk, and without this its whole tree would be listed, and stored, each
+ * time the branch it follows moves.
+ */
+export async function* newObjects(input: {
+  repoPath: string;
+  commit: string;
+  bases: readonly string[];
+}): AsyncGenerator<string> {
+  for (const id of [input.commit, ...input.bases])
+    if (!OBJECT_ID.test(id)) throw new Error(`Invalid object sha: ${id}`);
+  for await (const line of nativeGitLines({
+    cwd: input.repoPath,
+    args: [
+      "rev-list",
+      "--objects-edge-aggressive",
+      input.commit,
+      "--not",
+      ...input.bases,
+    ],
+  })) {
+    // An edge (`-<id>`) names a commit the receiver already holds.
+    if (line && !line.startsWith("-")) yield line;
+  }
+}
+
+/** {@link newObjects} as what `git pack-objects` reads. */
+async function* objectLines(input: {
+  repoPath: string;
+  commit: string;
+  bases: readonly string[];
+}): AsyncGenerator<Uint8Array> {
+  const encoder = new TextEncoder();
+  let pending = "";
+  for await (const line of newObjects(input)) {
+    pending += `${line}\n`;
+    if (pending.length > 64 * 1024) {
+      yield encoder.encode(pending);
+      pending = "";
+    }
+  }
+  if (pending) yield encoder.encode(pending);
+}
+
 interface WrittenPack {
   pack: string;
   index: string;
@@ -658,8 +869,8 @@ interface WrittenPack {
 async function writePack(input: {
   repoPath: string;
   args: readonly string[];
-  /** What `git pack-objects` reads: revisions, or object ids. */
-  input: string;
+  /** What `git pack-objects` reads: object ids, each on a line. */
+  input: string | AsyncIterable<Uint8Array>;
   into: string;
 }): Promise<WrittenPack> {
   const printed: string[] = [];

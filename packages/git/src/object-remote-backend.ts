@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
+import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
 import {
   type GitObjectType,
   parseCommit,
@@ -13,14 +14,18 @@ import {
   ObjectTooLargeError,
   openObjectReader,
 } from "./git-objects.js";
+import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
 import {
   borrowObjects,
+  forgetBoundary,
   gitErrorText,
+  heldParents,
   nativeGit,
   nativeGitLines,
+  objectsDirectory,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
-import { ObjectOriginCache } from "./object-origin-cache.js";
+import { newObjects, ObjectOriginCache } from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
 import { absentObject, mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
@@ -250,6 +255,13 @@ export class ObjectRemoteBackend implements RemoteBackend {
  *   large history is stored as (ADR 0356). Git reads them from a cache on
  *   this machine.
  * - `refs/heads/<branch>`: the 40-char commit SHA as the body.
+ * - `shallow/<sha>`: a commit recorded without its parents (ADR 0371).
+ *   Written before the commit's objects, so whoever can read the commit
+ *   can read that its history ends there. Deleted only once the commit's
+ *   parents are stored, when a copy that holds them sends them.
+ * - `followed/<sha>` and `history/<sha>`: the commits `main` stood on
+ *   while it followed a code host. Looked up by id; no listing of refs
+ *   reads them, however many there come to be.
  */
 export class ObjectOriginRepo implements OriginRepo {
   private readonly store: ObjectStore;
@@ -374,6 +386,72 @@ export class ObjectOriginRepo implements OriginRepo {
     }
   }
 
+  async isBoundary(commit: string): Promise<boolean> {
+    if (!SHA_RE.test(commit)) return false;
+    return this.store.has(this.cache.boundaryKey(commit));
+  }
+
+  private mainKey(kind: "followed" | "history", commit: string): string {
+    if (!SHA_RE.test(commit)) throw new Error(`Invalid object sha: ${commit}`);
+    return `${this.basePath}/${kind}/${commit}`;
+  }
+
+  async recordMain(input: {
+    commit: string;
+    history?: boolean;
+  }): Promise<void> {
+    const body = new TextEncoder().encode(input.commit);
+    await this.store.put(this.mainKey("followed", input.commit), body);
+    if (input.history)
+      await this.store.put(this.mainKey("history", input.commit), body);
+  }
+
+  async wasMain(commit: string): Promise<boolean> {
+    if (!SHA_RE.test(commit)) return false;
+    return this.store.has(this.mainKey("followed", commit));
+  }
+
+  async mainHistories(): Promise<string[]> {
+    const prefix = `${this.basePath}/history/`;
+    return (await this.store.list(prefix))
+      .map((key) => key.slice(prefix.length))
+      .filter((commit) => SHA_RE.test(commit));
+  }
+
+  /**
+   * Asked of Git in this machine's cache, once both commits are gathered
+   * there: exact, and it ends where the recorded history does. A commit
+   * the store does not hold is no one's ancestor.
+   */
+  async isAncestor(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean> {
+    if (!SHA_RE.test(input.ancestor) || !SHA_RE.test(input.descendant))
+      return false;
+    if (input.ancestor === input.descendant) return true;
+    for (const sha of [input.descendant, input.ancestor]) {
+      const object = await this.readObject(sha).catch(absentObject);
+      if (object?.type !== "commit") return false;
+    }
+    await this.cache.materialize(input.descendant);
+    await this.cache.materialize(input.ancestor);
+    return nativeGit(await this.cache.directory(), [
+      "merge-base",
+      "--is-ancestor",
+      input.ancestor,
+      input.descendant,
+    ]).then(
+      () => true,
+      (error: unknown) => {
+        // Git said no; anything else is a failure, never an answer.
+        if (error instanceof Error && "code" in error && error.code === 1)
+          return false;
+        throw error;
+      },
+    );
+  }
+
   async hasObject(sha: string): Promise<boolean> {
     if (await this.cache.has(sha)) return true;
     if (await this.store.has(this.objectKey(sha))) return true;
@@ -427,10 +505,12 @@ export class ObjectOriginRepo implements OriginRepo {
 
   /**
    * Take `commit` and what it reaches from the repository at `repoPath`.
-   * What the origin holds is read off its refs (the one about to move, and
-   * `main`), never off single objects: a ref only ever moved to a history
-   * stored whole. A few objects are stored one by one; anything larger is
-   * one pack, built by Git and written in parts.
+   * What the origin holds is read off its refs (the one about to move,
+   * else `main`), never off single objects: a ref only ever moved to a
+   * history stored whole. A few objects are stored one by one; anything
+   * larger is one pack, built by Git and written in parts. Where that
+   * repository's history ends at a boundary, this origin's does too: the
+   * mark is stored first, then the objects.
    */
   async receive(input: {
     repoPath: string;
@@ -446,72 +526,295 @@ export class ObjectOriginRepo implements OriginRepo {
         attributes: { "catamorphic.git.origin": "object-store" },
       },
       async (span) => {
-        const stored = [
-          ...new Set(
-            (
-              await Promise.all(
-                [...(input.ref ? [input.ref] : []), "refs/heads/main"].map(
-                  (ref) => this.resolveRef(ref),
-                ),
-              )
-            ).filter((sha) => sha !== null),
-          ),
-        ];
-        if (stored.includes(input.commit)) return;
-        const bases: string[] = [];
-        for (const sha of stored)
-          if (
-            await nativeGit(input.repoPath, [
-              "cat-file",
-              "-e",
-              `${sha}^{commit}`,
-            ]).then(
-              () => true,
-              () => false,
-            )
-          )
-            bases.push(sha);
-        const objects: string[] = [];
-        try {
-          for await (const line of nativeGitLines({
-            cwd: input.repoPath,
-            args: ["rev-list", "--objects", input.commit, "--not", ...bases],
-          })) {
-            objects.push(line.slice(0, 40));
-            if (objects.length > SINGLE_OBJECTS_MAX) break;
-          }
-        } catch (error) {
-          throw new Error(
-            `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
-          );
-        }
-        if (objects.length === 0) return;
-        if (
-          objects.length <= SINGLE_OBJECTS_MAX &&
-          (await this.storeSingly({ repoPath: input.repoPath, objects }))
-        ) {
-          span.setAttribute("catamorphic.git.objects", objects.length);
-          return;
-        }
-        const { bytes } = await this.cache.uploadPack({
+        const held = async (sha: string | null) =>
+          sha !== null &&
+          (await nativeGit(input.repoPath, [
+            "cat-file",
+            "-e",
+            `${sha}^{commit}`,
+          ]).then(
+            () => true,
+            () => false,
+          ));
+        const moving = input.ref ? await this.resolveRef(input.ref) : null;
+        if (moving === input.commit) return;
+        // What the ref already holds is the nearest thing stored; a ref
+        // not stored yet is new work on top of `main`.
+        const main =
+          moving && (await held(moving))
+            ? null
+            : await this.resolveRef("refs/heads/main");
+        const bases = [moving, main].filter(
+          (sha): sha is string => sha !== null,
+        );
+        for (const sha of [...bases])
+          if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
+        // A commit first stored here as a snapshot that arrives now with
+        // its parents stops being one, before anything above it is stored.
+        const { cured, lone } = await this.cureBoundaries({
           repoPath: input.repoPath,
           commit: input.commit,
           bases,
+        }).catch((error: unknown) => {
+          throw new Error(
+            `Could not store the history of ${input.commit.slice(0, 12)}: ${gitErrorText(error)}`,
+          );
         });
-        span.setAttribute("catamorphic.git.pack_bytes", bytes);
+        if (cured.length + lone.length > 0)
+          span.setAttribute(
+            "catamorphic.git.cured",
+            cured.length + lone.length,
+          );
+        if (main === input.commit) return;
+        const stored = await this.storeRange({
+          repoPath: input.repoPath,
+          commit: input.commit,
+          // A commit just made ordinary is stored with its history: what
+          // stands on it is stored on it, as on any base. One whose mark
+          // was all the store held is not a base: it is stored here.
+          bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
+        });
+        // Stored now with its parents: its lone mark goes last.
+        for (const commit of lone)
+          await this.store.delete(this.cache.boundaryKey(commit));
+        if (stored.objects > 0)
+          span.setAttribute("catamorphic.git.objects", stored.objects);
+        if (stored.packBytes === undefined) return;
+        span.setAttribute("catamorphic.git.pack_bytes", stored.packBytes);
+        if (input.ref === "refs/heads/main")
+          await this.storeProgramSingly(input).catch((error: unknown) =>
+            console.warn(
+              `[catamorphic] Could not store the program of ${input.commit.slice(0, 12)} for reading without its pack`,
+              error,
+            ),
+          );
       },
     );
   }
 
   /**
+   * Store `commit` and what it reaches from the repository at `repoPath`,
+   * leaving out what `bases` reach there: marks first, then a few objects
+   * one by one, or one pack. Answers how many objects it found to store,
+   * and the pack's size when it stored one.
+   */
+  private async storeRange(input: {
+    repoPath: string;
+    commit: string;
+    bases: readonly string[];
+  }): Promise<{ objects: number; packBytes?: number }> {
+    const bases = [...input.bases];
+    const boundary = await this.recordBoundary({
+      repoPath: input.repoPath,
+      commit: input.commit,
+      bases,
+    }).catch((error: unknown) => {
+      throw new Error(
+        `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+      );
+    });
+    // A commit that ends the arriving history and that this origin
+    // already holds, with its parents or as a snapshot, is a base too: it is left out of
+    // what is stored, and a pack built on it says so, so whoever
+    // installs the pack gathers that commit's own history first. Sent
+    // again, it would sit in the pack without its parents and without
+    // a mark.
+    bases.push(...boundary.held);
+    const range = { repoPath: input.repoPath, commit: input.commit, bases };
+    const shallow = boundary.recorded;
+    const objects: string[] = [];
+    try {
+      for await (const line of newObjects(range)) {
+        objects.push(line.slice(0, 40));
+        if (objects.length > SINGLE_OBJECTS_MAX) break;
+      }
+    } catch (error) {
+      throw new Error(
+        `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+      );
+    }
+    if (objects.length === 0) return { objects: 0 };
+    if (
+      objects.length <= SINGLE_OBJECTS_MAX &&
+      (await this.storeSingly({ repoPath: input.repoPath, objects }))
+    )
+      return { objects: objects.length };
+    const { bytes } = await this.cache.uploadPack({ ...range, shallow });
+    return { objects: objects.length, packBytes: bytes };
+  }
+
+  /**
+   * Make ordinary the commits this origin stored as snapshots (with a
+   * mark) that arrive now from a repository holding them with their
+   * parents (ADR 0371): a pull request's head a reviewing chat stored
+   * before its author's checkpoint arrived, or a `main` that followed a
+   * chat's commit. Whether the sender holds the parents is asked of the
+   * commit itself, not of the sender's `shallow` file, which may list the
+   * commit because the sender borrowed that mark; such a line is dropped
+   * there first. Each held commit's parents are stored first, as their
+   * own range, and only then does its mark go: a stop in between leaves
+   * the mark, and the objects already stored unreached and harmless. A
+   * mark whose commit the store never received (a save that stopped after
+   * its mark) is `lone`: the commit is no base, the arriving range stores
+   * it with its parents, and its mark goes after that. Asked only when
+   * the sending repository ends a history somewhere: one mark looked up
+   * per arriving commit and per base.
+   */
+  private async cureBoundaries(input: {
+    repoPath: string;
+    commit: string;
+    bases: readonly string[];
+  }): Promise<{ cured: string[]; lone: string[] }> {
+    const none = { cured: [], lone: [] };
+    const ends = await readBoundary(
+      boundaryFileBeside(await objectsDirectory(input.repoPath)),
+    );
+    if (ends.size === 0) return none;
+    const arriving: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: ["rev-list", input.commit, "--not", ...input.bases],
+    }))
+      arriving.push(line.trim());
+    // A base may be the commit (`main` taken from a chat by the code
+    // host). Oldest first: a deeper one is whole before one on top of it.
+    const marked: string[] = [];
+    for (const commit of [...input.bases, ...arriving.reverse()])
+      if (await this.isBoundary(commit)) marked.push(commit);
+    if (marked.length === 0) return none;
+    const parents = await heldParents({
+      repoPath: input.repoPath,
+      commits: marked,
+      bases: input.bases.filter((sha) => !marked.includes(sha)),
+    });
+    if (parents.size === 0) return none;
+    await forgetBoundary({
+      repoPath: input.repoPath,
+      commits: [...parents.keys()],
+    });
+    // What the walk to each one's parents may leave out: the bases that
+    // stay as they are, and what is already made ordinary.
+    const bases = input.bases.filter((sha) => !parents.has(sha));
+    const cured: string[] = [];
+    const lone: string[] = [];
+    for (const commit of marked) {
+      const of = parents.get(commit);
+      if (!of) continue;
+      if (!(await this.hasObject(commit))) {
+        if (!input.bases.includes(commit)) lone.push(commit);
+        continue;
+      }
+      for (const parent of of)
+        await this.storeRange({
+          repoPath: input.repoPath,
+          commit: parent,
+          bases: [...bases, ...cured],
+        });
+      await this.store.delete(this.cache.boundaryKey(commit));
+      cured.push(commit);
+    }
+    return { cured, lone };
+  }
+
+  /**
+   * Store the program of a commit of `main` that was stored as a pack one
+   * object at a time as well: the commit, the root folder, and the
+   * program's folder with everything in it. Single objects are read with
+   * no pack and no disk, so a replica that has not fetched the pack (a
+   * new one, or one just restarted) reads roles, workflows and apps at
+   * once, and fetches the pack when a chat needs the repository's files.
+   * A program too large to store that way is read from the pack as before.
+   */
+  private async storeProgramSingly(input: {
+    repoPath: string;
+    commit: string;
+  }): Promise<void> {
+    const objects = [
+      input.commit,
+      (
+        await nativeGit(input.repoPath, [
+          "rev-parse",
+          "--verify",
+          `${input.commit}^{tree}`,
+        ])
+      ).trim(),
+    ];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: [
+        "ls-tree",
+        "-r",
+        "-t",
+        "--end-of-options",
+        input.commit,
+        "--",
+        PROJECT_WORKSPACE_ROOT,
+      ],
+    })) {
+      const [, type, oid] = line.split("\t")[0]?.split(" ") ?? [];
+      // A nested repository's commit is a link, not an object held here.
+      if (oid && SHA_RE.test(oid) && type !== "commit") objects.push(oid);
+      if (objects.length > SINGLE_OBJECTS_MAX) return;
+    }
+    await this.storeSingly({ repoPath: input.repoPath, objects });
+  }
+
+  /**
+   * Store the marks of the commits about to arrive whose history ends in
+   * the repository they come from, before any of their objects. A commit
+   * this origin already holds keeps the history it was stored with: it is
+   * never cut afterwards (another chat's commits may stand on it). Returns
+   * the arriving commits that are boundary commits here and not yet stored
+   * (`recorded`), and those this origin already holds, with their parents
+   * or as a snapshot (`held`).
+   */
+  private async recordBoundary(input: {
+    repoPath: string;
+    commit: string;
+    bases: readonly string[];
+  }): Promise<{ recorded: string[]; held: string[] }> {
+    const ends = await readBoundary(
+      boundaryFileBeside(await objectsDirectory(input.repoPath)),
+    );
+    if (ends.size === 0) return { recorded: [], held: [] };
+    const arriving: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: ["rev-list", input.commit, "--not", ...input.bases],
+    }))
+      if (ends.has(line.trim())) arriving.push(line.trim());
+    const recorded: string[] = [];
+    const held: string[] = [];
+    for (const commit of arriving) {
+      // A snapshot already stored is held as it was stored: a commit found
+      // in the store is there with everything it reaches.
+      if (await this.isBoundary(commit))
+        ((await this.hasObject(commit)) ? held : recorded).push(commit);
+      else if (await this.hasObject(commit)) held.push(commit);
+      else {
+        await this.store.put(
+          this.cache.boundaryKey(commit),
+          new TextEncoder().encode(commit),
+        );
+        recorded.push(commit);
+      }
+    }
+    return { recorded, held };
+  }
+
+  /**
    * Store a few objects of the repository at `repoPath` one by one.
    * Returns false, having stored nothing, when together they are too large
-   * for that.
+   * for that. Commits are stored last, oldest first, each after the files
+   * and folders it names: a commit found in the store is there with
+   * everything it reaches, whatever stopped a save part way.
    */
   private async storeSingly(input: {
     repoPath: string;
     objects: readonly string[];
   }): Promise<boolean> {
+    const commits: string[] = [];
+    const others: string[] = [];
     const headers = await openObjectReader({
       gitdir: input.repoPath,
       contents: false,
@@ -519,8 +822,10 @@ export class ObjectOriginRepo implements OriginRepo {
     try {
       let bytes = 0;
       for (const oid of input.objects) {
-        bytes += (await headers.ask(oid))?.size ?? 0;
+        const header = await headers.ask(oid);
+        bytes += header?.size ?? 0;
         if (bytes > SINGLE_OBJECTS_MAX_BYTES) return false;
+        (header?.type === "commit" ? commits : others).push(oid);
       }
     } finally {
       headers.stop();
@@ -529,14 +834,17 @@ export class ObjectOriginRepo implements OriginRepo {
       gitdir: input.repoPath,
       contents: true,
     });
+    const store = async (oid: string) => {
+      const object = await contents.ask(oid);
+      if (!object)
+        throw new Error(`Object ${oid} is missing from the copy being saved`);
+      const { wrapped, sha } = wrapObject(object);
+      await this.store.put(this.objectKey(sha), wrapped);
+    };
     try {
-      await mapLimit(input.objects, WRITE_CONCURRENCY, async (oid) => {
-        const object = await contents.ask(oid);
-        if (!object)
-          throw new Error(`Object ${oid} is missing from the copy being saved`);
-        const { wrapped, sha } = wrapObject(object);
-        await this.store.put(this.objectKey(sha), wrapped);
-      });
+      await mapLimit(others, WRITE_CONCURRENCY, store);
+      // Git lists commits newest first.
+      for (const oid of commits.reverse()) await store(oid);
     } finally {
       contents.stop();
     }
@@ -567,10 +875,18 @@ export class ObjectOriginRepo implements OriginRepo {
       },
       async () => {
         await this.cache.materialize(input.commit);
+        let listed: Promise<string[]> | undefined;
+        const whole = () => {
+          listed ??= this.mainHistories();
+          return listed;
+        };
+        await this.cache.reopenBelow({ commit: input.commit, whole });
         if (input.borrow) {
           await borrowObjects({
             repoPath: input.repoPath,
             objects: await this.cache.objects(),
+            commits: [input.commit],
+            whole,
           });
           return;
         }
@@ -583,6 +899,7 @@ export class ObjectOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--update-shallow",
             "--end-of-options",
             await this.cache.directory(),
             input.commit,
@@ -617,13 +934,17 @@ export class ObjectOriginRepo implements OriginRepo {
       if (obj?.type !== "commit") break;
 
       const commit = parseCommit(obj.data);
+      // History recorded as a snapshot ends here: nothing before it was
+      // copied, and nothing is looked for.
+      const ends = await this.isBoundary(sha);
       commits.push({
         sha,
         message: commit.message,
         author: { name: commit.author.name, email: commit.author.email },
         timestamp: commit.author.timestamp,
+        ...(ends ? { historyEnds: true } : {}),
       });
-      queue.push(...commit.parents);
+      if (!ends) queue.push(...commit.parents);
     }
 
     return commits.sort((a, b) => b.timestamp - a.timestamp);

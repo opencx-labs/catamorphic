@@ -3,6 +3,12 @@ import fs from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  addBoundary,
+  boundaryFileBeside,
+  readBoundary,
+  removeBoundary,
+} from "./history-boundary.js";
 
 const execute = promisify(execFile);
 
@@ -226,6 +232,13 @@ const MANAGED_CONFIG: ReadonlyArray<readonly [string, string]> = [
   ["fetch.recurseSubmodules", "false"],
   // Copies borrow from one another: nothing is repacked or pruned.
   ["gc.auto", "0"],
+  // A repository that borrows objects knows only its own refs. Git would
+  // otherwise also walk from every ref of the repository it borrows from
+  // (to skip what it holds, when it fetches), and that one's history ends
+  // at commits the borrower was never told of (ADR 0371): it is told
+  // where the histories it reads end, not where all of them do. No ref
+  // lives under this prefix.
+  ["core.alternateRefsPrefixes", "refs/work/unlisted/"],
   // A code host over HTTPS (or HTTP, on a private network or a test), and
   // the local paths Work passes between its own repositories. Nothing
   // else: no `ext::`, `ssh://`, `git://` or helper of any other name.
@@ -535,11 +548,24 @@ export async function objectsDirectory(repoPath: string): Promise<string> {
 /**
  * Let the repository at `repoPath` read every object kept in `objects`
  * (another repository's object folder on this machine) without copying
- * them: Git's own alternates. Safe to repeat.
+ * them: Git's own alternates. Borrowed objects come without the lender's
+ * record of where its history ends (ADR 0371), and Git reads that record
+ * only from the repository it runs in, so the borrower is told: where the
+ * histories of `commits` end, or, with none named, everywhere the lender's
+ * does. Safe to repeat, and repeated whenever the repository takes
+ * something new from its lender.
  */
 export async function borrowObjects(opts: {
   repoPath: string;
   objects: string;
+  /** What the repository is about to read from its lender. */
+  commits?: readonly string[];
+  /**
+   * Commits of the lender whose own histories are whole: nothing they
+   * reach is where a history ends, so the walk that looks for such
+   * commits stops at them. Asked only when a walk is needed.
+   */
+  whole?: () => Promise<readonly string[]>;
 }): Promise<void> {
   if (/[\n"]/.test(opts.objects))
     throw new Error("That folder's path cannot be borrowed from");
@@ -548,9 +574,144 @@ export async function borrowObjects(opts: {
   const file = path.join(own, "info", "alternates");
   const current = await fs.readFile(file, "utf8").catch(() => "");
   const lines = current.split("\n").filter(Boolean);
-  if (lines.includes(opts.objects)) return;
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, `${[...lines, opts.objects].join("\n")}\n`);
+  if (!lines.includes(opts.objects)) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, `${[...lines, opts.objects].join("\n")}\n`);
+  }
+  await learnBoundary({
+    objects: own,
+    lender: opts.objects,
+    ...(opts.commits ? { commits: opts.commits } : {}),
+    ...(opts.whole ? { whole: opts.whole } : {}),
+  });
+}
+
+/**
+ * Tell the repository whose objects are in `objects` where history ends in
+ * the one it borrows from (`lender`, an object folder too): for the
+ * histories of `commits`, which the lender walks, or for all of it.
+ */
+async function learnBoundary(input: {
+  objects: string;
+  lender: string;
+  commits?: readonly string[];
+  whole?: () => Promise<readonly string[]>;
+}): Promise<void> {
+  const known = await readBoundary(boundaryFileBeside(input.lender));
+  if (known.size === 0) return;
+  const file = boundaryFileBeside(input.objects);
+  if (!input.commits) {
+    await addBoundary({ file, commits: known });
+    return;
+  }
+  const ends = new Set<string>();
+  // A commit that is itself where history ends needs no walk.
+  const walked = input.commits.filter((commit) => {
+    if (known.has(commit)) ends.add(commit);
+    return !known.has(commit);
+  });
+  if (walked.length > 0) {
+    // The walk costs the commits between what is read and where its
+    // history ends, or where a history known to be whole begins: a chat
+    // standing in a history of many thousand commits costs its own.
+    const whole = (await input.whole?.()) ?? [];
+    for (const id of [...walked, ...whole])
+      if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(id))
+        throw new Error(`'${id}' is not a commit to read a history from`);
+    for await (const line of nativeGitLines({
+      cwd: path.dirname(input.lender),
+      args: [
+        "rev-list",
+        // A whole history this lender has not gathered is not one the
+        // walk can enter.
+        "--ignore-missing",
+        ...walked,
+        ...(whole.length > 0 ? ["--not", ...whole] : []),
+      ],
+    }))
+      if (known.has(line.trim())) ends.add(line.trim());
+  }
+  await addBoundary({ file, commits: ends });
+}
+
+/**
+ * Make sure the repository at `repoPath` knows where the histories of
+ * `commits` end, from every repository it borrows from. For a commit it
+ * can read only because a lender holds it, and is about to keep a ref to.
+ */
+export async function learnBorrowedBoundary(opts: {
+  repoPath: string;
+  commits: readonly string[];
+}): Promise<void> {
+  const own = await objectsDirectory(opts.repoPath);
+  for (const lender of await borrowedObjects(opts.repoPath))
+    await learnBoundary({
+      objects: own,
+      lender,
+      commits: opts.commits,
+    }).catch(() => {});
+}
+
+/**
+ * The parents of each of `commits` that the repository at `repoPath` holds
+ * with their history (ADR 0371): every parent the commit's own text names
+ * is there, and each one's history, walked to where this repository's
+ * history ends or to `bases`, is whole. Asked of the commit itself, not of
+ * whether this repository's `shallow` file lists it: a copy may have been
+ * told that a commit is a snapshot (by what it borrows) while it holds the
+ * commit's parents itself. A commit with no parents, or one that falls
+ * short, is not in the answer.
+ */
+export async function heldParents(opts: {
+  repoPath: string;
+  commits: readonly string[];
+  bases?: readonly string[];
+}): Promise<Map<string, string[]>> {
+  const held = new Map<string, string[]>();
+  const id = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
+  const bases = (opts.bases ?? []).filter((base) => id.test(base));
+  for (const commit of opts.commits) {
+    if (!id.test(commit)) continue;
+    const text = await nativeGit(opts.repoPath, [
+      "cat-file",
+      "commit",
+      commit,
+    ]).catch(() => null);
+    if (text === null) continue;
+    const header = text.slice(0, Math.max(0, text.indexOf("\n\n")));
+    const parents = header
+      .split("\n")
+      .filter((line) => line.startsWith("parent "))
+      .map((line) => line.slice(7).trim())
+      .filter((parent) => id.test(parent));
+    if (parents.length === 0) continue;
+    const whole = await nativeGit(opts.repoPath, [
+      "rev-list",
+      "--objects",
+      "--quiet",
+      ...parents,
+      ...(bases.length > 0 ? ["--not", ...bases] : []),
+    ]).then(
+      () => true,
+      () => false,
+    );
+    if (whole) held.set(commit, parents);
+  }
+  return held;
+}
+
+/**
+ * Stop ending the history of the repository at `repoPath` at `commits`: it
+ * holds their parents with their history (see {@link heldParents}).
+ */
+export async function forgetBoundary(opts: {
+  repoPath: string;
+  commits: readonly string[];
+}): Promise<void> {
+  await removeBoundary({
+    file: boundaryFileBeside(await objectsDirectory(opts.repoPath)),
+    commits: opts.commits,
+  });
 }
 
 /** The object folders a repository borrows from, as its alternates name them. */

@@ -1,6 +1,7 @@
 import type { DB } from "@catamorphic/db";
 import {
   fetchFromRemote,
+  followRemoteBranch,
   type GitCredentials,
   type NetworkSyncResult,
   OriginDraftRepo,
@@ -14,6 +15,7 @@ import type { Kysely } from "kysely";
 import { hasProjectPermission, type Identity } from "../identity.js";
 import { AccessDeniedError } from "./artifact-scope.js";
 import type { CodeHostsService } from "./code-hosts-service.js";
+import { followedRepository } from "./followed-repository.js";
 import { remoteOwnership } from "./projects-service.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -69,10 +71,20 @@ export class RemoteSyncService {
   ) {}
 
   /**
-   * Download accepted code-host changes without publishing a member's work.
-   * When the project's main has diverged from the code host's, nothing is
-   * downloaded; the project records since when (`remoteDivergedAt`) until
-   * the two converge again.
+   * Make the project's `main` what its code host's branch is, without
+   * publishing a member's work.
+   *
+   * A project attached to a repository that existed before Work (ADR 0170)
+   * follows it (ADR 0371): the remote is asked where its branch stands,
+   * which is all this costs while nothing moved; when it moved, the new
+   * commit is taken as a snapshot, with no history and no working tree,
+   * and `main` is set to it. Work never writes that `main`, so there is
+   * nothing to merge. A `main` holding a commit the code host does not
+   * have was written here and is left alone; the project records since
+   * when (`remoteDivergedAt`) until the code host has that commit.
+   *
+   * A repository Work created (`owned`) keeps its whole history here, and
+   * its `main` moves only forward.
    */
   async syncPublished(input: {
     identity: Identity;
@@ -97,6 +109,71 @@ export class RemoteSyncService {
         const remote = this.projectManager.remoteBackend;
         const row = await this.projectRow(identity, projectId);
         if (!remote || !row?.remote_url) return { status: "no-remote" };
+        const credentials = await this.credentialsFor({
+          identity,
+          projectId,
+          remoteUrl: row.remote_url,
+          access: "read",
+        });
+        const branch = row.remote_branch ?? "main";
+        const published = async (commitSha: string) => {
+          await this.markDiverged({ identity, projectId, diverged: false });
+          await this.onPublished?.({ projectId, commitSha }).catch(
+            (error: unknown) =>
+              console.warn(
+                `[catamorphic] Could not record project ${projectId}'s published revision`,
+                error,
+              ),
+          );
+        };
+        // A person's own folder is synced as a checkout (`sync`), and a
+        // repository Work created is the one case with history to merge.
+        const follows = await followedRepository({
+          db: this.db,
+          projectManager: this.projectManager,
+          tenantId: identity.tenantId,
+          projectId,
+        });
+        if (follows) {
+          const followed = await followRemoteBranch({
+            remote,
+            tenantId: identity.tenantId,
+            projectId,
+            url: row.remote_url,
+            ...(credentials ? { credentials } : {}),
+            branch,
+          });
+          if (followed.status === "missing")
+            return {
+              status: "no-op",
+              localSha: followed.main,
+              remoteSha: null,
+            };
+          if (followed.status === "diverged") {
+            // Never resolved by pushing unreviewed server work to the
+            // code host, and never by dropping it.
+            await this.markDiverged({ identity, projectId, diverged: true });
+            return {
+              status: "diverged",
+              localSha: followed.main,
+              remoteSha: followed.remote,
+            };
+          }
+          if (followed.status === "unchanged") {
+            await this.markDiverged({ identity, projectId, diverged: false });
+            return {
+              status: "up-to-date",
+              localSha: followed.main,
+              remoteSha: followed.main,
+            };
+          }
+          await published(followed.main);
+          return {
+            status: "pulled",
+            localSha: followed.main,
+            remoteSha: followed.main,
+          };
+        }
         const dev = await this.projectManager.openEphemeral({
           tenantId: identity.tenantId,
           projectId,
@@ -106,13 +183,8 @@ export class RemoteSyncService {
           const fetched = await fetchFromRemote({
             repoPath: dev.repoPath,
             url: row.remote_url,
-            credentials: await this.credentialsFor({
-              identity,
-              projectId,
-              remoteUrl: row.remote_url,
-              access: "read",
-            }),
-            branch: row.remote_branch ?? "main",
+            credentials,
+            branch,
           });
           const remoteSha = fetched.sha;
           if (!remoteSha) return { status: "no-op", localSha, remoteSha };
@@ -131,20 +203,12 @@ export class RemoteSyncService {
             });
           } catch (error) {
             if (error instanceof PushNotFastForwardError) {
-              // Never resolve divergence by pushing unreviewed server work to the code host.
               await this.markDiverged({ identity, projectId, diverged: true });
               return { status: "diverged", localSha, remoteSha };
             }
             throw error;
           }
-          await this.markDiverged({ identity, projectId, diverged: false });
-          await this.onPublished?.({ projectId, commitSha: remoteSha }).catch(
-            (error: unknown) =>
-              console.warn(
-                `[catamorphic] Could not record project ${projectId}'s published revision`,
-                error,
-              ),
-          );
+          await published(remoteSha);
           return { status: "pulled", localSha: remoteSha, remoteSha };
         } finally {
           await dev.dispose();

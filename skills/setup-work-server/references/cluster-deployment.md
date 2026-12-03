@@ -513,10 +513,16 @@ fresh one with an empty disk at any time.
 
 1. Provision the same version with its own `WORK_DATA_DIR`. It may be empty
    and need not persist: it holds only session checkouts, sandboxes, and this
-   replica's cache of large histories (`projects/.origins`, ADR 0356), which
-   Postgres refills. Size its disk for the largest attached repository's
-   history plus its chats' files; a history is downloaded again, from
-   Postgres, the first time an empty replica needs it. Delete `projects` as a whole or not at all: chats' copies borrow
+   replica's cache of what its origins hold as packs (`projects/.origins`,
+   ADR 0356), which Postgres refills. An attached repository is stored as
+   one snapshot of each commit the server followed or a chat started from,
+   never its history (ADR 0371), so size the disk for the files of one
+   commit of the largest repository plus its chats' files; a snapshot is
+   downloaded again, from Postgres, the first time an empty replica needs
+   it for a chat; the project's program (`.work/`) is read without it. Postgres holds the same: budget one commit's files per attached
+   repository, plus what changes with each merge to its default branch. A
+   project attached before this version still holds its whole history
+   until the repository is attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow
    from the cache beside them. Never
    share one data directory between two running replicas: a replica removes
    the sandboxes it finds there when it starts.
@@ -1093,7 +1099,12 @@ caches (ADR 0208):
   The image's Git must be 2.31 or newer, which reads the token from the
   command's environment. A sandbox that cannot fetch (an older Git, a
   gateway it does not reach) gets its base uploaded instead when the
-  Environment names no command, and the server's log says why. The upload
+  Environment names no command, and the server's log says why ("A sandbox
+  could not fetch its base from the gateway; uploading it instead"). The
+  gateway's address is the server's public address (`WORK_PUBLIC_URL`, else
+  `http://127.0.0.1:` and `PORT`): one sandboxes cannot reach, or one that
+  names a port the server does not listen on, sends every base by upload,
+  and the chats still start. Look for that line after changing either. The upload
   is a pack the server writes to its temp folder and sends in parts of
   4 MiB, reading one part at a time, so it needs disk for the pack and no
   memory to speak of. A cache fill's sandbox gets its revision the same

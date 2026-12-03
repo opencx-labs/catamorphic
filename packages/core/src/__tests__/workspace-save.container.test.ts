@@ -137,7 +137,11 @@ describe.skipIf(!enabled)(
           sessionId: SESSION,
         };
         const base = await manager.mainCommit(session);
-        await manager.setSessionBase({ ...session, commit: base });
+        await manager.setSessionBase({
+          ...session,
+          commit: base,
+          history: "whole",
+        });
         const copy = await manager.openSession(session);
         const copyPath = copy.repoPath;
         await copy.dispose();

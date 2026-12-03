@@ -12,10 +12,24 @@ import {
   PROJECT_PACKAGE_PATH,
   PROJECT_TSCONFIG_PATH,
   PROJECT_WORKFLOWS_DIR,
+  PROJECT_WORKSPACE_ROOT,
 } from "@catamorphic/workflow/project-layout";
+
+/**
+ * Where the program lives in a project, as a reader walks to it: nothing
+ * outside this folder is opened to read the program (ADR 0371).
+ */
+export const PROGRAM_PREFIX = `${PROJECT_WORKSPACE_ROOT}/`;
+
+/** Every file of the program, and no other folder of the project walked. */
+export const PROGRAM_READ_OPTIONS: FileReadOptions = {
+  prefix: PROGRAM_PREFIX,
+  filter: isProjectSourcePath,
+};
 
 /** Select parser inputs before opening files in general-purpose projects. */
 export const WORKFLOW_READ_OPTIONS: FileReadOptions = {
+  prefix: PROGRAM_PREFIX,
   excludeNestedRepositories: true,
   filter: (file) =>
     isProjectSourcePath(file) &&

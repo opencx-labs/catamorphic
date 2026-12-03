@@ -232,6 +232,7 @@ import {
   type PlacementReason,
   placementOwner,
 } from "./execution-environments-service.js";
+import { baseHistoryOf } from "./followed-repository.js";
 import { type SessionUsage, sessionUsageTotals } from "./model-usage.js";
 import {
   deliverPersonalEnvironment,
@@ -8873,6 +8874,12 @@ export class AgentSessionsService {
         sessionId,
         ...(workspace.source === "origin" ? {} : { pin: basePin(sessionId) }),
         commit: workspace.commit,
+        history: await baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          tenantId: identity.tenantId,
+          projectId,
+        }),
       });
 
     const visibility = input.visibility ?? "promoted";
@@ -9076,6 +9083,44 @@ export class AgentSessionsService {
     });
   }
 
+  /**
+   * Make a commit of the project's repository readable in the copy of
+   * `sessionId` (a session that owns its workspace), fetched from the code
+   * host by its id: the base of a pull request a chat on a followed
+   * repository does not hold (ADR 0371). Signed as the project's following
+   * is; where the project has no credentials of its own, with the
+   * session's owner's connection, resolved as that owner. A host that
+   * starts no workspaces at a ref has nothing to fetch it from.
+   */
+  async bringCommit(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+    repoPath: string;
+  }): Promise<void> {
+    if (!this.workspaces) return;
+    const session = await this.db
+      .selectFrom("agent_sessions")
+      .selectAll()
+      .where("id", "=", input.sessionId)
+      .where("project_id", "=", input.projectId)
+      .executeTakeFirst();
+    if (!session) throw new AgentSessionNotFoundError(input.sessionId);
+    const owner = await this.ownerOf(session);
+    await this.workspaces.bring({
+      ...input,
+      ...(owner
+        ? {
+            member: {
+              identity: owner,
+              bindings: await this.sessionBindings(owner, session),
+            },
+          }
+        : {}),
+    });
+  }
+
   /** The connection bindings of the session's current Allocation. */
   private async sessionBindings(
     identity: Identity,
@@ -9152,6 +9197,12 @@ export class AgentSessionsService {
         sessionId: owner.id,
         ...(base.source === "origin" ? {} : { pin: basePin(owner.id) }),
         commit: base.commit,
+        history: await baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          tenantId: identity.tenantId,
+          projectId,
+        }),
         message: "Stand the workspace on a base",
         author: CHECKPOINT_AUTHOR,
       });
@@ -9295,6 +9346,12 @@ export class AgentSessionsService {
     const current = parseWorkspaceBase(session.workspace);
     const fromCommit = current?.commit ?? session.base_commit_sha;
     const update = fromCommit ? move.update : "reset";
+    const history = await baseHistoryOf({
+      db: this.db,
+      projectManager: this.projectManager,
+      tenantId: identity.tenantId,
+      projectId,
+    });
     const outcome = checkout
       ? await moveCheckoutBase({
           repoPath: checkout,
@@ -9306,6 +9363,7 @@ export class AgentSessionsService {
           from: fromCommit ?? to.commit,
           to: to.commit,
           update,
+          history,
         })
       : await this.projectManager.moveSessionBase({
           tenantId: identity.tenantId,
@@ -9315,6 +9373,7 @@ export class AgentSessionsService {
           from: fromCommit ?? to.commit,
           to: to.commit,
           update,
+          history,
           author: CHECKPOINT_AUTHOR,
         });
     if (outcome.status === "moved")
@@ -9343,12 +9402,14 @@ export class AgentSessionsService {
       changed: fromCommit
         ? await workspaces
             .changedFiles({
-              tenantId: identity.tenantId,
+              identity,
               projectId,
+              sessionId: session.id,
               from: fromCommit,
               to: to.commit,
+              bindings,
             })
-            .catch(() => null)
+            .catch((): "unknown" => "unknown")
         : null,
     });
   }

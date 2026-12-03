@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FsBackend } from "../fs-backend.js";
-import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { NativeProjectRepo } from "../native-project-repo.js";
 import { ProjectManager } from "../project-manager.js";
 
@@ -26,23 +25,23 @@ vi.mock("../network.js", () => ({
   }),
 }));
 
-describe("ProjectManager.create with cloneFrom", () => {
+describe("ProjectManager.create with cloneFrom on a host without an origin", () => {
   let tmpDir: string;
   let manager: ProjectManager;
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-clone-"));
-    manager = new ProjectManager(
-      new FsBackend(path.join(tmpDir, "projects")),
-      new FsRemoteBackend(path.join(tmpDir, "remotes")),
-    );
+    // The project's own copy is the only place it lives here, so it is a
+    // clone with its files. A host with an origin takes one commit into
+    // the origin instead (ADR 0371; `attached-one-commit.test.ts`).
+    manager = new ProjectManager(new FsBackend(path.join(tmpDir, "projects")));
   });
 
   afterEach(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("clones instead of scaffolding and pushes history to origin", async () => {
+  it("clones instead of scaffolding", async () => {
     const { cloneFromRemote } = await import("../network.js");
 
     const repo = await manager.create(TENANT, PROJECT, {
@@ -55,7 +54,10 @@ describe("ProjectManager.create with cloneFrom", () => {
     });
 
     expect(cloneFromRemote).toHaveBeenCalledWith(
-      expect.objectContaining({ url: "https://github.com/octo/hello.git" }),
+      expect.objectContaining({
+        url: "https://github.com/octo/hello.git",
+        managed: true,
+      }),
     );
 
     const files = await repo.listFiles();
@@ -66,15 +68,6 @@ describe("ProjectManager.create with cloneFrom", () => {
 
     const commits = await repo.log();
     expect(commits[0]?.message.trim()).toBe("Imported from remote");
-
-    // History must land on the internal origin so drafts and checkouts read it.
-    const sha = await repo.resolveRef("HEAD");
-    const remote = manager.remoteBackend;
-    const originSha = await remote?.withOrigin(TENANT, PROJECT, (origin) =>
-      origin.resolveRef("refs/heads/main"),
-    );
-    expect(originSha).toBe(sha);
-
     await repo.dispose();
   });
 });

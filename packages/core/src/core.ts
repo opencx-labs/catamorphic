@@ -97,6 +97,10 @@ import {
 import { ExecutionEnvironmentsService } from "./services/execution-environments-service.js";
 import { ExecutionJobsService } from "./services/execution-jobs-service.js";
 import { ExecutionWorkerService } from "./services/execution-worker-service.js";
+import {
+  baseHistoryOf,
+  followedRepository,
+} from "./services/followed-repository.js";
 import { GitGatewayService } from "./services/git-gateway.js";
 import { HostCallFollowers } from "./services/host-call-waits.js";
 import { executeHostCall } from "./services/host-calls.js";
@@ -1259,13 +1263,26 @@ export class CatamorphicCore {
     this.sessionWorkspaces = new SessionWorkspaces({
       projectManager: this.projectManager,
       origin: (input) => this.remoteSync.origin(input),
+      history: (input) =>
+        baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          ...input,
+        }),
       // Constructed later, with the connection providers; read per call.
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
     });
-    this.deployment = new DeploymentService(this.projectManager, (input) =>
-      this.published(input),
+    this.deployment = new DeploymentService(
+      this.projectManager,
+      (input) => this.published(input),
+      (input) =>
+        followedRepository({
+          db: this.db,
+          projectManager: this.projectManager,
+          ...input,
+        }),
     );
     this.deploymentArtifacts = new DeploymentArtifactsService(this.db);
     this.deploymentRuntime = this.sandboxProvider
@@ -1774,9 +1791,10 @@ export class CatamorphicCore {
         eventSources: this.projectEventSources,
         wakeups: this.wakeups,
       });
+      const agentSessions = this.agentSessions;
       this.sessionOperations = new SessionOperationsService(
         this.db,
-        this.agentSessions,
+        agentSessions,
         {
           watchers: () => this.watchers,
           chatOwner: (input) =>
@@ -1786,6 +1804,7 @@ export class CatamorphicCore {
               resolveMember: this.resolveMember,
             }),
           projectManager: this.projectManager,
+          bringCommit: (input) => agentSessions.bringCommit(input),
         },
       );
       this.sessionTerminals = new SessionTerminalsService({

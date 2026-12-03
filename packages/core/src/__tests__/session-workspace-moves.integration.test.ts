@@ -107,6 +107,7 @@ describe("workspace moves in native checkouts (ADR 0178)", () => {
       workspaces: new SessionWorkspaces({
         projectManager,
         origin: async () => ({ url: remote, branch: "main" }),
+        history: async () => "whole",
       }),
       nativeAgentCheckout: {
         resolve: (input) => {

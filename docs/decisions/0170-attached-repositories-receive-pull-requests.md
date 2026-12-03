@@ -48,10 +48,12 @@ shared repository as a `work/*` branch plus a pull request.**
   but admission reads committed roles, so nobody joins with one until it
   merges; the server's published sync picks it up. Projects the server
   creates keep committing to their own origin. A server project attached to
-  a code host refuses direct deploys; its changes go as pull requests or
-  proposals. When its main still diverges from the code host's, the sync
-  records since when (`remoteDivergedAt`) and the server says so, instead of
-  silently no longer receiving updates.
+  a code host refuses direct deploys, in the deploy itself on every surface
+  (ADR 0371); its changes go as pull requests or proposals. Its main is the
+  code host's branch, taken one commit at a time. A main that holds a commit
+  the code host does not have stays where it is: the sync records since
+  when (`remoteDivergedAt`) and the server says so, instead of silently no
+  longer receiving updates.
 - `pushProject` is replaced by `publishProject`, which creates a new
   repository and links it as owned; an already linked project is refused.
 

@@ -385,9 +385,11 @@ is replaced as before. What happens next is the workflow's to say:
 changedPaths({ sessionId | key, from, to }) answers { paths, truncated,
 complete }: the paths that differ between two commits of the chat, read from
 the session's copy on the control plane, so nothing runs in the workspace. At
-most 2000 paths come back (truncated says more differ). complete: false, with
-no paths, means the copy does not hold one of the commits: treat it as
-everything may have changed. It needs what other reads of the chat need. A
+most 2000 paths come back (truncated says more differ). A commit of the
+project's repository the chat does not stand on (a pull request's base) is
+fetched from the code host by its id first. complete: false, with no paths,
+means one of the commits could not be had: treat it as everything may have
+changed. It needs what other reads of the chat need. A
 setup workflow compares previous.commit with workspace.commit to see whether a
 lockfile changed.
 
