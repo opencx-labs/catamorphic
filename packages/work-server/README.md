@@ -131,7 +131,7 @@ stop on `server.lost`, and handle SIGTERM with a bounded shutdown.
 
 `createWorkServer` is the server, never a tool: a process that calls it on a
 shared database is a replica that runs and moves work, and says so in one
-line at boot. Setup scripts call the running server's operator listener
+line at boot when it joins another. Setup scripts call the running server's operator listener
 instead, which serves project setup under `/api` (ADR 0370; see
 [Project setup on the running server](../../skills/setup-work-server/references/stock-server.md#project-setup-on-the-running-server)).
 

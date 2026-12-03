@@ -204,8 +204,8 @@ script, a one-off container of the server image) is not a tool: it is a
 full replica from its first second. It registers a machine, claims queued
 automations and chats and runs them in its own sandboxes, fires schedules,
 moves the work of machines it believes stopped, and, with a machine hook,
-starts and replaces machines. A server on a shared database logs one line
-at boot that says so.
+starts and replaces machines. A server that joins another on a shared
+database logs one line at boot that says so.
 
 The operator listener serves the project API's setup routes under `/api`,
 with the operator credential as the bearer and the setup identity as the
@@ -298,8 +298,9 @@ POST /api/projects/:projectId/workflow-enablements/:enablementId/update-deployme
 **Run an automation now**, without waiting for its schedule or event. The
 run is the automation's own, exactly as a firing would start it: it runs as
 the project, unattended, at the commit and Environment it was enabled with,
-whoever asked. `input` is what the workflow takes; the answer carries
-`runId`, and `GET /api/runs/:runId` shows how it went:
+whoever asked, and the automation's record says who asked. `input` is what
+the workflow takes and the only field; the answer carries `runId`, and
+`GET /api/runs/:runId` shows how it went:
 
 ```http
 POST /api/projects/:projectId/workflow-enablements/:enablementId/runs
@@ -307,7 +308,11 @@ POST /api/projects/:projectId/workflow-enablements/:enablementId/runs
 ```
 
 Members holding `automations:write` make the same call on the public API. A
-member's own automation is run by hand only by that member.
+member's own automation is run by hand only by that member, never from
+here: an automation an older setup script enabled without
+`"owner": { "type": "project" }` belongs to the setup identity as if it
+were a member, answers `403` with `"code": "person_required"`, and is
+replaced by disabling it and enabling the workflow for the project.
 
 **List an Environment's caches** (each cache's copies on machines, sizes,
 last use and recent fills with their errors), and the Environments

@@ -4205,6 +4205,9 @@ export interface paths {
                             reason: "not_published";
                         } | {
                             error: string;
+                            reason: string;
+                        } | {
+                            error: string;
                         };
                     };
                 };
@@ -4358,6 +4361,9 @@ export interface paths {
                             error: string;
                             /** @enum {string} */
                             reason: "not_published";
+                        } | {
+                            error: string;
+                            reason: string;
                         } | {
                             error: string;
                         };
@@ -4645,6 +4651,9 @@ export interface paths {
                             reason: "not_published";
                         } | {
                             error: string;
+                            reason: string;
+                        } | {
+                            error: string;
                         };
                     };
                 };
@@ -4780,6 +4789,9 @@ export interface paths {
                             reason: "not_published";
                         } | {
                             error: string;
+                            reason: string;
+                        } | {
+                            error: string;
                         };
                     };
                 };
@@ -4800,7 +4812,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to a member for their own automation and, for the project's, to whoever manages project automations (automations:write). Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead. */
+        /** @description Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to a member for their own automation and, for the project's, to whoever manages project automations (automations:write). Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. A suspended automation is checked again here: while its denial stands the answer is 409 with the reason, and once the cause is gone it resumes and the run starts. One a person turned off always answers 409 with reason disabled. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead. */
         post: {
             parameters: {
                 query?: never;
@@ -4815,9 +4827,6 @@ export interface paths {
                 content: {
                     "application/json": {
                         input?: components["schemas"]["JsonValueInput"];
-                        correlationKey?: string;
-                        /** @enum {string} */
-                        onConflict?: "ignore" | "error" | "restart" | "queue";
                     };
                 };
             };
@@ -4890,6 +4899,9 @@ export interface paths {
                             error: string;
                             /** @enum {string} */
                             reason: "not_published";
+                        } | {
+                            error: string;
+                            reason: string;
                         } | {
                             error: string;
                         };
@@ -5085,6 +5097,9 @@ export interface paths {
                             reason: "not_published";
                         } | {
                             error: string;
+                            reason: string;
+                        } | {
+                            error: string;
                         };
                     };
                 };
@@ -5243,6 +5258,9 @@ export interface paths {
                             error: string;
                             /** @enum {string} */
                             reason: "not_published";
+                        } | {
+                            error: string;
+                            reason: string;
                         } | {
                             error: string;
                         };

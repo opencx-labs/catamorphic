@@ -1093,6 +1093,8 @@ export type {
 export {
   AUTOMATION_RESUMED_EVENT,
   AUTOMATION_SUSPENDED_EVENT,
+  HAND_RUN_EVENT,
+  mayRunAutomationNow,
   REVALIDATION_ACTOR,
   WorkflowEnablementConflictError,
   WorkflowEnablementConsentRequiredError,

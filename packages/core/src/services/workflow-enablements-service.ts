@@ -1671,6 +1671,26 @@ export class WorkflowEnablementsService {
     );
   }
 
+  /**
+   * Record that someone started this automation by their own act (ADR
+   * 0370), with who: a run a schedule or an event started has no such
+   * record.
+   */
+  async recordHandRun(input: {
+    identity: Identity;
+    enablementId: string;
+    runId: string;
+  }): Promise<void> {
+    await this.recordEvent(
+      this.db,
+      input.enablementId,
+      input.identity,
+      HAND_RUN_EVENT,
+      null,
+      { runId: input.runId },
+    );
+  }
+
   /** A member manages their own; everything else takes `automations:write`. */
   private assertMayManage(
     identity: Identity,
@@ -2042,6 +2062,32 @@ function isAuthorityError(error: unknown): boolean {
     EnvironmentPolicyInvalidError,
     NoCompatibleEnvironmentError,
   ].some((type) => error instanceof type);
+}
+
+/** The enablement event of a run someone started by hand (ADR 0370). */
+export const HAND_RUN_EVENT = "run_requested";
+
+/**
+ * Whether an identity may run an automation now, with an input of its own
+ * choosing (ADR 0370). The run is the automation's owner's, not the
+ * caller's: a member's own automation uses their connections, so only that
+ * member starts it by hand; the project's takes managing project
+ * automations (`automations:write`). Reaching the workflow is checked
+ * separately, and Work's own dispatch of schedules and events asks nothing
+ * here.
+ */
+export function mayRunAutomationNow(input: {
+  identity: Identity;
+  projectId: string;
+  owner: WorkflowEnablementOwner;
+}): boolean {
+  return input.owner.type === "member"
+    ? input.owner.externalUserId === input.identity.externalUserId
+    : hasProjectPermission(
+        input.identity,
+        input.projectId,
+        "automations:write",
+      );
 }
 
 function ownerFromRow(

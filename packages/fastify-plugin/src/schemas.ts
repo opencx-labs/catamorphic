@@ -709,11 +709,12 @@ export const TriggerRunSchema = z.object({
   onConflict: EnrollmentConflictPolicySchema.optional(),
 });
 
-/** Run an enabled automation now (ADR 0370). */
-export const RunEnablementSchema = z.object({
+/**
+ * Run an enabled automation once, now (ADR 0370). Nothing else: a key or a
+ * conflict policy would act on other runs with the owner's authority.
+ */
+export const RunEnablementSchema = z.strictObject({
   input: JsonValueSchema.optional(),
-  correlationKey: CorrelationKeySchema.optional(),
-  onConflict: EnrollmentConflictPolicySchema.optional(),
 });
 
 /** The run an enabled automation started, and whose it is. */

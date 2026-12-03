@@ -592,28 +592,29 @@ async function createWorkServerInner(
   });
   disposers.push(() => machine.stop());
   // A process on a shared database is a full replica from its first second,
-  // whatever it was started for (ADR 0370): one line says what it will do,
-  // so one started for a setup task is seen for what it is.
-  if (disposable) {
-    const { count } = await ownDb
-      .selectFrom("worker_nodes")
-      .select((eb) => eb.fn.countAll<string>().as("count"))
-      .where("tenant_id", "=", SERVER_TENANT_ID)
-      .where("authority_id", "=", hostId)
-      .where("id", "!=", nodeId)
-      .where("id", "not like", `${WORKER_NODE_PREFIX}%`)
-      .where("enabled", "=", true)
-      .where("lease_expires_at", ">", sql<Date>`now()`)
-      .executeTakeFirstOrThrow();
-    log(
-      replicaNotice({
-        nodeId,
-        others: Number(count),
-        backend: resolvedExecution.backend,
-        plansMachines: Boolean(hooks.machines),
-      }),
-    );
-  }
+  // whatever it was started for (ADR 0370): when it joins others, one line
+  // says what it will do, so one started for a setup task is seen for what
+  // it is.
+  if (disposable)
+    await announceReplica({
+      nodeId,
+      backend: resolvedExecution.backend,
+      plansMachines: Boolean(hooks.machines),
+      log,
+      others: async () => {
+        const { count } = await ownDb
+          .selectFrom("worker_nodes")
+          .select((eb) => eb.fn.countAll<string>().as("count"))
+          .where("tenant_id", "=", SERVER_TENANT_ID)
+          .where("authority_id", "=", hostId)
+          .where("id", "!=", nodeId)
+          .where("id", "not like", `${WORKER_NODE_PREFIX}%`)
+          .where("enabled", "=", true)
+          .where("lease_expires_at", ">", sql<Date>`now()`)
+          .executeTakeFirstOrThrow();
+        return Number(count);
+      },
+    });
   let maintaining: Promise<void> | undefined;
   const workerTimer = setInterval(() => {
     maintaining ??= workers
@@ -1709,19 +1710,36 @@ async function stopMemberWork(args: {
 }
 
 /**
- * What a process on a shared database does from its first second (ADR
- * 0370), in one line an operator reads at boot.
+ * Say what a process on a shared database does from its first second (ADR
+ * 0370), in one line an operator reads at boot, when it joins at least one
+ * other live server process. A deployment's only server says nothing, and
+ * a count that fails never fails the boot.
  */
-export function replicaNotice(args: {
+export async function announceReplica(args: {
   nodeId: string;
   /** Other server processes holding a live lease on this database. */
-  others: number;
+  others: () => Promise<number>;
   backend: string;
   plansMachines: boolean;
-}): string {
-  return `Replica ${args.nodeId} joins ${args.others} other live server process(es) on this database as a full member: it runs queued automations and chat turns in its own sandboxes (${args.backend}), fires schedules, delivers events${
-    args.plansMachines ? ", starts, stops and replaces machines" : ""
-  } and moves the work of server processes that stopped. Never start one for a setup task: call the running server's operator listener instead.`;
+  log: (line: string) => void;
+}): Promise<void> {
+  let others: number;
+  try {
+    others = await args.others();
+  } catch (error) {
+    args.log(
+      `Could not count the other server processes on this database: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return;
+  }
+  if (others < 1) return;
+  args.log(
+    `Replica ${args.nodeId} joins ${others} other live server process(es) on this database as a full member: it runs queued automations and chat turns in its own sandboxes (${args.backend}), fires schedules, delivers events${
+      args.plansMachines ? ", starts, stops and replaces machines" : ""
+    } and moves the work of server processes that stopped. Never start one for a setup task: call the running server's operator listener instead.`,
+  );
 }
 
 function loadOrCreateHostId(file: string): string {

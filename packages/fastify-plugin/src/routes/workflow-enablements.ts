@@ -311,19 +311,26 @@ export function registerWorkflowEnablementRoutes(
           .send({ error: "Workflow enablements unavailable" });
       }
       try {
+        const identity = resolveIdentity(request);
+        // The setup identity is nobody: it never runs a member's own
+        // automation, not even one an older setup script left in its name.
+        if (ctx.callers === "setup") {
+          const { owner } = await ctx.core.workflowEnablements.get({
+            identity,
+            enablementId: request.params.enablementId,
+          });
+          if (owner.type !== "project")
+            throw new PersonRequiredError(
+              'This automation is a member\'s own, and the setup identity is nobody: only that member runs it. If an older setup script enabled it, disable it and enable the workflow again with "owner": { "type": "project" }.',
+            );
+        }
         const { run, enablement } = await ctx.core.runs.runEnablement({
-          identity: resolveIdentity(request),
+          identity,
           projectId: request.params.projectId,
           enablementId: request.params.enablementId,
           ...(request.body.input === undefined
             ? {}
             : { input: request.body.input }),
-          ...(request.body.correlationKey === undefined
-            ? {}
-            : { correlationKey: request.body.correlationKey }),
-          ...(request.body.onConflict === undefined
-            ? {}
-            : { onConflict: request.body.onConflict }),
         });
         return reply.status(201).send({
           runId: run.id,

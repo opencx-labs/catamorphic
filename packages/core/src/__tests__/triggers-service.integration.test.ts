@@ -627,6 +627,42 @@ export const escalateTicket = defineWorkflow(({ defineBoundary }) => ({
     },
   );
 
+  it("runs an automation now at the revision it moved to while the run started (ADR 0370)", async () => {
+    const [published] = await core.workflowEnablements.list({
+      identity,
+      projectId,
+      workflowName: "escalateTicket",
+    });
+    if (!published) throw new Error("Missing published subscription");
+    const originalRevalidate = core.workflowEnablements.revalidate.bind(
+      core.workflowEnablements,
+    );
+    const revalidate = vi.spyOn(core.workflowEnablements, "revalidate");
+    // The first check reads the automation, and a following revision moves
+    // it before the run is written.
+    revalidate.mockImplementationOnce(async (input) => {
+      const result = await originalRevalidate(input);
+      await db
+        .updateTable("workflow_enablements")
+        .set((eb) => ({ revision: eb("revision", "+", 1) }))
+        .where("id", "=", published.id)
+        .execute();
+      return result;
+    });
+    try {
+      const { run } = await core.runs.runEnablement({
+        identity,
+        projectId,
+        enablementId: published.id,
+        input: { ticketId: "moved-while-starting" },
+      });
+      expect(run.workflowEnablementId).toBe(published.id);
+      expect(revalidate).toHaveBeenCalledTimes(2);
+    } finally {
+      revalidate.mockRestore();
+    }
+  });
+
   it("fires sync: detaches with an honest outcome at the first pause", async () => {
     const result = await core.triggers.fire({
       identity,

@@ -1,12 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AccessDeniedError, PROJECT_PRINCIPAL_ID } from "@catamorphic/core";
+import {
+  AccessDeniedError,
+  HAND_RUN_EVENT,
+  PROJECT_PRINCIPAL_ID,
+} from "@catamorphic/core";
 import { WORKFLOW_PACKAGE_VERSION } from "@catamorphic/workflow";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  announceReplica,
   createWorkServer,
-  replicaNotice,
   SERVER_TENANT_ID,
   type WorkServer,
 } from "../server.js";
@@ -394,6 +398,40 @@ describe("project setup on the operator listener (ADR 0370)", () => {
       });
     }
 
+    // The runs are the automation's, so who asked is on its record.
+    const managerId = (await api("GET", "/api/me", manager)).json().identity
+      .externalUserId;
+    expect(
+      await server.catamorphic.core.db
+        .selectFrom("workflow_enablement_events")
+        .select(["actor_external_user_id", "event_type", "metadata"])
+        .where("enablement_id", "=", enablementId)
+        .where("event_type", "=", HAND_RUN_EVENT)
+        .orderBy("id")
+        .execute(),
+    ).toEqual([
+      {
+        actor_external_user_id: SETUP_AGENT,
+        event_type: "run_requested",
+        metadata: { runId: started.json().runId },
+      },
+      {
+        actor_external_user_id: managerId,
+        event_type: "run_requested",
+        metadata: { runId: byManager.json().runId },
+      },
+    ]);
+
+    // Run now is run this once: nothing that would act on other runs.
+    for (const extra of [{ onConflict: "restart" }, { correlationKey: "x" }]) {
+      const refused = await operator(
+        "POST",
+        `/api/projects/${projectId}/workflow-enablements/${enablementId}/runs`,
+        { input: {}, ...extra },
+      );
+      expect(refused.statusCode, refused.body).toBe(400);
+    }
+
     // Managing automations is what lets a member run one that is not
     // their own.
     const byMember = await api(
@@ -494,12 +532,16 @@ describe("project setup on the operator listener (ADR 0370)", () => {
   it("checks the SDK client's enablement trigger like the route", async () => {
     const tenant = server.catamorphic.forTenant({ tenantId: SERVER_TENANT_ID });
     const reaches = [{ kind: "workflow" as const, projectId, name: "*" }];
-    const start = (client: ReturnType<typeof tenant.forUser>) =>
+    const start = (
+      client: ReturnType<typeof tenant.forUser>,
+      deliveryKey?: string,
+    ) =>
       client.runs.triggerWithEnablement({
         projectId,
         workflowName: "audit",
         enablementId,
         input: {},
+        ...(deliveryKey ? { deliveryKey } : {}),
       });
     const runsOf = async () =>
       (
@@ -517,18 +559,27 @@ describe("project setup on the operator listener (ADR 0370)", () => {
     ).rejects.toBeInstanceOf(AccessDeniedError);
     expect(await runsOf()).toBe(before);
 
-    const run = await start(
-      tenant.forUser({
-        externalUserId: "sdk-manager",
-        scope: reaches,
-        projectPermissions: [{ projectId, permission: "automations:write" }],
-      }),
-    );
+    const sdkManager = tenant.forUser({
+      externalUserId: "sdk-manager",
+      scope: reaches,
+      projectPermissions: [{ projectId, permission: "automations:write" }],
+    });
+    const run = await start(sdkManager, "attempt-1");
     expect(run).toMatchObject({
       workflowName: "audit",
       workflowEnablementId: enablementId,
       initiatedBy: PROJECT_PRINCIPAL_ID,
     });
+    // A caller's key starts one run, and is kept apart from the keys of
+    // schedule occurrences and event deliveries.
+    expect((await start(sdkManager, "attempt-1")).id).toBe(run.id);
+    expect(
+      await server.catamorphic.core.db
+        .selectFrom("workflow_runs")
+        .select("delivery_key")
+        .where("id", "=", run.id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ delivery_key: "manual:attempt-1" });
     // An enablement of another workflow than the one named is refused.
     await expect(
       tenant
@@ -577,27 +628,71 @@ describe("project setup on the operator listener (ADR 0370)", () => {
     });
     expect(row.external_user_id).not.toBe(PROJECT_PRINCIPAL_ID);
   });
+
+  it("never runs a member's own automation from setup, even one in the setup identity's name", async () => {
+    // What a setup script that built its own server left behind: an
+    // automation the setup identity owns as if it were a member.
+    const core = server.catamorphic.core;
+    const setup = { tenantId: SERVER_TENANT_ID, externalUserId: SETUP_AGENT };
+    const request = { identity: setup, projectId, workflowName: "sweep" };
+    const preview = await core.workflowEnablements.preview(request);
+    const left = await core.workflowEnablements.create({
+      ...request,
+      consentDigest: preview.consentDigest,
+    });
+    expect(left.owner).toEqual({ type: "member", externalUserId: SETUP_AGENT });
+
+    const path = `/api/projects/${projectId}/workflow-enablements/${left.id}`;
+    const refused = await operator("POST", `${path}/runs`, { input: {} });
+    expect(refused.statusCode, refused.body).toBe(403);
+    expect(refused.json()).toMatchObject({
+      code: "person_required",
+      error: expect.stringContaining("member's own"),
+    });
+    expect(
+      await core.db
+        .selectFrom("workflow_runs")
+        .select("id")
+        .where("workflow_enablement_id", "=", left.id)
+        .execute(),
+    ).toEqual([]);
+    // Setup can still turn it off.
+    expect((await operator("POST", `${path}/disable`)).statusCode).toBe(200);
+  });
 });
 
 describe("a process on a shared database says what it is", () => {
-  it("names what a replica does and how many it joins", () => {
-    const line = replicaNotice({
+  const announce = async (others: () => Promise<number>) => {
+    const lines: string[] = [];
+    await announceReplica({
       nodeId: "node.1",
-      others: 2,
+      others,
       backend: "container",
       plansMachines: true,
+      log: (line) => lines.push(line),
     });
+    return lines;
+  };
+
+  it("names what a replica does and how many it joins", async () => {
+    const [line, ...rest] = await announce(async () => 2);
+    expect(rest).toEqual([]);
     expect(line).toContain("joins 2 other live server process(es)");
     expect(line).toContain("runs queued automations and chat turns");
     expect(line).toContain("starts, stops and replaces machines");
     expect(line).toContain("operator listener");
-    expect(
-      replicaNotice({
-        nodeId: "node.1",
-        others: 0,
-        backend: "container",
-        plansMachines: false,
-      }),
-    ).not.toContain("replaces machines");
+  });
+
+  it("says nothing when it is the deployment's only server", async () => {
+    expect(await announce(async () => 0)).toEqual([]);
+  });
+
+  it("carries on when the count fails", async () => {
+    const lines = await announce(async () => {
+      throw new Error("the database went away");
+    });
+    expect(lines).toEqual([
+      "Could not count the other server processes on this database: the database went away",
+    ]);
   });
 });
