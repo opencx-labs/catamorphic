@@ -772,7 +772,7 @@ export function dbModelGatewayStore(db: Kysely<DB>): ModelGatewayStore {
   };
 }
 
-/** A grant resolved to its alias's upstream: reused for a few seconds. */
+/** A grant resolved to its alias's upstream for one call; every call reads the grant again. */
 interface ModelAccess {
   identity: Identity;
   projectId: string;

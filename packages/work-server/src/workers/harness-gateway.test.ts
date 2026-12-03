@@ -633,12 +633,25 @@ describe("Claude Code on a worker, with its model through the gateway", () => {
           .selectAll()
           .where("id", "=", turnId)
           .executeTakeFirstOrThrow();
-        return (
-          current.lease_token !== before.lease_token &&
-          current.active_attempt_id === attemptId &&
-          (await readConnectionGrant({ directory: file })) !== old
-        );
-      }, "the new replica's grant publication");
+        if (
+          current.lease_token === before.lease_token ||
+          current.active_attempt_id !== attemptId ||
+          (await readConnectionGrant({ directory: file })) === old
+        )
+          return false;
+        // A renewal revokes the previous grant only once the sandbox holds
+        // the new one (ADR 0255): the old grant is live until then.
+        const live = await core.db
+          .selectFrom("connection_capability_grants")
+          .select("id")
+          .where("agent_session_id", "=", chat.id)
+          .where("model_attempt_id", "=", attemptId)
+          .where("alias", "=", "anthropic")
+          .where("channel", "=", "sandbox")
+          .where("revoked_at", "is", null)
+          .execute();
+        return live.length === 1;
+      }, "the new replica's grant publication and the old one's revocation");
       const current = await core.db
         .selectFrom("agent_turns")
         .selectAll()
