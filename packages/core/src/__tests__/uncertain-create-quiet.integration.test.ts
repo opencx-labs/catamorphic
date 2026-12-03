@@ -43,6 +43,9 @@ let projectId: string;
 let lease: { id: string; token: string };
 let descriptor: EnvironmentBinding;
 const asked: string[] = [];
+const stoppedSandboxes: string[] = [];
+/** Runs once when the machine's binding is next resolved: a hook between steps. */
+const between: { next?: () => Promise<void> } = {};
 const ledger = new SandboxLabelLedger();
 
 /** A managed machine that keeps no sandboxes and answers from its ledger. */
@@ -58,7 +61,9 @@ const machine: SandboxProvider = {
   },
   destroySandbox: async () => {},
   startSandbox: async () => {},
-  stopSandbox: async () => {},
+  stopSandbox: async (id) => {
+    stoppedSandboxes.push(id);
+  },
   getSandboxStatus: async () => "stopped",
   executeCommand: async () => ({ exitCode: 0, result: "" }),
   uploadFiles: async () => {},
@@ -87,8 +92,11 @@ beforeAll(async () => {
     descriptor,
   });
   const environments: EnvironmentProvider = {
-    get: ({ allocationBindingId }) =>
-      allocationBindingId === nodeId
+    get: async ({ allocationBindingId }) => {
+      const hook = between.next;
+      between.next = undefined;
+      await hook?.();
+      return allocationBindingId === nodeId
         ? {
             kind: "placed",
             binding: {
@@ -97,7 +105,8 @@ beforeAll(async () => {
               sandboxProvider: machine,
             },
           }
-        : { kind: "absent" },
+        : { kind: "absent" };
+    },
   };
   const agent = {
     id: "worker",
@@ -169,4 +178,61 @@ it("stops a chat's workspace whose create was lost once its machine says nothing
     .where("id", "=", allocation.id)
     .executeTakeFirstOrThrow();
   expect(after).toEqual({ status: "stopped", sandbox_creation_started: false });
+});
+
+it("never marks a workspace stopped past a sandbox its create recorded meanwhile", async () => {
+  const sessionId = crypto.randomUUID();
+  await db
+    .insertInto("agent_sessions")
+    .values({ id: sessionId, project_id: projectId, external_user_id: "ada" })
+    .execute();
+  const allocation = await db
+    .insertInto("execution_allocations")
+    .values({
+      tenant_id: tenantId,
+      project_id: projectId,
+      environment_name: "dev",
+      binding_id: descriptor.id,
+      workload_kind: "agent",
+      root_workload_id: sessionId,
+      worker_node_id: lease.id,
+      policy_snapshot: JSON.stringify({
+        binding: descriptor,
+        requirements: { workload: "agent" },
+      }),
+      sandbox_creation_started: true,
+      sandbox_creation_attempt: 1,
+    })
+    .returning("id")
+    .executeTakeFirstOrThrow();
+  await db
+    .updateTable("agent_sessions")
+    .set({ allocation_id: allocation.id })
+    .where("id", "=", sessionId)
+    .execute();
+  // After the machine's workspaces were listed and before the lost create
+  // is settled, the create's answer arrives and records its sandbox.
+  between.next = async () => {
+    await db
+      .updateTable("execution_allocations")
+      .set({ sandbox_provider_id: "sandbox-recorded" })
+      .where("id", "=", allocation.id)
+      .execute();
+  };
+  const sessions = core.agentSessions;
+  if (!sessions) throw new Error("No agent sessions");
+  const outcome = await sessions.stopQuietWorkspaces({
+    workerNodeId: lease.id,
+  });
+  const after = await db
+    .selectFrom("execution_allocations")
+    .select("status")
+    .where("id", "=", allocation.id)
+    .executeTakeFirstOrThrow();
+  // The sandbox recorded meanwhile is saved before anything stops; this
+  // machine cannot save it, so the workspace keeps running, never marked
+  // stopped with its work unsaved.
+  expect(outcome).toEqual({ stopped: 0, busy: 1 });
+  expect(after.status).toBe("active");
+  expect(stoppedSandboxes).toEqual([]);
 });

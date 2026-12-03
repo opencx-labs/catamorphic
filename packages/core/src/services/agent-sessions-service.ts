@@ -14880,7 +14880,6 @@ export class AgentSessionsService {
         identity,
         session,
         allocationId: allocation.id,
-        sandboxProviderId: allocation.sandbox_provider_id,
       });
       if (outcome === true) stopped++;
       else busy++;
@@ -14939,7 +14938,6 @@ export class AgentSessionsService {
       external_user_id: string;
     };
     allocationId: string;
-    sandboxProviderId: string | null;
   }): Promise<true | WorkspaceHold> {
     const { identity, session } = input;
     // Locks the chat and is refused while any session sharing the
@@ -14975,7 +14973,20 @@ export class AgentSessionsService {
           await held();
           const quiet = await this.db.transaction().execute(free);
           if (quiet !== true) return quiet;
-          const sandboxId = input.sandboxProviderId;
+          // Its sandbox as recorded now, under the claim: one a create
+          // recorded since the machine's workspaces were listed is saved
+          // and stopped, and one still being made keeps it (ADR 0373).
+          const recorded = await this.db
+            .selectFrom("execution_allocations")
+            .select(["sandbox_provider_id", "sandbox_creation_started"])
+            .where("id", "=", allocation.id)
+            .executeTakeFirst();
+          if (
+            recorded?.sandbox_creation_started &&
+            !recorded.sandbox_provider_id
+          )
+            return { kind: "machine" };
+          const sandboxId = recorded?.sandbox_provider_id ?? null;
           if (sandboxId) {
             const provider = await this.workspaceMachine({
               identity,
