@@ -9010,6 +9010,34 @@ export class AgentSessionsService {
     });
   }
 
+  /**
+   * Make a commit of the project's repository readable in the copy of
+   * `sessionId` (a session that owns its workspace), fetched from the code
+   * host by its id with that session's connection bindings: the base of a
+   * pull request a chat on a followed repository does not hold (ADR 0371).
+   * A host that starts no workspaces at a ref has nothing to fetch it from.
+   */
+  async bringCommit(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+    repoPath: string;
+  }): Promise<void> {
+    if (!this.workspaces) return;
+    const owner = await this.db
+      .selectFrom("agent_sessions")
+      .select(["allocation_id"])
+      .where("id", "=", input.sessionId)
+      .where("project_id", "=", input.projectId)
+      .executeTakeFirst();
+    if (!owner) throw new AgentSessionNotFoundError(input.sessionId);
+    await this.workspaces.bring({
+      ...input,
+      bindings: await this.sessionBindings(input.identity, owner),
+    });
+  }
+
   /** The connection bindings of the session's current Allocation. */
   private async sessionBindings(
     identity: Identity,

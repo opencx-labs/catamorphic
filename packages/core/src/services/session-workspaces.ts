@@ -400,7 +400,8 @@ export class SessionWorkspaces {
    * the commit it stands on and not the commits around it (ADR 0371), so
    * one it is asked about is fetched from the code host by its id. Only a
    * commit the code host serves arrives: an id that names something else
-   * the origin holds (another chat's checkpoint) is refused there.
+   * the origin holds (another chat's checkpoint) is refused there. The
+   * session's connection bindings sign the fetch, as they sign its base's.
    */
   async bring(input: {
     identity: Identity;
@@ -409,6 +410,8 @@ export class SessionWorkspaces {
     commit: string;
     /** The session's copy on this machine. */
     repoPath: string;
+    /** The session's connection bindings, when it has any. */
+    bindings?: readonly ResolvedConnectionBinding[];
   }): Promise<void> {
     const scope = {
       tenantId: input.identity.tenantId,
@@ -421,6 +424,7 @@ export class SessionWorkspaces {
       sessionId: input.sessionId,
       ref: input.commit,
       pin,
+      ...(input.bindings ? { bindings: input.bindings } : {}),
     });
     await copyFromMirror({
       mirrorPath: this.mirrorPath(scope),

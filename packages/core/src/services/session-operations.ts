@@ -46,6 +46,7 @@ import {
   CHANGED_PATHS_LIMIT,
   COMMIT_ID_PATTERN,
   changedPaths,
+  holdsCommit,
 } from "./sessions/changed-paths.js";
 import { SessionCommandRejectedError } from "./sessions/session-log.js";
 import { SessionInputNotFoundError } from "./sessions/session-results.js";
@@ -814,7 +815,8 @@ export class SessionOperationsService {
        * Makes a commit of the project's repository readable in a chat's
        * copy, where the project has one and the code host serves it. A
        * chat on a repository Work follows holds the commit it stands on,
-       * not the commits around it (ADR 0371).
+       * not the commits around it (ADR 0371). `sessionId` is the session
+       * that owns the copy; its connection bindings sign the fetch.
        */
       bringCommit?: (input: {
         identity: Identity;
@@ -1503,14 +1505,21 @@ export class SessionOperationsService {
       // the code host by its id; one that cannot be had leaves the answer
       // as it was, not complete.
       const copyOwner = session.workspace_session_id ?? session.id;
-      for (const commit of [args.from, args.to])
+      for (const commit of [args.from, args.to]) {
+        if (await holdsCommit({ repoPath: copy.repoPath, commit })) continue;
         await bring({
           identity: input.identity,
           projectId,
           sessionId: copyOwner,
           commit,
           repoPath: copy.repoPath,
-        }).catch(() => {});
+        }).catch((error: unknown) =>
+          console.warn(
+            `[catamorphic] Could not fetch ${commit.slice(0, 12)} to compare it in session ${copyOwner}`,
+            error,
+          ),
+        );
+      }
       return json(await compare());
     } finally {
       await copy.dispose();

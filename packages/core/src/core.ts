@@ -1774,9 +1774,10 @@ export class CatamorphicCore {
         eventSources: this.projectEventSources,
         wakeups: this.wakeups,
       });
+      const agentSessions = this.agentSessions;
       this.sessionOperations = new SessionOperationsService(
         this.db,
-        this.agentSessions,
+        agentSessions,
         {
           watchers: () => this.watchers,
           chatOwner: (input) =>
@@ -1786,7 +1787,7 @@ export class CatamorphicCore {
               resolveMember: this.resolveMember,
             }),
           projectManager: this.projectManager,
-          bringCommit: (input) => this.sessionWorkspaces.bring(input),
+          bringCommit: (input) => agentSessions.bringCommit(input),
         },
       );
       this.sessionTerminals = new SessionTerminalsService({
