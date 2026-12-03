@@ -370,3 +370,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0363](0363-a-sign-in-is-made-by-the-image-that-uses-it.md) | A sign-in is made by the image that uses it | Proposed (amends 0199, 0213, 0342, 0350) |
 | [0364](0364-machine-policies-own-their-lifecycle-and-a-machine-names-its-project.md) | Machine policies own their lifecycle, and a machine names its project | Proposed (amends 0349, 0360) |
 | [0365](0365-a-deployment-is-prepared-once-per-machine.md) | A deployment is prepared once per machine, and every run starts from that copy | Accepted (amends 0047, 0204, 0336; builds on 0334) |
+| [0369](0369-placement-says-why-and-a-silent-machine-is-noticed.md) | Placement says why, and a machine that does not connect is noticed | Proposed (amends 0167, 0258, 0349, 0350, 0364) |
