@@ -749,7 +749,7 @@ async function unconnectedStep(
   const url = world.controlPlaneUrl;
   const route =
     helloAt === null
-      ? `Nothing from it has reached this server. Its install calls ${url}/api/workers/hello before it installs anything, so the machine most likely has no route to ${url}. A worker needs two routes: out to its package sources and image registry, and to this server's public URL.`
+      ? `Nothing from it has reached this server. Its install calls ${url}/api/workers/hello before it installs anything, so the machine most likely has no route to ${url}. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. An image with neither curl nor wget, or an install script of your own that does not make that call, sends nothing either.`
       : `Its install reached this server at ${clock(helloAt)}, so its route to ${url} works: the install is slow, or failed after that (Docker, the sandbox backend, or pulling the worker image). Read its boot log on the machine.`;
   const before =
     record.facts.replacedUnconnected > 0

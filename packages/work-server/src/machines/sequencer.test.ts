@@ -773,7 +773,7 @@ describe("a machine that does not connect, or was stopped by hand (ADR 0369)", (
     await sim.pass();
     const notice = sim.machine("pr-4761")?.notice ?? "";
     expect(notice).toBe(
-      "Created at 2026-01-01 00:00 UTC, and its worker has not connected. Nothing from it has reached this server. Its install calls https://work.example.test/api/workers/hello before it installs anything, so the machine most likely has no route to https://work.example.test. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. Its platform reports it running. Once the cause is fixed, revoke this machine and Work makes it again.",
+      "Created at 2026-01-01 00:00 UTC, and its worker has not connected. Nothing from it has reached this server. Its install calls https://work.example.test/api/workers/hello before it installs anything, so the machine most likely has no route to https://work.example.test. A worker needs two routes: out to its package sources and image registry, and to this server's public URL. An image with neither curl nor wget, or an install script of your own that does not make that call, sends nothing either. Its platform reports it running. Once the cause is fixed, revoke this machine and Work makes it again.",
     );
     expect(unconnected(sim, "pr-4761")).toEqual([
       "Machine pr-4761 was created 5 minutes ago and its worker has not connected. Nothing from it has reached this server: it must be able to reach https://work.example.test. Its platform reports it running.",

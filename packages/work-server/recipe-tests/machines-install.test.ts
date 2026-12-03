@@ -56,6 +56,17 @@ for (const dir of ["/usr/bin", "/bin"]) {
   }
 }
 
+/** The same machine with neither curl nor wget: a bare baked image. */
+const bare = path.join(root, "bare");
+fs.mkdirSync(bare);
+for (const name of fs.readdirSync(system)) {
+  if (/^(curl|wget)$/.test(name)) continue;
+  fs.symlinkSync(
+    fs.readlinkSync(path.join(system, name)),
+    path.join(bare, name),
+  );
+}
+
 function write(name: string, content: string): string {
   const file = path.join(root, name);
   fs.writeFileSync(file, content, { mode: 0o755 });
@@ -116,6 +127,8 @@ describe("the worker install script", () => {
     dockerConfig?: string;
     /** The machine has no route to the Work server. */
     withoutRoute?: boolean;
+    /** The image has no curl: only wget, or neither. */
+    onlyTool?: "wget" | "none";
   }): {
     status: number | null;
     stdout: string;
@@ -196,11 +209,16 @@ describe("the worker install script", () => {
       "sleep",
     ])
       stub(name);
+    if (args.onlyTool) {
+      fs.rmSync(path.join(stubs, "curl"), { force: true });
+      fs.rmSync(path.join(stubs, "wget"), { force: true });
+      if (args.onlyTool === "wget") stub("wget");
+    }
     const file = args.script ?? write("run.sh", workerInstallScript(target));
     const result = spawnSync(shell, [file, ...args.argv], {
       encoding: "utf8",
       env: {
-        PATH: `${stubs}:${system}`,
+        PATH: `${stubs}:${args.onlyTool ? bare : system}`,
         STUB_LOG: log,
         STUB_STATE: args.state,
         FAKE_UID: String(args.uid ?? 0),
@@ -530,6 +548,32 @@ describe("the worker install script", () => {
     // The worker is started all the same: its own retries connect it once
     // the route is there.
     expect(installed.log.some((call) => call.startsWith("docker run "))).toBe(
+      true,
+    );
+    // An image with wget and no curl says hello with wget.
+    const wgetState = fs.mkdtempSync(path.join(root, "wget-"));
+    const withWget = run({
+      argv: ["--code", "wke_w", "--data-dir", path.join(wgetState, "data")],
+      state: wgetState,
+      onlyTool: "wget",
+    });
+    expect(withWget.status).toBe(0);
+    expect(withWget.log).toContain(
+      `wget -q -T 20 -O /dev/null --header content-type: application/json --post-data {"code":"wke_w"} ${target.controlPlaneUrl}/api/workers/hello`,
+    );
+    // One with neither says so, where a person reading its boot log sees
+    // it, and installs all the same.
+    const bareState = fs.mkdtempSync(path.join(root, "bare-"));
+    const withNeither = run({
+      argv: ["--code", "wke_n", "--data-dir", path.join(bareState, "data")],
+      state: bareState,
+      onlyTool: "none",
+    });
+    expect(withNeither.status).toBe(0);
+    expect(withNeither.stdout).toContain(
+      `This machine has neither curl nor wget, so it could not tell ${target.controlPlaneUrl} that it started`,
+    );
+    expect(withNeither.log.some((call) => call.startsWith("docker run "))).toBe(
       true,
     );
     // A code that is not one of Work's is never put into the request.

@@ -206,6 +206,18 @@ describe("machines on EC2", () => {
     expect(
       "ref" in plain && fake.launch(plain.ref)?.NetworkInterfaces,
     ).toBeUndefined();
+    // Given as false, it is sent too: no public address, whatever the
+    // subnet would assign. Left out (above), the subnet decides.
+    const none = await provisioner.create({
+      ...request("pr-5"),
+      options: { associatePublicIp: false },
+    });
+    expect(
+      "ref" in none && fake.launch(none.ref)?.NetworkInterfaces,
+    ).toMatchObject([
+      { SubnetId: "subnet-0abc", AssociatePublicIpAddress: false },
+    ]);
+    expect("ref" in none && fake.launch(none.ref)?.SubnetId).toBeUndefined();
     expect(
       await provisioner.create({
         ...request("pr-4"),
