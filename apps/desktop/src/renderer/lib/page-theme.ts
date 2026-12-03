@@ -1,8 +1,17 @@
 import type { ResolvedTheme } from "./desktop-api.js";
 
-/** `color` at `percent` opacity, as the app's own selection mixes it. */
-const tint = (color: string, percent: number) =>
-  `color-mix(in srgb, ${color} ${percent}%, transparent)`;
+/**
+ * The accent as a page can show it: its hue and chroma, with its lightness
+ * kept between 0.5 and 0.65 (OKLCH). A page may be white or black whatever
+ * the theme, so an accent that suits the app can vanish on a page: a white
+ * accent tints nothing on white (Gmail), a black one nothing on black.
+ * Within that band a tint shows on both; the presets' accents already lie
+ * near it and keep their color.
+ */
+const pageAccent = (color: string, alpha?: number) =>
+  `oklch(from ${color} clamp(0.5, l, 0.65) c h${
+    alpha === undefined ? "" : ` / ${alpha}`
+  })`;
 
 /**
  * What a web page borrows from the theme, injected into every page's
@@ -12,7 +21,8 @@ const tint = (color: string, percent: number) =>
  * (preload/webview.ts) and in a cascade layer of its own, the first and so
  * the weakest, so a page that styles its selection keeps it, from a layer
  * (Tailwind's utilities) or not. Chromium paints its find results through
- * `::search-text`.
+ * `::search-text`; the current match is solid, in the accent's foreground,
+ * which reads on that middle lightness whether it is dark or light.
  * Theme colors are validated CSS colors (main/theme.ts), so they cannot
  * leave their declaration.
  */
@@ -20,9 +30,9 @@ export function pageThemeCss(theme: ResolvedTheme): string {
   const { accent, "accent-fg": accentFg } = theme.colors;
   return [
     "@layer {",
-    `  ::selection { background-color: ${tint(accent, 30)}; }`,
-    `  ::search-text { background-color: ${tint(accent, 35)}; color: inherit; }`,
-    `  ::search-text:current { background-color: ${accent}; color: ${accentFg}; }`,
+    `  ::selection { background-color: ${pageAccent(accent, 0.3)}; }`,
+    `  ::search-text { background-color: ${pageAccent(accent, 0.35)}; color: inherit; }`,
+    `  ::search-text:current { background-color: ${pageAccent(accent)}; color: ${accentFg}; }`,
     "}",
   ].join("\n");
 }
