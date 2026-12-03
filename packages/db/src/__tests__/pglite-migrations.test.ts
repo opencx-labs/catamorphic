@@ -205,7 +205,7 @@ describe("PGlite migrations", () => {
       WHERE table_schema = ${DEFAULT_SCHEMA}
         AND table_type = 'BASE TABLE'
     `.execute(db);
-    expect(tables.rows[0]?.count).toBe(116);
+    expect(tables.rows[0]?.count).toBe(117);
   });
 
   // Development profiles applied them under earlier numbers: 090 and 091

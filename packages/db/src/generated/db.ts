@@ -1631,13 +1631,6 @@ export interface WorkMachinePlans {
   tenant_id: string;
 }
 
-export interface WorkMachineUnconnected {
-  at: Generated<Timestamp>;
-  count: number;
-  name: string;
-  tenant_id: string;
-}
-
 export interface WorkMachines {
   connect_pending: Generated<boolean>;
   created_at: Generated<Timestamp>;
@@ -1674,6 +1667,13 @@ export interface WorkMachines {
   unconnected_noted_at: Timestamp | null;
   updated_at: Generated<Timestamp>;
   verb_done_at: Timestamp | null;
+}
+
+export interface WorkMachineUnconnected {
+  at: Generated<Timestamp>;
+  count: number;
+  name: string;
+  tenant_id: string;
 }
 
 export interface WorkProjectAccessRequests {
