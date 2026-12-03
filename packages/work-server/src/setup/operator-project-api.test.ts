@@ -52,7 +52,53 @@ export const audit = defineWorkflow(({ defineBoundary }) => ({
     }),
   ],
 }));
+
+/** @displayname Sweep */
+export const sweep = defineWorkflow(({ defineBoundary }) => ({
+  triggers: [trigger("schedule", { cron: "0 0 1 1 *", timezone: "UTC" })],
+  steps: [
+    /** @displayname Note it */
+    defineBoundary({
+      run: async ({ input }: BoundaryContext<{ note?: string }>) => ({
+        note: input?.note ?? null,
+      }),
+    }),
+  ],
+}));
 `;
+
+/** The project as published, with the Environments its manifest declares. */
+const projectFiles = (environments: string[]) => ({
+  ".work/project.json": JSON.stringify({
+    secrets: { PACKAGES_TOKEN: { description: "Reads packages" } },
+    environments: Object.fromEntries(
+      environments.map((name) => [name, { workloads: ["workflow"] }]),
+    ),
+    defaultEnvironment: "default",
+  }),
+  ".work/package.json": JSON.stringify({
+    name: "setup",
+    private: true,
+    workspaces: ["workflows"],
+  }),
+  ".work/workflows/package.json": JSON.stringify({
+    name: "@project/workflows",
+    private: true,
+    type: "module",
+    dependencies: { "@catamorphic/workflow": WORKFLOW_PACKAGE_VERSION },
+  }),
+  ".work/workflows/src/audit.ts": WORKFLOWS,
+});
+
+async function publish(message: string, environments: string[]) {
+  const deployed = await server.catamorphic.core.deployment.deploy(
+    SERVER_TENANT_ID,
+    projectId,
+    SETUP_AGENT,
+    { message, files: projectFiles(environments) },
+  );
+  expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
+}
 
 let root: string;
 let server: WorkServer;
@@ -136,34 +182,7 @@ beforeAll(async () => {
   });
   // The project's code arrives as any publish does; setup then turns its
   // automation on.
-  const deployed = await server.catamorphic.core.deployment.deploy(
-    SERVER_TENANT_ID,
-    projectId,
-    SETUP_AGENT,
-    {
-      message: "An audit that runs on a schedule",
-      files: {
-        ".work/project.json": JSON.stringify({
-          secrets: { PACKAGES_TOKEN: { description: "Reads packages" } },
-          environments: { default: { workloads: ["workflow"] } },
-          defaultEnvironment: "default",
-        }),
-        ".work/package.json": JSON.stringify({
-          name: "setup",
-          private: true,
-          workspaces: ["workflows"],
-        }),
-        ".work/workflows/package.json": JSON.stringify({
-          name: "@project/workflows",
-          private: true,
-          type: "module",
-          dependencies: { "@catamorphic/workflow": WORKFLOW_PACKAGE_VERSION },
-        }),
-        ".work/workflows/src/audit.ts": WORKFLOWS,
-      },
-    },
-  );
-  expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
+  await publish("Automations that run on a schedule", ["default", "nightly"]);
 }, 180_000);
 
 afterAll(async () => {
@@ -393,37 +412,82 @@ describe("project setup on the operator listener (ADR 0370)", () => {
     expect(elsewhere.statusCode).toBe(404);
   });
 
-  it("re-enables a suspended automation, which then runs again", async () => {
-    // What a failed revalidation leaves behind.
-    await server.catamorphic.core.db
-      .updateTable("workflow_enablements")
-      .set({ status: "suspended", suspension_reason: "environment_denied" })
-      .where("id", "=", enablementId)
-      .execute();
-    const run = () =>
-      operator(
-        "POST",
-        `/api/projects/${projectId}/workflow-enablements/${enablementId}/runs`,
-        { input: {} },
-      );
-    const whileSuspended = await run();
-    expect(whileSuspended.statusCode, whileSuspended.body).toBe(409);
-    expect(whileSuspended.json().error).toContain("environment_denied");
-
-    const reenabled = await operator(
+  it("checks a suspended automation again when it is run, and resumes it once the denial is gone", async () => {
+    // An automation consented to in an Environment of its own.
+    const request = {
+      workflowName: "sweep",
+      owner: { type: "project" },
+      environment: "nightly",
+    };
+    const preview = await operator(
       "POST",
-      `/api/projects/${projectId}/workflow-enablements/${enablementId}/reenable`,
+      `/api/projects/${projectId}/workflow-enablement-preview`,
+      request,
     );
-    expect(reenabled.statusCode, reenabled.body).toBe(200);
-    const seen = await api(
-      "GET",
-      `/api/projects/${projectId}/workflow-enablements/${enablementId}`,
-      manager,
+    expect(preview.statusCode, preview.body).toBe(200);
+    const created = await operator(
+      "POST",
+      `/api/projects/${projectId}/workflow-enablements`,
+      { ...request, consentDigest: preview.json().consentDigest },
     );
-    expect(seen.json()).toMatchObject({
+    expect(created.statusCode, created.body).toBe(201);
+    const sweep = `/api/projects/${projectId}/workflow-enablements/${created.json().id}`;
+    const run = () => operator("POST", `${sweep}/runs`, { input: {} });
+    const seen = async () => (await api("GET", sweep, manager)).json();
+    expect((await run()).statusCode).toBe(201);
+
+    // A published manifest that no longer declares its Environment is a
+    // real denial: the run is refused with the typed reason, and stays
+    // refused while the manifest stands.
+    await publish("Drop the nightly Environment", ["default"]);
+    for (const attempt of [await run(), await run()]) {
+      expect(attempt.statusCode, attempt.body).toBe(409);
+      expect(attempt.json()).toMatchObject({
+        reason: "environment_not_found",
+        error: expect.stringContaining("environment_not_found"),
+      });
+    }
+    expect(await seen()).toMatchObject({
+      status: "suspended",
+      suspensionReason: "environment_not_found",
+    });
+    // A person's re-enable makes the same check and gets the same answer.
+    const reenabled = await operator("POST", `${sweep}/reenable`);
+    expect(reenabled.statusCode, reenabled.body).toBe(409);
+    expect(reenabled.json().reason).toBe("environment_not_found");
+
+    // The cause removed, running it is all it takes: no re-enable call.
+    await publish("Declare the nightly Environment again", [
+      "default",
+      "nightly",
+    ]);
+    const resumed = await run();
+    expect(resumed.statusCode, resumed.body).toBe(201);
+    expect(await seen()).toMatchObject({
       status: "active",
       suspensionReason: null,
     });
+
+    // Turned off by a person, it always refuses.
+    expect((await operator("POST", `${sweep}/disable`)).statusCode).toBe(200);
+    const off = await run();
+    expect(off.statusCode, off.body).toBe(409);
+    expect(off.json().reason).toBe("disabled");
+    expect(await seen()).toMatchObject({ status: "disabled" });
+    // Nor does a re-enable undo that. A fresh consent turns it on again.
+    const again = await operator("POST", `${sweep}/reenable`);
+    expect(again.statusCode, again.body).toBe(409);
+    expect(again.json().reason).toBe("disabled");
+    const consent = await operator(
+      "POST",
+      `/api/projects/${projectId}/workflow-enablement-preview`,
+      request,
+    );
+    const on = await operator("POST", `${sweep}/update-deployment`, {
+      consentDigest: consent.json().consentDigest,
+    });
+    expect(on.statusCode, on.body).toBe(200);
+    expect(await seen()).toMatchObject({ status: "active" });
     expect((await run()).statusCode).toBe(201);
   });
 

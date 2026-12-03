@@ -47,7 +47,20 @@ const NotPublishedErrorSchema = z.object({
   error: z.string(),
   reason: z.literal("not_published"),
 });
-const PreviewConflictSchema = z.union([NotPublishedErrorSchema, ErrorSchema]);
+/**
+ * The automation is suspended or turned off (ADR 0368). `reason` is why
+ * its last check refused it (`environment_not_found`, `workflow_denied`,
+ * `connection_unavailable` and the rest), or `disabled`.
+ */
+const SuspendedErrorSchema = z.object({
+  error: z.string(),
+  reason: z.string(),
+});
+const PreviewConflictSchema = z.union([
+  NotPublishedErrorSchema,
+  SuspendedErrorSchema,
+  ErrorSchema,
+]);
 
 const SelectionSchema = z.record(z.string(), z.string().uuid()).optional();
 const PreviewBodySchema = z.object({
@@ -276,7 +289,7 @@ export function registerWorkflowEnablementRoutes(
     config: { setup: true },
     schema: {
       description:
-        "Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to a member for their own automation and, for the project's, to whoever manages project automations (automations:write). Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead.",
+        "Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to a member for their own automation and, for the project's, to whoever manages project automations (automations:write). Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. A suspended automation is checked again here: while its denial stands the answer is 409 with the reason, and once the cause is gone it resumes and the run starts. One a person turned off always answers 409 with reason disabled. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead.",
       params: EnablementParamsSchema,
       body: RunEnablementSchema,
       response: {
@@ -331,6 +344,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "POST",
     url: "/projects/:projectId/workflow-enablements/:enablementId/update-deployment",
+    config: { setup: true },
     schema: {
       params: EnablementParamsSchema,
       body: z.object({ consentDigest: z.string().length(64) }),
@@ -531,10 +545,14 @@ export function handleEnablementError(error: unknown, reply: FastifyReply) {
     error instanceof EnvironmentNotFoundError ||
     error instanceof EnvironmentPolicyInvalidError ||
     error instanceof EnvironmentIncompatibleError ||
-    error instanceof EnvironmentBindingUnavailableError ||
-    error instanceof WorkflowEnablementSuspendedError
+    error instanceof EnvironmentBindingUnavailableError
   ) {
     return reply.status(409).send({ error: error.message });
+  }
+  if (error instanceof WorkflowEnablementSuspendedError) {
+    return reply
+      .status(409)
+      .send({ error: error.message, reason: error.reason });
   }
   throw error;
 }

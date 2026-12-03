@@ -26,6 +26,7 @@ const SERVED_TO_SETUP = [
   "POST /api/projects/:projectId/workflow-enablements/:enablementId/disable",
   "POST /api/projects/:projectId/workflow-enablements/:enablementId/reenable",
   "POST /api/projects/:projectId/workflow-enablements/:enablementId/runs",
+  "POST /api/projects/:projectId/workflow-enablements/:enablementId/update-deployment",
   "PUT /api/projects/:projectId/secrets/:name",
 ];
 

@@ -42,8 +42,8 @@ identity hook:
   `owner: { type: "project" }`, else `403` `{ code: "person_required" }`.
 
 Served to setup: list and read projects; project secrets (list, set,
-delete); automations (preview, enable, list, read, disable, re-enable, run
-now); read a run; Environments and their caches; trigger kinds; webhooks
+delete); automations (preview, enable, list, read, disable, re-enable,
+consent again, run now); read a run; Environments and their caches; trigger kinds; webhooks
 (list, rotate); published revisions. Left out, each a one-line decision to
 add: files, deploy and drafts, documents and proposals, apps, plugins, roles
 and memberships (`/_work/operator` covers people), firing a trigger kind,
@@ -71,7 +71,10 @@ takes `automations:write`; a member's own is started by hand only by that
 member, since it runs with their connections; either must be allowed to run
 the workflow. A workflow bound to a host-only kind still starts only by the
 host's dispatch (ADR 0327). Firing a trigger kind keeps its meaning: an
-event delivered to every automation bound to that kind. The SDK client's
+event delivered to every automation bound to that kind. Run now makes the
+check every firing makes (ADR 0368): a suspended automation answers `409`
+with its reason while the denial stands and resumes and runs once the cause
+is gone, with no re-enable; one a person turned off always refuses. The SDK client's
 `runs.triggerWithEnablement` is the same checked call; before, any identity
 a host bound a client to could start any automation of its tenant as that
 automation's owner. The unchecked core method stays for Work's own dispatch

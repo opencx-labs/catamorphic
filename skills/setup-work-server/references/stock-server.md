@@ -261,14 +261,38 @@ A `409` with `"reason": "not_published"` means the workflow is not in the
 project's published version yet, and a `409` naming a conflict means it is
 already enabled.
 
-**Re-enable a suspended automation.** List them, read `status` and
-`suspensionReason`, fix the cause, then turn it back on (`…/disable` turns
-one off):
+**A suspended automation** needs nothing from setup unless its denial is
+real. Work pauses one only on a definite answer (the project no longer
+declares its Environment, its owner lost access, a connection is gone),
+checks it again whenever something would start it and after each published
+revision, and resumes it once the check passes (ADR 0368). List them and
+read `status` and `suspensionReason`; if the reason is true, fix its cause
+(usually a published change to the project). Running it now, below, makes
+the check at once: `409` with `"reason"` while the denial stands, and a run
+once it is gone. `…/reenable` makes the same check and records the resume
+as a person's.
 
 ```http
 GET /api/projects/:projectId/workflow-enablements
 
 POST /api/projects/:projectId/workflow-enablements/:enablementId/reenable
+```
+
+**Turn an automation off, and on again.** `…/disable` turns one off. It then
+stays off, whatever would start it, and answers `409` with
+`"reason": "disabled"`. A fresh consent turns it on again: preview as when
+enabling, then send the digest to the automation. The same call accepts a
+published revision that changed what the automation is allowed
+(`updateAvailable` in the list):
+
+```http
+POST /api/projects/:projectId/workflow-enablements/:enablementId/disable
+
+POST /api/projects/:projectId/workflow-enablement-preview
+{ "workflowName": "runAudit", "owner": { "type": "project" } }
+
+POST /api/projects/:projectId/workflow-enablements/:enablementId/update-deployment
+{ "consentDigest": "<consentDigest from the preview>" }
 ```
 
 **Run an automation now**, without waiting for its schedule or event. The
