@@ -400,8 +400,12 @@ export class SessionWorkspaces {
    * the commit it stands on and not the commits around it (ADR 0371), so
    * one it is asked about is fetched from the code host by its id. Only a
    * commit the code host serves arrives: an id that names something else
-   * the origin holds (another chat's checkpoint) is refused there. The
-   * session's connection bindings sign the fetch, as they sign its base's.
+   * the origin holds (another chat's checkpoint) is refused there.
+   *
+   * The fetch is signed with the credentials the project's own following
+   * uses for its remote. Only a project with none is fetched with a
+   * member's connection, resolved as that member (the session's owner),
+   * whoever asked: the caller never borrows another's connection.
    */
   async bring(input: {
     identity: Identity;
@@ -410,21 +414,32 @@ export class SessionWorkspaces {
     commit: string;
     /** The session's copy on this machine. */
     repoPath: string;
-    /** The session's connection bindings, when it has any. */
-    bindings?: readonly ResolvedConnectionBinding[];
+    /** The session's owner and its connection bindings, when it has any. */
+    member?: {
+      identity: Identity;
+      bindings: readonly ResolvedConnectionBinding[];
+    };
   }): Promise<void> {
     const scope = {
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
     };
+    const origin = await this.deps.origin({
+      identity: input.identity,
+      projectId: input.projectId,
+    });
+    const member =
+      !origin?.credentials && input.member?.bindings.length
+        ? input.member
+        : undefined;
     const pin = comparedPin(input.sessionId);
     await this.fetch({
-      identity: input.identity,
+      identity: member?.identity ?? input.identity,
       projectId: input.projectId,
       sessionId: input.sessionId,
       ref: input.commit,
       pin,
-      ...(input.bindings ? { bindings: input.bindings } : {}),
+      ...(member ? { bindings: member.bindings } : {}),
     });
     await copyFromMirror({
       mirrorPath: this.mirrorPath(scope),

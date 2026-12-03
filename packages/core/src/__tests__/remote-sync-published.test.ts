@@ -388,4 +388,76 @@ describe("published sync of an attached project (ADR 0170)", () => {
       await copy.dispose();
     }
   }, 60_000);
+
+  it("fetches such a commit as the project's following does, and with a member's connection only where the project has none, as that member", async () => {
+    const url = `${server.url}/company.git`;
+    const base = (await nativeGit(codeHost, ["rev-parse", "main"])).trim();
+    const member = {
+      identity: { tenantId: identity.tenantId, externalUserId: "owner" },
+      bindings: [
+        {
+          connectionId: crypto.randomUUID(),
+          alias: "code-host",
+          providerKind: "github",
+          principalKind: "member" as const,
+          capabilities: ["git"],
+        },
+      ],
+    };
+    // Someone other than the chat's owner asks (a project's workflow).
+    const caller = { tenantId: identity.tenantId, externalUserId: "workflow" };
+    const resolvedAs: string[] = [];
+    const workspacesWith = (projectCredentials: boolean) =>
+      new SessionWorkspaces({
+        projectManager: manager,
+        origin: async () => ({
+          url,
+          branch: "main",
+          ...(projectCredentials
+            ? { credentials: { username: "project", password: "secret" } }
+            : {}),
+        }),
+        history: (input) =>
+          baseHistoryOf({ db, projectManager: manager, ...input }),
+        bindingCredentials: async (input) => {
+          resolvedAs.push(input.identity.externalUserId);
+          return { username: "member", password: "secret" };
+        },
+      });
+    for (const projectCredentials of [true, false]) {
+      const workspaces = workspacesWith(projectCredentials);
+      const sessionId = crypto.randomUUID();
+      const head = await workspaces.fetch({
+        identity,
+        projectId,
+        sessionId,
+        ref: "main",
+        pin: basePin(sessionId),
+      });
+      await manager.setSessionBase({
+        ...scope,
+        sessionId,
+        pin: basePin(sessionId),
+        commit: head.commit,
+        history: await workspaces.history(scope),
+      });
+      const copy = await manager.openSession({ ...scope, sessionId });
+      try {
+        resolvedAs.length = 0;
+        await workspaces.bring({
+          identity: caller,
+          projectId,
+          sessionId,
+          commit: base,
+          repoPath: copy.repoPath,
+          member,
+        });
+        // The project's own credentials sign it; only a project with none
+        // uses the member's connection, resolved as the member.
+        expect(resolvedAs).toEqual(projectCredentials ? [] : ["owner"]);
+      } finally {
+        await copy.dispose();
+      }
+    }
+  }, 60_000);
 });
