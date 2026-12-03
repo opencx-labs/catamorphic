@@ -8,7 +8,19 @@
 DROP TABLE environment_cache_requests;
 
 -- What the old queue still held never runs: the next work that needs a copy
--- makes it. A running fill of the old queue stopped with its replica.
+-- makes it. The Allocations its fills held are given back first, so each
+-- machine's cleanup destroys their sandboxes and frees their reservations;
+-- nothing reads them after this change. Every replica is upgraded with this
+-- migration: an older one reads the columns dropped below.
+UPDATE execution_allocations
+  SET status = 'released',
+      released_at = now(),
+      release_reason = 'retired'
+  WHERE status IN ('active', 'stopped')
+    AND root_workload_id IN (
+      SELECT id FROM environment_cache_fills
+        WHERE status IN ('queued', 'running')
+    );
 DELETE FROM environment_cache_fills
   WHERE status = 'queued' OR worker_node_id IS NULL;
 UPDATE environment_cache_fills
@@ -41,7 +53,17 @@ ALTER TABLE environment_cache_fills
   -- A digest of what decides the bytes a fill writes (the cache's
   -- declaration, the image and the checkout at the revision it filled
   -- from): a copy whose digest differs from the live one is refreshed.
-  ADD COLUMN declaration_digest text;
+  ADD COLUMN declaration_digest text,
+  -- When the bytes of the copy were filled: its fill's end, or for a copy
+  -- restored from the store the end of the fill that saved the archive. A
+  -- copy's age counts from here, never from a restore.
+  ADD COLUMN filled_at timestamptz,
+  -- When a sweep last tried to remove the sandboxes this row records, so
+  -- rows whose machine cannot be reached do not hold the sweep back.
+  ADD COLUMN swept_at timestamptz;
+
+UPDATE environment_cache_fills SET filled_at = finished_at
+  WHERE status = 'succeeded' AND restored_from IS NULL;
 
 -- Why the copy was made: for a chat, a workflow run, or a machine being
 -- prepared. Rows of the old queue keep the nearest meaning: a first use was

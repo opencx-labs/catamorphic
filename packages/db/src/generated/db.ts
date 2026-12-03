@@ -603,6 +603,7 @@ export interface EnvironmentCacheFills {
   declaration_digest: string | null;
   environment_name: string;
   error: string | null;
+  filled_at: Timestamp | null;
   finished_at: Timestamp | null;
   generation: Int8 | null;
   id: Generated<string>;
@@ -615,6 +616,7 @@ export interface EnvironmentCacheFills {
   size_bytes: Int8 | null;
   started_at: Timestamp | null;
   status: Generated<string>;
+  swept_at: Timestamp | null;
   tenant_id: string;
   worker_node_id: string;
 }
