@@ -13,10 +13,12 @@ import {
   nativeGit,
   nativeGitBytes,
   nativeGitStream,
+  refIfPresent,
 } from "../native-git.js";
 import { NativeProjectRepo } from "../native-project-repo.js";
 import { cloneFromRemote, fetchFromRemote, pushToRemote } from "../network.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+import type { ObjectStore } from "../object-store.js";
 import { OriginDraftRepo } from "../origin-draft.js";
 import { GitObjectCache } from "../origin-objects.js";
 import { ProjectManager } from "../project-manager.js";
@@ -90,9 +92,81 @@ async function makeUpstream(directory: string): Promise<{
   return { url, main, feature };
 }
 
+/** A step a test holds, and learns was reached. */
+function gate() {
+  let open = () => {};
+  const state = {
+    done: false,
+    opened: new Promise<void>((resolve) => {
+      open = resolve;
+    }),
+    open: () => {
+      state.done = true;
+      open();
+    },
+  };
+  return state;
+}
+
+/** A store whose reads a test can hold and watch. */
+function watchedStore(
+  inner: ObjectStore,
+  hooks: {
+    before?: (call: "get" | "has" | "list", key: string) => Promise<void>;
+    after?: (call: "get" | "has" | "list", key: string) => void;
+  },
+): ObjectStore {
+  const watched =
+    <T>(call: "get" | "has" | "list", read: (key: string) => Promise<T>) =>
+    async (key: string) => {
+      await hooks.before?.(call, key);
+      const answer = await read(key);
+      hooks.after?.(call, key);
+      return answer;
+    };
+  return {
+    get: watched("get", (key) => inner.get(key)),
+    has: watched("has", (key) => inner.has(key)),
+    list: watched("list", (prefix) => inner.list(prefix)),
+    put: (key, data, opts) => inner.put(key, data, opts),
+    delete: (key, opts) => inner.delete(key, opts),
+    deletePrefix: (prefix) => inner.deletePrefix(prefix),
+  };
+}
+
 describe("the Git program on this machine", () => {
   it("is found and new enough", async () => {
     expect((await assertNativeGit()).version).toMatch(/^\d+\.\d+/);
+  });
+
+  it("answers null only for a ref that is not there, and throws one it could not read", async () => {
+    const folder = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-ref-")),
+    );
+    try {
+      // A plain folder, then a repository with no commit yet.
+      expect(await refIfPresent({ repoPath: folder, ref: "HEAD" })).toBeNull();
+      await git(folder, ["init", "--quiet", "--initial-branch=main"]);
+      expect(await refIfPresent({ repoPath: folder, ref: "HEAD" })).toBeNull();
+      await fs.writeFile(path.join(folder, "a.txt"), "a\n");
+      await git(folder, ["add", "-A"]);
+      await git(folder, [...person, "commit", "--quiet", "-m", "One"]);
+      const head = await git(folder, ["rev-parse", "HEAD"]);
+      expect(await refIfPresent({ repoPath: folder, ref: "HEAD" })).toBe(head);
+      expect(
+        await refIfPresent({
+          repoPath: folder,
+          ref: "refs/work/published/main",
+        }),
+      ).toBeNull();
+      // Git cannot answer for the folder: that is a failure, not "no ref".
+      await fs.writeFile(path.join(folder, ".git", "HEAD"), "not a ref\n");
+      await expect(
+        refIfPresent({ repoPath: folder, ref: "HEAD" }),
+      ).rejects.toThrow();
+    } finally {
+      await fs.rm(folder, { recursive: true, force: true });
+    }
   });
 
   it("says plainly when it is missing", async () => {
@@ -851,6 +925,78 @@ describe("an origin in an object store (ADR 0356)", () => {
     });
   });
 
+  it("gives a reader that waited behind another's refill of a cold cache the object", async () => {
+    const { large } = await mixedHistory();
+    const refilling = gate();
+    const secondLooked = gate();
+    const release = gate();
+    const cold = new ObjectRemoteBackend({
+      store: watchedStore(store, {
+        // The first read of a pack's bytes is the first reader's refill,
+        // held part way.
+        before: async (call, key) => {
+          if (call !== "get" || !key.includes("/pack-parts/")) return;
+          if (refilling.done) return;
+          refilling.open();
+          await release.opened;
+        },
+        // Any listing of the packs after that is the second reader finding
+        // the pack missing here.
+        after: (call, key) => {
+          if (call === "list" && key.endsWith("/packs/") && refilling.done)
+            secondLooked.open();
+        },
+      }),
+      cachePath: path.join(directory, "cold"),
+    });
+    const read = () =>
+      cold.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+    const first = read();
+    await refilling.opened;
+    // The second reader looks while the pack is still arriving: the cache
+    // lacks the object, the store holds no single object of that id, and
+    // the pack is listed as missing. It installs nothing itself.
+    const second = read();
+    await secondLooked.opened;
+    release.open();
+    const [one, two] = await Promise.all([first, second]);
+    expect(one.type).toBe("commit");
+    expect(two.type).toBe("commit");
+  });
+
+  it("finds an object another reader's refill brought while it looked", async () => {
+    const { large } = await mixedHistory();
+    const looking = gate();
+    const release = gate();
+    const cold = new ObjectRemoteBackend({
+      store: watchedStore(store, {
+        // The first question of the store about the object is the waiting
+        // reader's, held after it found the cache without it.
+        before: async (call, key) => {
+          if (call !== "has" || !key.endsWith(`/objects/${large}`)) return;
+          if (looking.done) return;
+          looking.open();
+          await release.opened;
+        },
+      }),
+      cachePath: path.join(directory, "cold"),
+    });
+    const waiting = cold.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.hasObject(large),
+    );
+    await looking.opened;
+    // Another reader brings the pack, start to finish, meanwhile.
+    await cold.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.readObject(large),
+    );
+    release.open();
+    // Nothing is missing by the time the waiting reader asks for packs.
+    expect(await waiting).toBe(true);
+    await cold.withOrigin(TENANT, PROJECT, async (origin) => {
+      expect(await origin.hasObject("0".repeat(40))).toBe(false);
+    });
+  });
+
   it("sends a history made of both to a repository, whole, by copy or by lending", async () => {
     const { large } = await mixedHistory();
     for (const borrow of [false, true]) {
@@ -904,6 +1050,33 @@ describe("an origin in an object store (ADR 0356)", () => {
     } finally {
       await again.dispose();
     }
+  });
+
+  it("never makes its cache again because the cache could not be looked at", async () => {
+    const { large } = await mixedHistory();
+    const reader = backend("reader");
+    const read = () =>
+      reader.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+    await read();
+    const folder = path.join(directory, "reader", TENANT, PROJECT);
+    const generations = async () =>
+      (await fs.readdir(folder)).filter((name) => name.endsWith(".git"));
+    const held = await generations();
+    expect(held).toHaveLength(1);
+    // What names the cache's repository can no longer be read: a link to
+    // itself, which fails for any reader.
+    const current = path.join(folder, "current");
+    const named = await fs.readFile(current, "utf8");
+    await fs.rm(current);
+    await fs.symlink("current", current);
+    // Before: the failed read was taken for "no cache", a new one was made
+    // and the one that held the history was deleted.
+    await expect(read()).rejects.toMatchObject({ code: "ELOOP" });
+    expect(await generations()).toEqual(held);
+    await fs.rm(current);
+    await fs.writeFile(current, named);
+    expect((await read()).type).toBe("commit");
+    expect(await generations()).toEqual(held);
   });
 
   it("brings a pack again when its file is gone, though its mark says it arrived", async () => {

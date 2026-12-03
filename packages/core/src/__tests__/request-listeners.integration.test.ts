@@ -5,7 +5,7 @@ import type { ProjectManager } from "@catamorphic/git";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RunsService } from "../services/runs-service.js";
 import {
   REQUEST_OPENED_EVENT,
@@ -15,6 +15,7 @@ import {
 } from "../services/sessions/request-events.js";
 import type { TriggerKindRuntime } from "../services/trigger-kinds.js";
 import { TriggersService } from "../services/triggers-service.js";
+import type { WorkflowEnablementsService } from "../services/workflow-enablements-service.js";
 
 /*
  * Who listens for a request that opens (ADR 0352): an active project
@@ -319,6 +320,101 @@ describe("request listeners (ADR 0352)", () => {
           expiresAt: null,
         },
       },
+    });
+  });
+
+  describe("a suspended listener (ADR 0368)", () => {
+    /** Listings whose re-check resumes the enablements named in `passes`. */
+    function checking(passes: Set<string>) {
+      const recheck = vi.fn(async (input: { enablementId: string }) => {
+        if (!passes.has(input.enablementId)) return false;
+        await db
+          .updateTable("workflow_enablements")
+          .set({ status: "active", suspension_reason: null })
+          .where("id", "=", input.enablementId)
+          .execute();
+        return true;
+      });
+      const listing = new TriggersService(db, {
+        kinds: [requestOpened],
+        projectManager: undefined as unknown as ProjectManager,
+        runs: undefined as unknown as RunsService,
+        workflowEnablements: () =>
+          ({ recheck }) as unknown as WorkflowEnablementsService,
+      });
+      return { recheck, listing };
+    }
+    const enablementOf = async (projectId: string) =>
+      (
+        await db
+          .selectFrom("workflow_enablements")
+          .select("id")
+          .where("project_id", "=", projectId)
+          .executeTakeFirstOrThrow()
+      ).id;
+
+    it("is checked again by the emitter's listing, and listed when it resumes", async () => {
+      const resumes = await project({ enablement: "suspended" });
+      const denied = await project({ enablement: "suspended" });
+      const { recheck, listing } = checking(
+        new Set([await enablementOf(resumes.projectId)]),
+      );
+      const listed = (input: { projectId: string; event: Json }) =>
+        listing.projectListeners({
+          projectId: input.projectId,
+          kind: REQUEST_OPENED_EVENT,
+          payload: input.event,
+        });
+      expect(await listed(resumes)).toHaveLength(1);
+      // Still denied: checked once for this event, not waited for.
+      expect(await listed(denied)).toEqual([]);
+      expect(recheck.mock.calls.map(([input]) => input.enablementId)).toEqual([
+        await enablementOf(resumes.projectId),
+        await enablementOf(denied.projectId),
+      ]);
+    });
+
+    it("counts as bound before any event exists, without a check", async () => {
+      const suspended = await project({ enablement: "suspended" });
+      const off = await project({ enablement: "disabled" });
+      const { recheck, listing } = checking(new Set());
+      const bound = (projectId: string) =>
+        listing.projectListeners({ projectId, kind: REQUEST_OPENED_EVENT });
+      expect(await bound(suspended.projectId)).toHaveLength(1);
+      expect(await bound(off.projectId)).toEqual([]);
+      expect(recheck).not.toHaveBeenCalled();
+    });
+
+    it("is listed as it stands, unchecked, when the emitter asks inside its own transaction", async () => {
+      const suspended = await project({ enablement: "suspended" });
+      const { recheck, listing } = checking(
+        new Set([await enablementOf(suspended.projectId)]),
+      );
+      const heard = await db.transaction().execute((executor) =>
+        listing.projectListens({
+          executor,
+          projectId: suspended.projectId,
+          kind: REQUEST_OPENED_EVENT,
+          payload: suspended.event,
+        }),
+      );
+      expect(heard).toBe(false);
+      expect(recheck).not.toHaveBeenCalled();
+    });
+
+    it("never checks a member's own automation, which is never waited for", async () => {
+      const own = await project({ owner: "member", enablement: "suspended" });
+      const { recheck, listing } = checking(
+        new Set([await enablementOf(own.projectId)]),
+      );
+      expect(
+        await listing.projectListens({
+          projectId: own.projectId,
+          kind: REQUEST_OPENED_EVENT,
+          payload: own.event,
+        }),
+      ).toBe(false);
+      expect(recheck).not.toHaveBeenCalled();
     });
   });
 

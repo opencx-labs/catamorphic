@@ -7,7 +7,7 @@ import {
   takeReplicaClaim,
 } from "@catamorphic/core";
 import { sql } from "kysely";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type {
   DesiredMachine,
   MachinePlanFacts,
@@ -25,6 +25,7 @@ import {
   testExecutionSettings,
   testServerOptions,
 } from "../test-support.js";
+import { MachineStore } from "./machine-store.js";
 import { SignInStore } from "./sign-in-store.js";
 import { startWorkWorker } from "./worker-runtime.js";
 
@@ -45,7 +46,9 @@ const SANDBOX_UNKNOWN_ERROR =
 const OPERATOR_SECRET = "loss-test-operator-secret-with-32-characters";
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
-type Plan = (facts: MachinePlanFacts) => readonly DesiredMachine[];
+type Plan = (
+  facts: MachinePlanFacts,
+) => readonly DesiredMachine[] | Promise<readonly DesiredMachine[]>;
 type Worker = Awaited<ReturnType<typeof startWorkWorker>>;
 
 interface PlatformEvent {
@@ -65,6 +68,8 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
   // The host's policy is code: each test writes the plan it is about.
   const policy: { plan: Plan } = { plan: () => [] };
   const refs = new Map<string, string>();
+  // What the platform says of a machine, where a test says; else unknown.
+  const states = new Map<string, "running" | "stopped" | "gone">();
   const hook: MachinesHook = {
     plan: async (facts) => policy.plan(facts),
     create: async ({ name, enrollment }) => {
@@ -93,6 +98,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
       platform.push({ kind: "start", name });
       return { done: true };
     },
+    describe: async ({ name }) => ({ state: states.get(name) ?? "unknown" }),
   };
   let server: WorkServer | undefined;
   try {
@@ -159,6 +165,11 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
                 ...environment({ class: "desk" }),
                 personalCredentials: true,
               },
+              // More than a desk offers: memory its sandboxes cannot limit.
+              big: {
+                ...environment({ class: "desk" }),
+                requirements: { resources: { memoryMb: 57_344 } },
+              },
             },
             defaultEnvironment: "desk",
           }),
@@ -166,7 +177,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
             version: 1,
             name: "Member",
             agents: ["*"],
-            environments: ["desk", "burst", "bench", "kept", "own"],
+            environments: ["desk", "burst", "bench", "kept", "own", "big"],
           }),
         },
       },
@@ -209,6 +220,7 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
       server: live,
       db,
       platform,
+      states,
       projectId: project.id,
       userId: account.id,
       plan: async (next) => {
@@ -236,21 +248,15 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
           log: (line) => log.push(line),
         });
         workers.push(worker);
+        // Until the listing says it serves. A connecting worker's lease is
+        // written before its machine leaves `starting`, in separate
+        // statements, so a live lease does not yet mean a serving machine.
         await expect
-          .poll(
-            async () =>
-              (
-                await db
-                  .selectFrom("worker_nodes")
-                  .select("id")
-                  .where("id", "=", `worker.${name}`)
-                  .where("enabled", "=", true)
-                  .where("lease_expires_at", ">", sql<Date>`now()`)
-                  .executeTakeFirst()
-              )?.id,
-            { timeout: 30_000, interval: 100 },
-          )
-          .toBe(`worker.${name}`);
+          .poll(async () => listed(await operator("GET", "/workers"), name), {
+            timeout: 30_000,
+            interval: 100,
+          })
+          .toMatchObject({ connected: true });
         return {
           dataDir,
           log,
@@ -404,6 +410,8 @@ interface Fleet {
   db: WorkServer["catamorphic"]["core"]["db"];
   /** Every call the platform received, in order. */
   platform: PlatformEvent[];
+  /** What the platform reports of a machine, by name; unknown when unset. */
+  states: Map<string, "running" | "stopped" | "gone">;
   projectId: string;
   /** The member's account id: what `{ user }` names. */
   userId: string;
@@ -464,7 +472,11 @@ const creates = (platform: readonly PlatformEvent[]) =>
 
 /** One worker's row in the operator's listing. */
 async function workerRow(fleet: Fleet, name: string) {
-  const listing = await fleet.operator("GET", "/workers");
+  return listed(await fleet.operator("GET", "/workers"), name);
+}
+
+/** One worker's row in the operator's listing. */
+function listed(listing: Record<string, unknown>, name: string) {
   const rows = Array.isArray(listing.workers) ? listing.workers : [];
   return rows.find(
     (
@@ -482,6 +494,66 @@ async function workerRow(fleet: Fleet, name: string) {
 
 /** A chat's workspace Allocations, newest last, as the database has them. */
 type AllocationRow = Awaited<ReturnType<Fleet["allocations"]>>[number];
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a connecting worker holds a live lease before its machine is listed as serving, and a started worker is one that serves",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      await fleet.plan(() => [
+        { name, for: [{ user: fleet.userId }], labels: { class: "desk" } },
+      ]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      // Hold the machine at `starting` after its worker's lease is written.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const setPhase = MachineStore.prototype.setPhase;
+      const moved = vi
+        .spyOn(MachineStore.prototype, "setPhase")
+        .mockImplementation(async function (this: MachineStore, args) {
+          if (args.phase === "running" && args.from?.includes("starting"))
+            await held;
+          return setPhase.call(this, args);
+        });
+      try {
+        const started = fleet.worker({ name, code: create.code });
+        await expect
+          .poll(
+            async () =>
+              (
+                await fleet.db
+                  .selectFrom("worker_nodes")
+                  .select("id")
+                  .where("id", "=", `worker.${name}`)
+                  .where("enabled", "=", true)
+                  .where("lease_expires_at", ">", sql<Date>`now()`)
+                  .executeTakeFirst()
+              )?.id,
+            { timeout: 30_000, interval: 100 },
+          )
+          .toBe(`worker.${name}`);
+        // The lease is live and the machine has not left `starting`: what
+        // a single read of the listing after the lease could see.
+        expect(await workerRow(fleet, name)).toMatchObject({
+          state: "starting",
+          connected: false,
+        });
+        release();
+        await started;
+        expect(await workerRow(fleet, name)).toMatchObject({
+          state: "serving",
+          connected: true,
+        });
+      } finally {
+        release();
+        moved.mockRestore();
+      }
+    }),
+  120_000,
+);
 
 it.skipIf(!process.env.DATABASE_URL)(
   "stops with a quiet chat's workspace saved and kept, and the next turn wakes it on the same machine and sandbox without checkout or setup",
@@ -1363,4 +1435,294 @@ it.skipIf(!process.env.DATABASE_URL)(
       expect(cancelled.statusCode).toBe(200);
     }),
   150_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a machine someone stopped on its platform is started with its chat's workspace, not lost and made again (ADR 0369)",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const desk = {
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "desk" },
+      };
+      await fleet.plan(() => [desk]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      const worker = await fleet.worker({ name, code: create.code });
+      const chat = await fleet.chat("desk");
+      const written = await fleet.settled(
+        await fleet.send(chat, "write-file note.txt before-the-stop"),
+      );
+      expect(written.status, written.content).toBe("completed");
+      const [placed] = await fleet.allocations(chat);
+      if (!placed) throw new Error("No workspace");
+
+      // Stopped by hand on the platform: its worker stops with it, its
+      // disk stays, and Work did not ask for any of it.
+      fleet.states.set(name, "stopped");
+      await worker.stop();
+      await fleet.unseen({ name, minutes: 1 });
+      await fleet.operator("POST", "/machines/plan");
+      // Not lost: its platform says stopped and the plan wants it running.
+      expect(await workerRow(fleet, name)).toMatchObject({
+        state: "resuming",
+        managed: true,
+      });
+      await expect
+        .poll(() => fleet.platform.filter((event) => event.kind === "start"), {
+          timeout: 30_000,
+        })
+        .toEqual([{ kind: "start", name }]);
+      // Its chat's workspace is where it was, as after a reboot.
+      expect(await fleet.allocations(chat)).toEqual([
+        expect.objectContaining<Partial<AllocationRow>>({
+          id: placed.id,
+          status: "active",
+          worker_node_id: `worker.${name}`,
+        }),
+      ]);
+
+      // The platform starts it: the same worker connects from its disk.
+      fleet.states.set(name, "running");
+      await fleet.worker({ name, dir: worker.dataDir });
+      expect(await workerRow(fleet, name)).toMatchObject({
+        state: "serving",
+        connected: true,
+      });
+      expect(
+        await fleet.settled(await fleet.send(chat, "run cat note.txt")),
+      ).toEqual({
+        status: "completed",
+        content: expect.stringContaining("before-the-stop"),
+      });
+      expect(await fleet.allocations(chat)).toEqual([
+        expect.objectContaining<Partial<AllocationRow>>({
+          id: placed.id,
+          status: "active",
+        }),
+      ]);
+      // One machine, from first to last.
+      expect(creates(fleet.platform)).toHaveLength(1);
+      expect(
+        fleet.platform.filter((event) => event.kind === "destroy"),
+      ).toEqual([]);
+    }),
+  180_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a machine whose worker never connects is noticed with what to check, by its hello, and an operator's revoke makes it again (ADR 0369)",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const desk = {
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "desk" },
+      };
+      const machine = () =>
+        fleet.db
+          .selectFrom("work_machines")
+          .select([
+            "phase",
+            "notice",
+            "hello_at",
+            "unconnected_noted_at",
+            "replaced_unconnected",
+          ])
+          .where("name", "=", name)
+          .executeTakeFirstOrThrow();
+      const hello = (code: string) =>
+        fleet.server.app.inject({
+          method: "POST",
+          url: "/api/workers/hello",
+          payload: { code },
+        });
+      /** Its platform made it this long ago. */
+      const created = (minutes: number) =>
+        sql`
+          UPDATE work_machines
+          SET phase_since = now() - make_interval(mins => ${minutes})
+          WHERE name = ${name}
+        `.execute(fleet.db);
+      fleet.states.set(name, "running");
+      await fleet.plan(() => [desk]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+
+      // A code that is no machine's answers the same and records nothing.
+      const stranger = await hello("wke_not-a-code-of-this-server");
+      expect(stranger.statusCode).toBe(204);
+      expect(stranger.body).toBe("");
+      expect(await machine()).toMatchObject({ hello_at: null, notice: null });
+
+      // Four minutes on, nothing is said: a healthy machine is this slow.
+      await created(4);
+      await fleet.operator("POST", "/machines/plan");
+      expect(await machine()).toMatchObject({
+        notice: null,
+        unconnected_noted_at: null,
+      });
+      // Past five, with nothing from the machine: most likely no route.
+      await created(6);
+      await fleet.operator("POST", "/machines/plan");
+      const silent = await machine();
+      expect(silent.notice).toContain(
+        "its worker has not connected. Nothing from it has reached this server.",
+      );
+      expect(silent.notice).toContain(
+        "https://loss.example.test/api/workers/hello",
+      );
+      expect(silent.notice).toContain("Its platform reports it running.");
+      expect(silent.unconnected_noted_at).not.toBeNull();
+      // Said once: the next pass changes nothing.
+      await fleet.operator("POST", "/machines/plan");
+      expect(await machine()).toEqual(silent);
+
+      // Its install's hello arrives: the route works, so the install is
+      // what to look at. The code is not consumed.
+      expect((await hello(create.code)).statusCode).toBe(204);
+      const heard = await machine();
+      expect(heard.hello_at).not.toBeNull();
+      expect((await hello(create.code)).statusCode).toBe(204);
+      expect((await machine()).hello_at).toEqual(heard.hello_at);
+      await fleet.operator("POST", "/machines/plan");
+      expect((await machine()).notice).toContain(
+        "Its install reached this server at",
+      );
+      expect((await machine()).notice).toContain("the install is slow");
+      expect(await workerRow(fleet, name)).toMatchObject({
+        state: "starting",
+        notice: expect.stringContaining("its worker has not connected"),
+      });
+
+      // The operator revokes it: it is destroyed and made again, and the
+      // new one knows the one before it never connected.
+      await fleet.operator("DELETE", `/workers/${name}`);
+      await expect
+        .poll(
+          async () => {
+            await fleet.operator("POST", "/machines/plan");
+            return creates(fleet.platform).length;
+          },
+          { timeout: 30_000, interval: 250 },
+        )
+        .toBe(2);
+      expect(
+        fleet.platform.filter((event) => event.kind === "destroy"),
+      ).toEqual([{ kind: "destroy", name }]);
+      expect(await machine()).toMatchObject({
+        phase: "starting",
+        notice: null,
+        hello_at: null,
+        unconnected_noted_at: null,
+        replaced_unconnected: 1,
+      });
+      // The old code enrolls nothing now; the new machine's connects, and
+      // the count starts over.
+      const next = creates(fleet.platform)[1];
+      if (!next?.code) throw new Error("No second enrollment");
+      expect(next.code).not.toBe(create.code);
+      await fleet.worker({ name, code: next.code });
+      expect(await machine()).toMatchObject({
+        phase: "running",
+        replaced_unconnected: 0,
+      });
+    }),
+  180_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a chat its person's own machine can never run waits on a server that makes machines, and the plan's next pass reads what it needs (ADR 0369)",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      const desk = {
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "desk" },
+      };
+      const seen: { work: MachinePlanFacts["work"] } = { work: [] };
+      await fleet.plan(() => [desk]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      await fleet.worker({ name, code: create.code });
+
+      // Her desk is online and can never run `big`. It is her own machine,
+      // not one made for this chat: the plan may make one that fits, so
+      // the chat starts waiting instead of failing.
+      const chat = await fleet.chat("big");
+      const wait = await fleet.db
+        .selectFrom("placement_waits")
+        .select([
+          "environment_name",
+          "owner",
+          "reason",
+          "requirements",
+          "unfit",
+        ])
+        .where("root_workload_id", "=", chat)
+        .executeTakeFirstOrThrow();
+      // The demand a plan sizes a machine from, and why the desk does not do.
+      expect(wait).toMatchObject({
+        environment_name: "big",
+        owner: fleet.userId,
+        reason: "unavailable",
+        requirements: { resources: { memoryMb: 57_344 } },
+      });
+      expect(wait.unfit).toBe(
+        `'${name}', the only machine online and open to this work, cannot run it: It sets memory (memoryMb), which this machine's sandboxes cannot limit`,
+      );
+      // A message for it is work with no machine: a pass that starts after
+      // it waits reads it. A request for a pass joins one already running
+      // on this replica (`WorkMachines.pass`), so a pass that read the facts
+      // before the message was queued answers without the chat. Hold one
+      // such pass to force that order, then ask until a pass begun after
+      // the message has answered.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered = false;
+      const before = fleet.plan(async (facts) => {
+        seen.work = facts.work;
+        entered = true;
+        await held;
+        return [desk];
+      });
+      await expect.poll(() => entered).toBe(true);
+      expect(seen.work).toEqual([]);
+      await fleet.send(chat, "run true");
+      release();
+      await before;
+      await expect
+        .poll(
+          async () => {
+            await fleet.plan((facts) => {
+              seen.work = facts.work;
+              return [desk];
+            });
+            return seen.work.map((work) => work.id);
+          },
+          { timeout: 30_000, interval: 250 },
+        )
+        .toEqual([chat]);
+      expect(seen.work).toEqual([
+        expect.objectContaining({
+          id: chat,
+          kind: "chat",
+          user: fleet.userId,
+          environment: "big",
+          pool: { class: "desk" },
+          reason: "unavailable",
+          requirements: expect.objectContaining({
+            resources: { memoryMb: 57_344 },
+          }),
+        }),
+      ]);
+      await fleet.close(chat);
+    }),
+  120_000,
 );

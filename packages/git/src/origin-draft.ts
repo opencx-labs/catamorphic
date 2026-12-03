@@ -20,6 +20,7 @@ import {
   OriginObjects,
   SYMLINK_MODE,
   type TreeChange,
+  throughLink,
 } from "./origin-objects.js";
 import { assertSafePath } from "./project-paths.js";
 import { RefMovedError } from "./ref-moved-error.js";
@@ -286,23 +287,28 @@ export class OriginDraftRepo {
   ): Promise<boolean> {
     if (this.readable.has(sha)) return true;
     const { draft, main } = await this.tips(objects);
-    // A `main` that follows a code host is a snapshot that reaches no
-    // earlier one: a commit it stood on is known by its record.
-    let reachable = main === sha || (await objects.origin.wasMain(sha));
-    if (!reachable)
-      reachable = await objects.isReachable({
+    const own = [draft, main].filter((tip): tip is string => tip !== null);
+    // A commit a ref names is readable without reading it. Were the walk
+    // asked, a tip the origin could not produce would answer "not
+    // reachable" and the program at `main` would read as empty; this way
+    // the read of the commit itself fails, as itself. A `main` that
+    // follows a code host is a snapshot that reaches no earlier one: a
+    // commit it stood on is known by its record.
+    let reachable =
+      own.includes(sha) ||
+      (await objects.origin.wasMain(sha)) ||
+      (await objects.isReachable({
         sha,
-        tips: [draft, main, ...(await objects.origin.mainHistories())].filter(
-          (tip): tip is string => tip !== null,
-        ),
-      });
+        tips: [...own, ...(await objects.origin.mainHistories())],
+      }));
     if (!reachable) {
       const branches = (await objects.origin.listRefs(BRANCHES))
         .filter((entry) => !isPrivateRef(entry.ref) && entry.ref !== MAIN)
         .map((entry) => entry.sha);
       reachable =
-        branches.length > 0 &&
-        (await objects.isReachable({ sha, tips: branches }));
+        branches.includes(sha) ||
+        (branches.length > 0 &&
+          (await objects.isReachable({ sha, tips: branches })));
     }
     if (reachable) this.readable.add(sha);
     return reachable;
@@ -427,7 +433,7 @@ export class OriginDraftRepo {
       if (!sha) return null;
       const entry = await objects
         .entry((await objects.commit(sha)).tree, normalized)
-        .catch(() => null);
+        .catch(throughLink);
       if (!entry || isTreeMode(entry.mode)) return null;
       // Its size is asked before it is read: a file of any size may be
       // in the project, and only what fits the limit comes into memory.
@@ -1047,9 +1053,10 @@ export async function refreshPublished(input: {
     projectId: input.projectId,
     remoteBranch: branch,
   });
-  return fetched.sha
-    ? input.repo.resolveRef(publishedRef(branch)).catch(() => null)
-    : null;
+  // The fetch just wrote the tracking ref, so a failure to read it back is
+  // a failure, never "no such branch": only an origin without the branch
+  // answers null.
+  return fetched.sha ? input.repo.resolveRef(publishedRef(branch)) : null;
 }
 
 /**

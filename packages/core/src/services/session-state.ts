@@ -444,6 +444,7 @@ export async function readSessionStates(
       "waiting_since",
       "expires_at",
       "machine",
+      "unfit",
     ])
     .where("root_workload_id", "in", ids)
     .where(
@@ -574,7 +575,10 @@ export async function readSessionStates(
               reason,
               message: machine
                 ? `${machine.state === "starting" ? "Starting" : "Resuming"} machine ${machine.name}`
-                : WAITING_MESSAGES[reason],
+                : wait.unfit
+                  ? // Machines are online and none can run it (ADR 0369).
+                    `Waiting for a machine that can run it: ${wait.unfit}`
+                  : WAITING_MESSAGES[reason],
               ...(machine ? { machine } : {}),
               environment: wait.environment_name,
               since: wait.waiting_since.toISOString(),

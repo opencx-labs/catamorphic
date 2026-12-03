@@ -60,6 +60,11 @@ export const DEFAULT_WORKER_DATA_DIR = "/var/lib/work";
  * its group are all the worker container needs, never `--privileged` or
  * added capabilities.
  *
+ * Before it installs anything, the script calls the server's
+ * `/api/workers/hello` with the enrollment code (ADR 0369): Work then tells
+ * a machine with no route to the server from one whose install is slow. An
+ * install script of your own should make the same call.
+ *
  * Downloads land in files that are checked before use, never piped into a
  * shell. Package installation waits, within bounds, for another one to
  * finish, as on a cloud machine's first boot. The data directory, which is
@@ -192,6 +197,36 @@ esac
 
 WORK_TMP=$(mktemp -d)
 trap 'rm -rf "$WORK_TMP"' EXIT
+
+# Say hello before installing anything: the server then knows this machine
+# reaches it, and tells a machine with no route from one whose install is
+# slow. It consumes nothing; the worker enrolls with the same code later.
+# With curl, or wget where an image has only that.
+hello() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 -X POST -H 'content-type: application/json' \\
+      --data "{\\"code\\":\\"$CODE\\"}" \\
+      "$CONTROL_PLANE_URL/api/workers/hello" >/dev/null 2>&1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 20 -O /dev/null --header 'content-type: application/json' \\
+      --post-data "{\\"code\\":\\"$CODE\\"}" \\
+      "$CONTROL_PLANE_URL/api/workers/hello" >/dev/null 2>&1
+  else
+    return 99
+  fi
+}
+case "$CODE" in
+  *[!A-Za-z0-9_-]*) ;;
+  *)
+    HELLO=0
+    hello || HELLO=$?
+    case "$HELLO" in
+      0) ;;
+      99) say "This machine has neither curl nor wget, so it could not tell $CONTROL_PLANE_URL that it started. If its worker does not connect, the server cannot say whether the machine reaches it" ;;
+      *) say "Could not reach $CONTROL_PLANE_URL from this machine. The worker cannot connect until it can: check the machine's route to that address" ;;
+    esac
+    ;;
+esac
 
 # Download a file, and check it is there before it is used.
 download() {

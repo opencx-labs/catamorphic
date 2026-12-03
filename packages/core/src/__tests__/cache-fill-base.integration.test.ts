@@ -397,7 +397,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
         projectEnvironments,
         executionEnvironments: new ExecutionEnvironmentsService(
           projectEnvironments,
-          { get: () => binding },
+          { get: () => ({ kind: "placed", binding }) },
         ),
         executionAllocations: new ExecutionAllocationsService(db),
         retentionDays: 30,

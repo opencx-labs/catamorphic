@@ -71,7 +71,9 @@ const binding: EnvironmentRuntimeBinding = {
     resources: {},
   },
 };
-const environmentProvider: EnvironmentProvider = { get: () => binding };
+const environmentProvider: EnvironmentProvider = {
+  get: () => ({ kind: "placed", binding }),
+};
 
 describe("chats admitted again after their workspace was released (ADR 0173)", () => {
   let tmpDir: string;

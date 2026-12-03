@@ -88,8 +88,11 @@ function nodeProvider(service: WorkerNodesService): EnvironmentProvider {
       );
       const chosen = live[0];
       return chosen
-        ? { descriptor: chosen.descriptor, workerNodeId: chosen.id }
-        : undefined;
+        ? {
+            kind: "placed",
+            binding: { descriptor: chosen.descriptor, workerNodeId: chosen.id },
+          }
+        : { kind: "absent" };
     },
   };
 }

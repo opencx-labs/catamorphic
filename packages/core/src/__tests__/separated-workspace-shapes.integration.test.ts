@@ -39,7 +39,6 @@ import { ExecutionEnvironmentsService } from "../services/execution-environments
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
 import { SessionWorkspaces } from "../services/session-workspaces.js";
-import { EnvironmentCapacityError } from "../services/worker-capacity.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
 
 /**
@@ -342,15 +341,15 @@ describe("a separated sandbox's shape follows its chat's harness (ADR 0332)", ()
           if (pool.lane === "tight") {
             // Its own Allocation's machine resolves again; new work finds
             // room only while the machine is not full.
-            if (allocationBindingId) return tightBinding;
-            if (tight.full) throw new EnvironmentCapacityError("tight");
-            return tightBinding;
+            if (!allocationBindingId && tight.full)
+              return { kind: "full", machine: { id: "tight" } };
+            return { kind: "placed", binding: tightBinding };
           }
-          return pool.lane === "busy" || offline
-            ? undefined
-            : !allocationBindingId || allocationBindingId === "machine"
-              ? binding
-              : undefined;
+          return pool.lane !== "busy" &&
+            !offline &&
+            (!allocationBindingId || allocationBindingId === "machine")
+            ? { kind: "placed", binding }
+            : { kind: "absent" };
         },
       },
     );

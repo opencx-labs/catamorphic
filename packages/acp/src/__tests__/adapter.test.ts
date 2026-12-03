@@ -15,6 +15,7 @@ import {
 import { InProcessRunner } from "@catamorphic/agent-runner";
 import {
   agentQuestionJsonSchema,
+  GATEWAY_STOPPING_HEADER,
   loopbackModelEnv,
   serveLoopbackModel,
 } from "@catamorphic/sandbox";
@@ -2075,6 +2076,120 @@ describe("the loopback model endpoint", () => {
     } finally {
       model.close();
       await gateway.close();
+    }
+  });
+
+  /**
+   * An endpoint whose gateway answers what `answers` says, in order, the
+   * last one from then on; its waits pass without any time going by.
+   */
+  const restarting = async (
+    answers: ReadonlyArray<() => Response | Promise<Response>>,
+  ) => {
+    let calls = 0;
+    let clock = 0;
+    const waits: number[] = [];
+    const refusals: number[] = [];
+    const log: string[] = [];
+    const model = await serveLoopbackModel({
+      access: {
+        kind: "gateway",
+        api: "openai",
+        baseUrl: "http://gateway.invalid",
+        grantDirectory: grantDirectory(),
+      },
+      fetch: async () => {
+        const answer = answers[Math.min(calls, answers.length - 1)];
+        calls += 1;
+        if (!answer) throw new Error("no answer");
+        return answer();
+      },
+      retry: {
+        now: () => clock,
+        pause: async (ms) => {
+          waits.push(ms);
+          clock += ms;
+        },
+      },
+      onRefused: ({ status }) => refusals.push(status),
+      log: (line) => log.push(line),
+    });
+    return {
+      model,
+      waits,
+      refusals,
+      log,
+      calls: () => calls,
+      call: () =>
+        fetch(`${model.baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${model.apiKey}` },
+          body: "{}",
+        }),
+    };
+  };
+  const unreachable = () => {
+    throw new Error("ECONNRESET");
+  };
+  const stopping = () =>
+    new Response('{"error":{"message":"Work is restarting; try again"}}', {
+      status: 503,
+      headers: { [GATEWAY_STOPPING_HEADER]: "1" },
+    });
+
+  it("sends a call the gateway did not take again, so a restart is a pause in the call (ADR 0367)", async () => {
+    // The server stops (it says so), is gone, and serves again.
+    const endpoint = await restarting([
+      stopping,
+      unreachable,
+      unreachable,
+      () => new Response('{"ok":true}', { status: 200 }),
+    ]);
+    try {
+      const answer = await endpoint.call();
+      expect(answer.status).toBe(200);
+      expect(await answer.text()).toBe('{"ok":true}');
+      expect(endpoint.calls()).toBe(4);
+      expect(endpoint.waits).toEqual([250, 500, 1_000]);
+      // The agent heard of none of it.
+      expect(endpoint.refusals).toEqual([]);
+      expect(endpoint.log).toEqual([]);
+    } finally {
+      endpoint.model.close();
+    }
+  });
+
+  it("never sends again a call the provider answered, whatever it said", async () => {
+    const endpoint = await restarting([
+      () => new Response('{"error":{"message":"Overloaded"}}', { status: 503 }),
+    ]);
+    try {
+      expect((await endpoint.call()).status).toBe(503);
+      expect(endpoint.calls()).toBe(1);
+      expect(endpoint.waits).toEqual([]);
+      expect(endpoint.refusals).toEqual([503]);
+    } finally {
+      endpoint.model.close();
+    }
+  });
+
+  it("gives a call up once the gateway was away a minute, and says so in its log", async () => {
+    const endpoint = await restarting([unreachable]);
+    try {
+      const answer = await endpoint.call();
+      expect(answer.status).toBe(502);
+      expect(await answer.json()).toMatchObject({
+        error: { message: expect.stringContaining("could not be reached") },
+      });
+      // Tried for a minute of its own clock and no longer.
+      const waited = endpoint.waits.reduce((sum, ms) => sum + ms, 0);
+      expect(waited).toBeGreaterThan(55_000);
+      expect(waited).toBeLessThanOrEqual(60_000);
+      expect(endpoint.refusals).toEqual([502]);
+      expect(endpoint.log).toHaveLength(1);
+      expect(endpoint.log[0]).toContain("giving this one up: ECONNRESET");
+    } finally {
+      endpoint.model.close();
     }
   });
 });

@@ -272,7 +272,7 @@ export class WebhooksService {
         "definition.workflow_name as workflowName",
         "definition.commit_sha as commitSha",
         "definition.config as config",
-        sql<boolean>`coalesce(binding.status = 'active' and enablement.status = 'active' and (enablement.expires_at is null or enablement.expires_at > ${now}), false)`.as(
+        sql<boolean>`coalesce(binding.status = 'active' and enablement.status <> 'disabled' and (enablement.expires_at is null or enablement.expires_at > ${now}), false)`.as(
           "active",
         ),
       ])
@@ -434,7 +434,9 @@ export class WebhooksService {
       .where("definition.trigger_kind", "=", "webhook")
       .where(sql<boolean>`definition.config->>'name' = ${name}`)
       .where("binding.status", "=", "active")
-      .where("enablement.status", "=", "active")
+      // A suspended enablement still listens: the delivery checks it
+      // again (ADR 0368).
+      .where("enablement.status", "!=", "disabled")
       .where(({ or, eb }) =>
         or([
           eb("enablement.expires_at", "is", null),

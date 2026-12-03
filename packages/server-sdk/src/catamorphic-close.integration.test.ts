@@ -39,18 +39,21 @@ it.skipIf(!connectionString)(
         get: ({ pool }) =>
           Object.keys(pool).length === 0
             ? {
-                descriptor: {
-                  id: "local",
-                  label: "Development",
-                  trust: "local",
-                  isolation: "none",
-                  workloads: ["agent"],
-                  agentTopologies: ["native"],
-                  capabilities: [],
-                  resources: {},
+                kind: "placed",
+                binding: {
+                  descriptor: {
+                    id: "local",
+                    label: "Development",
+                    trust: "local",
+                    isolation: "none",
+                    workloads: ["agent"],
+                    agentTopologies: ["native"],
+                    capabilities: [],
+                    resources: {},
+                  },
                 },
               }
-            : undefined,
+            : { kind: "absent" },
       },
       nativeAgentCheckout: {
         resolve: () => ({ path: root, owned: false }),

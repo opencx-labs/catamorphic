@@ -169,6 +169,63 @@ describe("machines on EC2", () => {
     expect(() => machines({ tags: { Name: "mine" } })).toThrow("Work's own");
   });
 
+  it("gives a machine a public address when asked, on its network interface (ADR 0369)", async () => {
+    // A subnet that assigns no public address and has no NAT: without one,
+    // a machine reaches neither its package sources nor the Work server.
+    const routed = await machines({
+      defaults: { ...DEFAULTS, associatePublicIp: true },
+    }).create(request("pr-1"));
+    if (!("ref" in routed)) throw new Error("Not created");
+    const launched = fake.launch(routed.ref);
+    expect(launched?.NetworkInterfaces).toEqual([
+      {
+        DeviceIndex: 0,
+        SubnetId: "subnet-0abc",
+        AssociatePublicIpAddress: true,
+        DeleteOnTermination: true,
+        Groups: ["sg-0abc"],
+      },
+    ]);
+    // EC2 refuses a subnet or security groups beside a network interface.
+    expect(launched?.SubnetId).toBeUndefined();
+    expect(launched?.SecurityGroupIds).toBeUndefined();
+    // A plan entry's option does the same, and the default asks for none.
+    const provisioner = machines();
+    const byOption = await provisioner.create({
+      ...request("pr-2"),
+      options: { associatePublicIp: true },
+    });
+    expect(
+      "ref" in byOption && fake.launch(byOption.ref)?.NetworkInterfaces,
+    ).toHaveLength(1);
+    const plain = await provisioner.create(request("pr-3"));
+    expect("ref" in plain && fake.launch(plain.ref)).toMatchObject({
+      SubnetId: "subnet-0abc",
+      SecurityGroupIds: ["sg-0abc"],
+    });
+    expect(
+      "ref" in plain && fake.launch(plain.ref)?.NetworkInterfaces,
+    ).toBeUndefined();
+    // Given as false, it is sent too: no public address, whatever the
+    // subnet would assign. Left out (above), the subnet decides.
+    const none = await provisioner.create({
+      ...request("pr-5"),
+      options: { associatePublicIp: false },
+    });
+    expect(
+      "ref" in none && fake.launch(none.ref)?.NetworkInterfaces,
+    ).toMatchObject([
+      { SubnetId: "subnet-0abc", AssociatePublicIpAddress: false },
+    ]);
+    expect("ref" in none && fake.launch(none.ref)?.SubnetId).toBeUndefined();
+    expect(
+      await provisioner.create({
+        ...request("pr-4"),
+        options: { associatePublicIp: "yes" },
+      }),
+    ).toEqual({ refused: "associatePublicIp is true or false" });
+  });
+
   it("stops and starts the same instance, and says when it is gone", async () => {
     const provisioner = machines();
     const create = request("desk-ada");

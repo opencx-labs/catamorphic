@@ -128,12 +128,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
         get: async ({ allocationBindingId }) =>
           !allocationBindingId || allocationBindingId === binding.id
             ? {
-                descriptor: binding,
-                workerNodeId: lease.id,
-                sandboxProvider: provider,
-                ...(holdsLease ? { workerLeaseToken: lease.token } : {}),
+                kind: "placed",
+                binding: {
+                  descriptor: binding,
+                  workerNodeId: lease.id,
+                  sandboxProvider: provider,
+                  ...(holdsLease ? { workerLeaseToken: lease.token } : {}),
+                },
               }
-            : undefined,
+            : { kind: "absent" },
       };
       const projectManager = new ProjectManager(
         new FsBackend(path.join(root, "projects")),

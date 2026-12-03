@@ -1,7 +1,7 @@
 import {
   type EnvironmentProvider,
   type EnvironmentRuntimeBinding,
-  environmentSatisfies,
+  placeAmong,
   poolMatches,
 } from "@catamorphic/sandbox";
 
@@ -11,7 +11,9 @@ const BINDING_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  * A deterministic Environment provider for one-person hosts: the first
  * binding whose labels match the Environment's pool and that meets its
  * requirements (ADR 0167). Every binding takes the host's one person's work,
- * so there is no access to check.
+ * so there is no access to check. When bindings match the pool and none
+ * meets the requirements, it answers `incompatible` with the closest one's
+ * reasons (ADR 0369); with none for the pool, `absent`.
  */
 export function defineStaticEnvironments(
   bindings: readonly EnvironmentRuntimeBinding[],
@@ -32,20 +34,19 @@ export function defineStaticEnvironments(
   }
   const ordered = [...byId.values()];
   return {
+    // The bindings are all there will ever be (ADR 0369): one whose pool
+    // matches and that cannot run the work is an answer, not a wait.
     get: ({ allocationBindingId, pool, requirements }) =>
-      allocationBindingId
-        ? [byId.get(allocationBindingId)].find(
-            (binding) =>
-              binding !== undefined &&
-              poolMatches(binding.descriptor.labels, pool),
-          )
-        : ordered.find(
-            (binding) =>
-              poolMatches(binding.descriptor.labels, pool) &&
-              (!requirements ||
-                environmentSatisfies(binding.descriptor, requirements)
-                  .compatible),
-          ),
+      placeAmong({
+        candidates: (allocationBindingId
+          ? [byId.get(allocationBindingId)].filter(
+              (binding) => binding !== undefined,
+            )
+          : ordered
+        ).filter((binding) => poolMatches(binding.descriptor.labels, pool)),
+        // An Allocation's binding resolves whatever it was admitted with.
+        ...(requirements && !allocationBindingId ? { requirements } : {}),
+      }),
   };
 }
 

@@ -4,6 +4,7 @@ import { getTracer, withSpan } from "@catamorphic/otel";
 import type { GitObjectType } from "./git-object-codec.js";
 import {
   closeObjectReaders,
+  ObjectNotFoundError,
   objectContent,
   objectHeader,
   writeLooseObject,
@@ -267,7 +268,7 @@ export class FsOriginRepo implements OriginRepo {
         ? { maxBytes: options.maxBytes }
         : {}),
     });
-    if (!object) throw new Error(`Object not found: ${sha}`);
+    if (!object) throw new ObjectNotFoundError(sha);
     return { type: object.type, data: object.data };
   }
 

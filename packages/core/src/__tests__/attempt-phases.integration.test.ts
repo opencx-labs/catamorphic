@@ -279,8 +279,8 @@ describe("an attempt records how long each part of its preparation took (ADR 035
           {
             get: ({ allocationBindingId }) =>
               !allocationBindingId || allocationBindingId === "machine"
-                ? binding
-                : undefined,
+                ? { kind: "placed", binding }
+                : { kind: "absent" },
           },
         ),
         executionAllocations: allocations,

@@ -10,6 +10,7 @@ import {
 } from "./git-object-codec.js";
 import {
   OBJECT_MAX_BYTES,
+  ObjectNotFoundError,
   ObjectTooLargeError,
   openObjectReader,
 } from "./git-objects.js";
@@ -25,7 +26,7 @@ import {
 } from "./native-git.js";
 import { newObjects, ObjectOriginCache } from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
-import { mapLimit } from "./origin-objects.js";
+import { absentObject, mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
 import type {
@@ -419,8 +420,11 @@ export class ObjectOriginRepo implements OriginRepo {
   async hasObject(sha: string): Promise<boolean> {
     if (await this.cache.has(sha)) return true;
     if (await this.store.has(this.objectKey(sha))) return true;
-    // Not a single object: it may be in a pack this machine lacks.
-    return (await this.cache.refreshPacks()) && this.cache.has(sha);
+    // Not a single object: it may be in a pack this machine lacks, or in
+    // one another reader brought while this one looked. Whoever brought
+    // it, the cache is asked again.
+    await this.cache.refreshPacks();
+    return this.cache.has(sha);
   }
 
   async readObject(
@@ -441,11 +445,13 @@ export class ObjectOriginRepo implements OriginRepo {
         throw new ObjectTooLargeError(sha, null, maxBytes);
       return unwrapObject(entry.data);
     }
-    if (await this.cache.refreshPacks()) {
-      const packed = await this.cache.read(sha, maxBytes);
-      if (packed) return { type: packed.type, data: packed.data };
-    }
-    throw new Error(`Object not found: ${sha}`);
+    // Not a single object: it may be in a pack this machine lacks, or in
+    // one another reader brought while this one looked. Whoever brought
+    // it, the cache is read again: only then is the object not here.
+    await this.cache.refreshPacks();
+    const packed = await this.cache.read(sha, maxBytes);
+    if (packed) return { type: packed.type, data: packed.data };
+    throw new ObjectNotFoundError(sha);
   }
 
   async writeObject(opts: {
@@ -862,7 +868,9 @@ export class ObjectOriginRepo implements OriginRepo {
       if (!sha || seen.has(sha)) continue;
       seen.add(sha);
 
-      const obj = await this.readObject(sha).catch(() => null);
+      // A history ends where the origin holds no more of it; a read that
+      // fails is thrown, never shown as a shorter history.
+      const obj = await this.readObject(sha).catch(absentObject);
       if (obj?.type !== "commit") break;
 
       const commit = parseCommit(obj.data);

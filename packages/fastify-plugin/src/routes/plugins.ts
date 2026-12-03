@@ -166,6 +166,7 @@ export function registerPluginRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "GET",
     url: "/projects/:projectId/secrets",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       response: {
@@ -187,6 +188,7 @@ export function registerPluginRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "PUT",
     url: "/projects/:projectId/secrets/:name",
+    config: { setup: true },
     schema: {
       params: SecretNameParamsSchema,
       body: UpsertSecretSchema,
@@ -320,6 +322,7 @@ export function registerPluginRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "DELETE",
     url: "/projects/:projectId/secrets/:name",
+    config: { setup: true },
     schema: {
       params: SecretNameParamsSchema,
       response: {

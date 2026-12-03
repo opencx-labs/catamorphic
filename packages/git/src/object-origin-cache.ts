@@ -141,6 +141,13 @@ function referencedObjects(object: {
   return [];
 }
 
+/** Null for a file that is not there; any other failure is thrown. */
+function missingFile(error: unknown): null {
+  if (error instanceof Error && "code" in error && error.code === "ENOENT")
+    return null;
+  throw error;
+}
+
 /** One piece of work per cache folder at a time, in this process. */
 const cacheLocks = new Map<string, Promise<unknown>>();
 
@@ -236,18 +243,24 @@ export class ObjectOriginCache {
     return this.ensure();
   }
 
-  /** The cache's repository, named by the folder's `current`, or null. */
+  /**
+   * The cache's repository, named by the folder's `current`, or null when
+   * there is none. Only a file that is not there says so: a read that
+   * fails is thrown, so a cache that could not be looked at is never taken
+   * for a missing one and made again over what it holds.
+   */
   private async exists(): Promise<string | null> {
     const folder = await this.locate();
     const generation = (
-      await fs.readFile(path.join(folder, "current"), "utf8").catch(() => "")
+      (await fs
+        .readFile(path.join(folder, "current"), "utf8")
+        .catch(missingFile)) ?? ""
     ).trim();
     if (!UUID.test(generation)) return null;
     const directory = path.join(folder, `${generation}.git`);
-    return fs.access(path.join(directory, "HEAD")).then(
-      () => directory,
-      () => null,
-    );
+    return fs
+      .access(path.join(directory, "HEAD"))
+      .then(() => directory, missingFile);
   }
 
   private async ensure(): Promise<string> {
@@ -304,14 +317,19 @@ export class ObjectOriginCache {
   }
 
   /**
-   * Bring every pack the store keeps that this machine lacks. Returns
-   * whether any arrived. A store without packs is never given a cache.
+   * Bring every pack the store keeps that this machine lacks. A store
+   * without packs is never given a cache.
+   *
+   * It says nothing of who brought them: a caller that waited here behind
+   * another's refill installed nothing itself, and one that came just after
+   * found nothing missing, yet both now hold what they came for. So a
+   * caller reads the cache again after this, whatever it did.
    */
-  async refreshPacks(): Promise<boolean> {
+  async refreshPacks(): Promise<void> {
     const pending = await this.missingPacks(new Set());
-    if (pending.length === 0) return false;
+    if (pending.length === 0) return;
     const directory = await this.ensure();
-    return withCacheLock(directory, () =>
+    await withCacheLock(directory, () =>
       this.installMissing({ directory, installing: new Set() }),
     );
   }
@@ -442,7 +460,7 @@ export class ObjectOriginCache {
   private async installMissing(input: {
     directory: string;
     installing: Set<string>;
-  }): Promise<boolean> {
+  }): Promise<void> {
     const { directory, installing } = input;
     const pending = await this.missingPacks(installing);
     for (const id of pending) {
@@ -495,7 +513,6 @@ export class ObjectOriginCache {
         tip: manifest.tip,
       });
     }
-    return pending.length > 0;
   }
 
   private async markInstalled(input: {
@@ -582,7 +599,7 @@ export class ObjectOriginCache {
       /** The gathered commits whose parents were never copied. */
       const ends: string[] = [];
       const seen = new Set<string>([commit]);
-      let refreshed: Promise<boolean> | undefined;
+      let refreshed: Promise<void> | undefined;
       let frontier = [commit];
       while (frontier.length > 0) {
         const found = await mapLimit(

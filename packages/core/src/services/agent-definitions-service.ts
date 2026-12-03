@@ -612,6 +612,70 @@ export function definitionHash(
 }
 
 /**
+ * A project agent's committed files as text, for the agent they were read
+ * for (ADR 0367): what an attempt keeps of the definition it started with.
+ * `definition` is null where the project commits no file for the agent.
+ */
+export interface CommittedAgentSource {
+  /** The agent the files were read for, as a session names it. */
+  agentId: string;
+  slug: string;
+  definition: string | null;
+  promptFile?: string;
+}
+
+/** The entry committed files make; undefined where there is no definition file. */
+export function committedAgentEntry(input: {
+  source: Omit<CommittedAgentSource, "agentId">;
+  opts?: { allowE2eFake?: boolean };
+}): ProjectAgentEntry | undefined {
+  const { source, opts } = input;
+  if (source.definition === null) return undefined;
+  const { slug } = source;
+  if (!SLUG_PATTERN.test(slug))
+    return { slug, invalid: { error: "Invalid agent file name" } };
+  try {
+    const result = validateAgentDefinition(JSON.parse(source.definition), opts);
+    return "error" in result
+      ? { slug, invalid: result }
+      : {
+          slug,
+          definition: result.definition,
+          ...(source.promptFile !== undefined
+            ? { promptFile: source.promptFile }
+            : {}),
+        };
+  } catch {
+    return { slug, invalid: { error: "Agent definition is not valid JSON" } };
+  }
+}
+
+/** A stored {@link CommittedAgentSource}, or undefined when it is not one. */
+export function parseCommittedAgentSource(
+  value: unknown,
+): CommittedAgentSource | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return undefined;
+  const agentId = "agentId" in value ? value.agentId : undefined;
+  const slug = "slug" in value ? value.slug : undefined;
+  const definition = "definition" in value ? value.definition : undefined;
+  const promptFile = "promptFile" in value ? value.promptFile : undefined;
+  if (
+    typeof agentId !== "string" ||
+    typeof slug !== "string" ||
+    (typeof definition !== "string" && definition !== null) ||
+    (promptFile !== undefined && typeof promptFile !== "string")
+  )
+    return undefined;
+  return {
+    agentId,
+    slug,
+    definition,
+    ...(promptFile !== undefined ? { promptFile } : {}),
+  };
+}
+
+/**
  * Read-only view over a project's committed `.work/agents/` directory. Writes go
  * through the normal project file APIs (definitions are just files in the
  * repo). Mirrors {@link SkillsService}: reads the caller's draft
@@ -703,49 +767,58 @@ export class AgentDefinitionsService {
     tenantId: string;
     projectId: string;
   }): Promise<ProjectAgentEntry[]> {
+    const files = await this.committedFiles(args);
+    return Object.entries(files)
+      .filter(
+        ([path]) =>
+          path.startsWith(`${PROJECT_AGENTS_DIR}/`) &&
+          path.endsWith(".json") &&
+          !path.slice(PROJECT_AGENTS_DIR.length + 1).includes("/"),
+      )
+      .map(([path, content]) => {
+        const slug = path.slice(PROJECT_AGENTS_DIR.length + 1, -5);
+        const promptFile = files[`${PROJECT_AGENTS_DIR}/${slug}.md`];
+        return committedAgentEntry({
+          source: {
+            slug,
+            definition: content,
+            ...(promptFile !== undefined ? { promptFile } : {}),
+          },
+          ...(this.opts ? { opts: this.opts } : {}),
+        });
+      })
+      .flatMap((entry) => (entry ? [entry] : []))
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  /**
+   * One agent's committed files as they stand now (ADR 0367): what an
+   * attempt keeps, so its tool calls never read the project again.
+   */
+  async committedSource(args: {
+    tenantId: string;
+    projectId: string;
+    slug: string;
+  }): Promise<Omit<CommittedAgentSource, "agentId">> {
+    const files = await this.committedFiles(args);
+    const promptFile = files[`${PROJECT_AGENTS_DIR}/${args.slug}.md`];
+    return {
+      slug: args.slug,
+      definition: files[`${PROJECT_AGENTS_DIR}/${args.slug}.json`] ?? null,
+      ...(promptFile !== undefined ? { promptFile } : {}),
+    };
+  }
+
+  private async committedFiles(args: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<Record<string, string>> {
     await requireTenantProject(this.db, args.tenantId, args.projectId);
     return withProgram(
       this.projectManager,
       args.tenantId,
       args.projectId,
-      async (repo, ref) => {
-        const files = await readProgramFiles(
-          repo,
-          ref,
-          `${PROJECT_AGENTS_DIR}/`,
-        );
-        return Object.entries(files)
-          .filter(
-            ([path]) =>
-              path.startsWith(`${PROJECT_AGENTS_DIR}/`) &&
-              path.endsWith(".json") &&
-              !path.slice(PROJECT_AGENTS_DIR.length + 1).includes("/"),
-          )
-          .map(([path, content]) => {
-            const slug = path.slice(PROJECT_AGENTS_DIR.length + 1, -5);
-            if (!SLUG_PATTERN.test(slug))
-              return { slug, invalid: { error: "Invalid agent file name" } };
-            try {
-              const result = validateAgentDefinition(
-                JSON.parse(content),
-                this.opts,
-              );
-              return "error" in result
-                ? { slug, invalid: result }
-                : {
-                    slug,
-                    definition: result.definition,
-                    promptFile: files[`${PROJECT_AGENTS_DIR}/${slug}.md`],
-                  };
-            } catch {
-              return {
-                slug,
-                invalid: { error: "Agent definition is not valid JSON" },
-              };
-            }
-          })
-          .sort((a, b) => a.slug.localeCompare(b.slug));
-      },
+      (repo, ref) => readProgramFiles(repo, ref, `${PROJECT_AGENTS_DIR}/`),
     );
   }
 

@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
-import { objectContent, objectHeader } from "./git-objects.js";
+import {
+  ObjectNotFoundError,
+  objectContent,
+  objectHeader,
+} from "./git-objects.js";
 import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
 import {
   hasLocalGit,
@@ -135,7 +139,7 @@ class CheckoutOrigin implements OriginRepo {
         ? { maxBytes: options.maxBytes }
         : {}),
     });
-    if (!object) throw new Error(`Object not found: ${sha}`);
+    if (!object) throw new ObjectNotFoundError(sha);
     return { type: object.type, data: object.data };
   }
   async writeObject(input: {

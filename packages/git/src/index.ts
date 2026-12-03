@@ -9,7 +9,11 @@ export {
 } from "./follow.js";
 export { FsBackend } from "./fs-backend.js";
 export { FsOriginRepo, FsRemoteBackend } from "./fs-remote-backend.js";
-export { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
+export {
+  OBJECT_MAX_BYTES,
+  ObjectNotFoundError,
+  ObjectTooLargeError,
+} from "./git-objects.js";
 export { fetchRemote, PushNotFastForwardError, push } from "./git-sync.js";
 export { InMemoryObjectStore } from "./in-memory-object-store.js";
 export { migrateWorkflowToProject } from "./migrate-workflow.js";
@@ -24,6 +28,7 @@ export {
   type NativeGitAuth,
   NativeGitUnavailableError,
   nativeGit,
+  refIfPresent,
 } from "./native-git.js";
 export { NativeProjectRepo } from "./native-project-repo.js";
 export {
