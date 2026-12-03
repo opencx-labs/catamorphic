@@ -1,0 +1,859 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { followRemoteBranch } from "../follow.js";
+import { FsBackend } from "../fs-backend.js";
+import { FsRemoteBackend } from "../fs-remote-backend.js";
+import { fetchRemote, push } from "../git-sync.js";
+import { InMemoryObjectStore } from "../in-memory-object-store.js";
+import { initManagedRepository, nativeGit } from "../native-git.js";
+import { NativeProjectRepo } from "../native-project-repo.js";
+import { pushOwnBranch } from "../network.js";
+import { ObjectRemoteBackend } from "../object-remote-backend.js";
+import type { ObjectStore } from "../object-store.js";
+import {
+  GitObjectCache,
+  isPublishedCommit,
+  OriginObjects,
+} from "../origin-objects.js";
+import { PROGRAM_READER_ID, ProjectManager } from "../project-manager.js";
+import type { RemoteBackend } from "../types.js";
+import { fetchIntoMirror } from "../workspace-mirror.js";
+
+const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
+const person = [
+  "-c",
+  "user.name=Person",
+  "-c",
+  "user.email=person@example.test",
+];
+const AUTHOR = { name: "Member", email: "member@example.test" };
+const SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+const OTHER_SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456790";
+
+/** Files in the repository: more than a save stores singly, so it is a pack. */
+const FILES = 600;
+
+const git = async (cwd: string, args: readonly string[]) =>
+  (await nativeGit(cwd, args)).trim();
+
+/** A store that counts what is written to it. */
+function countingStore(): { store: ObjectStore; puts: () => string[] } {
+  const inner = new InMemoryObjectStore();
+  const written: string[] = [];
+  return {
+    store: {
+      get: (key) => inner.get(key),
+      has: (key) => inner.has(key),
+      put: (key, data, opts) => {
+        written.push(key);
+        return inner.put(key, data, opts);
+      },
+      list: (prefix) => inner.list(prefix),
+      delete: (key, opts) => inner.delete(key, opts),
+      deletePrefix: (prefix) => inner.deletePrefix(prefix),
+    },
+    puts: () => [...written],
+  };
+}
+
+/**
+ * A repository as a company has it on its code host: a `main` with a
+ * history of several commits, which moves when someone commits to it.
+ */
+async function makeCodeHost(directory: string) {
+  const work = path.join(directory, "host-work");
+  const url = path.join(directory, "host.git");
+  await fs.mkdir(work, { recursive: true });
+  await git(work, ["init", "--quiet", "--initial-branch=main"]);
+  for (let index = 0; index < FILES; index++) {
+    const file = path.join(work, `src/group-${index % 20}/file-${index}.ts`);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, `export const value${index} = ${index};\n`);
+  }
+  await fs.mkdir(path.join(work, ".work"), { recursive: true });
+  await fs.writeFile(path.join(work, ".work/project.json"), "{}\n");
+  await git(work, ["add", "-A"]);
+  await git(work, [...person, "commit", "--quiet", "-m", "Start"]);
+  for (let round = 0; round < 4; round++) {
+    await fs.writeFile(path.join(work, "CHANGES.md"), `round ${round}\n`);
+    await git(work, ["add", "-A"]);
+    await git(work, [...person, "commit", "--quiet", "-m", `Round ${round}`]);
+  }
+  await git(directory, ["clone", "--quiet", "--bare", work, url]);
+  // A code host serves a commit of the repository asked for by its id.
+  await git(url, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
+  const commit = async (file: string, content: string) => {
+    // On top of the branch as the code host has it now.
+    await git(work, ["fetch", "--quiet", url, "refs/heads/main"]);
+    await git(work, ["reset", "--quiet", "--hard", "FETCH_HEAD"]);
+    await fs.mkdir(path.dirname(path.join(work, file)), { recursive: true });
+    await fs.writeFile(path.join(work, file), content);
+    await git(work, ["add", "-A"]);
+    await git(work, [...person, "commit", "--quiet", "-m", `Change ${file}`]);
+    await git(work, ["push", "--quiet", url, "HEAD:refs/heads/main"]);
+    return git(work, ["rev-parse", "HEAD"]);
+  };
+  /** A pull request's branch: one commit on top of main, main unmoved. */
+  const branch = async (name: string, file: string) => {
+    await git(work, ["fetch", "--quiet", url, "refs/heads/main"]);
+    await git(work, ["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+    await fs.writeFile(path.join(work, file), `${name}\n`);
+    await git(work, ["add", "-A"]);
+    await git(work, [...person, "commit", "--quiet", "-m", `Add ${file}`]);
+    await git(work, ["push", "--quiet", url, `HEAD:refs/heads/${name}`]);
+    const sha = await git(work, ["rev-parse", "HEAD"]);
+    await git(work, ["checkout", "--quiet", "main"]);
+    return sha;
+  };
+  /** Objects the code host's repository holds. */
+  const objects = async () => {
+    const counted = await git(url, ["count-objects", "-v"]);
+    const field = (key: string) =>
+      Number(new RegExp(`^${key}: (\\d+)$`, "m").exec(counted)?.[1] ?? 0);
+    return field("count") + field("in-pack");
+  };
+  return {
+    url,
+    work,
+    commit,
+    branch,
+    objects,
+    main: () => git(url, ["rev-parse", "refs/heads/main"]),
+    commits: () => git(url, ["rev-list", "--count", "refs/heads/main"]),
+  };
+}
+
+type Kind = "filesystem" | "object-store";
+
+interface Fixture {
+  temp: string;
+  host: Awaited<ReturnType<typeof makeCodeHost>>;
+  backend: RemoteBackend;
+  manager: ProjectManager;
+  /** Another replica of the same origin, with nothing on its own disk. */
+  replica(): { backend: RemoteBackend; manager: ProjectManager };
+  puts(): string[];
+}
+
+async function makeFixture(kind: Kind): Promise<Fixture> {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-attach-"));
+  const host = await makeCodeHost(temp);
+  const counted = countingStore();
+  let replicas = 0;
+  const make = (name: string) => {
+    const backend: RemoteBackend =
+      kind === "filesystem"
+        ? new FsRemoteBackend(path.join(temp, "origin"))
+        : new ObjectRemoteBackend({
+            store: counted.store,
+            cachePath: path.join(temp, name, "cache"),
+          });
+    return {
+      backend,
+      manager: new ProjectManager(
+        new FsBackend(path.join(temp, name, "copies")),
+        backend,
+      ),
+    };
+  };
+  const first = make("replica-0");
+  return {
+    temp,
+    host,
+    ...first,
+    replica: () => make(`replica-${++replicas}`),
+    puts: counted.puts,
+  };
+}
+
+const follow = (fixture: Fixture, backend = fixture.backend) =>
+  followRemoteBranch({
+    remote: backend,
+    tenantId: TENANT,
+    projectId: PROJECT,
+    url: fixture.host.url,
+    branch: "main",
+  });
+
+const attach = async (fixture: Fixture) => {
+  const repo = await fixture.manager.create(TENANT, PROJECT, {
+    cloneFrom: { url: fixture.host.url, branch: "main" },
+  });
+  await repo.dispose();
+};
+
+const origin = <T>(
+  backend: RemoteBackend,
+  fn: Parameters<RemoteBackend["withOrigin"]>[2] extends (
+    origin: infer O,
+  ) => unknown
+    ? (origin: O) => Promise<T>
+    : never,
+) => backend.withOrigin(TENANT, PROJECT, fn);
+
+describe.each<Kind>(["filesystem", "object-store"])(
+  "a project attached to a repository takes one commit of it (%s origin)",
+  (kind) => {
+    let fixture: Fixture;
+
+    beforeEach(async () => {
+      fixture = await makeFixture(kind);
+    });
+
+    afterEach(async () => {
+      await fs.rm(fixture.temp, { recursive: true, force: true });
+    });
+
+    it("attaches the tip of the branch with no history, and no working tree", async () => {
+      await attach(fixture);
+      const tip = await fixture.host.main();
+      expect(Number(await fixture.host.commits())).toBeGreaterThan(1);
+      const log = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/main"),
+      );
+      // One commit, and it says its history was not copied.
+      expect(log).toHaveLength(1);
+      expect(log[0]).toMatchObject({ sha: tip, historyEnds: true });
+      expect(
+        await origin(fixture.backend, async (repo) => ({
+          boundary: await repo.isBoundary(tip),
+          wasMain: await repo.wasMain(tip),
+        })),
+      ).toEqual({ boundary: true, wasMain: true });
+      // The project's own copy holds no file of the repository.
+      const own = await fixture.manager.open(TENANT, PROJECT);
+      expect(
+        (await fs.readdir(own.repoPath)).filter((name) => name !== ".git"),
+      ).toEqual([]);
+      await own.dispose();
+      // The program is read from the origin.
+      const program = await fixture.manager.openDraft({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        externalUserId: PROGRAM_READER_ID,
+      });
+      expect(await program.readFile(".work/project.json")).toBe("{}\n");
+      expect(await program.log()).toMatchObject([
+        { sha: tip, historyEnds: true },
+      ]);
+    }, 120_000);
+
+    it("follows the branch through two moves, storing what changed and keeping what main left", async () => {
+      await attach(fixture);
+      const first = await fixture.host.main();
+      const before = fixture.puts().length;
+      // Nothing moved: nothing is fetched and nothing is written.
+      expect(await follow(fixture)).toEqual({
+        status: "unchanged",
+        main: first,
+      });
+      expect(fixture.puts().length).toBe(before);
+
+      const second = await fixture.host.commit("src/added.ts", "export {};\n");
+      expect(await follow(fixture)).toEqual({
+        status: "moved",
+        main: second,
+        previous: first,
+      });
+      if (kind === "object-store") {
+        // The second snapshot is what differs from the first: a commit, the
+        // trees on the way to one file, and the file. Not six hundred files.
+        const stored = fixture
+          .puts()
+          .slice(before)
+          .filter((key) => key.includes("/objects/"));
+        expect(stored.length).toBeGreaterThan(0);
+        expect(stored.length).toBeLessThan(10);
+        expect(
+          fixture
+            .puts()
+            .slice(before)
+            .some((key) => key.includes("/pack-parts/")),
+        ).toBe(false);
+      }
+      await fixture.host.commit("src/between.ts", "export {};\n");
+      const third = await fixture.host.commit("src/later.ts", "export {};\n");
+      expect(await follow(fixture)).toMatchObject({
+        status: "moved",
+        main: third,
+      });
+
+      // `main` is the last snapshot, and a log of it ends there.
+      const log = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/main"),
+      );
+      expect(log).toMatchObject([{ sha: third, historyEnds: true }]);
+      // A deployment pinned at an earlier followed commit still reads.
+      const program = await fixture.manager.openPublished({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      for (const pinned of [first, second, third])
+        expect(
+          await program.readFilesAtRef(pinned, { prefix: ".work/" }),
+        ).toEqual({ ".work/project.json": "{}\n" });
+      expect(
+        await program.listFilesAtRef(second, { prefix: "src/add" }),
+      ).toEqual(["src/added.ts"]);
+      expect(
+        await program.listFilesAtRef(first, { prefix: "src/add" }),
+      ).toEqual([]);
+      for (const pinned of [first, second, third])
+        expect(
+          await origin(fixture.backend, (repo) =>
+            isPublishedCommit({ origin: repo, commit: pinned }),
+          ),
+        ).toBe(true);
+    }, 120_000);
+
+    it("lets a copy that borrows the origin read to where history ends, on every replica", async () => {
+      await attach(fixture);
+      const first = await fixture.host.main();
+      const second = await fixture.host.commit("docs/guide.md", "# Guide\n");
+      await follow(fixture);
+
+      // A second replica, with nothing on its own disk.
+      const other = fixture.replica();
+      const program = await other.manager.openPublished({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      expect(await program.readFile("docs/guide.md")).toBe("# Guide\n");
+      const copy = path.join(fixture.temp, "copy");
+      await initManagedRepository({ path: copy });
+      const repo = new NativeProjectRepo(PROJECT, copy, async () => {}, {
+        managed: true,
+      });
+      await fetchRemote({
+        dev: repo,
+        remote: other.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        borrow: true,
+      });
+      // Git in the copy ends the history at the snapshot instead of failing
+      // on a parent that was never copied.
+      expect(await git(copy, ["rev-list", "refs/work/published/main"])).toBe(
+        second,
+      );
+      expect(
+        await git(copy, ["cat-file", "-t", `${second}:docs/guide.md`]),
+      ).toBe("blob");
+      expect(
+        await git(copy, ["merge-base", "--is-ancestor", first, second]).then(
+          () => "ancestor",
+          () => "not known",
+        ),
+      ).toBe("not known");
+      // The copy learned the boundary of what it reads, and no more.
+      expect(
+        (await fs.readFile(path.join(copy, ".git", "shallow"), "utf8")).trim(),
+      ).toBe(second);
+
+      // The origin moves again; the copy that already borrows it is told.
+      const third = await fixture.host.commit("docs/more.md", "more\n");
+      await follow(fixture, other.backend);
+      await fetchRemote({
+        dev: repo,
+        remote: other.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        borrow: true,
+      });
+      expect(await git(copy, ["rev-list", "refs/work/published/main"])).toBe(
+        third,
+      );
+    }, 120_000);
+
+    it("never cuts the history of a commit it already holds with its parents", async () => {
+      await attach(fixture);
+      const base = await fixture.host.main();
+      // A chat's copy: two commits of its own on the snapshot.
+      const copy = path.join(fixture.temp, "chat");
+      await initManagedRepository({ path: copy });
+      const chat = new NativeProjectRepo(PROJECT, copy, async () => {}, {
+        managed: true,
+      });
+      await fetchRemote({
+        dev: chat,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        borrow: true,
+      });
+      await git(copy, ["reset", "--quiet", "--hard", base]);
+      await chat.writeFile("one.txt", "one\n");
+      const one = await chat.commit("One", AUTHOR);
+      await chat.writeFile("two.txt", "two\n");
+      const two = await chat.commit("Two", AUTHOR);
+      await push({
+        dev: chat,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        remoteBranch: "sessions/first",
+        localSha: two,
+      });
+      // The code host takes the chat's first commit as its main (a branch
+      // pushed and merged by fast-forward), and the project follows it.
+      await git(copy, [
+        "push",
+        "--quiet",
+        "--force",
+        fixture.host.url,
+        `${one}:refs/heads/main`,
+      ]);
+      expect(await follow(fixture)).toMatchObject({
+        status: "moved",
+        main: one,
+      });
+      // It is `main` now, and it kept its parent: the first chat's history
+      // still reaches its base.
+      expect(
+        await origin(fixture.backend, async (repo) => ({
+          boundary: await repo.isBoundary(one),
+          wasMain: await repo.wasMain(one),
+        })),
+      ).toEqual({ boundary: false, wasMain: true });
+      const log = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/sessions/first"),
+      );
+      expect(log.map((entry) => entry.sha).sort()).toEqual(
+        [base, one, two].sort(),
+      );
+      // And when main leaves it, what it reaches stays published.
+      const next = await fixture.host.commit("after.txt", "after\n");
+      expect(await follow(fixture)).toMatchObject({
+        status: "moved",
+        main: next,
+      });
+      for (const commit of [one, base])
+        expect(
+          await origin(fixture.backend, (repo) =>
+            isPublishedCommit({ origin: repo, commit }),
+          ),
+        ).toBe(true);
+      // The chat's second commit never was.
+      expect(
+        await origin(fixture.backend, (repo) =>
+          isPublishedCommit({ origin: repo, commit: two }),
+        ),
+      ).toBe(false);
+    }, 120_000);
+
+    it("leaves a main the code host does not have where it is, until the code host has it", async () => {
+      await attach(fixture);
+      const base = await fixture.host.main();
+      // Something writes the project's main directly (a host calling the
+      // origin itself): a commit the code host never saw.
+      const written = await origin(fixture.backend, async (repo) => {
+        const objects = new OriginObjects(repo, new GitObjectCache());
+        const tree = await objects.writeTree(
+          (await objects.commit(base)).tree,
+          new Map([
+            [
+              "direct.txt",
+              {
+                oid: await objects.write({
+                  type: "blob",
+                  data: new TextEncoder().encode("direct\n"),
+                }),
+              },
+            ],
+          ]),
+        );
+        const sha = await objects.writeCommit({
+          tree,
+          parents: [base],
+          author: AUTHOR,
+          message: "Written here",
+        });
+        await repo.updateRef({ ref: "refs/heads/main", sha, expected: base });
+        return sha;
+      });
+      const remote = await fixture.host.commit("merged.txt", "merged\n");
+      expect(await follow(fixture)).toEqual({
+        status: "diverged",
+        main: written,
+        remote,
+      });
+      expect(
+        await origin(fixture.backend, (repo) =>
+          repo.resolveRef("refs/heads/main"),
+        ),
+      ).toBe(written);
+
+      // The commit reaches the code host (as a branch someone pushed for a
+      // pull request): nothing of it can be lost now, and main follows.
+      const copy = path.join(fixture.temp, "share");
+      await initManagedRepository({ path: copy, bare: true });
+      await origin(fixture.backend, (repo) =>
+        repo.send({ repoPath: copy, commit: written, borrow: true }),
+      );
+      await git(copy, [
+        "push",
+        "--quiet",
+        fixture.host.url,
+        `${written}:refs/heads/work/direct`,
+      ]);
+      expect(await follow(fixture)).toMatchObject({
+        status: "moved",
+        main: remote,
+        previous: written,
+      });
+    }, 120_000);
+
+    it("reads an origin written with its whole history, before and after it first moves", async () => {
+      // As attach stored it before: every commit of the branch.
+      const clone = path.join(fixture.temp, "clone");
+      await git(fixture.temp, ["clone", "--quiet", fixture.host.url, clone]);
+      const old = await git(clone, ["rev-parse", "HEAD"]);
+      const older = await git(clone, ["rev-parse", "HEAD~2"]);
+      await fixture.backend.initRemote(TENANT, PROJECT);
+      await push({
+        dev: new NativeProjectRepo(PROJECT, clone, async () => {}),
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        localSha: old,
+      });
+      const logged = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/main", 100),
+      );
+      expect(logged).toHaveLength(Number(await fixture.host.commits()));
+      expect(logged.some((entry) => entry.historyEnds)).toBe(false);
+
+      // It follows from there: the new tip is a snapshot.
+      const tip = await fixture.host.commit("new.txt", "new\n");
+      expect(await follow(fixture)).toEqual({
+        status: "moved",
+        main: tip,
+        previous: old,
+      });
+      expect(
+        await origin(fixture.backend, (repo) => repo.log("refs/heads/main")),
+      ).toMatchObject([{ sha: tip, historyEnds: true }]);
+      // What it held is still the project's: the tip it left, and a commit
+      // that only its history reaches.
+      const program = await fixture.manager.openPublished({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      for (const pinned of [old, older])
+        expect(
+          await program.readFilesAtRef(pinned, { prefix: ".work/" }),
+        ).toEqual({ ".work/project.json": "{}\n" });
+      expect(
+        (await program.log({ ref: old, maxCount: 100 })).map(
+          (entry) => entry.sha,
+        ),
+      ).toContain(older);
+    }, 120_000);
+
+    it("merges a member's draft with a main that followed to a later snapshot", async () => {
+      await attach(fixture);
+      const draft = await fixture.manager.openDraft({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        externalUserId: "member-1",
+      });
+      await draft.writeFile("notes/mine.md", "mine\n");
+      await fixture.host.commit("src/theirs.ts", "export {};\n");
+      await follow(fixture);
+      const again = await fixture.manager.openDraft({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        externalUserId: "member-1",
+      });
+      // Only the member's own change is the draft's, though the two commits
+      // share no history Work holds.
+      const status = await again.status();
+      expect(status.modifiedFiles).toEqual(["notes/mine.md"]);
+      expect(status).toMatchObject({ ahead: 1, behind: 1 });
+      if (!("pull" in again)) throw new Error("expected a draft in the origin");
+      expect(await again.pull()).toMatchObject({ status: "clean" });
+      const merged = await fixture.manager.openDraft({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        externalUserId: "member-1",
+      });
+      expect(await merged.readFile("notes/mine.md")).toBe("mine\n");
+      expect(await merged.readFile("src/theirs.ts")).toBe("export {};\n");
+      expect((await merged.status()).modifiedFiles).toEqual(["notes/mine.md"]);
+    }, 120_000);
+
+    /** Fetch `ref` of the code host for a chat and put the chat on it. */
+    async function start(input: {
+      on: ProjectManager;
+      sessionId: string;
+      ref: string;
+      pin?: string;
+    }): Promise<{ commit: string; pin: string }> {
+      const args = { tenantId: TENANT, projectId: PROJECT };
+      const mirrorPath = input.on.mirrorPath(args);
+      if (!mirrorPath) throw new Error("no mirror");
+      const pin = input.pin ?? `refs/sessions/${input.sessionId}`;
+      await input.on.lendToMirror(args);
+      const { commit } = await fetchIntoMirror({
+        mirrorPath,
+        url: fixture.host.url,
+        ref: input.ref,
+        pin,
+        history: await input.on.baseHistory(args),
+      });
+      return { commit, pin };
+    }
+
+    it("runs a chat on one commit: start, save, restore elsewhere, move its base, push its branch", async () => {
+      await attach(fixture);
+      const args = { tenantId: TENANT, projectId: PROJECT, sessionId: SESSION };
+      const { manager } = fixture;
+      const started = await start({
+        on: manager,
+        sessionId: SESSION,
+        ref: "main",
+      });
+      const base = started.commit;
+      expect(base).toBe(await fixture.host.main());
+      await manager.setSessionBase({ ...args, pin: started.pin, commit: base });
+
+      // The agent's work: one commit of its own, and a file not committed.
+      const copy = await manager.openSession(args);
+      await copy.writeFile("src/chat.ts", "export const chat = 1;\n");
+      await git(copy.repoPath, ["add", "-A"]);
+      const tree = await git(copy.repoPath, ["write-tree"]);
+      const own = await git(copy.repoPath, [
+        ...person,
+        "commit-tree",
+        tree,
+        "-p",
+        base,
+        "-m",
+        "The chat's commit",
+      ]);
+      await copy.writeFile("notes.md", "not committed\n");
+      await copy.dispose();
+      const saved = await manager.checkpointSession({
+        ...args,
+        message: "Save the workspace",
+        author: AUTHOR,
+        base,
+        work: { head: own, branch: "work/chat" },
+      });
+
+      // Another replica has nothing on disk: the chat comes back whole.
+      const other = fixture.replica();
+      const restored = await other.manager.openSession({
+        ...args,
+        refresh: true,
+      });
+      try {
+        expect(await restored.resolveRef("HEAD")).toBe(saved);
+        expect(await restored.readFile("notes.md")).toBe("not committed\n");
+        expect(await restored.readFile("src/chat.ts")).toContain("chat = 1");
+        expect((await other.manager.sessionWork({ ...args, base })).head).toBe(
+          own,
+        );
+        // Its history is its own commits, then the snapshot it stands on.
+        expect(
+          await git(restored.repoPath, [
+            "rev-list",
+            "--count",
+            own,
+            "--not",
+            base,
+          ]),
+        ).toBe("1");
+        expect(
+          await git(restored.repoPath, ["rev-list", "--count", base]),
+        ).toBe("1");
+      } finally {
+        await restored.dispose();
+      }
+
+      // The code host moves on, twice, and the chat opens a pull request:
+      // its commit goes up on top of a base the code host already has. What
+      // travels is the chat's commit, not six hundred files.
+      await fixture.host.commit("src/theirs.ts", "export const theirs = 1;\n");
+      const before = await fixture.host.objects();
+      const opened = await manager.openSession(args);
+      try {
+        expect(
+          await pushOwnBranch({
+            repoPath: opened.repoPath,
+            url: fixture.host.url,
+            ownership: "attached",
+            commit: own,
+            remoteBranch: "work/chat",
+          }),
+        ).toEqual({ outcome: "created", recordOwnership: true });
+      } finally {
+        await opened.dispose();
+      }
+      expect((await fixture.host.objects()) - before).toBeLessThan(10);
+      // On the code host the branch has the repository's whole history.
+      expect(
+        await git(fixture.host.url, [
+          "merge-base",
+          "--is-ancestor",
+          base,
+          "refs/heads/work/chat",
+        ]),
+      ).toBe("");
+      expect(
+        Number(
+          await git(fixture.host.url, ["rev-list", "--count", "work/chat"]),
+        ),
+      ).toBeGreaterThan(5);
+
+      // The chat is rebased onto the newer tip: an unrelated snapshot, as
+      // far as Work holds history. Its commit and its uncommitted file come
+      // along.
+      const next = await start({
+        on: manager,
+        sessionId: SESSION,
+        ref: "main",
+        pin: `refs/sessions/${SESSION}-move`,
+      });
+      expect(next.commit).not.toBe(base);
+      const moved = await manager.moveSessionBase({
+        ...args,
+        pin: next.pin,
+        from: base,
+        to: next.commit,
+        update: "rebase",
+        author: AUTHOR,
+      });
+      expect(moved.status).toBe("moved");
+      const rebased = await manager.openSession(args);
+      try {
+        expect(await rebased.readFile("src/theirs.ts")).toContain("theirs = 1");
+        expect(await rebased.readFile("src/chat.ts")).toContain("chat = 1");
+        expect(await rebased.readFile("notes.md")).toBe("not committed\n");
+        const work = await manager.sessionWork({ ...args, base: next.commit });
+        expect(work.head).toBe(moved.head);
+        expect(
+          await git(rebased.repoPath, ["rev-parse", `${work.head}^`]),
+        ).toBe(next.commit);
+      } finally {
+        await rebased.dispose();
+      }
+
+      // And reset onto a tip later still: its own work is dropped.
+      await fixture.host.commit("src/later.ts", "export const later = 1;\n");
+      const last = await start({
+        on: manager,
+        sessionId: SESSION,
+        ref: "main",
+        pin: `refs/sessions/${SESSION}-move`,
+      });
+      expect(
+        await manager.moveSessionBase({
+          ...args,
+          pin: last.pin,
+          from: next.commit,
+          to: last.commit,
+          update: "reset",
+          author: AUTHOR,
+        }),
+      ).toEqual({ status: "moved", head: last.commit });
+      const reset = await manager.openSession(args);
+      try {
+        expect(await reset.readFile("src/later.ts")).toContain("later = 1");
+        await expect(reset.readFile("src/chat.ts")).rejects.toThrow();
+      } finally {
+        await reset.dispose();
+      }
+      // The origin's main never moved by any of this: only following moves it.
+      expect(
+        await origin(fixture.backend, (repo) =>
+          repo.resolveRef("refs/heads/main"),
+        ),
+      ).toBe(base);
+    }, 180_000);
+
+    it("starts a chat at a pull request's head without calling that commit published", async () => {
+      await attach(fixture);
+      const main = await fixture.host.main();
+      const head = await fixture.host.branch("feature", "src/feature.ts");
+      const args = {
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: OTHER_SESSION,
+      };
+      const started = await start({
+        on: fixture.manager,
+        sessionId: OTHER_SESSION,
+        ref: "feature",
+      });
+      expect(started.commit).toBe(head);
+      await fixture.manager.setSessionBase({
+        ...args,
+        pin: started.pin,
+        commit: head,
+      });
+      const copy = await fixture.manager.openSession(args);
+      try {
+        expect(await copy.readFile("src/feature.ts")).toBe("feature\n");
+        // One commit of the pull request: its parent, main, is not walked.
+        expect(await git(copy.repoPath, ["rev-list", "--count", head])).toBe(
+          "1",
+        );
+      } finally {
+        await copy.dispose();
+      }
+      // The origin holds the head now (the chat's checkpoint stands on it),
+      // as a commit whose history ends there.
+      expect(
+        await origin(fixture.backend, async (repo) => ({
+          held: await repo.hasObject(head),
+          boundary: await repo.isBoundary(head),
+          published: await isPublishedCommit({ origin: repo, commit: head }),
+          main: await repo.resolveRef("refs/heads/main"),
+        })),
+      ).toEqual({ held: true, boundary: true, published: false, main });
+      // It is not the program: nobody reads it as a commit of the project.
+      const program = await fixture.manager.openPublished({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+      await expect(
+        program.readFilesAtRef(head, { prefix: "src/" }),
+      ).resolves.toEqual({});
+      await expect(program.resolveRef(head)).rejects.toThrow(/Unknown ref/);
+      // Nor a base for a chat that names no pin of its own.
+      await expect(
+        fixture.manager.setSessionBase({
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: SESSION,
+          commit: head,
+        }),
+      ).rejects.toThrow(/is not in the project's history/);
+      // The project's own main is, on any replica, whatever main does next.
+      await fixture.host.commit("src/after.ts", "export {};\n");
+      await follow(fixture);
+      const other = fixture.replica();
+      await other.manager.setSessionBase({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+        commit: main,
+      });
+      const onMain = await other.manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: SESSION,
+      });
+      try {
+        expect(await onMain.readFile(".work/project.json")).toBe("{}\n");
+        await expect(onMain.readFile("src/after.ts")).rejects.toThrow();
+      } finally {
+        await onMain.dispose();
+      }
+    }, 180_000);
+  },
+);

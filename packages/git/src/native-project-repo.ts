@@ -9,6 +9,7 @@ import {
 import ignore, { type Ignore } from "ignore";
 import { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 import { objectContent, objectHeader } from "./git-objects.js";
+import { readBoundary } from "./history-boundary.js";
 import { hasLocalGit, nativeGit, nativeGitRecords } from "./native-git.js";
 import {
   ensurePersonalFilesExcluded,
@@ -167,6 +168,8 @@ export async function nativeLog(input: {
   repoPath: string;
   ref: string;
   maxCount: number;
+  /** The commits where the repository's recorded history ends. */
+  boundary?: ReadonlySet<string>;
 }): Promise<CommitInfo[]> {
   const output = await nativeGit(input.repoPath, [
     "log",
@@ -186,6 +189,7 @@ export async function nativeLog(input: {
       author: { name, email },
       timestamp: Number(timestamp),
       message,
+      ...(input.boundary?.has(sha.trim()) ? { historyEnds: true } : {}),
     });
   }
   return commits;
@@ -684,6 +688,7 @@ export class NativeProjectRepo implements ProjectRepo {
       repoPath: this.repoPath,
       ref: options?.ref ?? "HEAD",
       maxCount: options?.maxCount ?? 50,
+      boundary: await readBoundary(path.join(this.repoPath, ".git", "shallow")),
     });
   }
   async listFilesAtRef(

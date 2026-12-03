@@ -2,9 +2,11 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
 import {
   gitErrorText,
   initManagedRepository,
+  learnBorrowedBoundary,
   markManagedRepository,
   nativeGit,
   nativeGitEnvironment,
@@ -22,6 +24,15 @@ export interface WorkspaceBase {
   ref: string;
   commit: string;
 }
+
+/**
+ * How much of a base's past arrives with it. `none`: the commit alone, a
+ * snapshot (ADR 0371), for a project whose code host keeps its history and
+ * whose copies Work manages. `whole`: the commit with its history, for a
+ * project in a person's own folder, which is an ordinary clone and is never
+ * given a history that ends short of what the person cloned.
+ */
+export type BaseHistory = "none" | "whole";
 
 const COMMIT = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
 
@@ -106,10 +117,13 @@ async function ensureMirror(mirrorPath: string): Promise<void> {
 
 /**
  * Fetch `ref` from a network remote into the host's bare mirror of it and
- * pin the commit under `pin` (for example `refs/sessions/<id>`). The fetch
- * is incremental: the mirror keeps what earlier sessions fetched, so a pull
- * request head costs only its new objects. Credentials are sent as a header
- * for this one command and never written to the mirror's configuration.
+ * pin the commit under `pin` (for example `refs/sessions/<id>`). With
+ * `history: "none"` one commit arrives (ADR 0371): the code host keeps the
+ * past, and a chat stands on a snapshot. The fetch is incremental either
+ * way: the mirror keeps what earlier sessions fetched and borrows what the
+ * origin holds, so a pull request head costs the files that differ.
+ * Credentials are sent as a header for this one command and never written
+ * to the mirror's configuration.
  */
 export async function fetchIntoMirror(opts: {
   mirrorPath: string;
@@ -117,6 +131,7 @@ export async function fetchIntoMirror(opts: {
   credentials?: GitCredentials;
   ref: string;
   pin: string;
+  history: BaseHistory;
 }): Promise<{ commit: string }> {
   const ref = parseWorkspaceRef(opts.ref);
   assertPinRef(opts.pin);
@@ -193,6 +208,13 @@ export async function fetchIntoMirror(opts: {
       }
     }
     if (known || readable) {
+      // A commit read through what the mirror borrows comes without where
+      // its history ends: the mirror is told before it keeps a ref to it.
+      if (readable)
+        await learnBorrowedBoundary({
+          repoPath: opts.mirrorPath,
+          commits: [ref],
+        });
       await nativeGit(opts.mirrorPath, [
         "update-ref",
         "--end-of-options",
@@ -207,6 +229,7 @@ export async function fetchIntoMirror(opts: {
           "--quiet",
           "--no-tags",
           "--no-write-fetch-head",
+          ...(opts.history === "none" ? ["--depth=1"] : []),
           "--end-of-options",
           opts.url,
           `+${ref}:${opts.pin}`,
@@ -273,34 +296,69 @@ export async function mirrorChangedFiles(opts: {
 }
 
 /**
- * Copy a pinned commit, with its history, from the mirror into a working
- * copy under `into`. Native Git negotiates what the copy already has, so a
- * copy seeded from the project's main receives only the difference.
+ * Copy a pinned commit from the mirror into a working copy under `into`:
+ * with its history, or (`history: "none"`, ADR 0371) the commit alone, as
+ * the mirror holds it. Native Git negotiates what the copy already has, so
+ * a copy seeded from the project's main receives only the difference. A
+ * commit that is already part of the copy's own history (a chat moving
+ * onto a commit it made) is never fetched alone: that would end the copy's
+ * history there, and it is named as it is.
  */
 export async function copyFromMirror(opts: {
   mirrorPath: string;
   pin: string;
   repoPath: string;
   into: string;
+  history: BaseHistory;
 }): Promise<void> {
   assertPinRef(opts.pin);
   assertPinRef(opts.into);
-  await withMirrorLock(opts.mirrorPath, () =>
-    nativeGit(
+  await withMirrorLock(opts.mirrorPath, async () => {
+    const commit = (
+      await nativeGit(opts.mirrorPath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `${opts.pin}^{commit}`,
+      ])
+    ).trim();
+    const own =
+      opts.history === "none" &&
+      (await nativeGit(opts.repoPath, [
+        "rev-list",
+        "--max-count=1",
+        commit,
+        "--not",
+        "--all",
+      ]).then(
+        (beyond) => beyond.trim() === "",
+        () => false,
+      ));
+    if (own) {
+      await nativeGit(opts.repoPath, [
+        "update-ref",
+        "--end-of-options",
+        opts.into,
+        commit,
+      ]);
+      return;
+    }
+    await nativeGit(
       opts.repoPath,
       [
         "fetch",
         "--quiet",
         "--no-tags",
         "--no-write-fetch-head",
+        ...(opts.history === "none" ? ["--depth=1"] : []),
         "--end-of-options",
         opts.mirrorPath,
         `+${opts.pin}:${opts.into}`,
       ],
       undefined,
       { timeoutMs: TRANSFER_TIMEOUT_MS },
-    ),
-  );
+    );
+  });
 }
 
 /** How a base move ended (ADR 0178). */
@@ -319,8 +377,10 @@ const MOVE_AUTHOR = [
 /**
  * Move a checkout from base `from` to base `to`, a commit pinned in the
  * mirror. `reset` discards the checkout's own commits and changes; `rebase`
- * replays its commits since `from` onto `to` (keeping uncommitted changes)
- * and, when that conflicts, puts everything back as it was so the caller
+ * replays its commits since `from` onto `to` (keeping uncommitted changes).
+ * The two bases are snapshots that need share no history Work holds (ADR
+ * 0371): a replay needs the checkout's own commits and the new base, and
+ * nothing between the bases. When it conflicts, it puts everything back as it was so the caller
  * can tell the agent instead of losing work. A move that was stopped for
  * running too long, or that could not be undone, is an error and never a
  * conflict: the checkout may then stand part way, and its caller puts it
@@ -333,6 +393,7 @@ export async function moveCheckoutBase(opts: {
   from: string;
   to: string;
   update: "reset" | "rebase";
+  history: BaseHistory;
   /** How long the move's own Git command may run; minutes when left out. */
   timeoutMs?: number;
 }): Promise<BaseMoveOutcome> {
@@ -341,6 +402,7 @@ export async function moveCheckoutBase(opts: {
     pin: opts.pin,
     repoPath: opts.repoPath,
     into: "refs/work/base",
+    history: opts.history,
   });
   for (const id of [opts.from, opts.to])
     if (!COMMIT.test(id))
@@ -471,7 +533,11 @@ export async function buildSeedPack(opts: {
       path.join(directory, "objects", "info", "alternates"),
       `${objects}\n`,
     );
-    await fs.writeFile(path.join(directory, "shallow"), `${opts.base}\n`);
+    // The copy's own boundary too: the walk reads the copy's history.
+    await fs.writeFile(
+      path.join(directory, "shallow"),
+      `${[...new Set([opts.base, ...(await readBoundary(boundaryFileBeside(objects)))])].sort().join("\n")}\n`,
+    );
     // The base's tree is left out by name as well as its commit: a walk
     // that finds no commit to send (a head still on its base) never
     // reaches the base's tree to leave it out, and would send the saved

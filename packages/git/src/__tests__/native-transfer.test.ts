@@ -210,6 +210,7 @@ describe("values that reach Git are what they claim to be", () => {
         url: address,
         ref: "main",
         pin: "refs/sessions/x",
+        history: "none",
       }),
     ).rejects.toThrow(/Could not fetch/);
     await expect(
@@ -340,6 +341,7 @@ describe.each([
         url: upstream.url,
         ref: "feature",
         pin,
+        history: "none",
       });
       await on.setSessionBase({
         tenantId: TENANT,
@@ -351,20 +353,22 @@ describe.each([
       return commit;
     }
 
-    it("publishes the cloned history to the origin, whole", async () => {
+    it("stores the tip of the branch in the origin, and none of its history (ADR 0371)", async () => {
       await remote.withOrigin(TENANT, PROJECT, async (origin) => {
         expect(await origin.resolveRef("refs/heads/main")).toBe(upstream.main);
         expect(await origin.hasObject(upstream.main)).toBe(true);
         expect((await origin.readObject(upstream.main)).type).toBe("commit");
+        // The code host keeps the six commits; the origin holds the last.
+        expect(await origin.log("refs/heads/main", 3)).toMatchObject([
+          { sha: upstream.main, historyEnds: true },
+        ]);
         expect(
-          (await origin.log("refs/heads/main", 3)).map((c) => c.sha),
-        ).toEqual(
-          (await git(upstream.url, ["rev-list", "-3", upstream.main])).split(
-            "\n",
+          await origin.hasObject(
+            await git(upstream.url, ["rev-parse", `${upstream.main}~1`]),
           ),
-        );
+        ).toBe(false);
       });
-      // A history is stored as a pack, never object by object.
+      // A large snapshot is stored as a pack, never object by object.
       if (store) {
         expect(await packsStored()).toBe(1);
         expect(
@@ -388,12 +392,14 @@ describe.each([
         // The copy stands on the branch with its files written out.
         expect(await copy.readFile("src/feature.ts")).toBe("export {};\n");
         expect((await copy.status()).dirty).toBe(false);
-        // It borrows the history instead of holding it: what it keeps
+        // It borrows the snapshot instead of holding it: what it keeps
         // itself is the pull request and its checkpoint, not 700 files.
         expect(await ownObjects(copy.repoPath)).toBeLessThan(50);
+        // The chat stands on one commit of the repository: its history
+        // is its checkpoint, then the pull request's head, and ends there.
         expect(
-          Number(await git(copy.repoPath, ["rev-list", "--count", "HEAD"])),
-        ).toBeGreaterThan(6);
+          (await git(copy.repoPath, ["rev-list", "HEAD"])).split("\n"),
+        ).toEqual([await copy.resolveRef("HEAD"), upstream.feature]);
         await git(copy.repoPath, ["fsck", "--connectivity-only"]);
         const checkpoint = await copy.resolveRef("HEAD");
         await remote.withOrigin(TENANT, PROJECT, async (origin) => {
@@ -440,6 +446,7 @@ describe.each([
           url: upstream.url,
           ref: theirs ?? "",
           pin: "refs/sessions/other",
+          history: "none",
         }),
       ).rejects.toThrow(/Could not fetch/);
       expect(
@@ -452,19 +459,33 @@ describe.each([
           url: path.join(directory, "gone.git"),
           ref: upstream.feature,
           pin: "refs/sessions/again",
+          history: "none",
         }),
       ).toEqual({ commit: upstream.feature });
-      // So is a commit of the project's own main, and one the remote
-      // vouches for though no ref of the mirror holds it yet.
+      // A commit the repository holds and Work never read is asked of the
+      // remote by its id, and arrives alone: its history ends at it.
       const older = await git(upstream.url, ["rev-parse", "main~2"]);
-      expect(
-        await fetchIntoMirror({
+      await expect(
+        fetchIntoMirror({
           mirrorPath,
           url: path.join(directory, "gone.git"),
           ref: older,
           pin: "refs/sessions/older",
+          history: "none",
+        }),
+      ).rejects.toThrow(/Could not fetch/);
+      expect(
+        await fetchIntoMirror({
+          mirrorPath,
+          url: upstream.url,
+          ref: older,
+          pin: "refs/sessions/older",
+          history: "none",
         }),
       ).toEqual({ commit: older });
+      expect(await git(mirrorPath, ["rev-list", "refs/sessions/older"])).toBe(
+        older,
+      );
       // And a session is not put on a base that is not in what was fetched.
       await expect(
         manager.setSessionBase({
@@ -481,13 +502,16 @@ describe.each([
       await deliver();
       const project = path.join(directory, "one", "projects", TENANT, PROJECT);
       const copy = path.join(project, "dev", `session-${SESSION}`);
-      const before = {
-        main: await git(project, ["rev-parse", "refs/heads/main"]),
-        head: await git(project, ["rev-parse", "HEAD"]),
+      // The project's own copy: empty on a host with an origin (ADR 0371),
+      // and a repository all the same, above the chat's folder.
+      const state = async () => ({
+        head: await fs.readFile(path.join(project, ".git", "HEAD"), "utf8"),
+        refs: await git(project, ["for-each-ref"]),
         status: await git(project, ["status", "--porcelain"]),
-        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
-      };
-      expect(before.main).toBe(upstream.main);
+        files: (await fs.readdir(project)).sort(),
+      });
+      const before = await state();
+      expect(before.refs).toBe("");
       // The chat's folder outlives its repository: a removal that stopped
       // half way. It sits inside the project's own copy.
       await fs.rm(path.join(copy, ".git"), { recursive: true, force: true });
@@ -496,12 +520,7 @@ describe.each([
         /not a git repository/i,
       );
       const commit = await deliver();
-      expect({
-        main: await git(project, ["rev-parse", "refs/heads/main"]),
-        head: await git(project, ["rev-parse", "HEAD"]),
-        status: await git(project, ["status", "--porcelain"]),
-        readme: await fs.readFile(path.join(project, "CHANGES.md"), "utf8"),
-      }).toEqual(before);
+      expect(await state()).toEqual(before);
       // The copy was made again, and stands on the branch.
       const again = await manager.openSession({
         tenantId: TENANT,
@@ -616,6 +635,7 @@ describe.each([
             to: base,
             update: "rebase",
             timeoutMs: 250,
+            history: "none",
           }),
         ).rejects.toThrow(/took too long and was stopped/);
       } finally {
@@ -727,10 +747,13 @@ describe.each([
         await expect(
           origin.updateRef({ ref, sha: upstream.main, expected: null }),
         ).rejects.toBeInstanceOf(RefMovedError);
-        const parent = await git(upstream.url, [
-          "rev-parse",
-          `${upstream.main}~1`,
-        ]);
+        // Another commit the origin holds: one written on top of its main.
+        const parent = await origin.writeObject({
+          type: "commit",
+          data: new TextEncoder().encode(
+            `tree ${await git(upstream.url, ["rev-parse", `${upstream.main}^{tree}`])}\nparent ${upstream.main}\nauthor A <a@example.test> 1 +0000\ncommitter A <a@example.test> 1 +0000\n\nAnother\n`,
+          ),
+        });
         await expect(
           origin.updateRef({ ref, sha: parent, expected: parent }),
         ).rejects.toBeInstanceOf(RefMovedError);
@@ -1172,7 +1195,6 @@ describe("Git in a repository Work manages runs with Work's environment, not the
       name: "attached",
       cloneFrom: { url: upstream },
     });
-    expect(await repo.readFile("data.txt")).toBe("data\n");
     await repo.dispose();
     await manager.setSessionBase({
       tenantId: TENANT,
@@ -1188,6 +1210,8 @@ describe("Git in a repository Work manages runs with Work's environment, not the
       projectId: PROJECT,
       sessionId: SESSION,
     });
+    // Checked out in the chat's copy: where a filter would have run.
+    expect(await copy.readFile("data.txt")).toBe("data\n");
     await copy.writeFile("data.txt", "changed\n");
     await copy.commit("Change it", AUTHOR);
     expect((await copy.status()).dirty).toBe(false);
@@ -1382,6 +1406,7 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
           url: upstream,
           ref: "feature",
           pin,
+          history: "none",
         });
         await timed("deliver", () =>
           manager.setSessionBase({ ...args, pin, commit: base }),
@@ -1408,6 +1433,7 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
           url: upstream,
           ref: "main",
           pin: `refs/sessions/${SESSION}-move`,
+          history: "none",
         });
         const moved = await timed("move", () =>
           manager.moveSessionBase({

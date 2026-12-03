@@ -1,10 +1,12 @@
 import fs from "node:fs/promises";
 import { PUBLISHED_REF_PREFIX } from "@catamorphic/workflow/project-layout";
 import { objectContent, objectHeader } from "./git-objects.js";
+import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
 import {
   hasLocalGit,
   nativeGit,
   nativeGitBytes,
+  objectsDirectory,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
@@ -158,7 +160,30 @@ class CheckoutOrigin implements OriginRepo {
       repoPath: this.root,
       ref: this.publicationRef(ref),
       maxCount: maxCount ?? 50,
+      boundary: await this.boundary(),
     });
+  }
+
+  /** A folder its person cloned without history ends where they cut it. */
+  private async boundary(): Promise<ReadonlySet<string>> {
+    return readBoundary(
+      boundaryFileBeside(await objectsDirectory(this.root)),
+    ).catch(() => new Set<string>());
+  }
+
+  async isBoundary(commit: string): Promise<boolean> {
+    return (await this.boundary()).has(commit);
+  }
+
+  /** A person's folder follows nothing: its history is its own record. */
+  async recordMain(): Promise<void> {}
+
+  async wasMain(): Promise<boolean> {
+    return false;
+  }
+
+  async mainHistories(): Promise<string[]> {
+    return [];
   }
 
   /** The checkout is its own origin: another repository's commits are copied in. */
@@ -166,15 +191,25 @@ class CheckoutOrigin implements OriginRepo {
     await this.copy({ from: input.repoPath, to: this.root, ...input });
   }
 
-  /** A person's folder never lends its objects: what is asked for is copied. */
+  /**
+   * A person's folder never lends its objects: what is asked for is copied.
+   * A folder its person cloned without history gives the copy that
+   * boundary; nothing ever ends the folder's own history.
+   */
   async send(input: { repoPath: string; commit: string }): Promise<void> {
-    await this.copy({ from: this.root, to: input.repoPath, ...input });
+    await this.copy({
+      from: this.root,
+      to: input.repoPath,
+      commit: input.commit,
+      boundary: true,
+    });
   }
 
   private async copy(input: {
     from: string;
     to: string;
     commit: string;
+    boundary?: boolean;
   }): Promise<void> {
     const [from, to] = await Promise.all([
       fs.realpath(input.from),
@@ -191,6 +226,7 @@ class CheckoutOrigin implements OriginRepo {
         "--quiet",
         "--no-tags",
         "--no-write-fetch-head",
+        ...(input.boundary ? ["--update-shallow"] : []),
         "--end-of-options",
         from,
         input.commit,

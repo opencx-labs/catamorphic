@@ -9,6 +9,11 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  addBoundary,
+  boundaryFileBeside,
+  readBoundary,
+} from "./history-boundary.js";
+import {
   initManagedRepository,
   nativeGit,
   nativeGitBytes,
@@ -308,6 +313,12 @@ export class ReceivedPack {
           path.join(directory, "objects", "info", "alternates"),
           `${objects}\n`,
         );
+        // Borrowed objects come without where the copy's history ends
+        // (ADR 0371): the walks below read that history.
+        await addBoundary({
+          file: path.join(directory, "shallow"),
+          commits: await readBoundary(boundaryFileBeside(objects)),
+        });
       }
       return new ReceivedPack(
         directory,

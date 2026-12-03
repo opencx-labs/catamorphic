@@ -9,6 +9,11 @@ import {
   writeLooseObject,
 } from "./git-objects.js";
 import {
+  FOLLOWED_REF_PREFIX,
+  HISTORY_REF_PREFIX,
+  readBoundary,
+} from "./history-boundary.js";
+import {
   borrowObjects,
   gitErrorText,
   initManagedRepository,
@@ -273,13 +278,55 @@ export class FsOriginRepo implements OriginRepo {
 
   async log(ref: string, maxCount = 50): Promise<CommitInfo[]> {
     assertResolvableRef(ref);
-    return nativeLog({ repoPath: this.gitdir, ref, maxCount });
+    return nativeLog({
+      repoPath: this.gitdir,
+      ref,
+      maxCount,
+      boundary: await this.boundary(),
+    });
+  }
+
+  /** The repository's own `shallow` file: where Git ends its history. */
+  private boundary(): Promise<ReadonlySet<string>> {
+    return readBoundary(path.join(this.gitdir, "shallow"));
+  }
+
+  async isBoundary(commit: string): Promise<boolean> {
+    return (await this.boundary()).has(commit);
+  }
+
+  async recordMain(input: {
+    commit: string;
+    history?: boolean;
+  }): Promise<void> {
+    assertObjectId(input.commit);
+    for (const prefix of [
+      FOLLOWED_REF_PREFIX,
+      ...(input.history ? [HISTORY_REF_PREFIX] : []),
+    ])
+      await this.updateRef({
+        ref: `${prefix}${input.commit}`,
+        sha: input.commit,
+      });
+  }
+
+  async wasMain(commit: string): Promise<boolean> {
+    if (!isObjectId(commit)) return false;
+    return (
+      (await this.resolveRef(`${FOLLOWED_REF_PREFIX}${commit}`)) === commit
+    );
+  }
+
+  async mainHistories(): Promise<string[]> {
+    return (await this.listRefs(HISTORY_REF_PREFIX)).map((entry) => entry.sha);
   }
 
   /**
    * Take `commit` and what it reaches from the repository at `repoPath`.
    * Git negotiates against every ref this origin holds, so only what it
-   * lacks travels, as one pack.
+   * lacks travels, as one pack. Where that repository's history ends at a
+   * boundary, Git ends this one's there too (`--update-shallow`), leaving
+   * alone every commit this origin's refs already reach with its parents.
    */
   async receive(input: { repoPath: string; commit: string }): Promise<void> {
     assertObjectId(input.commit);
@@ -304,6 +351,7 @@ export class FsOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--update-shallow",
             "--end-of-options",
             input.repoPath,
             input.commit,
@@ -345,6 +393,7 @@ export class FsOriginRepo implements OriginRepo {
           await borrowObjects({
             repoPath: input.repoPath,
             objects: path.join(await fs.realpath(this.gitdir), "objects"),
+            commits: [input.commit],
           });
           return;
         }
@@ -357,6 +406,7 @@ export class FsOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--update-shallow",
             "--end-of-options",
             this.gitdir,
             input.commit,

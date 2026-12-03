@@ -94,6 +94,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/42/head",
       pin,
+      history: "whole",
     });
     expect(fetched.commit).toBe(head);
 
@@ -140,6 +141,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/42/head",
       pin,
+      history: "whole",
     });
     expect(refetched.commit).toBe(next);
     expect(
@@ -178,6 +180,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/7/head",
       pin,
+      history: "whole",
     });
     await manager.setSessionBase({ ...args, pin, commit: first });
     const copy = await manager.openSession(args);
@@ -197,6 +200,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/7/head",
       pin,
+      history: "whole",
     });
     const rebased = await manager.moveSessionBase({
       ...args,
@@ -227,6 +231,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/7/head",
       pin,
+      history: "whole",
     });
     const before = await manager.openSession(args);
     const headBefore = await before.resolveRef("HEAD");

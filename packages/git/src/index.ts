@@ -1,5 +1,12 @@
 export { CheckoutRemoteBackend } from "./checkout-remote-backend.js";
 export { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
+export {
+  type FollowOutcome,
+  followRemoteBranch,
+  remoteBranchTip,
+  remoteDefaultBranch,
+  remoteServesCommit,
+} from "./follow.js";
 export { FsBackend } from "./fs-backend.js";
 export { FsOriginRepo, FsRemoteBackend } from "./fs-remote-backend.js";
 export { OBJECT_MAX_BYTES, ObjectTooLargeError } from "./git-objects.js";
@@ -63,6 +70,7 @@ export {
   DraftIgnoredPathError,
   DraftPathError,
   GitObjectCache,
+  isPublishedCommit,
 } from "./origin-objects.js";
 export {
   ensurePersonalFilesExcluded,
@@ -113,6 +121,7 @@ export {
   serveCheckout,
 } from "./workspace-checkout.js";
 export {
+  type BaseHistory,
   type BaseMoveOutcome,
   buildSeedPack,
   copyFromMirror,

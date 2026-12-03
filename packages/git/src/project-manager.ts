@@ -5,8 +5,8 @@ import { getTracer, withSpan } from "@catamorphic/otel";
 import {
   PROJECT_GITIGNORE_PATH,
   PROJECT_MANIFEST_PATH,
-  publishedRef,
 } from "@catamorphic/workflow/project-layout";
+import { followRemoteBranch, remoteDefaultBranch } from "./follow.js";
 import { FsBackend } from "./fs-backend.js";
 import { closeObjectReaders } from "./git-objects.js";
 import { fetchRemote, push } from "./git-sync.js";
@@ -20,7 +20,7 @@ import {
   type ProjectDraft,
   publishFilesToOrigin,
 } from "./origin-draft.js";
-import { GitObjectCache } from "./origin-objects.js";
+import { GitObjectCache, isPublishedCommit } from "./origin-objects.js";
 import { assertObjectId, revisionThenPaths } from "./ref-names.js";
 import {
   currentSessionWork,
@@ -37,6 +37,7 @@ import type {
   StorageBackend,
 } from "./types.js";
 import {
+  type BaseHistory,
   type BaseMoveOutcome,
   copyFromMirror,
   moveCheckoutBase,
@@ -698,6 +699,18 @@ export class ProjectManager {
   }
 
   /**
+   * How much of a base's past a copy of this project is given (ADR 0371):
+   * none where Work manages every copy and the code host keeps the
+   * history; all of it for a project in a person's own folder.
+   */
+  async baseHistory(args: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<BaseHistory> {
+    return (await this.localPath(args)) ? "whole" : "none";
+  }
+
+  /**
    * Make sure a session's copy holds its base commit: from the project
    * mirror where `pin` names it there, else from the project's own `main`.
    */
@@ -709,6 +722,7 @@ export class ProjectManager {
     commit: string;
   }): Promise<void> {
     const { repo } = args;
+    const managed = repo instanceof NativeProjectRepo && repo.managed;
     if (args.pin) {
       const mirrorPath = this.mirrorPath(args);
       if (!mirrorPath) throw new Error("This host keeps no project mirror");
@@ -717,7 +731,35 @@ export class ProjectManager {
         pin: args.pin,
         repoPath: repo.repoPath,
         into: "refs/work/base",
+        history: await this.baseHistory(args),
       });
+    } else if (this.remote && managed) {
+      // The project's own published commit: `main` as it is, or a commit
+      // it stood on (ADR 0371). The origin also holds other chats'
+      // checkpoints and members' drafts, and none of those is a base.
+      const objects = this.objects;
+      await this.remote.withOrigin(
+        args.tenantId,
+        args.projectId,
+        async (origin) => {
+          if (
+            !(await isPublishedCommit({
+              origin,
+              commit: args.commit,
+              cache: objects,
+            }))
+          )
+            throw new Error(
+              `The workspace's base ${args.commit.slice(0, 12)} is not in the project's history on this host`,
+            );
+          await origin.send({
+            repoPath: repo.repoPath,
+            commit: args.commit,
+            borrow: true,
+          });
+        },
+      );
+      return;
     } else if (this.remote) {
       await fetchRemote({
         dev: repo,
@@ -725,7 +767,6 @@ export class ProjectManager {
         tenantId: args.tenantId,
         projectId: args.projectId,
         remoteBranch: "main",
-        borrow: true,
       });
     } else {
       const main = await this.open(args.tenantId, args.projectId);
@@ -747,14 +788,7 @@ export class ProjectManager {
     // in the copy: a copy Work manages borrows its origin's objects, where
     // other chats' checkpoints and members' drafts are too (ADR 0356). A
     // person's own folder borrows nothing, and stands where they put it.
-    const managed = repo instanceof NativeProjectRepo && repo.managed;
-    const within = args.pin
-      ? "refs/work/base"
-      : managed && this.remote
-        ? publishedRef("main")
-        : managed
-          ? "refs/work/base"
-          : undefined;
+    const within = args.pin || managed ? "refs/work/base" : undefined;
     await nativeGit(
       repo.repoPath,
       within
@@ -929,6 +963,7 @@ export class ProjectManager {
           from: args.from,
           to: args.to,
           update: args.update,
+          history: await this.baseHistory(args),
         });
         if (outcome.status === "moved") {
           const tip = outcome.head;
@@ -1116,8 +1151,6 @@ export class ProjectManager {
     if (opts?.cloneFrom) {
       const { cloneFrom } = opts;
       const remote = this.remote;
-      // Attaching a repository: its history arrives as packs and is
-      // published to the origin as packs, whatever its size (ADR 0356).
       return withSpan(
         {
           tracer,
@@ -1128,6 +1161,37 @@ export class ProjectManager {
           },
         },
         async () => {
+          // A project with an origin of Work's own takes one commit of the
+          // repository into it (ADR 0371): the tip of the branch, with no
+          // history, no clone and no working tree. Everything on such a
+          // host reads the origin, so the project's own copy stays empty.
+          if (remote && !local) {
+            await remote.initRemote(tenantId, projectId);
+            const branch =
+              cloneFrom.branch ?? (await remoteDefaultBranch(cloneFrom));
+            const attached = branch
+              ? await followRemoteBranch({
+                  remote,
+                  tenantId,
+                  projectId,
+                  url: cloneFrom.url,
+                  ...(cloneFrom.credentials
+                    ? { credentials: cloneFrom.credentials }
+                    : {}),
+                  branch,
+                })
+              : null;
+            if (attached?.status !== "moved")
+              throw new Error(
+                `Remote '${cloneFrom.url}' has no commits to clone`,
+              );
+            return new NativeProjectRepo(projectId, repoPath, async () => {}, {
+              managed: true,
+            });
+          }
+          // A person's own folder is an ordinary clone. A copy on a host
+          // with no origin is the only place the project lives, and what
+          // syncs it (ADR 0044) merges histories: it keeps the branch whole.
           await cloneFromRemote({
             repoPath,
             managed: !local,
@@ -1135,23 +1199,9 @@ export class ProjectManager {
             credentials: cloneFrom.credentials,
             branch: cloneFrom.branch,
           });
-          const repo = new NativeProjectRepo(
-            projectId,
-            repoPath,
-            async () => {},
-            { managed: !local },
-          );
-          if (remote && !local) {
-            await remote.initRemote(tenantId, projectId);
-            await push({
-              dev: repo,
-              remote,
-              tenantId,
-              projectId,
-              remoteBranch: "main",
-            });
-          }
-          return repo;
+          return new NativeProjectRepo(projectId, repoPath, async () => {}, {
+            managed: !local,
+          });
         },
       );
     }

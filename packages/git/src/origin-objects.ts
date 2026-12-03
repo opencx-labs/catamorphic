@@ -7,7 +7,7 @@ import {
 } from "./git-object-codec.js";
 import { ObjectTooLargeError } from "./git-objects.js";
 import { isPersonalFile } from "./personal-files.js";
-import type { ConflictEntry, OriginRepo } from "./types.js";
+import type { CommitInfo, ConflictEntry, OriginRepo } from "./types.js";
 
 /**
  * Object-level reads and writes against a project's origin, with no working
@@ -106,8 +106,22 @@ export class GitObjectCache {
     { type: GitObjectType; data: Uint8Array }
   >();
   private bytes = 0;
+  /**
+   * Whether a commit is where its origin's recorded history ends. Decided
+   * when the commit first arrives and never changed, so an answer keeps.
+   */
+  private readonly ends = new Map<string, boolean>();
 
   constructor(private readonly maxBytes = 64 * 1024 * 1024) {}
+
+  boundary(key: string): boolean | undefined {
+    return this.ends.get(key);
+  }
+
+  setBoundary(key: string, value: boolean): void {
+    if (this.ends.size >= 100_000) this.ends.clear();
+    this.ends.set(key, value);
+  }
 
   get(key: string): { type: GitObjectType; data: Uint8Array } | undefined {
     const entry = this.entries.get(key);
@@ -260,6 +274,16 @@ export interface TreeDifference {
   after: TreeFile | null;
 }
 
+/**
+ * A commit as its origin recorded it: one recorded as a snapshot (ADR
+ * 0371) has no parents here, whatever its own text names, because they
+ * were never copied. Every walk of a history ends there by itself.
+ */
+export interface RecordedCommit extends ParsedCommit {
+  /** The parents the commit names were not copied. */
+  historyEnds: boolean;
+}
+
 /** Reads and writes of one origin's objects through a shared cache. */
 export class OriginObjects {
   constructor(
@@ -307,10 +331,21 @@ export class OriginObjects {
     );
   }
 
-  async commit(oid: string): Promise<ParsedCommit> {
+  async commit(oid: string): Promise<RecordedCommit> {
     const object = await this.read(oid);
     if (object.type !== "commit") throw new Error(`${oid} is not a commit`);
-    return parseCommit(object.data);
+    const parsed = parseCommit(object.data);
+    // A commit with no parents ends its history without being asked.
+    if (parsed.parents.length === 0) return { ...parsed, historyEnds: false };
+    const key = `${this.origin.gitdir}\0${oid}`;
+    let ends = this.cache.boundary(key);
+    if (ends === undefined) {
+      ends = await this.origin.isBoundary(oid);
+      this.cache.setBoundary(key, ends);
+    }
+    return ends
+      ? { ...parsed, parents: [], historyEnds: true }
+      : { ...parsed, historyEnds: false };
   }
 
   async tree(oid: string): Promise<TreeEntry[]> {
@@ -605,7 +640,8 @@ export class OriginObjects {
    * shared history is left, so the cost follows the divergence, not the
    * project's age. The meeting point is a common ancestor that no other
    * common ancestor descends from (the best merge base), chosen by the
-   * commit graph.
+   * commit graph. Histories that end at a boundary before they meet have
+   * no meeting point here (`base: null`): what they share was not copied.
    */
   async compare(
     left: string,
@@ -672,13 +708,13 @@ export class OriginObjects {
     return { base: best[0] ?? null, ahead, behind };
   }
 
-  /** Commits reachable from `tip`, newest first. */
   /**
    * Whether commit `sha` is one of `tips` or reachable from them. Walks
    * newest first and stops at commits clearly older than `sha` (a day of
    * clock skew allowed) or after `limit` commits, so a lookup costs the
    * history since that commit, not the project's age. Anything it cannot
-   * prove reachable answers false.
+   * prove reachable answers false, and so does a commit that lies beyond
+   * where the recorded history ends: not known to be reachable.
    */
   async isReachable(input: {
     sha: string;
@@ -710,25 +746,14 @@ export class OriginObjects {
     return false;
   }
 
-  async log(
-    tip: string,
-    maxCount: number,
-  ): Promise<
-    Array<{
-      sha: string;
-      message: string;
-      author: { name: string; email: string };
-      timestamp: number;
-    }>
-  > {
+  /**
+   * Commits reachable from `tip`, newest first. A commit recorded as a
+   * snapshot is the last of its line and says so (`historyEnds`).
+   */
+  async log(tip: string, maxCount: number): Promise<CommitInfo[]> {
     const seen = new Set<string>();
-    const queue: Array<{ sha: string; commit: ParsedCommit }> = [];
-    const out: Array<{
-      sha: string;
-      message: string;
-      author: { name: string; email: string };
-      timestamp: number;
-    }> = [];
+    const queue: Array<{ sha: string; commit: RecordedCommit }> = [];
+    const out: CommitInfo[] = [];
     const enqueue = async (sha: string) => {
       if (seen.has(sha)) return;
       seen.add(sha);
@@ -749,11 +774,40 @@ export class OriginObjects {
           email: next.commit.author.email,
         },
         timestamp: next.commit.author.timestamp,
+        ...(next.commit.historyEnds ? { historyEnds: true } : {}),
       });
       for (const parent of next.commit.parents) await enqueue(parent);
     }
     return out;
   }
+}
+
+/**
+ * Whether `commit` is, or was, the project's published `main` (ADR 0371):
+ * `main` as it is now, a commit `main` stood on while it followed a code
+ * host, or a commit their recorded histories reach. The origin holds much
+ * else that can be read by id (other chats' checkpoints, members' drafts,
+ * the heads of pull requests chats started from); none of it is published,
+ * and none of it answers true here. Reachability ends where the recorded
+ * history does: a commit beyond it is not known to be published.
+ */
+export async function isPublishedCommit(input: {
+  origin: OriginRepo;
+  commit: string;
+  cache?: GitObjectCache;
+}): Promise<boolean> {
+  const { origin, commit } = input;
+  if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(commit)) return false;
+  const main = await origin.resolveRef("refs/heads/main");
+  if (main === commit || (await origin.wasMain(commit))) return true;
+  const tips = [...(main ? [main] : []), ...(await origin.mainHistories())];
+  return (
+    tips.length > 0 &&
+    new OriginObjects(origin, input.cache ?? new GitObjectCache()).isReachable({
+      sha: commit,
+      tips,
+    })
+  );
 }
 
 /**
