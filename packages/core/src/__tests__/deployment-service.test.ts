@@ -3,11 +3,13 @@ import fs from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import {
+  CheckoutRemoteBackend,
   DraftRefNotAllowedError,
   FsBackend,
   FsRemoteBackend,
   InMemoryObjectStore,
   InvalidRefNameError,
+  nativeGit,
   ObjectRemoteBackend,
   OriginDraftRepo,
   ProjectManager,
@@ -427,3 +429,87 @@ for (const [label, makeOrigin] of [
       expect(commits[0]?.message).toBe("Hello\n");
     });
   });
+
+/**
+ * The deploy refuses a project that follows a repository (ADRs 0170, 0371).
+ * That is a project on a server, whose draft is a ref in its origin. A
+ * person's own checkout of the same repository publishes the commit they
+ * recorded, as it always did.
+ */
+describe("DeploymentService on a repository that existed before Work", () => {
+  let tmpDir: string;
+  const followed = async () => "https://github.com/acme/company.git";
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-deploy-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("refuses a server project, and says where its program is published from", async () => {
+    const manager = new ProjectManager(
+      new FsBackend(path.join(tmpDir, "copies")),
+      new FsRemoteBackend(path.join(tmpDir, "origin")),
+    );
+    await (await manager.create(TENANT, PROJECT, { name: "server" })).dispose();
+    const before = await manager.mainCommit({
+      tenantId: TENANT,
+      projectId: PROJECT,
+    });
+    await expect(
+      new DeploymentService(manager, undefined, followed).deploy(
+        TENANT,
+        PROJECT,
+        ALICE,
+        { message: "Onto main", files: { "direct.md": "direct\n" } },
+      ),
+    ).rejects.toThrow(
+      "This project's program is published from https://github.com/acme/company.git. Open a pull request there, or propose the change.",
+    );
+    expect(
+      await manager.mainCommit({ tenantId: TENANT, projectId: PROJECT }),
+    ).toBe(before);
+  });
+
+  it("a local folder still deploys", async () => {
+    const root = path.join(tmpDir, "checkout");
+    await fs.mkdir(root);
+    const git = (args: string[]) => nativeGit(root, args);
+    await git(["init", "--quiet", "--initial-branch=main"]);
+    await fs.writeFile(path.join(root, "README.md"), "mine\n");
+    await git(["add", "-A"]);
+    await git([
+      "-c",
+      "user.name=Person",
+      "-c",
+      "user.email=person@example.test",
+      "commit",
+      "--quiet",
+      "-m",
+      "Recorded by the person",
+    ]);
+    const recorded = (await git(["rev-parse", "HEAD"])).trim();
+    const resolver = async () => root;
+    const manager = new ProjectManager(
+      new FsBackend(path.join(tmpDir, "internal"), resolver),
+      new CheckoutRemoteBackend(
+        resolver,
+        new FsRemoteBackend(path.join(tmpDir, "origins")),
+      ),
+      resolver,
+    );
+    await manager.create(TENANT, PROJECT, {
+      rootPath: root,
+      importExisting: true,
+    });
+    // Asked or not, the lookup decides nothing for a person's folder.
+    const result = await new DeploymentService(
+      manager,
+      undefined,
+      followed,
+    ).deploy(TENANT, PROJECT, ALICE);
+    expect(result).toMatchObject({ status: "deployed", commitSha: recorded });
+  });
+});

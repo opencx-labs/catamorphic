@@ -406,7 +406,7 @@ export class ReceivedPack {
           .filter(Boolean);
       } catch {
         throw new WorkspaceSaveError(
-          "the branch's commits build on history that did not arrive with them; fetch that history (git fetch --unshallow) or go back to a branch that starts from this workspace's base",
+          "the branch's commits build on history that did not arrive with them. A save keeps commits that stand on this workspace's base: rebase the branch onto the base (git rebase --onto <base> <where the branch started>), or go back to a branch that starts from it",
         );
       }
     };

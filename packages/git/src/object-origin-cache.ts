@@ -494,9 +494,10 @@ export class ObjectOriginCache {
     pack: string;
     tip?: string;
   }): Promise<void> {
-    // A ref at the history a pack brought: a repository that borrows from
-    // this cache then tells a remote it already has it, and is sent only
-    // what is new.
+    // A ref at what a pack brought, so that Git here keeps it. It tells
+    // no borrower anything: a repository that borrows from this cache
+    // knows only its own refs (ADR 0371), and names what it already has
+    // to a remote with a ref of its own.
     if (input.tip)
       await nativeGit(input.directory, [
         "update-ref",
