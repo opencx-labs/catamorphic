@@ -212,6 +212,16 @@ type FillRow = {
   restored_from: string | null;
 };
 
+/**
+ * A fill one pass claimed, and the Allocations earlier attempts of it
+ * still held, released with the claim: their sandboxes are removed once
+ * this attempt knows its machine.
+ */
+interface ClaimedFill {
+  fill: FillRow;
+  earlier: Array<{ id: string; sandboxProviderId: string | null }>;
+}
+
 /** The fill ids a request row keeps. */
 function idsOf(value: unknown): string[] {
   return Array.isArray(value)
@@ -554,10 +564,13 @@ export class CacheFillsService {
     await this.reclaimHelpers();
     await this.deps.archives?.sweep().catch(() => {});
     const claimed = await this.claim();
-    for (const fill of claimed) {
-      const run = this.run(fill)
+    for (const attempt of claimed) {
+      const run = this.run(attempt)
         .catch((error: unknown) =>
-          console.warn(`[catamorphic] Cache fill ${fill.id} failed`, error),
+          console.warn(
+            `[catamorphic] Cache fill ${attempt.fill.id} failed`,
+            error,
+          ),
         )
         .finally(() => this.running.delete(run));
       this.running.add(run);
@@ -732,9 +745,13 @@ export class CacheFillsService {
    * Claim due fills: queued ones whose machine runs no fill of that cache,
    * and running ones whose replica stopped renewing (tried again with a
    * new generation, up to {@link CACHE_FILL_ATTEMPTS}). Each claimed fill
-   * gets a new generation, so no attempt writes into another's volume.
+   * gets a new generation, so no attempt writes into another's volume, and
+   * gives back in the same transaction whatever an earlier attempt of it
+   * still holds (ADR 0366): the claim and the release are one step, so a
+   * run that lost its claim never has its successor's Allocation released
+   * under it, and nothing of a dead attempt keeps the room this one needs.
    */
-  private async claim(): Promise<FillRow[]> {
+  private async claim(): Promise<ClaimedFill[]> {
     return this.deps.db.transaction().execute(async (trx) => {
       const due = await trx
         .selectFrom("environment_cache_fills as fill")
@@ -779,7 +796,7 @@ export class CacheFillsService {
         .forUpdate()
         .skipLocked()
         .execute();
-      const claimed: FillRow[] = [];
+      const claimed: ClaimedFill[] = [];
       for (const row of due) {
         if (row.attempts >= CACHE_FILL_ATTEMPTS) {
           // What its last attempt left on the machine goes too: the
@@ -819,14 +836,20 @@ export class CacheFillsService {
           .where("id", "=", row.id)
           .returningAll()
           .executeTakeFirstOrThrow();
-        claimed.push(updated);
+        const earlier = await this.deps.executionAllocations.releaseRooted({
+          tenantId: row.tenant_id,
+          rootWorkloadId: row.id,
+          transaction: trx,
+        });
+        claimed.push({ fill: updated, earlier });
       }
       return claimed;
     });
   }
 
   /** Run one claimed fill to its end. */
-  private async run(fill: FillRow): Promise<void> {
+  private async run(claimed: ClaimedFill): Promise<void> {
+    const { fill } = claimed;
     const generation = Number(fill.generation);
     const mine = () =>
       this.deps.db
@@ -889,6 +912,7 @@ export class CacheFillsService {
         async () => {
           const outcome = await this.fill({
             fill,
+            earlier: claimed.earlier,
             generation,
             signal: lost.signal,
             onSecrets: (values) => {
@@ -966,6 +990,8 @@ export class CacheFillsService {
    */
   private async fill(args: {
     fill: FillRow;
+    /** What its claim released of earlier attempts, to remove there. */
+    earlier: ClaimedFill["earlier"];
     generation: number;
     signal: AbortSignal;
     onSecrets: (values: Record<string, string>) => void;
@@ -975,14 +1001,6 @@ export class CacheFillsService {
       tenantId: fill.tenant_id,
       projectId: fill.project_id,
       environment: fill.environment_name,
-    });
-    // A run an earlier replica left gives back what it holds before
-    // anything here can fail or wait (ADR 0366): its Allocation would
-    // otherwise keep the room this attempt needs, and outlive a fill that
-    // ends before it reaches its machine. Its guard stops that run.
-    const earlier = await this.deps.executionAllocations.releaseRooted({
-      tenantId: fill.tenant_id,
-      rootWorkloadId: fill.id,
     });
     // The revision it fills from, and the cache as that revision declares
     // it: command, size, path, and the setup's network and secrets.
@@ -1056,7 +1074,11 @@ export class CacheFillsService {
       generation: args.generation,
     });
     // The sandbox an earlier run left: what it wrote goes, then it does.
-    await this.removeEarlier({ earlier, machine, path: cache.path });
+    await this.removeEarlier({
+      earlier: args.earlier,
+      machine,
+      path: cache.path,
+    });
     const sandboxPolicy = admission.sandbox;
     // The revision's own setup network, which the sandbox is widened to
     // for the fill command alone (ADR 0366).
@@ -1602,8 +1624,8 @@ export class CacheFillsService {
   /**
    * Give back what a fill holds once it is no longer a run's to continue
    * (ADR 0366): failed, published, evicted, or gone. One still queued or
-   * running keeps what it has; its next attempt releases what this one
-   * left before it does anything else.
+   * running keeps what it has; the claim of its next attempt releases what
+   * this one left.
    */
   private async releaseEnded(
     fill: Pick<FillRow, "id" | "tenant_id">,

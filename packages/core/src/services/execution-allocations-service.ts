@@ -1,4 +1,5 @@
 import type { DB } from "@catamorphic/db";
+import { getTracer, withSpan } from "@catamorphic/otel";
 import type {
   EnvironmentBinding,
   EnvironmentLimits,
@@ -35,6 +36,8 @@ import {
   WorkerResourceDefaultsSchema,
   workerUsage,
 } from "./worker-capacity.js";
+
+const tracer = getTracer("@catamorphic/core");
 
 const EgressSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("open") }),
@@ -681,22 +684,35 @@ export class ExecutionAllocationsService {
     reason?: AllocationReleaseReason;
     transaction?: Transaction<DB>;
   }): Promise<Array<{ id: string; sandboxProviderId: string | null }>> {
-    const rows = await (args.transaction ?? this.db)
-      .updateTable("execution_allocations")
-      .set({
-        status: "released",
-        released_at: new Date(),
-        release_reason: args.reason ?? "retired",
-      })
-      .where("tenant_id", "=", args.tenantId)
-      .where("root_workload_id", "=", args.rootWorkloadId)
-      .where("status", "in", ["active", "stopped"])
-      .returning(["id", "sandbox_provider_id"])
-      .execute();
-    return rows.map((row) => ({
-      id: row.id,
-      sandboxProviderId: row.sandbox_provider_id,
-    }));
+    return withSpan(
+      {
+        tracer,
+        name: "execution.allocation.release_rooted",
+        attributes: {
+          "catamorphic.tenant.id": args.tenantId,
+          "catamorphic.workload.id": args.rootWorkloadId,
+        },
+      },
+      async (span) => {
+        const rows = await (args.transaction ?? this.db)
+          .updateTable("execution_allocations")
+          .set({
+            status: "released",
+            released_at: new Date(),
+            release_reason: args.reason ?? "retired",
+          })
+          .where("tenant_id", "=", args.tenantId)
+          .where("root_workload_id", "=", args.rootWorkloadId)
+          .where("status", "in", ["active", "stopped"])
+          .returning(["id", "sandbox_provider_id"])
+          .execute();
+        span.setAttribute("catamorphic.allocation.released", rows.length);
+        return rows.map((row) => ({
+          id: row.id,
+          sandboxProviderId: row.sandbox_provider_id,
+        }));
+      },
+    );
   }
 }
 

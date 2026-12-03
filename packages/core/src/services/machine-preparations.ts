@@ -42,6 +42,15 @@ const SETTLE_LIMIT = 200;
 
 type PreparationRow = Selectable<DB["machine_preparations"]>;
 
+/**
+ * An image step one pass claimed, and the Allocations earlier runs of the
+ * preparation still held, released with the claim.
+ */
+interface ClaimedStep {
+  row: PreparationRow;
+  earlier: Array<{ id: string; sandboxProviderId: string | null }>;
+}
+
 /** A machine's preparation for one Environment (ADR 0360). */
 export interface MachinePreparationState {
   id: string;
@@ -255,11 +264,11 @@ export class MachinePreparationsService {
   async dispatch(): Promise<number> {
     await this.expire();
     const claimed = await this.claim();
-    for (const row of claimed) {
-      const run = this.run(row)
+    for (const step of claimed) {
+      const run = this.run(step)
         .catch((error: unknown) =>
           console.warn(
-            `[catamorphic] Machine preparation ${row.id} failed`,
+            `[catamorphic] Machine preparation ${step.row.id} failed`,
             error,
           ),
         )
@@ -302,8 +311,10 @@ export class MachinePreparationsService {
   /**
    * Claim due image steps: queued preparations, running ones whose replica
    * stopped renewing, and prepared ones whose image was last used long ago.
+   * A claim gives back in the same transaction whatever an earlier run of
+   * the preparation still holds (ADR 0366).
    */
-  private async claim(): Promise<PreparationRow[]> {
+  private async claim(): Promise<ClaimedStep[]> {
     return this.deps.db.transaction().execute(async (trx) => {
       const due = await trx
         .selectFrom("machine_preparations")
@@ -340,7 +351,7 @@ export class MachinePreparationsService {
         .forUpdate()
         .skipLocked()
         .execute();
-      const claimed: PreparationRow[] = [];
+      const claimed: ClaimedStep[] = [];
       for (const row of due) {
         const refresh = row.status === "succeeded";
         if (!refresh && row.attempts >= MACHINE_PREPARATION_ATTEMPTS) {
@@ -366,36 +377,45 @@ export class MachinePreparationsService {
             .execute();
           continue;
         }
-        claimed.push(
-          await trx
-            .updateTable("machine_preparations")
-            .set({
-              ...(refresh
-                ? {}
-                : {
-                    status: "running",
-                    attempts: row.attempts + 1,
-                    started_at: sql<Date>`now()`,
-                  }),
-              claimed_until: sql<Date>`now() + make_interval(secs => ${CLAIM_MS / 1000})`,
-              retry_at: null,
-            })
-            .where("id", "=", row.id)
-            .returningAll()
-            .executeTakeFirstOrThrow(),
-        );
+        const updated = await trx
+          .updateTable("machine_preparations")
+          .set({
+            ...(refresh
+              ? {}
+              : {
+                  status: "running",
+                  attempts: row.attempts + 1,
+                  started_at: sql<Date>`now()`,
+                }),
+            claimed_until: sql<Date>`now() + make_interval(secs => ${CLAIM_MS / 1000})`,
+            retry_at: null,
+          })
+          .where("id", "=", row.id)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+        const earlier = await this.deps.executionAllocations.releaseRooted({
+          tenantId: row.tenant_id,
+          rootWorkloadId: row.id,
+          transaction: trx,
+        });
+        claimed.push({ row: updated, earlier });
       }
       return claimed;
     });
   }
 
   /** Run one claimed image step to its end. */
-  private async run(row: PreparationRow): Promise<void> {
+  private async run(step: ClaimedStep): Promise<void> {
+    const { row } = step;
+    // The row as this run claimed it: an attempt another replica took
+    // over counts on, so a run that stalled neither renews its successor's
+    // claim nor writes over what that run records.
     const mine = () =>
       this.deps.db
         .updateTable("machine_preparations")
         .where("id", "=", row.id)
         .where("status", "=", row.status)
+        .where("attempts", "=", row.attempts)
         .where("claimed_until", "is not", null);
     const lost = new AbortController();
     const renew = setInterval(
@@ -428,7 +448,11 @@ export class MachinePreparationsService {
           },
         },
         async () => {
-          const outcome = await this.image({ row, signal: lost.signal });
+          const outcome = await this.image({
+            row,
+            earlier: step.earlier,
+            signal: lost.signal,
+          });
           lost.signal.throwIfAborted();
           if ("later" in outcome) {
             // Its machine is not there for it now: it waits its turn again.
@@ -473,17 +497,13 @@ export class MachinePreparationsService {
     } finally {
       clearInterval(renew);
       // However this run ended, an image step keeps nothing on its machine
-      // (ADR 0366): its sandbox was only made to bring the image there. A
-      // run whose claim moved leaves that to the run that took it.
-      if (!lost.signal.aborted)
-        await this.deps.executionAllocations
-          .releaseRooted({ tenantId: row.tenant_id, rootWorkloadId: row.id })
-          .catch((error: unknown) =>
-            console.warn(
-              `[catamorphic] Could not release what machine preparation ${row.id} held`,
-              error,
-            ),
-          );
+      // (ADR 0366): its sandbox was only made to bring the image there.
+      await this.releaseEnded(row).catch((error: unknown) =>
+        console.warn(
+          `[catamorphic] Could not release what machine preparation ${row.id} held`,
+          error,
+        ),
+      );
     }
     await this.settle({ id: row.id }).catch(() => {});
   }
@@ -496,6 +516,8 @@ export class MachinePreparationsService {
    */
   private async image(args: {
     row: PreparationRow;
+    /** What its claim released of earlier runs, to remove there. */
+    earlier: ClaimedStep["earlier"];
     signal: AbortSignal;
   }): Promise<{ commit: string; caches: string[] } | { later: string }> {
     const { row, signal } = args;
@@ -504,12 +526,6 @@ export class MachinePreparationsService {
       tenantId: row.tenant_id,
       projectId: row.project_id,
       environment: row.environment_name,
-    });
-    // A run an earlier replica left gives back what it holds before
-    // anything here can fail or wait (ADR 0366).
-    const earlier = await this.deps.executionAllocations.releaseRooted({
-      tenantId: row.tenant_id,
-      rootWorkloadId: row.id,
     });
     const commit = await this.deps.cacheFills.liveRevision({
       tenantId: row.tenant_id,
@@ -560,7 +576,7 @@ export class MachinePreparationsService {
     if (!image) return { commit, caches };
     // The sandbox an earlier run left; the machine's own cleanup destroys
     // a released Allocation's sandbox too.
-    for (const { sandboxProviderId } of earlier)
+    for (const { sandboxProviderId } of args.earlier)
       if (sandboxProviderId)
         await machine.destroySandbox(sandboxProviderId).catch(() => {});
     const policy = admissionPolicy({ admission, connections: [] });
@@ -640,6 +656,27 @@ export class MachinePreparationsService {
         .release({ identity, allocationId: allocation.id, reason: "retired" })
         .catch(() => {});
     }
+  }
+
+  /**
+   * Give back what a preparation holds once no run holds its claim (ADR
+   * 0366): its step ended, however it ended, or the row is gone. While
+   * another run holds the claim, what is rooted at the preparation is that
+   * run's, and is left to it.
+   */
+  private async releaseEnded(
+    row: Pick<PreparationRow, "id" | "tenant_id">,
+  ): Promise<void> {
+    const current = await this.deps.db
+      .selectFrom("machine_preparations")
+      .select("claimed_until")
+      .where("id", "=", row.id)
+      .executeTakeFirst();
+    if (current?.claimed_until) return;
+    await this.deps.executionAllocations.releaseRooted({
+      tenantId: row.tenant_id,
+      rootWorkloadId: row.id,
+    });
   }
 
   /**
