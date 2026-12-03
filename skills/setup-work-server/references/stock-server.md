@@ -314,6 +314,13 @@ here: an automation an older setup script enabled without
 were a member, answers `403` with `"code": "person_required"`, and is
 replaced by disabling it and enabling the workflow for the project.
 
+Run now takes `input` and nothing else (another field is `400`). If a
+published revision moves the automation while the run is starting, Work
+reads the automation and makes the whole check once more, and the run starts
+at the revision it is now at; a script does not need to try again. A workflow
+bound to a machine provisioner's trigger starts only by Work's own dispatch
+and answers `403`.
+
 **List an Environment's caches** (each cache's copies on machines, sizes,
 last use and recent fills with their errors), and the Environments
 themselves:
@@ -324,13 +331,32 @@ GET /api/projects/:projectId/environment-caches
 GET /api/projects/:projectId/environments?workload=workflow
 ```
 
-Also served to setup: `GET /api/projects/:projectId`, `GET
-/api/projects/:projectId/webhooks` and `POST
-/api/projects/:projectId/webhooks/:name/rotate` (the URLs to register with a
-sender), `GET /api/trigger-kinds`, and `GET
-/api/projects/:projectId/published-revisions` (whether a publish went
-live). People and memberships stay on `/_work/operator/users` and
-`/_work/operator/memberships`.
+**What the setup mount serves**, all of it. The list is pinned by
+`packages/fastify-plugin/src/__tests__/setup-mount.test.ts`, and a route
+joins it only by opting in:
+
+| For | Calls under `/api` |
+| --- | --- |
+| Projects | `GET /projects`, `GET /projects/:projectId` |
+| Secrets | `GET /projects/:projectId/secrets`, `PUT` and `DELETE /projects/:projectId/secrets/:name` |
+| Automations | `POST /projects/:projectId/workflow-enablement-preview`; `GET` and `POST /projects/:projectId/workflow-enablements`; `GET …/workflow-enablements/:enablementId`; `POST …/:enablementId/disable`, `/reenable`, `/update-deployment`, `/runs` |
+| Runs | `GET /runs/:runId` |
+| Environments | `GET /projects/:projectId/environments`, `GET /projects/:projectId/environment-caches` |
+| Triggers and webhooks | `GET /trigger-kinds`; `GET /projects/:projectId/webhooks` and `POST /projects/:projectId/webhooks/:name/rotate` (the URLs to register with a sender) |
+| Publishing | `GET /projects/:projectId/published-revisions` (whether a publish went live) |
+
+Not served there, and called on the public API as a member: files, deploy
+and drafts; documents and proposals; apps and plugins; roles and memberships
+(people stay on `/_work/operator/users` and `/_work/operator/memberships`);
+firing a trigger kind; running a workflow as the caller; a member's own
+secret value; and everything that belongs to a person (chats, devices,
+notifications, private state, the MCP endpoints).
+
+How it answers when it refuses: `401` without the credential, on every
+path; `404` with `"code": "not_served"` for a route or path it does not
+serve; `403` with `"code": "person_required"` for an automation that is not
+the project's; `409` with `"reason"` for a suspended or turned-off
+automation.
 
 ## Clients and invitations
 
