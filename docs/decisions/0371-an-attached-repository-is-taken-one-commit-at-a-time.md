@@ -16,11 +16,15 @@ had moved.
 
 ## Decision
 
-**For a project attached to a repository on a code host, the code host is the
-record of its history.** Work's origin holds one snapshot of each commit it
-read, and what Work itself wrote (drafts, session work, checkpoints). Projects
-with no remote, repositories Work created, and a person's own folder keep
-their whole history and work as before.
+**For a project that follows a repository on a code host, the code host is
+the record of its history.** A project follows a repository when it is linked
+to one Work did not create and its copies are Work's to manage: one
+definition, in core (`followedRepository`), asked by the deploy gate, the
+published sync and every place that chooses how much of a base's past a chat
+is given. Work's origin then holds one snapshot of each commit it read, and
+what Work itself wrote (drafts, session work, checkpoints). A project with no
+remote, a repository Work created (its `main` is written and merged here) and
+a person's own folder keep their whole history and work as before.
 
 **Attach and following take the tip of the branch with no history.** The
 commit is fetched (`--depth=1`) into a bare scratch repository that borrows
@@ -58,7 +62,9 @@ fetches, into histories the borrower was never told the end of.
 
 **Nothing treats the boundary as an error.** In-process readers see a
 boundary commit as a commit with no parents, as Git does: a log ends there and
-says so (`historyEnds`), and a commit beyond it is not known to be reachable.
+says so (`historyEnds`, which the commits route carries and the project's
+commit list shows as one line), and a commit beyond it is not known to be
+reachable.
 A draft and a `main` that followed to a later snapshot meet at the `main` the
 draft last stood on. A rebase of a chat's commits needs those commits and the
 new base, and nothing between two bases.
@@ -69,7 +75,11 @@ the origin holds). A later `main` does not reach an earlier one, so this
 record, not ancestry, is what says a commit was published
 (`isPublishedCommit`): a deployment pinned at an earlier commit still reads,
 and the head of a pull request a chat started from, which is a boundary
-commit too, is not mistaken for one.
+commit too, is not mistaken for one. Where a history is held, an origin on
+disk is asked through Git, which is exact; an origin in an object store is
+walked in the server's process, which gives up after 20,000 commits and does
+not look behind a commit authored more than a day before the one it seeks. A
+commit past either limit is refused as a base or a read, never granted.
 
 **Only what changed is stored and sent.** A commit with no parents gives
 Git's plain listing nothing to leave out, so each move would store the whole
@@ -102,10 +112,20 @@ does it).
   repository to a new project reclaims the space.
 - A code host that refuses a commit asked for by id (Git's protocol 0 with
   default settings) cannot vouch for a `main` it was not recorded following,
-  so such an origin written before this change reports `diverged`.
-- Breaking: `OriginRepo` gains `isBoundary`, `recordMain`, `wasMain` and
-  `mainHistories`; `fetchIntoMirror`, `copyFromMirror` and `moveCheckoutBase`
-  take `history`; `DeploymentService.deploy` refuses an attached server
-  project on every surface.
+  so such an origin written before this change reports `diverged` on its
+  first follow. The operator pushes that commit to the code host as any
+  branch, or lets the code host serve a commit by its id; the next pass
+  follows. A code host that could not be asked at all is an error for that
+  pass, not `diverged`.
+- A lock on a repository's `shallow` file that a stopped process left is
+  taken over after a minute, with a log line. Work's own writes and the Git
+  commands that rewrite the file take turns in the process, so a lock found
+  held has no holder there.
+- Breaking: `OriginRepo` gains `isBoundary`, `recordMain`, `wasMain`,
+  `mainHistories` and the optional `isAncestor`; `fetchIntoMirror`,
+  `copyFromMirror`, `moveCheckoutBase` and the project manager's
+  `setSessionBase`, `adoptSessionBase` and `moveSessionBase` take `history`
+  from their caller; `DeploymentService.deploy` refuses a server project
+  that follows a repository on every surface.
 - Not done here: `openEphemeral` still checks out a whole tree for a
   proposal or a session artifact.

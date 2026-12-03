@@ -225,15 +225,25 @@ host where the default branch stands. While that is where the project's
 the new commit, with no history, stores what differs from the commit before,
 and sets `main` to it (ADR 0371). Each move adds the files that changed and
 two small records; nothing removes earlier commits yet. A log of the
-project's `main` is one commit long, and a deployment pinned at an earlier
-commit still reads. If `main` ever holds a commit the code host does not
+project's `main` is one commit long and says that earlier commits are on the
+code host, and a deployment pinned at an earlier commit still reads. Only a
+project attached to a repository that existed before Work is taken this way:
+a repository Work created, and a project with no repository, keep their
+whole history. If `main` ever holds a commit the code host does not
 have (something wrote it on the server), `main` stays where it is: the
 project reports `remoteDivergedAt` and the server logs that it stopped
 receiving updates, until that commit is on the code host (push it as a
 branch and open a pull request).
 
 A project attached before this version keeps the whole history it stored and
-reads as before; from its next move it follows one commit at a time. To give
+reads as before; from its next move it follows one commit at a time. On that
+first move the server has no record that it followed the commit `main` stands
+on, so it asks the code host for that commit by its id. GitHub and GitLab
+answer. A Git server that refuses a commit asked for by id leaves the project
+reporting `remoteDivergedAt` though nothing diverged: push the commit the
+project's `main` stands on to the code host as any branch (the server log
+names it), or allow fetching a commit by id there
+(`uploadpack.allowReachableSHA1InWant`), and the next pass follows. To give
 the space back, attach the repository again as a new project and remove the
 old one: nothing rewrites a stored history in place.
 
