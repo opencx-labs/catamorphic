@@ -60,7 +60,11 @@ ALTER TABLE environment_cache_fills
   ADD COLUMN filled_at timestamptz,
   -- When a sweep last tried to remove the sandboxes this row records, so
   -- rows whose machine cannot be reached do not hold the sweep back.
-  ADD COLUMN swept_at timestamptz;
+  ADD COLUMN swept_at timestamptz,
+  -- The disk the fill holds on its machine while it runs (the cache's
+  -- size): admission counts it beside the Allocations' own reservations
+  -- while the row runs and the work it fills for holds its capacity.
+  ADD COLUMN reserved_mb integer NOT NULL DEFAULT 0 CHECK (reserved_mb >= 0);
 
 UPDATE environment_cache_fills SET filled_at = finished_at
   WHERE status = 'succeeded' AND restored_from IS NULL;

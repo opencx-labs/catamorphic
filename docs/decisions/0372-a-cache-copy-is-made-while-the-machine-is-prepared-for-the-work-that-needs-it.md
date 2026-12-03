@@ -75,11 +75,25 @@ the fill has ended and its sandbox is gone. Each attempt is a row of its
 own, so `abandoned_generations` goes.
 
 **A copy that cannot be made is an optimization lost.** A fill that fails,
-times out, or finds no room on the machine's disk (`diskFits` above the
-full floor, by its recent report; nothing is reserved), and anything else
-that goes wrong making one cache, leaves the work to start without that
-cache: it installs from the network, the attempt says so, and the agent is
-told why. Only the work's own ending fails its preparation. After a fill failed at a revision on a machine, chats and runs there
+times out, or finds no room on the machine's disk, and anything else that
+goes wrong making one cache, leaves the work to start without that cache:
+it installs from the network, the attempt says so, and the agent is told
+why. Only the work's own ending fails its preparation.
+
+**A fill holds the cache's size on its machine while it runs; admission
+counts it.** The fill's row is inserted holding `reserved_mb` (the cache's
+`sizeMb`) only in the transaction that takes the machine's row lock and
+finds that much room above the full floor by the rule admission applies
+(ADR 0336), so a new workspace and a fill never both count on the same
+free space; otherwise the outcome is `no-room` and no fill sandbox is
+made. The machine's usage counts a fill's `reserved_mb` while its row runs
+and the work it fills for still holds its capacity: settling the row
+however it ends gives the room back with no second statement, and a row a
+dead process left holds nothing past its work. The work's own Allocation
+never changes. The operator's inventory of a machine's workspaces shows a
+running fill's room on its workspace as `cacheFillStorageMb`. Not done:
+placement does not prefer a machine with room for the caches a chat's
+machine lacks. After a fill failed at a revision on a machine, chats and runs there
 start without that cache for 30 minutes before one is tried again at that
 revision; a new live revision tries at once. A fill stopped because its
 work ended is no failure. A machine preparation, which is asked for, always

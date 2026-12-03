@@ -752,12 +752,6 @@ export class CacheFillsService {
         : await this.recentFailure({ ...where, commit: plan.live });
     if (failed) return { outcome: "failed", error: failed };
     await this.endLeftovers({ ...where, plan });
-    const sizeMb = plan.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
-    if (!(await this.roomFor({ node: where.node, sizeMb })))
-      return {
-        outcome: "no-room",
-        error: `This machine has no room for the cache's ${sizeMb} MiB above the space Work keeps free on it`,
-      };
     return this.fill({
       plan,
       signal: args.signal,
@@ -845,23 +839,68 @@ export class CacheFillsService {
   }
 
   /**
-   * Whether the machine's disk holds `sizeMb` more above its full floor
-   * (ADR 0336), by its recent report: nothing is reserved for a fill, it
-   * is checked as it starts. A machine with no recent report is not held.
+   * The fill's row, holding the cache's size on its machine (ADR 0372):
+   * inserted only where the machine's disk takes that much more above its
+   * full floor, judged as admission judges a workspace (ADR 0336) and under
+   * the machine's row lock admission takes, so a new workspace and a fill
+   * never both count on the same free space. Admission counts the row's
+   * `reserved_mb` while it runs and its work holds its capacity; settling
+   * the row gives the room back. Undefined when it does not fit.
    */
-  private async roomFor(args: {
-    node: string;
+  private async reserve(args: {
+    plan: FillPlan;
     sizeMb: number;
-  }): Promise<boolean> {
-    const row = await this.deps.db
-      .selectFrom("worker_nodes")
-      .select(["disk", diskFreshSql.as("disk_fresh")])
-      .where("id", "=", args.node)
-      .executeTakeFirst();
-    const disk = row?.disk_fresh ? machineDiskOf(row.disk) : undefined;
-    if (!disk) return true;
-    const usage = await workerUsage({ db: this.deps.db, nodeId: args.node });
-    return diskFits({ usage, resources: { storageMb: args.sizeMb }, disk });
+  }): Promise<(FillRow & { generation: string | null }) | undefined> {
+    const { plan } = args;
+    const { allocation } = plan;
+    const node = allocation.workerNodeId ?? "";
+    return this.deps.db.transaction().execute(async (trx) => {
+      const machine = await trx
+        .selectFrom("worker_nodes")
+        .select(["disk", diskFreshSql.as("disk_fresh")])
+        .where("id", "=", node)
+        .forUpdate()
+        .executeTakeFirst();
+      const disk = machine?.disk_fresh
+        ? machineDiskOf(machine.disk)
+        : undefined;
+      if (
+        disk &&
+        !diskFits({
+          usage: await workerUsage({ db: trx, nodeId: node }),
+          resources: { storageMb: args.sizeMb },
+          disk,
+        })
+      )
+        return undefined;
+      return trx
+        .insertInto("environment_cache_fills")
+        .values({
+          tenant_id: plan.identity.tenantId,
+          project_id: allocation.projectId,
+          environment_name: allocation.environmentName,
+          cache_name: plan.name,
+          worker_node_id: node,
+          commit_sha: plan.live,
+          reason: plan.reason,
+          status: "running",
+          generation: sql<string>`nextval('environment_cache_generations')`,
+          allocation_id: allocation.id,
+          declaration_digest: plan.digest,
+          reserved_mb: args.sizeMb,
+          started_at: sql<Date>`now()`,
+        })
+        .returning([
+          "id",
+          "tenant_id",
+          "project_id",
+          "environment_name",
+          "cache_name",
+          "worker_node_id",
+          "generation",
+        ])
+        .executeTakeFirstOrThrow();
+    });
   }
 
   /** Clear a fill's record of a sandbox once it is destroyed. */
@@ -921,32 +960,13 @@ export class CacheFillsService {
   }): Promise<FillResult> {
     const { plan, signal } = args;
     const { allocation } = plan;
-    const inserted = await this.deps.db
-      .insertInto("environment_cache_fills")
-      .values({
-        tenant_id: plan.identity.tenantId,
-        project_id: allocation.projectId,
-        environment_name: allocation.environmentName,
-        cache_name: plan.name,
-        worker_node_id: allocation.workerNodeId ?? "",
-        commit_sha: plan.live,
-        reason: plan.reason,
-        status: "running",
-        generation: sql<string>`nextval('environment_cache_generations')`,
-        allocation_id: allocation.id,
-        declaration_digest: plan.digest,
-        started_at: sql<Date>`now()`,
-      })
-      .returning([
-        "id",
-        "tenant_id",
-        "project_id",
-        "environment_name",
-        "cache_name",
-        "worker_node_id",
-        "generation",
-      ])
-      .executeTakeFirstOrThrow();
+    const sizeMb = plan.cache.sizeMb ?? DEFAULT_CACHE_SIZE_MB;
+    const inserted = await this.reserve({ plan, sizeMb });
+    if (!inserted)
+      return {
+        outcome: "no-room",
+        error: `This machine has no room for the cache's ${sizeMb} MiB above the space Work keeps free on it`,
+      };
     const generation = Number(inserted.generation);
     const fill: FillRow = inserted;
     let mask = new SecretMask({});

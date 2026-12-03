@@ -1597,24 +1597,11 @@ describe.skipIf(!enabled)(
           expect(listed?.descriptor.resources.storageMb).toBe(
             Math.floor((disk.totalBytes - disk.floorBytes) / MIB),
           );
-          const fillAllocation = await db()
-            .selectFrom("environment_cache_fills as fill")
-            .innerJoin(
-              "execution_allocations as allocation",
-              "allocation.id",
-              "fill.allocation_id",
-            )
-            .select([
-              "allocation.worker_node_id",
-              "allocation.reserved_storage_mb",
-            ])
-            .where("fill.project_id", "=", project.projectId)
-            .where("fill.status", "=", "succeeded")
-            .executeTakeFirstOrThrow();
-          expect(fillAllocation).toEqual({
-            worker_node_id: MACHINE_ID,
-            reserved_storage_mb: REVIEW_CACHE_MB,
-          });
+          // The cache was filled under the first review's own Allocation
+          // (ADR 0372), which kept its own reservation: the fill held the
+          // cache's size on the machine only while it ran, as its row's
+          // room, and holds nothing now. That reservation is proven in
+          // core; this file runs only in CI (it needs gVisor).
           const chatAllocation = await db()
             .selectFrom("agent_sessions")
             .innerJoin(
@@ -1623,9 +1610,9 @@ describe.skipIf(!enabled)(
               "agent_sessions.allocation_id",
             )
             .select([
+              "allocation.id",
               "allocation.worker_node_id",
               "allocation.reserved_storage_mb",
-              "allocation.status",
             ])
             .where("agent_sessions.project_id", "=", project.projectId)
             .where("agent_sessions.chat_key", "=", project.chatKey)
@@ -1634,6 +1621,51 @@ describe.skipIf(!enabled)(
             worker_node_id: MACHINE_ID,
             reserved_storage_mb: 0,
           });
+          const fills = await db()
+            .selectFrom("environment_cache_fills")
+            .select([
+              "status",
+              "reason",
+              "allocation_id",
+              "reserved_mb",
+              "worker_node_id",
+            ])
+            .where("project_id", "=", project.projectId)
+            .execute();
+          expect(fills).toEqual([
+            {
+              status: "succeeded",
+              reason: "chat",
+              allocation_id: chatAllocation.id,
+              reserved_mb: REVIEW_CACHE_MB,
+              worker_node_id: MACHINE_ID,
+            },
+          ]);
+          // Nothing running holds room any more, and the first review's
+          // attempt says it filled the cache.
+          const phases = (
+            await db()
+              .selectFrom("agent_turn_attempts as attempt")
+              .innerJoin(
+                "agent_sessions as chat",
+                "chat.id",
+                "attempt.session_id",
+              )
+              .select("attempt.phases")
+              .where("chat.project_id", "=", project.projectId)
+              .where("chat.chat_key", "=", project.chatKey)
+              .execute()
+          ).flatMap((row) => (Array.isArray(row.phases) ? row.phases : []));
+          const cacheFills = phases.filter(
+            (phase) =>
+              typeof phase === "object" &&
+              phase !== null &&
+              "phase" in phase &&
+              phase.phase === "cache.fill",
+          );
+          expect(cacheFills).toEqual([
+            expect.objectContaining({ cache: "pnpm", outcome: "filled" }),
+          ]);
         },
         30 * MINUTES,
       );

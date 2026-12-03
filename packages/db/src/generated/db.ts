@@ -610,6 +610,7 @@ export interface EnvironmentCacheFills {
   last_used_at: Timestamp | null;
   project_id: string;
   reason: string;
+  reserved_mb: Generated<number>;
   restored_from: string | null;
   sandbox_creation_started: Generated<boolean>;
   sandbox_id: string | null;

@@ -51,6 +51,10 @@ import type {
   AttemptPhaseName,
   PhaseTimer,
 } from "../services/sessions/attempt-phases.js";
+import {
+  EnvironmentCapacityError,
+  workerUsage,
+} from "../services/worker-capacity.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
 
 /**
@@ -1780,6 +1784,185 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       .execute();
     await fills.dispatch();
     expect(await rowsOf(lease.id)).toHaveLength(1);
+  });
+
+  /** Report a fresh disk for a machine: `budgetMb` above its floor. */
+  const reportDisk = (node: string, budgetMb: number) => {
+    const gib = 1024 ** 3;
+    const total = 20 * gib;
+    return db!
+      .updateTable("worker_nodes")
+      .set({
+        disk: JSON.stringify({
+          path: "/",
+          totalBytes: total,
+          freeBytes: total,
+          floorBytes: total - budgetMb * 1024 ** 2,
+          criticalBytes: gib,
+          measuredAt: new Date().toISOString(),
+        }),
+      })
+      .where("id", "=", node)
+      .execute();
+  };
+  const storageOn = async (node: string) =>
+    (await workerUsage({ db: db!, nodeId: node })).storageMb;
+  /** An Allocation of the review Environment that reserves `storageMb`. */
+  const reserving = async (node: string, storageMb: number) => {
+    const { policy } = await admitted(node);
+    return allocations().create({
+      identity: ada,
+      projectId,
+      environmentName: "review",
+      workloadKind: "agent",
+      rootWorkloadId: randomUUID(),
+      workerNodeId: node,
+      policy: {
+        ...policy,
+        requirements: {
+          ...policy.requirements,
+          resources: { ...policy.requirements.resources, storageMb },
+        },
+      },
+    });
+  };
+
+  it("holds the cache's size on its machine while the fill runs, so admission cannot count on the same room (ADR 0372)", async () => {
+    const { lease, fake } = await addMachine("holds");
+    // Ten MiB above the floor: the 4 MiB cache and 8 MiB of a workspace
+    // fit one at a time, never together.
+    await reportDisk(lease.id, 10);
+    const inventory = () =>
+      nodes.workspaces({
+        tenantId,
+        authorityId: "caches-holds",
+        nodeId: lease.id,
+      });
+    const during: Array<{
+      storage: number;
+      shown: number[];
+      admitted: boolean;
+    }> = [];
+    fake.behavior.duringFill = async () => {
+      during.push({
+        storage: await storageOn(lease.id),
+        // The operator's inventory shows a running fill's room on its
+        // workspace, apart from the workspace's own.
+        shown: (await inventory())
+          .map((entry) => entry.cacheFillStorageMb)
+          .filter((held) => held > 0),
+        admitted: await reserving(lease.id, 8).then(
+          () => true,
+          (error: unknown) => {
+            if (error instanceof EnvironmentCapacityError) return false;
+            throw error;
+          },
+        ),
+      });
+    };
+    const chat = await workspace(lease.id);
+    expect(outcomes(chat.prepared)).toEqual(["filled"]);
+    expect(during).toEqual([{ storage: 4, shown: [4], admitted: false }]);
+    // Settled, it holds nothing: the same workspace fits now, and the
+    // chat's own Allocation never changed.
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      status: "succeeded",
+      reserved_mb: 4,
+    });
+    expect(await storageOn(lease.id)).toBe(0);
+    await expect(reserving(lease.id, 8)).resolves.toMatchObject({
+      status: "active",
+    });
+    const own = await db!
+      .selectFrom("execution_allocations")
+      .select("reserved_storage_mb")
+      .where("id", "=", chat.allocation.id)
+      .executeTakeFirstOrThrow();
+    expect(own.reserved_storage_mb).toBe(0);
+    expect(
+      (await inventory()).find((entry) => entry.id === chat.allocation.id),
+    ).toMatchObject({ storageMb: 0, cacheFillStorageMb: 0 });
+  });
+
+  it("refuses a fill the machine's budget cannot take: no fill sandbox, nothing held", async () => {
+    const { lease, fake } = await addMachine("small-budget");
+    await reportDisk(lease.id, 3);
+    const chat = await workspace(lease.id);
+    expect(chat.prepared[0]).toMatchObject({ outcome: "no-room" });
+    expect(
+      fake.created.filter(
+        (entry) => entry.opts.labels?.purpose === "cache-fill",
+      ),
+    ).toEqual([]);
+    expect(await rowsOf(lease.id)).toEqual([]);
+    expect(await storageOn(lease.id)).toBe(0);
+  });
+
+  it("gives the room back however a fill ends: failed, its work ending, or found dead past its work", async () => {
+    const { lease, fake } = await addMachine("gives-back", { processes: true });
+    await reportDisk(lease.id, 100);
+    // Failed.
+    const failing = await addMachine("gives-back-failing");
+    await reportDisk(failing.lease.id, 100);
+    failing.fake.behavior.fillExit = 1;
+    const seen: number[] = [];
+    failing.fake.behavior.duringFill = async () => {
+      seen.push(await storageOn(failing.lease.id));
+    };
+    expect(outcomes((await workspace(failing.lease.id)).prepared)).toEqual([
+      "failed",
+    ]);
+    expect(seen).toEqual([4]);
+    expect(await storageOn(failing.lease.id)).toBe(0);
+    // The work ends while its fill runs.
+    const allocation = await admitted(lease.id);
+    const preparing = fills.prepareCaches({ allocation, reason: "chat" });
+    await fake.fillProcess.started.opened;
+    expect(await storageOn(lease.id)).toBe(4);
+    await allocations().release({
+      identity: ada,
+      allocationId: allocation.id,
+      reason: "retired",
+    });
+    await fake.fillProcess.killed.opened;
+    await preparing;
+    expect(await storageOn(lease.id)).toBe(0);
+    // A fill a dead process left running holds nothing once its work gave
+    // its capacity back, and nothing once a pass ends it.
+    const dead = await admitted(lease.id);
+    await db!
+      .insertInto("environment_cache_fills")
+      .values({
+        tenant_id: tenantId,
+        project_id: projectId,
+        environment_name: "review",
+        cache_name: "pnpm",
+        worker_node_id: lease.id,
+        reason: "chat",
+        status: "running",
+        generation: "996",
+        allocation_id: dead.id,
+        reserved_mb: 4,
+      })
+      .execute();
+    expect(await storageOn(lease.id)).toBe(4);
+    await db!
+      .updateTable("execution_allocations")
+      .set({ capacity_released_at: sql<Date>`now()` })
+      .where("id", "=", dead.id)
+      .execute();
+    expect(await storageOn(lease.id)).toBe(0);
+    await db!
+      .updateTable("execution_allocations")
+      .set({ capacity_released_at: null })
+      .where("id", "=", dead.id)
+      .execute();
+    expect(await storageOn(lease.id)).toBe(4);
+    await fills.dispatch();
+    expect(
+      (await rowsOf(lease.id)).find((row) => row.generation === "996")?.status,
+    ).toBe("failed");
+    expect(await storageOn(lease.id)).toBe(0);
   });
 
   it("asks a workflow for caches:write to prepare a machine, and offers no fill of its own", async () => {

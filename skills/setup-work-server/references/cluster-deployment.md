@@ -827,7 +827,8 @@ outside the workspace and volumes is gone.
 
 Inspect `GET /_work/operator/machines` for budget, usage, and
 `acceptingWork`; `GET /_work/operator/machines/:id/workspaces` identifies
-retained allocations. Missing heartbeat or a cleanup error never frees capacity.
+retained allocations, each with the room a cache fill running for it holds
+(`cacheFillStorageMb`). Missing heartbeat or a cleanup error never frees capacity.
 A sandbox creation whose answer was lost (its control plane stopped mid-create,
 or the create failed) is resolved by asking the machine (ADR 0373): cleanup
 destroys the sandboxes it names by the `allocationId` label and then frees the
@@ -880,9 +881,10 @@ lets a machine short of disk go once it holds no work, and a machine with room
 takes its place. Workflow runs start down to the lower critical
 floor (by default 1%, at most 1 GiB), so a server whose chats stopped still
 runs the workflows that free or replace machines, and nothing starts into a
-truly full disk. A cache fill reserves nothing: it starts only while the
-machine's free space less its cache's size stays above the floor, and the
-work it was made for starts without the cache otherwise. A stock server's
+truly full disk. A cache fill holds its cache's size on its machine while
+it runs, and admission counts it: it starts only while the machine's free
+space less that size stays above the floor and its reservations fit the
+budget, and the work it was made for starts without the cache otherwise. A stock server's
 database usually shares the measured filesystem: its growth counts too. An Environment's `storageMb` is reserved like memory, within
 the disk less its floor, and admitted only while free space less it stays
 above the floor; it is enforced only by microsandbox. A report the server

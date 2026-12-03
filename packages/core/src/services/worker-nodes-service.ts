@@ -660,8 +660,25 @@ export class WorkerNodesService {
         "allocation.reserved_cpu_millis as cpuMillis",
         "allocation.reserved_memory_mb as memoryMb",
         "allocation.reserved_storage_mb as storageMb",
+        // What a cache fill running for this workspace holds on the
+        // machine (ADR 0372), counted beside the workspace's own storage.
+        (eb) =>
+          eb
+            .selectFrom("environment_cache_fills as fill")
+            .select(
+              sql<number>`coalesce(sum(fill.reserved_mb), 0)::int`.as("held"),
+            )
+            .whereRef("fill.allocation_id", "=", "allocation.id")
+            .where("fill.status", "=", "running")
+            .as("cacheFillStorageMb"),
       ])
-      .execute();
+      .execute()
+      .then((rows) =>
+        rows.map((row) => ({
+          ...row,
+          cacheFillStorageMb: row.cacheFillStorageMb ?? 0,
+        })),
+      );
   }
 
   /** Operator attestation after inspecting the physical backend, never automatic expiry. */
