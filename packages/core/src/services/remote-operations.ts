@@ -444,6 +444,56 @@ export function assertReceiptCarried(args: {
     });
 }
 
+/** A command's exit status and what it printed. */
+interface CommandResult {
+  exitCode: number;
+  result: string;
+}
+
+/** Whether a response is a command's result. */
+export function isCommandResult(value: unknown): value is CommandResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "exitCode" in value &&
+    typeof value.exitCode === "number" &&
+    "result" in value &&
+    typeof value.result === "string"
+  );
+}
+
+/**
+ * A command's result as one receipt carries it (ADR 0366). The command
+ * ran: failing its operation for the size of what it printed would have
+ * its caller treat it as not run, and perhaps run it again. So output past
+ * what a receipt holds is trimmed instead, keeping its end, where a
+ * command says how it went, and saying at its start how much was left out.
+ * Output is measured as the JSON it travels as: escapes and control
+ * characters take several bytes each.
+ */
+export function fitCommandResult(response: CommandResult): CommandResult {
+  const bytes = (result: string) =>
+    Buffer.byteLength(JSON.stringify({ exitCode: response.exitCode, result }));
+  const whole = response.result;
+  if (bytes(whole) <= REMOTE_OPERATION_MAX_BYTES) return response;
+  for (let keep = whole.length; ; ) {
+    // Never from the middle of a character.
+    const from =
+      keep < whole.length &&
+      (whole.charCodeAt(whole.length - keep) & 0xfc00) === 0xdc00
+        ? whole.length - keep + 1
+        : whole.length - keep;
+    const result = `[Work left out the first ${from} characters of this output: one result carries at most ${REMOTE_OPERATION_MAX_BYTES} bytes]\n${whole.slice(from)}`;
+    const size = bytes(result);
+    if (size <= REMOTE_OPERATION_MAX_BYTES)
+      return { exitCode: response.exitCode, result };
+    // As much of the end as fits, by how dense its escapes proved to be.
+    keep = Math.floor(
+      keep * Math.min(0.95, (REMOTE_OPERATION_MAX_BYTES - 4096) / size),
+    );
+  }
+}
+
 /**
  * An operation as the queue stores and delivers it (ADR 0207): its kind in
  * the clear, everything else sealed to its executor's key. Postgres, its
