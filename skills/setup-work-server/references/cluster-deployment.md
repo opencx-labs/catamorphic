@@ -128,8 +128,11 @@ brain become replicas. Never add a replica just for capacity.
    control plane that cannot drive it answers `426` with
    `{ "code": "upgrade_required", "serverProtocol", "minimum" }`, and the
    worker logs which side to update and asks again every few minutes. Run
-   workers of the control plane's release: a worker older than sealed
-   operations (protocol 1) is answered `426`. The worker generates an X25519
+   workers of the control plane's release, and upgrade the control plane
+   before its workers: a worker older than sealed operations (protocol 1) is
+   answered `426`. From this release, a worker or a member's This machine
+   that offers a capability the control plane does not know still connects;
+   the control plane uses only the capabilities it knows (ADR 0373). The worker generates an X25519
    key pair when it enrolls and sends only the public key. It stores its
    credential in `/data/worker-credential` and the private key in
    `/data/worker-key` (both owner-only), and refuses to start if
