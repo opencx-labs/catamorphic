@@ -3,6 +3,7 @@ import { createApiClient } from "@catamorphic/api-client";
 import { clientExecutor, RemoteOperationResultSchema } from "@catamorphic/core";
 import {
   offeredCapabilities,
+  SANDBOX_CAPABILITIES,
   type SandboxProvider,
 } from "@catamorphic/sandbox";
 import {
@@ -154,7 +155,15 @@ export class RemoteClientRunners {
                 resourceLimits: [...(this.provider.resourceLimits ?? [])],
                 isolation: this.provider.isolation ?? "none",
                 processes: Boolean(this.provider.processes),
-                capabilities: offeredCapabilities(this.provider.capabilities),
+                // Not `sandboxes.byLabel` (ADR 0373): This machine is local
+                // trust, never asked about a lost create, and a server of
+                // an earlier release refuses a capability it does not know.
+                capabilities: offeredCapabilities(
+                  this.provider.capabilities,
+                ).filter(
+                  (capability) =>
+                    capability !== SANDBOX_CAPABILITIES.sandboxesByLabel,
+                ),
                 publicKey: keys.publicKey,
               },
             });

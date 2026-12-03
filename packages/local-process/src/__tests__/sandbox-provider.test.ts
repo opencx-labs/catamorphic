@@ -5,6 +5,7 @@ import {
   cacheVolumeKey,
   machineSignInHome,
   parseSandboxPaths,
+  SandboxLabelClosedError,
   signInHomePath,
   volumeKey,
 } from "@catamorphic/sandbox";
@@ -465,5 +466,69 @@ describe("LocalProcessSandboxProvider", () => {
     expect(message).not.toContain("ghs_clone_secret");
     expect(message).not.toContain("x-access-token");
     await provider.destroySandbox(sandbox.id);
+  });
+  it("says which sandboxes carry a label, from their directories, and refuses a create for a label it said none for (ADR 0373)", async () => {
+    const labelRoot = path.join(root, "labelled");
+    let open = () => {};
+    const held = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const machine = ownedSandboxes.track(
+      new LocalProcessSandboxProvider({
+        root: labelRoot,
+        // A deployment runtime's create waits here: a create still running.
+        projectDataDirectory: async () => {
+          await held;
+          return path.join(labelRoot, "data");
+        },
+      }),
+    );
+    const own = await machine.createSandbox({
+      labels: { allocationId: "a-1", allocationCreate: "a-1/1" },
+    });
+    // A cache fill's own sandbox, made for the same Allocation.
+    const fill = await machine.createSandbox({
+      labels: { purpose: "cache-fill", fill: "f-1", fillFor: "a-1" },
+    });
+    expect(
+      await machine.sandboxesByLabel({ key: "allocationId", value: "a-1" }),
+    ).toEqual({ kind: "sandboxes", sandboxIds: [own.id] });
+
+    // A create still running answers creating, and lands afterwards.
+    const running = machine.createSandbox({
+      labels: {
+        allocationId: "a-2",
+        purpose: "deployment-runtime",
+        projectId: "p-1",
+      },
+    });
+    expect(
+      await machine.sandboxesByLabel({ key: "allocationId", value: "a-2" }),
+    ).toEqual({ kind: "creating" });
+    open();
+    const landed = await running;
+    expect(
+      await machine.sandboxesByLabel({ key: "allocationId", value: "a-2" }),
+    ).toEqual({ kind: "sandboxes", sandboxIds: [landed.id] });
+
+    // Nothing for a-3: said once, and nothing carrying it is made after.
+    expect(
+      await machine.sandboxesByLabel({ key: "allocationId", value: "a-3" }),
+    ).toEqual({ kind: "none" });
+    const before = fs.readdirSync(labelRoot).sort();
+    await expect(
+      machine.createSandbox({ labels: { allocationId: "a-3" } }),
+    ).rejects.toBeInstanceOf(SandboxLabelClosedError);
+    expect(fs.readdirSync(labelRoot).sort()).toEqual(before);
+
+    // A process started later on the same machine reads the same labels.
+    const restarted = ownedSandboxes.track(
+      new LocalProcessSandboxProvider({ root: labelRoot }),
+    );
+    expect(
+      await restarted.sandboxesByLabel({ key: "fill", value: "f-1" }),
+    ).toEqual({ kind: "sandboxes", sandboxIds: [fill.id] });
+    for (const id of [own.id, fill.id, landed.id])
+      await machine.destroySandbox(id);
   });
 });
