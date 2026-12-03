@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
 import { generateKeyPairSync, randomFillSync } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Identity } from "@catamorphic/core";
 import { PROJECT_ROLES_DIR } from "@catamorphic/workflow/project-layout";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   createWorkServer,
   SERVER_TENANT_ID,
@@ -184,6 +185,18 @@ async function measured<T>(work: () => Promise<T>): Promise<{
 
 const gib = (bytes: number) => Number((bytes / GIB).toFixed(2));
 
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
 describeIf(
   "a repository whose history packs to more than 2 GB (ADR 0356)",
   () => {
@@ -261,9 +274,13 @@ describeIf(
       ]);
       fs.rmSync(author, { recursive: true, force: true });
 
+      // The address the server is reached at is the one it says: a chat's
+      // sandbox fetches its base from the checkout gateway there.
+      const port = await freePort();
       server = await createWorkServer({
         ...testServerOptions({
           dataDir: path.join(root, "server"),
+          publicBases: [`http://127.0.0.1:${port}`],
           env: { WORK_FAKE_AGENT: "1", PATH: process.env.PATH },
         }),
         hooks: {
@@ -274,9 +291,7 @@ describeIf(
           },
         },
       });
-      await server.app.listen({ port: 0, host: "127.0.0.1" });
-      const address = server.app.server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
+      await server.app.listen({ port, host: "127.0.0.1" });
       const connections = server.catamorphic.core.connections;
       if (!connections) throw new Error("Connections are required");
       // The organization's GitHub App, authorized once by an administrator.
@@ -378,6 +393,9 @@ describeIf(
       async () => {
         const sessions = server.catamorphic.core.agentSessions;
         if (!sessions) throw new Error("The server runs no chats");
+        // Work says when a sandbox could not fetch its base and the base
+        // is uploaded instead (ADR 0353): it must not say so here.
+        const warn = vi.spyOn(console, "warn");
         const deliver = await measured(async () => {
           const session = await sessions.create(setup, projectId, {
             workspace: { ref: "feature" },
@@ -392,6 +410,11 @@ describeIf(
           return { sessionId: session.id, reply };
         });
         const { reply, sessionId } = deliver.result;
+        const uploaded = warn.mock.calls.filter((call) =>
+          String(call[0]).includes("could not fetch its base from the gateway"),
+        );
+        warn.mockRestore();
+        expect(uploaded).toEqual([]);
         expect(reply.turn.status, reply.content).toBe("completed");
         expect(reply.content).toContain("A pull request");
         expect(reply.content).toContain(feature);

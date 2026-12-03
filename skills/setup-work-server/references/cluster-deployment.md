@@ -1080,7 +1080,12 @@ caches (ADR 0208):
   The image's Git must be 2.31 or newer, which reads the token from the
   command's environment. A sandbox that cannot fetch (an older Git, a
   gateway it does not reach) gets its base uploaded instead when the
-  Environment names no command, and the server's log says why. The upload
+  Environment names no command, and the server's log says why ("A sandbox
+  could not fetch its base from the gateway; uploading it instead"). The
+  gateway's address is the server's public address (`WORK_PUBLIC_URL`, else
+  `http://127.0.0.1:` and `PORT`): one sandboxes cannot reach, or one that
+  names a port the server does not listen on, sends every base by upload,
+  and the chats still start. Look for that line after changing either. The upload
   is a pack the server writes to its temp folder and sends in parts of
   4 MiB, reading one part at a time, so it needs disk for the pack and no
   memory to speak of. A cache fill's sandbox gets its revision the same
