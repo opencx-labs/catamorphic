@@ -61,6 +61,7 @@ const DEFINITION = JSON.stringify({
   version: 1,
   name: "Helper",
   kind: "builtin",
+  sandboxing: "propose",
 });
 const author = { name: "builder", email: "builder@example.com" };
 
@@ -187,6 +188,12 @@ describe("an attempt keeps the agent definition it started with (ADR 0367)", () 
         .mockRejectedValue(new Error("Object not found")),
     ];
     try {
+      // What a connection or capability call asks before it acts (it
+      // would answer "contained", and refuse writes, were the definition
+      // read from the project now).
+      expect(
+        await sessions.agentSandboxing({ projectId, sessionId: session.id }),
+      ).toBe("propose");
       await answer(session.id, first.id);
       // It reached its second question: the call between them was answered.
       const second = await asked(session.id, "Second");

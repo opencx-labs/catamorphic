@@ -18498,12 +18498,30 @@ export class AgentSessionsService {
     // A read-only chat acts as contained: capabilities and connections it
     // reaches only read (ADR 0271).
     if (session.read_only) return "contained";
+    // A chat at work acts as the definition its running attempt started
+    // with (ADR 0367), read from what that attempt keeps on whichever
+    // replica is asked: a connection or capability call never waits on, or
+    // fails with, the project's stored files. Between turns the definition
+    // is read as it stands.
+    const running = await this.db
+      .selectFrom("agent_turns as turn")
+      .innerJoin(
+        "agent_turn_attempts as attempt",
+        "attempt.id",
+        "turn.active_attempt_id",
+      )
+      .select("attempt.agent_source")
+      .where("turn.session_id", "=", args.sessionId)
+      .where("turn.status", "in", [...ACTIVE_TURN_STATUSES])
+      .executeTakeFirst();
+    const kept = parseCommittedAgentSource(running?.agent_source);
     // An agent that no longer resolves cannot act; the narrowest level holds.
-    const agent = await this.resolveAgent(
-      session.agent_id,
-      args.projectId,
-    ).catch(() => undefined);
-    return agent ? agent.sandboxing : "contained";
+    const resolved = await this.resolveAgentSource({
+      agentId: session.agent_id,
+      projectId: args.projectId,
+      ...(kept ? { kept } : {}),
+    }).catch(() => undefined);
+    return resolved ? resolved.agent.sandboxing : "contained";
   }
 
   /** Ownership check without loading messages: throws when the session

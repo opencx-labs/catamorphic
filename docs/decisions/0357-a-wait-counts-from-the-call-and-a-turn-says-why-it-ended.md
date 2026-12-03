@@ -30,7 +30,8 @@ writing, which is the clocks' offset plus the fastest hand-over seen, and a
 call read later than that was made that long ago. The reserve for the answer's
 trip back stays a quarter of the limit, 15 seconds at most, and grows to half
 again the slowest of the last eight acknowledged answers plus the runner's own
-lead, never past half the limit. Each call of a read has its own limit.
+lead, never past half the limit. Each call of a read has its own limit and
+is answered on its own, never behind another (ADR 0367).
 
 **The runner answers a waiting tool itself.** It sits beside the agent and is
 handed the client's limit (`AttemptStart.toolTimeoutMs`). For a tool declared
