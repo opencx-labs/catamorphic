@@ -41,7 +41,7 @@ interface BaseDelivery {
 
 /** Where a sandbox fetches from: the service that grants, and its address. */
 export interface CheckoutGateway {
-  checkouts: WorkspaceCheckoutsService;
+  checkouts: Pick<WorkspaceCheckoutsService, "issue" | "revoke">;
   /** `<gateway>/checkout`, as the sandbox reaches it. */
   url: string;
 }
@@ -54,6 +54,21 @@ export const CHECKOUT_NEEDS_GATEWAY =
   "This Environment names a checkout command (`checkout` in .work/project.json), and this host serves its sandboxes no gateway to fetch from. Remove `checkout` and Work uploads the base instead.";
 
 /**
+ * A checkout's grant could not be revoked once its command ended. The
+ * sandbox is not given anything more: the grant ends by itself at its
+ * expiry, a minute past the command's timeout.
+ */
+export class CheckoutNotEndedError extends Error {
+  constructor(options: { cause: unknown }) {
+    super(
+      "The grant that let this sandbox fetch its base could not be ended, so nothing more is given to the sandbox. Try again.",
+      options,
+    );
+    this.name = "CheckoutNotEndedError";
+  }
+}
+
+/**
  * Bring a base into a sandbox with the Environment's checkout command, or
  * Work's own (ADR 0353): the commit is served for as long as the command
  * runs, and no longer. Answers whether the sandbox holds its base now. A
@@ -61,7 +76,11 @@ export const CHECKOUT_NEEDS_GATEWAY =
  * caller's. Work's own fetch failing (a host that names a gateway its
  * sandboxes do not reach) answers false, and the base is uploaded as it is
  * where no gateway is served. The grant is revoked however this ends,
- * before it returns: nothing the caller does next can fetch with it.
+ * before it returns: nothing the caller does next can fetch with it. A
+ * grant that could not be revoked fails the delivery, whatever the command
+ * did ({@link CheckoutNotEndedError}): its caller is about to widen the
+ * sandbox's network, run a setup, or hand the sandbox to an agent, and none
+ * of those may happen while a token that reads the base may still be live.
  */
 export async function fetchSandboxBase(
   input: BaseDelivery & { gateway: CheckoutGateway },
@@ -121,12 +140,11 @@ export async function fetchSandboxBase(
     );
     return false;
   } finally {
-    // Whatever the command did, nothing fetches with its token again.
-    await checkouts
-      .revoke({ id: issued.id })
-      .catch((error: unknown) =>
-        console.warn("[catamorphic] Could not end a checkout", error),
-      );
+    // Whatever the command did, nothing fetches with its token again. A
+    // revocation that fails is the delivery's failure: fail closed.
+    await checkouts.revoke({ id: issued.id }).catch((cause: unknown) => {
+      throw new CheckoutNotEndedError({ cause });
+    });
   }
 }
 

@@ -35,7 +35,10 @@ import {
   registerExecutorKey,
 } from "../services/remote-operations.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
-import { CHECKOUT_NEEDS_GATEWAY } from "../services/workspace-base.js";
+import {
+  CHECKOUT_NEEDS_GATEWAY,
+  type CheckoutGateway,
+} from "../services/workspace-base.js";
 import { WorkspaceCheckoutsService } from "../services/workspace-checkouts.js";
 import { startCheckoutGateway } from "./test-checkout-gateway.js";
 
@@ -93,6 +96,8 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
   let executor: Awaited<ReturnType<typeof startExecutor>>;
   let fillsWith: (
     gatewayUrl: string | undefined,
+    /** Who grants the checkout; the service itself when left out. */
+    granting?: CheckoutGateway["checkouts"],
   ) => Promise<{ fills: CacheFillsService; commit: string }>;
 
   /**
@@ -381,7 +386,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     );
     checkouts = new WorkspaceCheckoutsService(db, { projectManager });
     gateway = await startCheckoutGateway(() => checkouts);
-    fillsWith = async (gatewayUrl) => ({
+    fillsWith = async (gatewayUrl, granting) => ({
       commit: await projectManager.mainCommit({
         tenantId: identity.tenantId,
         projectId,
@@ -399,7 +404,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
         ...(gatewayUrl
           ? {
               checkoutGateway: () => ({
-                checkouts,
+                checkouts: granting ?? checkouts,
                 url: `${gatewayUrl}/checkout`,
               }),
             }
@@ -533,6 +538,31 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     expect(Math.max(...executor.taken.map(({ bytes }) => bytes))).toBeLessThan(
       64 * 1024,
     );
+  });
+
+  it("fails the fill when its grant cannot be ended, and never widens its network", async () => {
+    await publish();
+    // The base is fetched, and then the grant's revocation fails.
+    const { fills } = await fillsWith(gateway.url, {
+      issue: (args) => checkouts.issue(args),
+      revoke: async () => {
+        throw new Error("The database is unavailable");
+      },
+    });
+    await request(fills);
+    await fills.dispatch();
+    await fills.drain();
+    expect(await fillRow()).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining("could not be ended"),
+    });
+    // A token that may still read the base is live: the sandbox was not
+    // widened, the fill command did not run with its secrets, and nothing
+    // was uploaded in the fetch's place.
+    expect(story()).toEqual(["checkout"]);
+    expect(
+      await db.selectFrom("workspace_checkouts").select("revoked_at").execute(),
+    ).toEqual([{ revoked_at: null }]);
   });
 
   it("checks out as the Environment says at that revision", async () => {
