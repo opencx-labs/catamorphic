@@ -44,6 +44,26 @@ a commit in the history of the origin's `main`, decided when it is served,
 whatever commit its issuer named. Where the origin's recorded history ends,
 the walk ends: a commit not found by then is refused like any other.
 
+**A checkout serves what its commit reaches, by Work's own check.** Git's
+`upload-pack` checks that a wanted commit is reachable from what it
+advertised, and makes no such check for a tree or a file asked for by its
+id; the store a checkout borrows holds more than its commit. So the gateway
+reads a request's wants before Git is asked. A request that wants only the
+commit goes on as it is. Any other object must be one the commit reaches
+(`git rev-list --objects` on the source, walked once for that request and
+ticked off against the wants, so only the request's ids are held), or the
+request is answered as Git answers a commit it does not serve. A session's
+checkout (ADR 0353) is served by the same code and is covered too. Only
+filters that name nothing of the server's are allowed: `blob:none`,
+`blob:limit` and `tree`; `sparse:oid=<blob>` is refused. A request's wants
+are read up to 16 MiB, about 300,000 objects asked for at once.
+
+**A grant that cannot be ended fails what it was for.** When revoking a
+checkout fails, the delivery fails with it, for a fill and for a chat's
+workspace alike: nothing widens, no setup runs and no agent starts while a
+token that reads the base may still be live. The grant still ends by
+itself, a minute past its command's timeout.
+
 **Where a sandbox cannot fetch, the base is uploaded, a part at a time.**
 The rule is a chat's: a host that serves its sandboxes no gateway uploads;
 Work's own fetch failing uploads and says why in the log; a command the
@@ -63,13 +83,21 @@ kind and its size; an executor refuses to send such a receipt and reports
 the operation as failed in the same words, so its caller hears at once. The
 number is what travels whole today: a preview's request or response body
 (16 MiB, 21.4 MiB as base64) and a member's personal files (16.7 MiB as
-base64); a seed part and a save's chunk are 4 MiB.
+base64); a seed part and a save's chunk are 4 MiB. Two more sends are whole
+and have no bound of their own, so 24 MiB is now their limit: a deployment's
+workspace files, uploaded in one operation to a machine that takes no
+archive, and an app build's source files. A command's result is never
+refused for its size: the command ran, so output past what a receipt holds
+is trimmed by its executor, keeping its end and saying how much was left
+out, where failing the operation would have its caller run it again.
 
 **A fill holds nothing once it ends, and nothing before it begins again.**
-Every Allocation rooted at a fill is released when an attempt starts, before
-anything can fail or wait, and when the fill reaches any ending: published,
-failed, joined to another, out of attempts, or waited out. Machine
-preparations follow the same rule.
+Every Allocation rooted at a fill is released in the transaction that
+claims an attempt, so before anything can fail or wait and never under a
+run that still holds the claim, and when the fill reaches any ending:
+published, failed, joined to another, out of attempts, or waited out.
+Machine preparations follow the same rule, and a preparation's run writes
+only to the attempt it claimed.
 
 Considered: adding the gateway to the setup network (the base and the
 setup's hosts reachable at once, against ADR 0257's order); a grant that
@@ -93,5 +121,10 @@ yet).
 - An attempt whose sandbox creation fails without an answer still keeps its
   reservation, as every uncertain creation does: nothing proves the machine
   made no sandbox, so that room is not a fill's to give back.
-- Follow-up: previews and personal files in parts, so the cap can come down
-  to a seed part's size.
+- A project checkout makes its repository again for each request (an origin
+  lookup and an ancestry walk): a blobless checkout pays that for each lazy
+  fetch.
+- An executor older than this change still fails a command whose output
+  passes the cap, with the error that names it.
+- Follow-up: previews, personal files, deployment workspaces and app build
+  sources in parts, so the cap can come down to a seed part's size.

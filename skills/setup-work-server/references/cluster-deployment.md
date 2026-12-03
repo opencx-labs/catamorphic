@@ -167,8 +167,11 @@ rows in Postgres, so nothing sized by a repository travels in it: a
 workspace's base is fetched with Git, a cache archive streams through its
 own transfer, and what must be uploaded goes in parts of 4 MiB. Anything
 larger is refused where it is asked for, with an error naming the kind of
-operation and its size. What still travels whole is a preview's request or
-response (16 MiB at most) and a member's personal files (12.5 MiB at most).
+operation and its size. A command that ran is never failed for what it
+printed: output past the limit comes back trimmed to its end, with a first
+line saying how much was left out. What still travels whole is a preview's
+request or response (16 MiB at most), a member's personal files (12.5 MiB at
+most), a deployment's workspace files and an app build's source files.
 
 A worker replaces its credential and key pair every 30 days on its own. To
 ask for a rotation now, for example after a credential may have leaked, call
@@ -981,7 +984,10 @@ caches (ADR 0208):
   default, 240 at most). The token that lets the sandbox fetch lives in
   the command's environment only and ends with it, so a checkout that left
   files out cannot read them later: the command fetches what the work
-  needs, and Git says so when something asks for more. It runs again in a
+  needs, and Git says so when something asks for more. A fetch may leave
+  out file contents (`--filter=blob:none`, `blob:limit=<n>`) or trees
+  (`tree:<n>`) and use no other filter, and an object asked for by its id
+  is served only when the commit reaches it. It runs again in a
   workspace rebuilt after idle release, and when the base moves, where Git
   sends only what the checkout lacks. The chat's own commits and uncommitted
   files come back on top of it afterwards. Keep `.work` in a sparse cone.
