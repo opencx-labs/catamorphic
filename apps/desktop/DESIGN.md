@@ -4364,3 +4364,16 @@ and run the latest (`useLatestHandlers`, or `quiet` around the component),
 and nothing it must call while it renders; what is built for a moment (a
 menu, a signal's mark) is built then. Nothing looks or moves differently.
 Measurements are in [Performance](docs/performance.md).
+
+### 2026-12-02: Each tab group wears its own colour
+
+Every chat's tab group drew the same line: gray behind, the accent in front,
+so two groups side by side ran together and nothing said where one ended.
+Each group now wears a colour of its own (`lib/tab-group-colors.ts`): the
+colour the agent gave the chat's icon, or a hue kept for that chat, never one
+another group in the strip already wears while colours go round. The line
+and the fold chevrons after its last tab wear it, full while the group holds
+the tab in front and quieter behind, never gone. A tab's stretch of the line
+draws in once the tab has arrived, so an unfolded group's line sweeps from
+the chat across its tabs; its ends glide as tabs come and go, and a change of
+colour or focus fades. With reduced motion the line is simply there.

@@ -213,13 +213,20 @@ it.each([
 });
 
 it("gives a chat tab group one eyebrow across all its tabs", async () => {
+  // Each tab's stretch is drawn once its entrance has played.
+  await app.waitFor(
+    `(() => { const tabs = [...document.querySelectorAll('[data-point-key]')].filter((tab) => tab.querySelector('[data-tab-group-eyebrow]') || tab.matches('.animate-tab-in')); return tabs.length > 1 && tabs.every((tab) => !tab.matches('.animate-tab-in')); })()`,
+    { label: "every grouped tab has arrived" },
+  );
   const eyebrow = await app.eval<{
     owners: string[];
     connected: boolean;
+    colors: string[];
   }>(`(() => {
     const marks = [...document.querySelectorAll('[data-tab-group-eyebrow]')];
     const boxes = marks.map((mark) => mark.getBoundingClientRect());
     return {
+      colors: marks.map((mark) => getComputedStyle(mark).backgroundColor),
       owners: marks.map((mark) =>
         mark.closest('[data-point-key]').dataset.pointKey.split(':')[0] +
         ':' + mark.dataset.tabGroupEyebrow),
@@ -233,12 +240,14 @@ it("gives a chat tab group one eyebrow across all its tabs", async () => {
     eyebrow.owners.slice(1).every((owner) => owner.endsWith(":rest")),
   ).toBe(true);
   expect(eyebrow.connected).toBe(true);
+  // The whole line wears the group's one colour.
+  expect(new Set(eyebrow.colors).size).toBe(1);
 });
 
-it("wears the group's accent only while it holds the tab in front", async () => {
+it("wears the group's colour in full only while it holds the tab in front", async () => {
   const accented = () =>
     app.eval<boolean[]>(
-      `[...document.querySelectorAll('[data-tab-group-eyebrow]')].map((mark) => mark.classList.contains('bg-accent/50'))`,
+      `[...document.querySelectorAll('[data-tab-group-eyebrow]')].map((mark) => mark.hasAttribute('data-tab-group-active'))`,
     );
   expect((await accented()).every(Boolean)).toBe(true);
   // Another tab in front: the group left behind goes quiet.
@@ -246,13 +255,13 @@ it("wears the group's accent only while it holds the tab in front", async () => 
     `window.dispatchEvent(new KeyboardEvent('keydown',{key:'t',metaKey:/Mac/.test(navigator.platform),ctrlKey:!/Mac/.test(navigator.platform),bubbles:true,cancelable:true}))`,
   );
   await app.waitFor(
-    `(() => { const marks = [...document.querySelectorAll('[data-tab-group-eyebrow]')]; return marks.length > 1 && marks.every((mark) => !mark.classList.contains('bg-accent/50')); })()`,
+    `(() => { const marks = [...document.querySelectorAll('[data-tab-group-eyebrow]')]; return marks.length > 1 && marks.every((mark) => !mark.hasAttribute('data-tab-group-active') && getComputedStyle(mark).opacity !== '0'); })()`,
     { label: "eyebrow quiet behind another tab" },
   );
   // Back in the group, it wears the accent again.
   await app.eval(`document.querySelector('${chatTab} button').click()`);
   await app.waitFor(
-    `(() => { const marks = [...document.querySelectorAll('[data-tab-group-eyebrow]')]; return marks.length > 1 && marks.every((mark) => mark.classList.contains('bg-accent/50')); })()`,
+    `(() => { const marks = [...document.querySelectorAll('[data-tab-group-eyebrow]')]; return marks.length > 1 && marks.every((mark) => mark.hasAttribute('data-tab-group-active')); })()`,
     { label: "eyebrow accented in front" },
   );
   await app.eval(

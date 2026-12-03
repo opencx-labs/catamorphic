@@ -52,6 +52,11 @@ import { formatBinding, useKeybindings } from "../lib/keybindings";
 import { usePageDialogsWaiting } from "../lib/page-dialogs.js";
 import { useLatestHandlers, useStableEntries } from "../lib/stable.js";
 import { TAB_DRAG_TYPE, type TabDragPayload } from "../lib/tab-drag";
+import {
+  type TabGroupColor,
+  tabGroupColors,
+  tabGroupColorValue,
+} from "../lib/tab-group-colors.js";
 import { useWindowImage } from "../lib/window-images";
 import { AnimatedTitle } from "./animated-title";
 import { AppGlyph } from "./app-icon";
@@ -358,6 +363,21 @@ interface StripActions {
   ): ResourceActions | undefined;
 }
 
+/**
+ * Lends an element its group's colour to draw in and, for a stretch of
+ * its eyebrow, its place in the group: the line sweeps in from the chat
+ * (styles.css).
+ */
+function paintGroup(color: TabGroupColor | undefined, place = 0) {
+  return (element: HTMLElement | null) => {
+    if (!element) return;
+    if (color)
+      element.style.setProperty("--tab-group-color", tabGroupColorValue(color));
+    else element.style.removeProperty("--tab-group-color");
+    element.style.setProperty("--tab-group-place", String(place));
+  };
+}
+
 /** Tabs with less than this much room for a clipped title become icon-only. */
 const NARROW_TITLE_PX = 20;
 
@@ -526,6 +546,19 @@ function TabStrip({
   };
   const groupByParent = new Map(
     groups.map((group) => [group.parentKey, group]),
+  );
+  // Each group wears a colour of its own, so neighbouring groups read
+  // apart; the chat's tab says which (its icon's colour, when it has one).
+  const groupColors = tabGroupColors(
+    groups.map((group) => {
+      const parent = rendered.find(
+        (entry) => !entry.exiting && tabKey(entry.tab) === group.parentKey,
+      )?.tab;
+      return {
+        id: group.parentKey,
+        chatIcon: parent?.kind === "chat" ? parent.chatIcon : undefined,
+      };
+    }),
   );
   const lastMemberKeys = new Map(
     groups
@@ -794,6 +827,9 @@ function TabStrip({
               neighbor.tab.groupId === tab.groupId,
           );
         const foldable = Boolean(onToggleGroup);
+        const groupColor = tab.groupId
+          ? groupColors.get(`chat:${tab.groupId}`)
+          : undefined;
         return (
           <TabRow
             key={id}
@@ -807,6 +843,17 @@ function TabStrip({
             // its split companion); left behind, its eyebrow and chevrons
             // go quiet, so it never reads as the one in focus.
             groupActive={Boolean(tab.groupId && activeGroups.has(tab.groupId))}
+            groupColor={groupColor}
+            groupPlace={
+              tab.groupId
+                ? rendered
+                    .slice(0, index)
+                    .filter(
+                      (entry) =>
+                        !entry.exiting && entry.tab.groupId === tab.groupId,
+                    ).length
+                : 0
+            }
             secondary={!exiting && key === secondaryKey}
             highlighted={!exiting && key === highlightKey}
             mergeRight={inPair && neighborInPair(rendered[index + 1])}
@@ -904,6 +951,8 @@ const TabRow = memo(function TabRow({
   actions,
   active,
   groupActive,
+  groupColor,
+  groupPlace,
   secondary,
   highlighted,
   mergeRight,
@@ -927,6 +976,10 @@ const TabRow = memo(function TabRow({
   actions: StripActions;
   active: boolean;
   groupActive: boolean;
+  /** Its group's colour, when it belongs to one. */
+  groupColor: TabGroupColor | undefined;
+  /** How many of its group's tabs come before it. */
+  groupPlace: number;
   secondary: boolean;
   highlighted: boolean;
   mergeRight: boolean;
@@ -1037,13 +1090,19 @@ const TabRow = memo(function TabRow({
         }`}
         aria-hidden={exiting || undefined}
       >
-        {eyebrow && (
+        {/* Drawn once the tab has arrived: its entrance clips it. */}
+        {eyebrow && entered && (
           <span
             aria-hidden="true"
             data-tab-group-eyebrow={eyebrow}
+            data-tab-group-active={groupActive || undefined}
+            ref={paintGroup(groupColor, groupPlace)}
+            data-tab-group-color={groupColor}
             // Three pixels tall, so its rounded ends read as a pill
-            // rather than a cut line; a pixel above the tab's edge.
-            className={`pointer-events-none absolute -top-[5px] h-[3px] transition-colors duration-150 ${groupActive ? "bg-accent/50" : "bg-border-strong"} ${
+            // rather than a cut line; a pixel above the tab's edge. It
+            // wears its group's colour, full while the group holds the
+            // tab in front and quieter behind (styles.css).
+            className={`tab-group-eyebrow pointer-events-none absolute -top-[5px] h-[3px] ${
               eyebrow === "start"
                 ? "left-1.5 rounded-l-full"
                 : mergeLeft
@@ -1179,7 +1238,10 @@ const TabRow = memo(function TabRow({
             <button
               type="button"
               onClick={() => actions.toggleGroup(key.slice("chat:".length))}
-              className={`flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 text-[10px] transition-colors duration-150 hover:bg-bg-overlay hover:text-accent relative -ms-1 me-1 ${groupActive ? "text-accent/80" : "text-fg-faint"}`}
+              data-tab-group-active={groupActive || undefined}
+              ref={paintGroup(groupColor)}
+              data-tab-group-color={groupColor}
+              className="tab-group-chevron flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 text-[10px] hover:bg-bg-overlay relative -ms-1 me-1"
               aria-label={`Expand ${folded} grouped tabs`}
             >
               <ChevronsRight className="size-3" />
@@ -1195,7 +1257,10 @@ const TabRow = memo(function TabRow({
             <button
               type="button"
               onClick={() => actions.toggleGroup(groupId)}
-              className={`grid size-6 shrink-0 cursor-pointer place-items-center rounded transition-colors duration-150 hover:bg-bg-overlay hover:text-accent ${groupActive ? "text-accent/70" : "text-fg-faint"}`}
+              data-tab-group-active={groupActive || undefined}
+              ref={paintGroup(groupColor)}
+              data-tab-group-color={groupColor}
+              className="tab-group-chevron grid size-6 shrink-0 cursor-pointer place-items-center rounded hover:bg-bg-overlay"
               aria-label="Collapse grouped tabs"
             >
               <ChevronsLeft className="size-3.5" />
