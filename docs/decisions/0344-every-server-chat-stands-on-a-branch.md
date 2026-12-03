@@ -1,6 +1,6 @@
 # 0344 — Every server chat stands on a branch
 
-- **Status:** Accepted (amends [0173](0173-keyed-chat-lifecycle-and-chat-placement.md), [0178](0178-session-workspaces-at-a-ref.md), [0191](0191-member-drafts-are-refs-in-the-project-origin.md), [0257](0257-setup-has-its-own-network.md) and [0343](0343-a-workspace-is-saved-as-a-git-pack.md))
+- **Status:** Accepted (amends [0173](0173-keyed-chat-lifecycle-and-chat-placement.md), [0178](0178-session-workspaces-at-a-ref.md), [0191](0191-member-drafts-are-refs-in-the-project-origin.md), [0257](0257-setup-has-its-own-network.md) and [0343](0343-a-workspace-is-saved-as-a-git-pack.md); amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): the pack of a session's work is read from disk a part at a time)
 - **Date:** 2026-11-20
 
 ## Context

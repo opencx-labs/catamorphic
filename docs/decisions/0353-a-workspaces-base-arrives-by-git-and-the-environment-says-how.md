@@ -1,6 +1,6 @@
 # 0353 — A workspace's base arrives by Git, and the Environment says how it is checked out
 
-- **Status:** Proposed
+- **Status:** Proposed (amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): a cache fill's sandbox fetches too, a checkout may name the project at a commit of its `main`, and an uploaded pack is read from disk a part at a time)
 - **Date:** 2026-11-25
 - **Amends:** 0178, 0208, 0257, 0343, 0344
 
@@ -35,7 +35,8 @@ allowed, and an object reachable from the branch may be asked for by id, which
 is what a partial clone does. Nothing is pushed to a checkout.
 
 **A checkout is a grant that ends.** Core issues it for one session and one
-commit (`workspace_checkouts`: the token's hash, an expiry, a revocation),
+commit, or for the project itself at a commit of its published `main` (ADR
+0366) (`workspace_checkouts`: the token's hash, an expiry, a revocation),
 gives the sandbox the token as an HTTP header in the command's environment
 (`GIT_CONFIG_*`, scoped to the checkout's URL, written to no file), and revokes
 it when the command ends, however it ended. It lives at most the command's
@@ -78,9 +79,11 @@ sandboxes keeps uploading the base, now in parts, and so does one whose
 sandbox could not reach the gateway it names: when Work's own fetch fails, the
 base is uploaded and the server's log says why. A command the Environment
 names is never replaced that way: its failure fails the turn, and it is
-refused with the reason where no gateway is served. Cache fills (ADR 0334)
-also keep the upload: a fill's sandbox is made on the setup's network and
-never reaches the gateway.
+refused with the reason where no gateway is served. A cache fill (ADR 0334)
+follows the same rule since ADR 0366: its sandbox is made on the
+Environment's own network, fetches its base, and widens to the setup's
+network for its command alone. An uploaded pack is written to a file by Git
+and read back one part at a time, so the server never holds it whole.
 
 Considered: fetching from the project's remote with a code-host grant (a
 credential for the code host in a sandbox that otherwise holds none, nothing
@@ -107,5 +110,5 @@ reachable).
 - Git checkout needs a sandbox that reaches the gateway and a Git that reads
   configuration from its environment (2.31 or newer); hosts that mount the
   gateway routes serve checkouts with nothing more to configure.
-- Follow-up: cache fills fetching by Git, which needs a fill sandbox that
-  starts narrow and widens for its command.
+- Cache fills fetch by Git since ADR 0366: a fill's sandbox starts narrow
+  and widens for its command.

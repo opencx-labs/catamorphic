@@ -69,6 +69,7 @@ export {
   isPersonalFile,
 } from "./personal-files.js";
 export {
+  CommitNotPublishedError,
   PROGRAM_READER_ID,
   PROJECT_GITIGNORE,
   ProjectManager,

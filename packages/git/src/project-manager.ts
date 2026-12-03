@@ -131,6 +131,16 @@ async function resetSessionCheckout(repoPath: string, commit: string) {
 /** How long writing a large repository's files into a copy may take. */
 const CHECKOUT_TIMEOUT_MS = 30 * 60_000;
 
+/** A commit that the project's published `main` does not reach. */
+export class CommitNotPublishedError extends Error {
+  constructor(commit: string) {
+    super(
+      `Commit ${commit.slice(0, 12)} is not in the history of this project's main`,
+    );
+    this.name = "CommitNotPublishedError";
+  }
+}
+
 /** A repository that reads one published commit; see {@link ProjectManager.openPublishedCommit}. */
 export interface PublishedCommit {
   /** The bare repository, on this machine. */
@@ -470,10 +480,7 @@ export class ProjectManager {
             // recorded history ended: none of them is `main`'s.
             () => false,
           )));
-      if (!published)
-        throw new Error(
-          `Commit ${args.commit.slice(0, 12)} is not in the history of this project's main`,
-        );
+      if (!published) throw new CommitNotPublishedError(args.commit);
       return { repoPath: directory, dispose };
     } catch (error) {
       await dispose();

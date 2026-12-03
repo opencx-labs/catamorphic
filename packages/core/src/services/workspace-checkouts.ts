@@ -1,6 +1,7 @@
 import type { DB } from "@catamorphic/db";
 import {
   advertiseCheckout,
+  CommitNotPublishedError,
   openCheckoutSource,
   type ProjectManager,
   serveCheckout,
@@ -72,6 +73,10 @@ const NO_CHECKOUT = "00000000-0000-0000-0000-000000000000";
 /** What a fetch without a live checkout's token is told, through Git. */
 const ENDED =
   "This checkout has ended. Work serves a workspace's base only while its checkout command runs: what a filtered or sparse checkout left out has to be fetched by that command (`checkout.command` of the Environment in .work/project.json).";
+
+/** What a project's checkout of a commit outside its `main` is told. */
+const NOT_PUBLISHED =
+  "This checkout names a commit that is not in the history of the project's published main, and a project's checkout serves nothing else.";
 
 export class WorkspaceCheckoutsService {
   constructor(
@@ -167,11 +172,19 @@ export class WorkspaceCheckoutsService {
           projectId: checkout.project_id,
           sessionId: checkout.session_id,
         })
-      : await this.deps.projectManager.openPublishedCommit({
-          tenantId: checkout.tenant_id,
-          projectId: checkout.project_id,
-          commit: checkout.commit_sha,
-        });
+      : await this.deps.projectManager
+          .openPublishedCommit({
+            tenantId: checkout.tenant_id,
+            projectId: checkout.project_id,
+            commit: checkout.commit_sha,
+          })
+          .catch((error: unknown) => {
+            // Whatever its issuer named, a project's checkout serves its
+            // published main and nothing else its origin holds.
+            if (error instanceof CommitNotPublishedError)
+              throw new CheckoutRefusal(403, NOT_PUBLISHED);
+            throw error;
+          });
     const source = await openCheckoutSource({
       repoPath: repo.repoPath,
       commit: checkout.commit_sha,

@@ -162,6 +162,14 @@ hold only the operation's kind and ciphertext that only the worker's private
 key opens. Even the ciphertext is dropped once the operation has run.
 Results are not sealed; they enter the chat's record anyway.
 
+One operation, or one result, holds at most 24 MiB (ADR 0366). The queue is
+rows in Postgres, so nothing sized by a repository travels in it: a
+workspace's base is fetched with Git, a cache archive streams through its
+own transfer, and what must be uploaded goes in parts of 4 MiB. Anything
+larger is refused where it is asked for, with an error naming the kind of
+operation and its size. What still travels whole is a preview's request or
+response (16 MiB at most) and a member's personal files (12.5 MiB at most).
+
 A worker replaces its credential and key pair every 30 days on its own. To
 ask for a rotation now, for example after a credential may have leaked, call
 `POST /_work/operator/workers/:name/rotate`. The worker hears it in its next
@@ -980,7 +988,11 @@ caches (ADR 0208):
   The image's Git must be 2.31 or newer, which reads the token from the
   command's environment. A sandbox that cannot fetch (an older Git, a
   gateway it does not reach) gets its base uploaded instead when the
-  Environment names no command, and the server's log says why.
+  Environment names no command, and the server's log says why. The upload
+  is a pack the server writes to its temp folder and sends in parts of
+  4 MiB, reading one part at a time, so it needs disk for the pack and no
+  memory to speak of. A cache fill's sandbox gets its revision the same
+  way, by this command (ADR 0366).
 - `setup.command` is a shell command run in the project folder of every
   new workspace before its first turn, once the chat's secrets and the
   member's personal files are in place, again when the command changes,
@@ -1177,7 +1189,16 @@ caches (ADR 0208):
   after the deploy gate), with that revision's cache command, path, size and
   setup network and secrets, in a fresh sandbox of the Environment's image
   holding that revision alone, with no grant, in an Allocation of its own on
-  that machine, which reserves `sizeMb` of its disk (ADR 0336). Work
+  that machine, which reserves `sizeMb` of its disk (ADR 0336). The sandbox
+  fetches that revision from the Work server with Git, as a chat's workspace
+  does and with the Environment's own `checkout` command, so a cache is
+  filled against the files the Environment's chats see: a fill command that
+  reads a file outside a sparse cone needs the cone to include it. The
+  sandbox is made on the Environment's network, and reaches the hosts in
+  `setup.network.allow` only while the fill command runs (ADR 0366). A host
+  that serves its sandboxes no gateway uploads the revision in parts
+  instead. A fill that ends, however it ends, gives its room on the machine
+  back. Work
   publishes the new
   generation only when the fill exited 0, stayed within `sizeMb` (10 GiB by
   default) and holds none of its setup secrets' values, both checked once
