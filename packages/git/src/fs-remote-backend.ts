@@ -317,8 +317,26 @@ export class FsOriginRepo implements OriginRepo {
     );
   }
 
+  /**
+   * Read off the repository's files, with no Git started: this is asked
+   * on the way to reading a commit by its id, which every workflow
+   * invocation does. A ref of this kind is named by the commit it holds.
+   */
   async mainHistories(): Promise<string[]> {
-    return (await this.listRefs(HISTORY_REF_PREFIX)).map((entry) => entry.sha);
+    const loose = await fs
+      .readdir(path.join(this.gitdir, HISTORY_REF_PREFIX))
+      .catch(() => []);
+    const packed = (
+      await fs
+        .readFile(path.join(this.gitdir, "packed-refs"), "utf8")
+        .catch(() => "")
+    )
+      .split("\n")
+      .flatMap((line) => {
+        const [sha, ref] = line.split(" ");
+        return sha && ref?.startsWith(HISTORY_REF_PREFIX) ? [sha] : [];
+      });
+    return [...new Set([...loose, ...packed])].filter(isObjectId);
   }
 
   /**

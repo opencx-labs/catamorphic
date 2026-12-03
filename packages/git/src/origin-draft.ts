@@ -289,10 +289,13 @@ export class OriginDraftRepo {
     // A `main` that follows a code host is a snapshot that reaches no
     // earlier one: a commit it stood on is known by its record.
     let reachable = main === sha || (await objects.origin.wasMain(sha));
-    const own = [draft, main, ...(await objects.origin.mainHistories())].filter(
-      (tip): tip is string => tip !== null,
-    );
-    reachable ||= await objects.isReachable({ sha, tips: own });
+    if (!reachable)
+      reachable = await objects.isReachable({
+        sha,
+        tips: [draft, main, ...(await objects.origin.mainHistories())].filter(
+          (tip): tip is string => tip !== null,
+        ),
+      });
     if (!reachable) {
       const branches = (await objects.origin.listRefs(BRANCHES))
         .filter((entry) => !isPrivateRef(entry.ref) && entry.ref !== MAIN)
