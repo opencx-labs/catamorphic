@@ -202,7 +202,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0187](0187-remote-executors-ride-out-transient-failures.md) | Remote executors ride out transient failures on one operation queue | Accepted (sessions are worker epochs by 0192; runners by 0198; sealed operations by 0207) |
 | [0188](0188-back-and-forward-between-surfaces.md) | Back and forward move between surfaces, and tabs keep their way back | Accepted |
 | [0189](0189-sign-in-limits-shared-and-keyed-by-the-proxied-client.md) | Sign-in limits are shared in Postgres and keyed by the proxied client | Accepted |
-| [0190](0190-disposable-control-plane-replicas.md) | Disposable control-plane replicas: a node per process, recovery from lost nodes | Accepted (amended by 0198; enrolled workers by 0348) |
+| [0190](0190-disposable-control-plane-replicas.md) | Disposable control-plane replicas: a node per process, recovery from lost nodes | Accepted (amended by 0198; enrolled workers by 0348; amended by 0367) |
 | [0191](0191-member-drafts-are-refs-in-the-project-origin.md) | Member drafts are refs in the project origin | Accepted (amended by 0343: file modes and links; no chat works in a draft by 0344) |
 | [0192](0192-workers-own-their-lease.md) | Workers own their lease: any replica runs any worker's turns | Accepted (turn status and guards from Postgres by 0193; sealed operations by 0207; lost workers by 0348) |
 | [0193](0193-no-cross-replica-state-in-replica-memory.md) | No cross-replica state in replica memory: turn status, singleton work, caches | Accepted (amended by 0197, 0198; machine classes and pools by 0205; sealed operations by 0207) |
@@ -210,7 +210,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0195](0195-conversation-continues-around-agent-questions.md) | The conversation continues around agent questions: replies defer, agents close, no "Other" row | Accepted (amended by 0197; Other answers return by 0244) |
 | [0196](0196-installed-claude-code-first.md) | The person's own Claude Code runs first; Claude Code and Codex pins move by scheduled pull request | Accepted |
 | [0197](0197-agent-sessions-are-an-event-log-of-turns.md) | Agent sessions are an event log of turns | Accepted (amends 0195: replies to a waiting question steer the turn; input item kinds by 0217; result items by 0323; a reader without a stream reads what it missed by 0338) |
-| [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md) | Agent runners run harnesses beside their workspace | Accepted (amended by 0276: a chat can switch harnesses; by 0222: desktop harnesses stay warm; by 0225: a mounted connector's endpoint decides its calls; by 0245: a lost thread is replaced, handed the conversation; by 0275: a resumed Claude Code keeps its sign-in; by 0333: progress, stalls and restarts; amended by 0357) |
+| [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md) | Agent runners run harnesses beside their workspace | Accepted (amended by 0276: a chat can switch harnesses; by 0222: desktop harnesses stay warm; by 0225: a mounted connector's endpoint decides its calls; by 0245: a lost thread is replaced, handed the conversation; by 0275: a resumed Claude Code keeps its sign-in; by 0333: progress, stalls and restarts; amended by 0357; amended by 0367) |
 | [0199](0199-subscription-sign-ins-stay-on-the-machine.md) | Subscription sign-ins stay on the machine they were made on | Accepted (amended by 0213: on a member's own machine, one person per machine; Claude Code signs in there again by 0342; who delivered an input is a typed field by 0219) |
 | [0200](0200-sidebars-move-first-content-settles-after.md) | Sidebars move first; the content settles after them | Accepted |
 | [0201](0201-work-keeps-passkeys-in-the-profile-vault.md) | Work keeps passkeys in the profile's vault: the sheet saves and signs in, autofill offers them, Bitwarden and KeePassXC files import | Accepted (amends 0185, 0151; browsing windows by 0220) |
@@ -298,7 +298,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0290](0290-restarts-commit-cancellation-and-replacement-together.md) | Restarts commit cancellation and replacement together | Accepted (amends 0027) |
 | [0291](0291-named-signals-buffer-within-a-run-generation.md) | Named signals buffer within one run generation | Accepted (amends 0027) |
 | [0292](0292-review-publication-is-serialized-application-code.md) | Review publication is serialized application code | Superseded by 0325 |
-| [0293](0293-model-grants-end-with-their-turn-attempt.md) | Model grants end with their turn attempt | Accepted (amends 0180, 0255; amended by 0329) |
+| [0293](0293-model-grants-end-with-their-turn-attempt.md) | Model grants end with their turn attempt | Accepted (amends 0180, 0255; amended by 0329; amended by 0367) |
 | [0294](0294-work-server-deployments-compose-libraries-and-workflows.md) | Work server deployments compose libraries and workflows; no stock image | Accepted (supersedes 0261; amends 0059, 0159, 0160, 0285) |
 | [0295](0295-boundary-attempts-bound-host-and-connection-calls.md) | Boundary attempts bound host and connection calls | Accepted |
 | [0296](0296-one-oauth-token-endpoint.md) | One OAuth token endpoint | Accepted (supersedes 0287's runtime compatibility provisions) |
@@ -361,7 +361,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0354](0354-an-attempt-records-its-preparations-phases-and-setup-hears-what-it-runs-on.md) | An attempt records its preparation's phases, and a setup command hears what it runs on | Proposed (amends 0198, 0208, 0258, 0324, 0333; amended by 0355: `setup.timeoutMinutes` times the wait for the setup event's runs; amended by 0358) |
 | [0355](0355-hooks-are-triggers-a-waited-event-and-setup-asks-before-it-replaces.md) | Hooks are triggers, an event can be waited for, and setup asks before it replaces | Proposed (amends 0257, 0324, 0331, 0352, 0354; amended by 0358; amended by 0359) |
 | [0356](0356-server-side-git-is-the-git-program.md) | Server-side Git is the Git program, and histories move as packs | Proposed (amends 0004, 0012, 0045) |
-| [0357](0357-a-wait-counts-from-the-call-and-a-turn-says-why-it-ended.md) | A tool's wait counts from the call, and a turn's record says why it ended | Proposed (amends 0198, 0246, 0264, 0351) |
+| [0357](0357-a-wait-counts-from-the-call-and-a-turn-says-why-it-ended.md) | A tool's wait counts from the call, and a turn's record says why it ended | Proposed (amends 0198, 0246, 0264, 0351; amended by 0367) |
 | [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md) | Chats that share a workspace start together, a setup's wait is recorded in parts, and a secret can be its setup's alone | Proposed (amends 0206, 0229, 0257, 0322, 0324, 0354, 0355) |
 | [0359](0359-a-projects-workflows-check-a-result-before-it-is-recorded.md) | A project's workflows check a result before it is recorded | Proposed (builds on 0355; amends 0323) |
 | [0360](0360-warm-spares-and-a-shared-cache-store-are-host-code.md) | Warm spares and a shared cache store are host code | Proposed (amends 0349, 0334, 0336, 0208; amended by 0364) |
@@ -370,5 +370,6 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0363](0363-a-sign-in-is-made-by-the-image-that-uses-it.md) | A sign-in is made by the image that uses it | Proposed (amends 0199, 0213, 0342, 0350) |
 | [0364](0364-machine-policies-own-their-lifecycle-and-a-machine-names-its-project.md) | Machine policies own their lifecycle, and a machine names its project | Proposed (amends 0349, 0360) |
 | [0365](0365-a-deployment-is-prepared-once-per-machine.md) | A deployment is prepared once per machine, and every run starts from that copy | Accepted (amends 0047, 0204, 0336; builds on 0334) |
+| [0367](0367-a-restart-is-invisible-to-a-running-turn.md) | A restart of a few seconds is invisible to a running turn: grants fenced by the attempt, an attempt keeps its agent definition, a stopping server leaves its turns first | Proposed (amends 0190, 0198, 0293, 0357) |
 | [0368](0368-a-suspension-is-a-typed-answer-checked-again.md) | A suspension is a typed answer, checked again | Accepted (amends 0325, 0330, 0355, 0356) |
 | [0370](0370-setup-is-calls-to-the-running-server.md) | Setup is calls to the running server, and the setup mount serves what a route opts into | Proposed (amends 0059, 0158, 0172; builds on 0368) |

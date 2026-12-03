@@ -213,6 +213,7 @@ export interface AgentSessionViews {
 }
 
 export interface AgentTurnAttempts {
+  agent_source: Json | null;
   completed_at: Timestamp | null;
   created_at: Generated<Timestamp>;
   diagnostics: Json | null;
@@ -517,7 +518,6 @@ export interface ConnectionCapabilityGrants {
   expires_at: Timestamp;
   id: Generated<string>;
   model_attempt_id: string | null;
-  model_lease_token: string | null;
   model_turn_id: string | null;
   project_id: string;
   publication_revision: Generated<Int8>;

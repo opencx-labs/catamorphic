@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { JsonObject } from "@catamorphic/db";
+import { GATEWAY_STOPPING_HEADER } from "@catamorphic/sandbox";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
@@ -1502,5 +1503,81 @@ describe("model call telemetry (ADR 0329)", () => {
       usageFromJson("anthropic", { usage: { input_tokens: 1, cost: 0.2 } })
         .costUsd,
     ).toBe(0.2);
+  });
+});
+
+describe("a stopping model gateway (ADR 0367)", () => {
+  const request = () => ({
+    alias: "model",
+    path: "v1/messages",
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": GRANT },
+    body: encoder.encode(JSON.stringify({ model: "claude-test-1" })),
+  });
+
+  it("lets the call it took finish, and takes no more meanwhile", async () => {
+    let upstream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const { gateway, upstreamCalls } = harness({
+      api: "anthropic",
+      upstream: () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              upstream = controller;
+              controller.enqueue(encoder.encode("data: one\n\n"));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    // A call in flight: its answer began and has not ended.
+    const taken = await gateway.handle(request());
+    expect(taken.status).toBe(200);
+    if (taken.body instanceof Uint8Array) throw new Error("expected a stream");
+    const answer = taken.body[Symbol.asyncIterator]();
+    expect(decoder.decode((await answer.next()).value)).toContain("one");
+
+    let stopped = false;
+    const stopping = gateway.stop({ timeoutMs: 600_000 }).then(() => {
+      stopped = true;
+    });
+    // No new call is taken: its caller is told to send it again.
+    const refused = await gateway.handle(request());
+    expect(refused.status).toBe(503);
+    expect(refused.headers[GATEWAY_STOPPING_HEADER]).toBe("1");
+    expect(await gateway.admit(request())).toMatchObject({
+      refused: { status: 503 },
+    });
+    expect(upstreamCalls).toHaveLength(1);
+    // The stop waits on the open call, which goes on streaming.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    upstream?.enqueue(encoder.encode("data: two\n\n"));
+    expect(decoder.decode((await answer.next()).value)).toContain("two");
+    expect(stopped).toBe(false);
+    upstream?.close();
+    expect((await answer.next()).done).toBe(true);
+    await stopping;
+    expect(stopped).toBe(true);
+  });
+
+  it("stops at once with no call open, and when its reader left a call", async () => {
+    const idle = harness({ api: "anthropic" });
+    await idle.gateway.stop({ timeoutMs: 600_000 });
+
+    const { gateway } = harness({
+      api: "anthropic",
+      upstream: () =>
+        new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    const taken = await gateway.handle(request());
+    if (taken.body instanceof Uint8Array) throw new Error("expected a stream");
+    const answer = taken.body[Symbol.asyncIterator]();
+    const stopping = gateway.stop({ timeoutMs: 600_000 });
+    // Its caller hung up before a byte arrived.
+    await answer.return?.();
+    await stopping;
   });
 });

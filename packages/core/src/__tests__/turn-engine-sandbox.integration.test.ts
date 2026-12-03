@@ -457,7 +457,7 @@ describe("the turn engine over sandbox runners", () => {
     );
     await a.stop({
       timeoutMs: 10_000,
-      handBack: (location) => location !== undefined,
+      handBack: ({ location }) => location !== undefined,
     });
     expect(await working).toBe(true);
     expect((await turnOf(sessionId)).status).toBe("completed");
@@ -523,7 +523,7 @@ describe("the turn engine over sandbox runners", () => {
     // Replica a stops meanwhile and hands the restart back.
     await a.stop({
       timeoutMs: 5_000,
-      handBack: (location) => location !== undefined,
+      handBack: ({ location }) => location !== undefined,
     });
     await working;
     // Replica a left the superseded runner winding down, nothing stored.
@@ -544,5 +544,234 @@ describe("the turn engine over sandbox runners", () => {
     await exits(runnerLocation(attempts[0]?.runner));
     // Nobody reattaches it again.
     expect(attempts[0]?.runner).toMatchObject({ ended: true });
+  }, 60_000);
+
+  /** A tool call's item as the chat records it. */
+  async function toolCalls(sessionId: string) {
+    const rows = await db
+      .selectFrom("agent_items")
+      .select("payload")
+      .where("session_id", "=", sessionId)
+      .where("kind", "=", "tool_call")
+      .orderBy("position")
+      .execute();
+    return rows.flatMap((row) => {
+      const item = itemFromRow(row);
+      return item.kind === "tool_call"
+        ? [{ tool: item.tool, status: item.status, result: item.result }]
+        : [];
+    });
+  }
+
+  const said = (text: string) => ({
+    kind: "agent-tool-result" as const,
+    content: [{ type: "text" as const, text }],
+  });
+
+  it("answers the tool calls of one read each on its own, never one behind another (ADR 0367)", async () => {
+    const { sessionId } = await chat("[[tool pair {}]] done");
+    const echo = new EchoAdapter();
+    // An agent that makes two calls at once: both reach the host in one read.
+    const adapter: HarnessAdapter = {
+      id: "echo",
+      capabilities: () => echo.capabilities(),
+      start: (attempt, attemptHost) =>
+        echo.start(attempt, {
+          ...attemptHost,
+          callTool: async (input) => {
+            if (input.name !== "pair") return attemptHost.callTool(input);
+            const [, second] = await Promise.all([
+              attemptHost.callTool({ name: "first", input: {} }),
+              attemptHost.callTool({ name: "second", input: {} }),
+            ]);
+            return second;
+          },
+        }),
+    };
+    const order: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine = replica("concurrent", {
+      prepare: async (input) => ({
+        ...(await host.prepare(input)),
+        launch: async () => startInProcessRunner({ adapter }),
+      }),
+      hostTool: async ({ name }) => {
+        order.push(`${name}:start`);
+        if (name === "first") await held;
+        order.push(`${name}:end`);
+        return said(name);
+      },
+    });
+    const working = engine.runNext({ sessionId });
+    // The second is answered while the first is still held.
+    await until(
+      async () => order.includes("second:end"),
+      "the second call to be answered while the first is held",
+    );
+    expect(order).toEqual(["first:start", "second:start", "second:end"]);
+    release();
+    expect(await working).toBe(true);
+    expect((await turnOf(sessionId)).status).toBe("completed");
+    expect(order.at(-1)).toBe("first:end");
+  }, 60_000);
+
+  it("answers once, on the next holder, a call its agent made while nobody held the turn (ADR 0367)", async () => {
+    const { sessionId } = await chat('[[tool note {"n":1}]] noted');
+    const calls: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The first holder never reads its runner: it stops before it could.
+    const a = replica("stops-before-reading", {
+      prepare: async (input) => {
+        const prepared = await host.prepare(input);
+        return {
+          ...prepared,
+          launch: async () => {
+            const channel = await prepared.launch();
+            return {
+              ...channel,
+              read: async (readInput) => {
+                await held;
+                return channel.read(readInput);
+              },
+            };
+          },
+        };
+      },
+      hostTool: async ({ name }) => {
+        calls.push(`a:${name}`);
+        return said("from a");
+      },
+    });
+    const working = a.runNext({ sessionId });
+    await until(
+      async () => (await attemptsOf(sessionId))[0]?.runner != null,
+      "the runner to start",
+    );
+    const [attempt] = await attemptsOf(sessionId);
+    const location = runnerLocation(attempt?.runner);
+    if (location.kind !== "sandbox_process") throw new Error("not a sandbox");
+    // Its agent calls the tool with nobody reading: the call waits in the
+    // runner's own output.
+    await until(async () => {
+      const output = await provider.processes.readProcessOutput({
+        sandboxId: location.sandboxId,
+        processId: location.processId,
+        cursor: 0,
+      });
+      return output.chunk.includes('"type":"call"');
+    }, "the agent to make its call");
+    const turn = await turnOf(sessionId);
+    await fixture.queue.handBack({
+      turnId: turn.id,
+      leaseToken: turn.lease_token ?? "",
+    });
+    release();
+    await working;
+    expect((await turnOf(sessionId)).status).toBe("running");
+    expect(calls).toEqual([]);
+    // The next holder reads from where the last one stood and answers it.
+    const b = replica("takes-over", {
+      hostTool: async ({ name }) => {
+        calls.push(`b:${name}`);
+        return said("from b");
+      },
+    });
+    expect(await b.runNext({ sessionId })).toBe(true);
+    expect((await turnOf(sessionId)).status).toBe("completed");
+    expect(calls).toEqual(["b:note"]);
+    expect(await toolCalls(sessionId)).toEqual([
+      { tool: "note", status: "completed", result: said("from b") },
+    ]);
+    expect(await attemptsOf(sessionId)).toHaveLength(1);
+  }, 60_000);
+
+  it("serves a turn until its call in flight is answered, and only then hands it back (ADR 0367)", async () => {
+    const { sessionId } = await chat("[[tool slow {}]] [[wait 300]] after");
+    const order: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = fixture.queue.handBack.bind(fixture.queue);
+    const handBack = vi.spyOn(fixture.queue, "handBack");
+    try {
+      const a = replica("stops-mid-call", {
+        hostTool: async ({ name }) => {
+          order.push(`a:${name}:start`);
+          await held;
+          order.push(`a:${name}:end`);
+          return said("from a");
+        },
+      });
+      handBack.mockImplementation(async (input) => {
+        order.push("handed back");
+        await original(input);
+      });
+      const working = a.runNext({ sessionId });
+      await until(
+        async () => order.includes("a:slow:start"),
+        "the tool to be running",
+      );
+      // The replica is told to stop with the call in flight.
+      const stopping = a.stop({ timeoutMs: 30_000, handBack: () => true });
+      expect(order).toEqual(["a:slow:start"]);
+      // Another replica cannot take the turn: it is still held and served.
+      const b = replica("takes-over", {
+        hostTool: async ({ name }) => {
+          order.push(`b:${name}`);
+          return said("from b");
+        },
+      });
+      expect(await b.runNext({ sessionId })).toBe(false);
+      release();
+      await stopping;
+      await working;
+      expect(order).toEqual(["a:slow:start", "a:slow:end", "handed back"]);
+      // Handed back while its agent still works: the next holder goes on,
+      // and the call the last one answered is not answered again.
+      expect((await turnOf(sessionId)).status).toBe("running");
+      expect(await b.runNext({ sessionId })).toBe(true);
+      expect((await turnOf(sessionId)).status).toBe("completed");
+      expect(order).toEqual(["a:slow:start", "a:slow:end", "handed back"]);
+      expect(await toolCalls(sessionId)).toEqual([
+        { tool: "slow", status: "completed", result: said("from a") },
+      ]);
+      expect(await attemptsOf(sessionId)).toHaveLength(1);
+    } finally {
+      handBack.mockRestore();
+    }
+  }, 60_000);
+
+  it("hands back what it still holds when its stop runs out of time, never leaving a lease to lapse (ADR 0367)", async () => {
+    const { sessionId } = await chat("[[tool stuck {}]] never");
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let running = false;
+    const a = replica("out-of-time", {
+      hostTool: async () => {
+        running = true;
+        await held;
+        return said("late");
+      },
+    });
+    const working = a.runNext({ sessionId });
+    await until(async () => running, "the tool to be running");
+    // Asked to settle here, with a call that will not return in time.
+    await a.stop({ timeoutMs: 0, handBack: () => false });
+    const left = await turnOf(sessionId);
+    expect(left.lease_owner).toBeNull();
+    expect(new Date(left.lease_expires_at ?? 0).getTime()).toBeLessThanOrEqual(
+      Date.now(),
+    );
+    release();
+    await working;
   }, 60_000);
 });

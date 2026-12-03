@@ -490,7 +490,8 @@ fresh one with an empty disk at any time.
    up to 20) and allow 64 MiB request bodies. A worker owns its lease (ADR
    0192): its own calls renew it, and any replica runs its agents. Stopping a
    replica affects only the turns that replica was running: a stopping
-   replica lets them finish or interrupts them (see below), and a crashed
+   replica hands those on workers to the next replica and lets the others
+   finish or interrupts them (see below), and a crashed
    one's are settled as interrupted by another replica once their turn lease
    lapses, about a minute later. The chats' next turns run on any replica. A
    worker that is away for more than 45 seconds is unavailable: its chats'
@@ -547,7 +548,20 @@ A replica that stops (SIGTERM) stops claiming work, returns its running
 workflow jobs to the queue, lets its running chat turns finish (and
 interrupts any still running after about ten seconds), gives its machine
 back, moves its work to the other replicas at once, and removes its
-sandboxes. A replica that dies is lost once its lease has lapsed
+sandboxes. Its turns leave first, while it still answers workers and
+sandboxes (ADR 0367): a turn whose agent runs on a worker keeps running
+there, its tool calls are answered until none is in flight, and it is then
+handed to whichever replica serves next. Its agent's model calls go on
+through the restart: one the stopping replica did not take is sent again by
+the sandbox for up to a minute, and one already answering has ten seconds
+to finish, after which it fails for the harness to retry. A worker asks a
+control plane it lost again within five seconds.
+
+A replica that restarts with an empty data directory first reads the
+project again from its origin. Until that first read is done, tool calls
+its agents made in the gap wait for it, and on a repository with a long
+history they can pass their client's limit. A data directory on a volume
+avoids this today (ADR 0367). A replica that dies is lost once its lease has lapsed
 for 30 seconds (about a minute and a quarter after its last renewal). Every
 replica checks for lost replicas every ten seconds and recovers their work:
 
@@ -1366,7 +1380,9 @@ data volume across updates.
 3. Stop each control-plane replica with SIGTERM: its work moves to the
    replicas still running, or waits for the next one to start. Then start the
    new version; boot applies coordinated migrations. A replica needs no data
-   volume or identity carried over.
+   volume or identity carried over, though with an empty data directory the
+   tool calls of agents at work wait for its first read of each project
+   (see [shared state and recovery](#shared-state-and-recovery)).
 4. For a worker or a single server, disable the machine through the operator
    API before replacing its process. Disabling fences claims and lease
    renewal; it is not a graceful drain of running work. Never use it as

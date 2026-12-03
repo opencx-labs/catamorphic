@@ -168,6 +168,7 @@ export {
 } from "./execution-environment.js";
 export { instrumentSandboxProvider } from "./instrumented-provider.js";
 export {
+  GATEWAY_STOPPING_HEADER,
   type GatewayModelAccess,
   type LoopbackModel,
   loopbackModelEnv,

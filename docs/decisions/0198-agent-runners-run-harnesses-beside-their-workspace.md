@@ -1,6 +1,6 @@
 # 0198 — Agent runners run harnesses beside their workspace
 
-- **Status:** Accepted (amended by [0214](0214-a-chat-runs-on-one-harness.md): a started chat keeps its harness; another harness is a new chat; by [0222](0222-desktop-harnesses-stay-warm-between-turns.md): a desktop harness may outlive its attempt, and native state is stored as written; by [0225](0225-harnesses-get-connectors-as-mcp-servers-results-unchanged.md): a mounted connector's endpoint decides its calls; by [0245](0245-a-harness-says-its-thread-is-gone.md): a harness says its thread is gone, and the turn goes on in a new one, handed the conversation; by [0246](0246-a-restart-never-waits-on-work.md): a host that restarts hands every turn back, and the next process continues it; by [0275](0275-a-resumed-claude-code-keeps-its-sign-in.md): a resumed Claude Code keeps its sign-in's own store; by [0321](0321-runner-state-stays-out-of-the-checkout.md): a runner's state stays out of the checkout, in host storage for a runner in the host process; by [0328](0328-hand-offs-keep-results-acp-reports-its-turn.md): a hand-off keeps the chat's accepted results and unanswered requests verbatim; by [0333](0333-stalled-turns-are-visible-and-restartable.md): attempts record progress, a silent one is a stall event, and a restart ends an attempt and runs the turn again)
+- **Status:** Accepted (amended by [0214](0214-a-chat-runs-on-one-harness.md): a started chat keeps its harness; another harness is a new chat; by [0222](0222-desktop-harnesses-stay-warm-between-turns.md): a desktop harness may outlive its attempt, and native state is stored as written; by [0225](0225-harnesses-get-connectors-as-mcp-servers-results-unchanged.md): a mounted connector's endpoint decides its calls; by [0245](0245-a-harness-says-its-thread-is-gone.md): a harness says its thread is gone, and the turn goes on in a new one, handed the conversation; by [0246](0246-a-restart-never-waits-on-work.md): a host that restarts hands every turn back, and the next process continues it; by [0275](0275-a-resumed-claude-code-keeps-its-sign-in.md): a resumed Claude Code keeps its sign-in's own store; by [0321](0321-runner-state-stays-out-of-the-checkout.md): a runner's state stays out of the checkout, in host storage for a runner in the host process; by [0328](0328-hand-offs-keep-results-acp-reports-its-turn.md): a hand-off keeps the chat's accepted results and unanswered requests verbatim; by [0333](0333-stalled-turns-are-visible-and-restartable.md): attempts record progress, a silent one is a stall event, and a restart ends an attempt and runs the turn again; by [0367](0367-a-restart-is-invisible-to-a-running-turn.md): one read's tool calls are answered each on its own, and a stopping holder serves a turn until it hands it back)
 - **Date:** 2026-10-02
 - **Supersedes:** [0067](0067-long-lived-agent-runtimes-and-capability-gateway.md) (runtime contract), the control-loop placement in [0180](0180-harnesses-run-in-the-sandbox-models-through-the-gateway.md), the recovery half of [0095](0095-authoritative-agent-execution.md)
 - **Amends:** [0174](0174-background-processes-as-a-sandbox-capability.md), [0187](0187-remote-executors-ride-out-transient-failures.md), [0190](0190-disposable-control-plane-replicas.md), [0193](0193-no-cross-replica-state-in-replica-memory.md)
@@ -61,8 +61,11 @@ answers or holds a turn open in memory, and the `parked` phase is gone.
 **Host calls.** Tools the host serves (the capability gateway, desktop
 workspace tools) are host calls. The lease holder records each call in the
 attempt's runner state with the output cursor and forgets it once answered;
-a tool call still recorded after a takeover answers that the host stopped
-while it ran and it may have completed, and is never run again. Native
+the tool calls of one read are answered each on its own (ADR 0367). A holder
+that stops serves a turn whose runner outlives it until no call is in
+flight, then hands it back (ADR 0367); a tool call still recorded after a
+takeover answers that the host stopped while it ran and it may have
+completed, and is never run again. Native
 state calls are simply answered again. A harness stores what it writes on
 its way out (Claude Code flushes its transcript after its result, the Codex
 adapter stores the rollout lines Codex wrote as it shut down), and a thread

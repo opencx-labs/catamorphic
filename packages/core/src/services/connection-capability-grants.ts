@@ -1,5 +1,5 @@
 import type { DB } from "@catamorphic/db";
-import { type Kysely, sql } from "kysely";
+import type { Kysely } from "kysely";
 import type { Identity } from "../identity.js";
 import { hashBearer, randomBearer } from "./connections-service.js";
 import type { ExecutionAllocationsService } from "./execution-allocations-service.js";
@@ -12,11 +12,14 @@ import { toJson } from "./run-coordinator.js";
  */
 export type ConnectionGrantChannel = "mcp" | "sandbox";
 
-/** The exact claim preparing a sandbox attempt, never its session's latest turn. */
+/**
+ * The exact attempt a sandbox's model grant serves, never its session's
+ * latest turn. Who holds the turn is no part of it (ADR 0367): the grant
+ * outlives a hand-back and ends with the attempt.
+ */
 export interface ModelGrantFence {
   turnId: string;
   attemptId: string;
-  leaseToken: string;
 }
 
 /** A grant as the gateway sees it once its bearer checks out. */
@@ -102,8 +105,6 @@ export class ConnectionCapabilityGrantsService {
           .where("id", "=", modelTurn.turnId)
           .where("session_id", "=", args.agentSessionId)
           .where("active_attempt_id", "=", modelTurn.attemptId)
-          .where("lease_token", "=", modelTurn.leaseToken)
-          .where("lease_expires_at", ">", sql<Date>`clock_timestamp()`)
           .where("cancellation_requested_at", "is", null)
           .where("status", "in", ["preparing", "running", "waiting"])
           .where((eb) =>
@@ -157,7 +158,6 @@ export class ConnectionCapabilityGrantsService {
           channel,
           model_turn_id: args.modelTurn?.turnId ?? null,
           model_attempt_id: args.modelTurn?.attemptId ?? null,
-          model_lease_token: args.modelTurn?.leaseToken ?? null,
         })
         .returning(["id", "publication_revision"])
         .executeTakeFirstOrThrow();
@@ -197,8 +197,6 @@ export class ConnectionCapabilityGrantsService {
           .select("id")
           .where("id", "=", keep.model_turn_id)
           .where("active_attempt_id", "=", keep.model_attempt_id)
-          .where("lease_token", "=", keep.model_lease_token)
-          .where("lease_expires_at", ">", sql<Date>`clock_timestamp()`)
           .where("cancellation_requested_at", "is", null)
           .where("status", "in", ["preparing", "running", "waiting"])
           .forShare()
