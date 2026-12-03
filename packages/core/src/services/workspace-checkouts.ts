@@ -7,6 +7,7 @@ import {
   serveCheckout,
 } from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
+import type { Span } from "@opentelemetry/api";
 import { type Kysely, sql } from "kysely";
 import { hashBearer, randomBearer } from "./connections-service.js";
 import {
@@ -142,14 +143,18 @@ export class WorkspaceCheckoutsService {
           name: "gateway.checkout",
           attributes: { "catamorphic.git.operation": request.operation },
         },
-        () => this.serve(request),
+        (span) => this.serve({ request, span }),
       );
     } catch (error) {
       return refusal(error);
     }
   }
 
-  private async serve(request: CheckoutRequest): Promise<GitGatewayResponse> {
+  private async serve(input: {
+    request: CheckoutRequest;
+    span: Span;
+  }): Promise<GitGatewayResponse> {
+    const { request } = input;
     const token = grantFromAuthorization(request.authorization);
     const checkout = await this.db
       .selectFrom("workspace_checkouts")
@@ -162,6 +167,14 @@ export class WorkspaceCheckoutsService {
     // 403, never 401: nobody signs in to a checkout, and Git shows the
     // person a 403's text where a 401 only asks them for a username.
     if (!token || !checkout) throw new CheckoutRefusal(403, ENDED);
+    input.span.setAttributes({
+      "catamorphic.tenant.id": checkout.tenant_id,
+      "catamorphic.project.id": checkout.project_id,
+      // A session's copy, or the project's own published main (ADR 0366).
+      "catamorphic.checkout.source": checkout.session_id
+        ? "session"
+        : "project",
+    });
     if (request.operation === "upload-pack" && !request.body)
       throw new CheckoutRefusal(400, "A request body is required");
     // A session's copy, or for a project's checkout a repository that
@@ -202,6 +215,7 @@ export class WorkspaceCheckoutsService {
         ? advertiseCheckout({ directory: source.directory })
         : serveCheckout({
             directory: source.directory,
+            commit: source.commit,
             request: /gzip/i.test(request.headers["content-encoding"] ?? "")
               ? gunzip(body)
               : body,

@@ -69,7 +69,11 @@ describe("checkout sources (ADR 0353)", () => {
           });
           const body = advertise
             ? advertiseCheckout({ directory: source.directory })
-            : serveCheckout({ directory: source.directory, request });
+            : serveCheckout({
+                directory: source.directory,
+                commit: source.commit,
+                request,
+              });
           for await (const chunk of body) response.write(chunk);
         } finally {
           response.end();
@@ -214,6 +218,68 @@ describe("checkout sources (ADR 0353)", () => {
       .split("\n")
       .filter((line) => line.startsWith("?"));
     expect(missing).toHaveLength(1);
+  });
+
+  it("serves no blob or tree its commit does not reach, whatever id is asked for", async () => {
+    // The copy also holds work the served commit does not reach: another
+    // chat's checkpoint, a member's draft. Git's own check of a want is
+    // made for commits only, so a tree or a file asked for by its id is
+    // refused here, before Git is asked.
+    const other = await commit(
+      { "private/notes.txt": "another chat's work\n" },
+      "Other work",
+    );
+    const id = async (spec: string) =>
+      (await nativeGit(copy, ["rev-parse", "--verify", spec])).trim();
+    const unreachable = {
+      blob: await id(`${other}:private/notes.txt`),
+      tree: await id(`${other}^{tree}`),
+      commit: other,
+    };
+    const url = await serve(base);
+    const directory = await sandbox("wants", url);
+    const fetch = (...args: string[]) =>
+      execute("git", ["-C", directory, "fetch", "--no-tags", ...args], {
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      }).then(
+        () => ({ ok: true, text: "" }),
+        (error: { stderr?: string }) => ({
+          ok: false,
+          text: error.stderr ?? "",
+        }),
+      );
+    const holds = (object: string) =>
+      nativeGit(directory, ["cat-file", "-e", object]).then(
+        () => true,
+        () => false,
+      );
+    for (const [kind, object] of Object.entries(unreachable)) {
+      const refused = await fetch("--depth=1", "work", object);
+      expect(refused.ok, kind).toBe(false);
+      expect(refused.text, kind).toMatch(/not our ref/);
+      expect(await holds(object), kind).toBe(false);
+    }
+    // Beside a want that is the commit's own, too.
+    expect((await fetch("--depth=1", "work", base, unreachable.blob)).ok).toBe(
+      false,
+    );
+    expect(await holds(unreachable.blob)).toBe(false);
+    // What the commit reaches is still served by id, which is how a
+    // checkout that left blobs out reads one.
+    const reachable = await id(`${base}:data/big.bin`);
+    expect(await holds(reachable)).toBe(false);
+    expect((await fetch("work", reachable)).ok).toBe(true);
+    expect(await holds(reachable)).toBe(true);
+    // A filter that names an object of the server's own is refused: it
+    // would be read from the same borrowed store.
+    const sparse = await fetch(
+      "--depth=1",
+      `--filter=sparse:oid=${unreachable.blob}`,
+      "work",
+      base,
+    );
+    expect(sparse.ok).toBe(false);
+    expect(sparse.text).toMatch(/sparse:oid/);
   });
 
   it("sends a receiver that holds an earlier base only what the new one adds", async () => {
