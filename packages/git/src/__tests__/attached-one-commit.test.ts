@@ -580,6 +580,20 @@ describe.each<Kind>(["filesystem", "object-store"])(
       expect(
         await origin(fixture.backend, (repo) => repo.log("refs/heads/main")),
       ).toMatchObject([{ sha: tip, historyEnds: true }]);
+      // The tip it left is recorded with its history, and found without
+      // starting Git, also once Git has packed the repository's refs.
+      expect(
+        await origin(fixture.backend, (repo) => repo.mainHistories()),
+      ).toEqual([old]);
+      if (kind === "filesystem") {
+        await git(path.join(fixture.temp, "origin", TENANT, `${PROJECT}.git`), [
+          "pack-refs",
+          "--all",
+        ]);
+        expect(
+          await origin(fixture.backend, (repo) => repo.mainHistories()),
+        ).toEqual([old]);
+      }
       // What it held is still the project's: the tip it left, and a commit
       // that only its history reaches.
       const program = await fixture.manager.openPublished({

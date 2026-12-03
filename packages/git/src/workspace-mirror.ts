@@ -2,7 +2,11 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
+import {
+  boundaryFileBeside,
+  readBoundary,
+  withBoundaryFile,
+} from "./history-boundary.js";
 import {
   gitErrorText,
   initManagedRepository,
@@ -10,6 +14,7 @@ import {
   markManagedRepository,
   nativeGit,
   nativeGitEnvironment,
+  objectsDirectory,
   TRANSFER_TIMEOUT_MS,
   wasStopped,
 } from "./native-git.js";
@@ -222,20 +227,25 @@ export async function fetchIntoMirror(opts: {
         ref,
       ]);
     } else {
-      await nativeGit(
-        opts.mirrorPath,
-        [
-          "fetch",
-          "--quiet",
-          "--no-tags",
-          "--no-write-fetch-head",
-          ...(opts.history === "none" ? ["--depth=1"] : []),
-          "--end-of-options",
-          opts.url,
-          `+${ref}:${opts.pin}`,
-        ],
-        auth,
-        { timeoutMs: TRANSFER_TIMEOUT_MS },
+      // A fetch that ends history at what it fetches rewrites the
+      // mirror's record of where its history ends, and so takes its turn
+      // with every other writer of it.
+      await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), () =>
+        nativeGit(
+          opts.mirrorPath,
+          [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            ...(opts.history === "none" ? ["--depth=1"] : []),
+            "--end-of-options",
+            opts.url,
+            `+${ref}:${opts.pin}`,
+          ],
+          auth,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ),
       ).catch((error: unknown) => {
         throw refused(error);
       });
@@ -343,20 +353,24 @@ export async function copyFromMirror(opts: {
       ]);
       return;
     }
-    await nativeGit(
-      opts.repoPath,
-      [
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        ...(opts.history === "none" ? ["--depth=1"] : []),
-        "--end-of-options",
-        opts.mirrorPath,
-        `+${opts.pin}:${opts.into}`,
-      ],
-      undefined,
-      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    await withBoundaryFile(
+      boundaryFileBeside(await objectsDirectory(opts.repoPath)),
+      () =>
+        nativeGit(
+          opts.repoPath,
+          [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            ...(opts.history === "none" ? ["--depth=1"] : []),
+            "--end-of-options",
+            opts.mirrorPath,
+            `+${opts.pin}:${opts.into}`,
+          ],
+          undefined,
+          { timeoutMs: TRANSFER_TIMEOUT_MS },
+        ),
     );
   });
 }

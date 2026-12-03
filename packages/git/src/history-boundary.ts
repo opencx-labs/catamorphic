@@ -27,11 +27,42 @@ export const FOLLOWED_REF_PREFIX = "refs/work/followed/";
 /** The few commits `main` left whose own history the origin holds. */
 export const HISTORY_REF_PREFIX = "refs/work/history/";
 
-/** How long a writer waits for another to finish with the file. */
-const LOCK_WAIT_MS = 30_000;
+/**
+ * How old a lock must be before it is taken for one a stopped process left.
+ * A lock is held for the length of a rename, or by a Git command of this
+ * process, which waits its turn here and never meets it; one this old has
+ * no holder.
+ */
+const ABANDONED_LOCK_MS = 60_000;
 
-/** One writer per boundary file at a time, in this process. */
-const writers = new Map<string, Promise<unknown>>();
+/** One piece of work per boundary file at a time, in this process. */
+const turns = new Map<string, Promise<unknown>>();
+
+/**
+ * Run `work` while nothing else in this process writes the boundary `file`
+ * lists: a write of Work's own, or a Git command that rewrites it (a fetch
+ * that ends history at what it fetched holds Git's lock on the file for as
+ * long as it runs). The two then never meet at the lock, so a lock found
+ * held was left by a process that stopped.
+ */
+export async function withBoundaryFile<T>(
+  file: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const key = path.resolve(file);
+  const previous = turns.get(key) ?? Promise.resolve();
+  const next = previous.then(work, work);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  turns.set(key, settled);
+  try {
+    return await next;
+  } finally {
+    if (turns.get(key) === settled) turns.delete(key);
+  }
+}
 
 /** Boundaries read from disk, kept while their file is unchanged. */
 const read = new Map<
@@ -85,21 +116,7 @@ export async function addBoundary(input: {
   if (wanted.length === 0) return false;
   const present = await readBoundary(input.file);
   if (wanted.every((commit) => present.has(commit))) return false;
-  const previous = writers.get(input.file) ?? Promise.resolve();
-  const next = previous.then(
-    () => write(input.file, wanted),
-    () => write(input.file, wanted),
-  );
-  const settled = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  writers.set(input.file, settled);
-  try {
-    return await next;
-  } finally {
-    if (writers.get(input.file) === settled) writers.delete(input.file);
-  }
+  return withBoundaryFile(input.file, () => write(input.file, wanted));
 }
 
 async function write(file: string, wanted: readonly string[]) {
@@ -126,21 +143,35 @@ async function write(file: string, wanted: readonly string[]) {
   }
 }
 
-/** Create the lock file, waiting while Git or another process holds it. */
+/**
+ * Create the lock file. One that a stopped process left (it is older than
+ * any holder keeps it) is taken over, and said so; a younger one belongs to
+ * another process at work in this repository, and the caller is told to
+ * try again instead of being kept waiting.
+ */
 async function takeLock(lock: string) {
-  const started = Date.now();
-  for (let wait = 5; ; wait = Math.min(wait * 2, 200)) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       return await fs.open(lock, "wx");
     } catch (error) {
       const held =
         error instanceof Error && "code" in error && error.code === "EEXIST";
       if (!held) throw error;
-      if (Date.now() - started > LOCK_WAIT_MS)
-        throw new Error(
-          `Could not record where a repository's history ends: ${lock} has been held for ${Math.round(LOCK_WAIT_MS / 1000)} seconds. Remove it if no Git command is running there.`,
-        );
-      await new Promise((resolve) => setTimeout(resolve, wait));
     }
+    const stat = await fs.stat(lock).catch(() => null);
+    // Released between the two looks: it is free now.
+    if (!stat) continue;
+    const age = Date.now() - stat.mtimeMs;
+    if (age < ABANDONED_LOCK_MS)
+      throw new Error(
+        `Another process is recording where this repository's history ends (${lock}). Try again.`,
+      );
+    console.warn(
+      `[catamorphic] Taking over ${lock}: a process that stopped ${Math.round(age / 1000)} seconds ago left it`,
+    );
+    await fs.rm(lock, { force: true });
   }
+  throw new Error(
+    `Could not record where a repository's history ends: ${lock} is taken each time it is freed. Try again.`,
+  );
 }
