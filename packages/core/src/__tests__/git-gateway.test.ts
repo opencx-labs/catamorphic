@@ -278,6 +278,16 @@ describe("workspace move notes (ADR 0178)", () => {
         changed: null,
       }),
     ).toMatch(/conflicts in x\.ts.*refs\/work\/base/s);
+    // What could not be read is said, never shown as no difference.
+    const unknown = workspaceMoveNote({
+      from: { ref: "main", commit: A },
+      to: { ref: "main", commit: B },
+      update: "reset",
+      outcome: { status: "moved", head: B },
+      changed: "unknown",
+    });
+    expect(unknown).toContain("could not be read here");
+    expect(unknown).not.toContain("Changed between the two bases:");
   });
 });
 

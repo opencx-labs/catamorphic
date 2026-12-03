@@ -373,6 +373,7 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
       workspaces: new SessionWorkspaces({
         projectManager,
         origin: async () => ({ url: remote }),
+        history: async () => "whole",
       }),
       connectionAdmission: new LogsAdmission(
         undefined as unknown as ConnectionsService,

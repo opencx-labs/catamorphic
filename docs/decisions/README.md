@@ -24,7 +24,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0009](0009-pluggable-coding-agents.md) | Coding agents are pluggable; Flue is the flagship server-side agent | Superseded by 0018 |
 | [0010](0010-skills-in-project-repo.md) | Per-project agent skills live in the project repo | Accepted; paths superseded by 0142 |
 | [0011](0011-registry-distributed-monaco-editor.md) | Code editor ships as a registry item; linking state lives in React hooks | Accepted |
-| [0012](0012-s3-compatible-origin-backend.md) | S3-compatible object storage as a git origin backend (`@catamorphic/s3`) | Accepted (amended by 0356) |
+| [0012](0012-s3-compatible-origin-backend.md) | S3-compatible object storage as a git origin backend (`@catamorphic/s3`) | Accepted (amended by 0356; amended by 0371) |
 | [0013](0013-test-and-production-run-modes.md) | Explicit test and production workflow run modes | Superseded by 0040 |
 | [0014](0014-deployment-scoped-execution-runtimes.md) | Deployment-scoped execution runtimes | Accepted (updated by 0026) |
 | [0015](0015-first-class-batch-workflows.md) | First-class batch workflows | Superseded by 0026 |
@@ -56,7 +56,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0041](0041-generated-projections.md) | Generated projections: schemas and types derived from code | Accepted; paths superseded by 0142 |
 | [0042](0042-parameterized-trigger-kinds-and-workflow-tools-mcp.md) | Parameterized trigger kinds (holes) and workflow tools over MCP | Accepted (refined by 0171) |
 | [0043](0043-general-purpose-projects.md) | Projects are general-purpose; the workflow workspace is scaffolded on demand | Accepted; paths superseded by 0142 |
-| [0044](0044-checkpoint-commits-and-remote-sync.md) | Checkpoint commits, remote sync, and the code-host seam | Accepted (push policy refined by 0170; GitHub code host superseded by 0177) |
+| [0044](0044-checkpoint-commits-and-remote-sync.md) | Checkpoint commits, remote sync, and the code-host seam | Accepted (push policy refined by 0170; GitHub code host superseded by 0177; amended by 0371) |
 | [0045](0045-desktop-as-dev-shell.md) | The desktop is a dev shell: harness fidelity, worktrees, diffs, PRs | Accepted (refined by 0215: a chat's own worktree is set up; amended by 0277; amended by 0356) |
 | [0046](0046-plugin-activation-planes.md) | Plugin activation planes: capability providers and project lifecycle hooks | Accepted (project hooks amended by 0331) |
 | [0047](0047-local-process-execution.md) | Sandboxless execution is a provider: `@catamorphic/local-process` | Accepted (provider selection refined by 0064; container sandboxes by 0204; amended by 0365) |
@@ -182,7 +182,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0167](0167-machine-pools-access-and-owner-placement.md) | Machine pools, node access, and placement by owner | Accepted (project access and chat placement refined by 0173; classes, pools and retention by 0205; container sandboxes by 0204); machine policy superseded by 0349 |
 | [0168](0168-keyboard-led-focus-rings-and-continuous-sidebar-motion.md) | Keyboard-led focus rings and continuous sidebar motion | Accepted (amended by 0238) |
 | [0169](0169-work-project-workspace.md) | The project workspace is `.work/`, and what lands in repositories is named Work | Accepted |
-| [0170](0170-attached-repositories-receive-pull-requests.md) | Attached repositories receive pull requests, never pushes | Accepted (publishing through connections refined by 0177; own-branch replacement by 0345) |
+| [0170](0170-attached-repositories-receive-pull-requests.md) | Attached repositories receive pull requests, never pushes | Accepted (publishing through connections refined by 0177; own-branch replacement by 0345; amended by 0371) |
 | [0171](0171-project-trigger-kinds-and-declarative-webhook-ingress.md) | Project-defined trigger kinds and declarative webhook ingress | Accepted (GitHub host kinds removed by 0177; `$prefix` leaf in 0181; directory events by 0210) |
 | [0172](0172-committed-connection-bindings-and-named-service-connections.md) | Committed connection bindings, named service connections, organization administrators | Accepted (refined by 0177, 0179, 0181; the operator listener's project API by 0370) |
 | [0173](0173-keyed-chat-lifecycle-and-chat-placement.md) | Keyed chats: project keys, close, idle release, and their own placement | Accepted (project chat connections refined by 0181; idle release on any replica by 0192; setup and volumes by 0208; saves the agent's branch by 0344; lost machines by 0348) |
@@ -190,7 +190,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0175](0175-grants-reach-sandboxes.md) | Grants reach sandboxes; credentials never do | Accepted (Git implementation notes; workspaces at a ref in 0178; models and harnesses in 0180; amended by 0184, 0206; HTTP APIs for code in 0212) |
 | [0176](0176-environment-images-containers-egress-and-modes.md) | Environments choose images, containers, egress, and what agents may change | Accepted (`mode` renamed sandboxing by 0182; container sandboxes by 0204; setup and volumes by 0208; amended by 0277) |
 | [0177](0177-github-is-a-connection.md) | GitHub is a connection | Accepted (pull requests from a checkout by 0345) |
-| [0178](0178-session-workspaces-at-a-ref.md) | Session workspaces at a ref of the project's remote | Accepted (member drafts are origin refs per 0191; saved as a pack per 0343; every chat on a base by 0344) |
+| [0178](0178-session-workspaces-at-a-ref.md) | Session workspaces at a ref of the project's remote | Accepted (member drafts are origin refs per 0191; saved as a pack per 0343; every chat on a base by 0344; amended by 0371) |
 | [0179](0179-integrations-from-project-code-slack.md) | Integrations from project code: named HTTP operations and declared delivery ids | Accepted (session event keys in 0181; the `slack-threads` pack by 0262) |
 | [0180](0180-harnesses-run-in-the-sandbox-models-through-the-gateway.md) | Harnesses run in the sandbox; models through the gateway | Accepted (control loop superseded by 0198; amended by 0184, 0199, 0256, 0329) |
 | [0181](0181-project-chats-use-their-environments-bindings.md) | Project chats use their Environment's bindings; session events carry keys | Accepted (the `pull-request-reviews` pack by 0262) |
@@ -348,7 +348,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0341](0341-the-engines-boundary-one-interface-then-the-fork.md) | The engine's boundary: one interface each way, a key, then the fork | Accepted (amends 0339) |
 | [0342](0342-claude-code-signs-in-on-a-members-own-machine.md) | Claude Code signs in on a member's own machine; one harness sign-in for both | Accepted (amends 0199, 0213) |
 | [0343](0343-a-workspace-is-saved-as-a-git-pack.md) | A workspace is saved as a Git pack, as it is restored | Accepted (amends 0178, 0191; amended by 0344) |
-| [0344](0344-every-server-chat-stands-on-a-branch.md) | Every server chat stands on a branch | Accepted (amends 0173, 0178, 0191, 0257, 0343; packs read a part at a time by 0366) |
+| [0344](0344-every-server-chat-stands-on-a-branch.md) | Every server chat stands on a branch | Accepted (amends 0173, 0178, 0191, 0257, 0343; packs read a part at a time by 0366; amended by 0371) |
 | [0345](0345-one-pull-request-tool.md) | One pull request tool | Accepted (amends 0170, 0177, 0322; narrows proposals) |
 | [0346](0346-one-set-of-session-operations-for-every-surface.md) | One set of session operations for every surface | Accepted (amends 0090, 0166, 0226) |
 | [0347](0347-the-mcp-surface-speaks-the-current-protocol.md) | The MCP surface speaks the current protocol; long turns are waited on, not held | Accepted (amends 0042, 0055, 0161, 0166, 0225) |
@@ -357,10 +357,10 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0350](0350-machines-stop-and-resume.md) | Machines stop and resume; installation is a recipe | Accepted (amends 0100, 0173, 0204, 0205) |
 | [0351](0351-a-shared-subsession-stands-on-its-workspace-and-waits-end-in-time.md) | A shared subsession stands on its workspace, and a tool's wait ends before the agent's client gives up | Proposed (amends 0241, 0264, 0271, 0322, 0323; amended by 0357) |
 | [0352](0352-an-opened-request-is-a-session-event-automations-answer-unattended-approvals.md) | An opened request is a session event, and a project's automations answer an unattended chat's approvals | Proposed (amends 0054, 0138, 0176, 0181; amended by 0355: an event's emitter can wait for the runs it starts; amended by 0359) |
-| [0353](0353-a-workspaces-base-arrives-by-git-and-the-environment-says-how.md) | A workspace's base arrives by Git, and the Environment says how it is checked out | Proposed (amends 0178, 0208, 0257, 0343, 0344; amended by 0366: cache fills fetch too) |
+| [0353](0353-a-workspaces-base-arrives-by-git-and-the-environment-says-how.md) | A workspace's base arrives by Git, and the Environment says how it is checked out | Proposed (amends 0178, 0208, 0257, 0343, 0344; amended by 0366: cache fills fetch too; amended by 0371) |
 | [0354](0354-an-attempt-records-its-preparations-phases-and-setup-hears-what-it-runs-on.md) | An attempt records its preparation's phases, and a setup command hears what it runs on | Proposed (amends 0198, 0208, 0258, 0324, 0333; amended by 0355: `setup.timeoutMinutes` times the wait for the setup event's runs; amended by 0358) |
 | [0355](0355-hooks-are-triggers-a-waited-event-and-setup-asks-before-it-replaces.md) | Hooks are triggers, an event can be waited for, and setup asks before it replaces | Proposed (amends 0257, 0324, 0331, 0352, 0354; amended by 0358; amended by 0359; amended by 0368: an emitter checks suspended listeners, and a gating event is never delivered late) |
-| [0356](0356-server-side-git-is-the-git-program.md) | Server-side Git is the Git program, and histories move as packs | Proposed (amends 0004, 0012, 0045; amended by 0368: an origin says not found only for what it does not hold) |
+| [0356](0356-server-side-git-is-the-git-program.md) | Server-side Git is the Git program, and histories move as packs | Proposed (amends 0004, 0012, 0045; amended by 0368: an origin says not found only for what it does not hold; amended by 0371) |
 | [0357](0357-a-wait-counts-from-the-call-and-a-turn-says-why-it-ended.md) | A tool's wait counts from the call, and a turn's record says why it ended | Proposed (amends 0198, 0246, 0264, 0351; amended by 0367) |
 | [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md) | Chats that share a workspace start together, a setup's wait is recorded in parts, and a secret can be its setup's alone | Proposed (amends 0206, 0229, 0257, 0322, 0324, 0354, 0355) |
 | [0359](0359-a-projects-workflows-check-a-result-before-it-is-recorded.md) | A project's workflows check a result before it is recorded | Proposed (builds on 0355; amends 0323) |
@@ -375,4 +375,5 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0368](0368-a-suspension-is-a-typed-answer-checked-again.md) | A suspension is a typed answer, checked again | Accepted (amends 0325, 0330, 0355, 0356) |
 | [0369](0369-placement-says-why-and-a-silent-machine-is-noticed.md) | Placement says why, and a machine that does not connect is noticed | Proposed (amends 0167, 0258, 0349, 0350, 0364) |
 | [0370](0370-setup-is-calls-to-the-running-server.md) | Setup is calls to the running server, and the setup mount serves what a route opts into | Proposed (amends 0059, 0158, 0172; builds on 0368) |
+| [0371](0371-an-attached-repository-is-taken-one-commit-at-a-time.md) | An attached repository is taken one commit at a time | Proposed (amends 0012, 0044, 0170, 0178, 0344, 0353, 0356) |
 | [0373](0373-an-uncertain-create-is-resolved-by-asking-the-machine.md) | An uncertain sandbox create is resolved by asking the machine, which fences the label it answered for | Proposed (amends 0192, 0207, 0348, 0361) |

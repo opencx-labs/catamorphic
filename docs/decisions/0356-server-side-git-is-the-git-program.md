@@ -1,6 +1,6 @@
 # 0356 — Server-side Git is the Git program, and histories move as packs
 
-- **Status:** Proposed
+- **Status:** Proposed (amended by 0371: an attached repository arrives one commit at a time, and a borrower is told where the history it reads ends)
 - **Date:** 2026-11-29
 - **Amends:** 0012 (what an object-store origin stores), 0045 (the write path), 0004 (how Artifacts is synced)
 
@@ -40,8 +40,11 @@ then the ref's compare-and-swap; nothing walks a history in this process.
 **A managed copy borrows its origin's objects** (Git alternates) instead of
 copying them: a chat's copy of a large repository costs its files and what
 the chat adds. The host's mirror of the linked repository borrows too, so
-the history that arrived at attach is not downloaded again for the first
-chat. A copy or mirror whose lender is gone is rebuilt.
+the snapshot that arrived at attach is not downloaded again for the first
+chat. Borrowed objects come without the lender's record of where its
+history ends, so a borrower is told that for what it reads, each time it
+borrows, and knows no ref but its own (ADR 0371). A copy or mirror whose
+lender is gone is rebuilt.
 
 **An origin on disk** (`FsRemoteBackend`, the Artifacts mirror) is a bare
 repository: `receive` is a fetch into it, refs move with `git update-ref`
@@ -87,8 +90,9 @@ packs from the store by range (a pack reader of our own).
 ## Consequences
 
 - A history's size no longer bounds a server: memory stays with Git, which
-  streams. Disk holds a large history once per origin on that machine (and
-  once more in the project's own copy, made at attach).
+  streams. Disk holds what an origin recorded once per origin on that
+  machine. For an attached repository that is one snapshot per commit read,
+  with no clone and no working tree at attach (ADR 0371).
 - Existing origins need no migration: bare repositories and stored single
   objects are read as before. A stock server on network Postgres gains a
   cache folder under `projects/.origins`.
@@ -102,6 +106,5 @@ packs from the store by range (a pack reader of our own).
   other staged changes alone); `readAllFiles` skips binary and oversized
   files instead of failing; `pull`, `ProjectRepoImpl` and
   `cloneFromRemote({ native })` are gone.
-- Not done here: origins and caches are never repacked, and the project's
-  own copy keeps the objects it cloned instead of borrowing them once they
-  are published. Both are follow-ups.
+- Not done here: origins and caches are never repacked. On a host with an
+  origin the project's own copy is no longer a clone (ADR 0371).

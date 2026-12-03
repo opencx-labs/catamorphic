@@ -16,11 +16,15 @@ It is **single-tenant only**: local-process execution gives processes the
 host's filesystem and network (ADR 0047). It needs the Git program, 2.32 or
 newer, on its machine and stops at startup with a plain reason without it
 (ADR 0356): every repository it keeps is read and written with Git, in packs,
-so a repository's size is bounded by the disk, not by memory. An attached
-repository's history is on that disk in the project's origin (`remotes/`, or
-`projects/.origins` on network Postgres) and once more in the project's own
-copy made at attach; the server's mirror of the repository and each chat's
-copy borrow it and add only what is new and their files. In the repositories
+so a repository's size is bounded by the disk, not by memory. Attaching a
+repository copies one commit of it, the tip of its default branch, and none
+of its history (ADR 0371): the code host keeps the history. That snapshot is
+on the disk once, in the project's origin (`remotes/`, or the store with a
+cache under `projects/.origins` on network Postgres); attach makes no clone
+and no working tree. The server's mirror of the repository and each chat's
+copy borrow the snapshot and add only what is new and their files. Size the
+disk for the files of one commit of the largest repository, plus what its
+chats change. In the repositories
 it manages the server runs Git with an environment of its own: the service
 account's system and global Git configuration, hooks, filters, signing and
 credential helpers do not apply there. A proxy or a private certificate
@@ -378,10 +382,33 @@ repository is attached (ADR 0170): Work never
 commits or pushes to its default branch or to any branch it did not create.
 Everything Work originates there arrives as a `work/` branch and a pull
 request, reviewed like any other change. A direct deploy to such a project is
-refused; propose the change instead. The server takes what the default branch
-accepts every minute; if its copy ever diverges from that branch, the project
-reports `remoteDivergedAt` and the server logs that it stopped receiving
-updates until the two histories are reconciled.
+refused; propose the change instead. Every minute the server asks the code
+host where the default branch stands. While that is where the project's
+`main` stands, nothing is fetched or written; when it moved, the server takes
+the new commit, with no history, stores what differs from the commit before,
+and sets `main` to it (ADR 0371). Each move adds the files that changed and
+two small records; nothing removes earlier commits yet. A log of the
+project's `main` is one commit long and says that earlier commits are on the
+code host, and a deployment pinned at an earlier commit still reads. Only a
+project attached to a repository that existed before Work is taken this way:
+a repository Work created, and a project with no repository, keep their
+whole history. If `main` ever holds a commit the code host does not
+have (something wrote it on the server), `main` stays where it is: the
+project reports `remoteDivergedAt` and the server logs that it stopped
+receiving updates, until that commit is on the code host (push it as a
+branch and open a pull request).
+
+A project attached before this version keeps the whole history it stored and
+reads as before; from its next move it follows one commit at a time. On that
+first move the server has no record that it followed the commit `main` stands
+on, so it asks the code host for that commit by its id. GitHub and GitLab
+answer. A Git server that refuses a commit asked for by id leaves the project
+reporting `remoteDivergedAt` though nothing diverged: push the commit the
+project's `main` stands on to the code host as any branch (the server log
+names it), or allow fetching a commit by id there
+(`uploadpack.allowReachableSHA1InWant`), and the next pass follows. To give
+the space back, attach the repository again as a new project and remove the
+old one: nothing rewrites a stored history in place.
 
 Provisioning with `repository` imports the source through that connection. When the default
 branch already has `.work/roles/*.json`, those roles are used as they are and
@@ -392,8 +419,9 @@ the proposed roles, but nobody can join with a role until the pull request
 merges, because admission reads committed roles. The server syncs the
 linked repository every minute, so the merged roles, and every later merged
 pull request, reach the server and its members without further steps. If
-sync reports divergence, preserve both histories and resolve through review;
-never force-push one over the other.
+sync reports divergence, the server's `main` holds a commit the code host
+lacks: share it as a pull request and resolve through review; never
+force-push one over the other.
 
 ## Webhooks and project automations
 

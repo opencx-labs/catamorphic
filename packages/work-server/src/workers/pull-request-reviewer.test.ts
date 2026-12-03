@@ -462,16 +462,6 @@ beforeAll(async () => {
   const core = server.catamorphic.core;
   const project = await core.projects.create(identity, { name: "Reviews" });
   projectId = project.id;
-  await core.db
-    .updateTable("projects")
-    .set({
-      remote_url: `${upstreamBase}repo.git`,
-      remote_branch: "main",
-      default_branch: "main",
-      remote_ownership: "attached",
-    })
-    .where("id", "=", projectId)
-    .execute();
   const deployed = await core.deployment.deploy(
     SERVER_TENANT_ID,
     projectId,
@@ -549,6 +539,19 @@ beforeAll(async () => {
       },
     },
   );
+  // Linked to the repository only once its program is written: a project
+  // that follows a repository refuses a deploy onto its main (ADRs 0170,
+  // 0371). This stands in for the files having been merged there.
+  await core.db
+    .updateTable("projects")
+    .set({
+      remote_url: `${upstreamBase}repo.git`,
+      remote_branch: "main",
+      default_branch: "main",
+      remote_ownership: "attached",
+    })
+    .where("id", "=", projectId)
+    .execute();
   expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
   // The workflows are the project's own automations: turned on once, with
   // what they declare, they hear every pull request chat's setup, every

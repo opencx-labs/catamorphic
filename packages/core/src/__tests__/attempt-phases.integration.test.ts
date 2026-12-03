@@ -292,6 +292,7 @@ describe("an attempt records how long each part of its preparation took (ADR 035
         workspaces: new SessionWorkspaces({
           projectManager,
           origin: async () => null,
+          history: async () => "whole",
         }),
         ...(gatewayUrl
           ? {

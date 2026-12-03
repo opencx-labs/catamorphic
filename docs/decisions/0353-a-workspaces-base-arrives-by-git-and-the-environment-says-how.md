@@ -24,7 +24,8 @@ does when the receiver fetches.
 **Work serves a workspace's base over Git.** `<gateway>/checkout/<id>` speaks
 Git's smart HTTP for one commit of one session's copy. The session's copy
 already holds its base wherever the base came from (a ref of the project's
-remote, ADR 0178, or Work's own `main`), so a project with no repository is
+remote, ADR 0178, or Work's own `main`), as that one commit and nothing
+before it for an attached repository (ADR 0371), so a project with no repository is
 served the same way, from Work's own origin. Each request is answered from a
 repository made for it and thrown away: it borrows the copy's objects, ends
 history at the commit, and advertises one branch there. `git upload-pack` runs
