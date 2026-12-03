@@ -39,7 +39,9 @@ import {
   PROJECT_EVENT_SOURCE,
   ProjectEventsService,
 } from "../services/project-events-service.js";
+import { UserNotificationsService } from "../services/user-notifications-service.js";
 import { EnvironmentCapacityError } from "../services/worker-capacity.js";
+import type { WorkflowEnablementSuspensionReason } from "../services/workflow-enablement-types.js";
 import {
   AUTOMATION_RESUMED_EVENT,
   AUTOMATION_SUSPENDED_EVENT,
@@ -686,25 +688,8 @@ describe("suspension is a typed answer, checked again (ADR 0368)", () => {
           metadata: { detail: denial.message },
         },
       ]);
-      // A project event a workflow can bind and an operator can list.
-      expect(await projectEvents(automation.enablementId)).toMatchObject([
-        {
-          source: PROJECT_EVENT_SOURCE,
-          kind: AUTOMATION_SUSPENDED_EVENT,
-          payload: {
-            actor: { kind: "system", code: AUTOMATION_SUSPENDED_EVENT },
-            causation: [automation.enablementId],
-            detail: {
-              enablementId: automation.enablementId,
-              workflowName: automation.workflowName,
-              environment: "default",
-              owner: "member",
-              reason,
-              message: denial.message,
-            },
-          },
-        },
-      ]);
+      // A member's own automation is theirs: the project hears nothing.
+      expect(await projectEvents(automation.enablementId)).toEqual([]);
       // Its member is told, in the words of the cause.
       expect(publish).toHaveBeenCalledTimes(1);
       expect(publish.mock.calls[0]?.[0]).toMatchObject({
@@ -724,7 +709,7 @@ describe("suspension is a typed answer, checked again (ADR 0368)", () => {
         reason,
       });
       expect(await recorded(automation.enablementId)).toHaveLength(2);
-      expect(await projectEvents(automation.enablementId)).toHaveLength(1);
+      expect(await projectEvents(automation.enablementId)).toEqual([]);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(publish).toHaveBeenCalledTimes(1);
 
@@ -741,15 +726,7 @@ describe("suspension is a typed answer, checked again (ADR 0368)", () => {
         reason,
         actor: REVALIDATION_ACTOR,
       });
-      expect(
-        (await projectEvents(automation.enablementId)).at(-1),
-      ).toMatchObject({
-        kind: AUTOMATION_RESUMED_EVENT,
-        payload: {
-          causation: [automation.enablementId],
-          detail: { enablementId: automation.enablementId, reason },
-        },
-      });
+      expect(await projectEvents(automation.enablementId)).toEqual([]);
       expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({
         kind: "automation_resumed",
       });
@@ -992,8 +969,355 @@ describe("suspension is a typed answer, checked again (ADR 0368)", () => {
       publish.mock.calls.map(([notice]) => notice).map((notice) => notice.kind),
     ).toEqual(["automation_suspended", "automation_suspended"]);
     expect(automationManagers).toHaveBeenCalledWith({ tenantId, projectId });
-    expect((await projectEvents(created.id))[0]).toMatchObject({
-      payload: { detail: { owner: "project" } },
+    // The project's own automation is a project event a workflow can bind
+    // and an operator can list.
+    await service.revalidate({ identity: admin, enablementId: created.id });
+    expect(await projectEvents(created.id)).toMatchObject([
+      {
+        source: PROJECT_EVENT_SOURCE,
+        kind: AUTOMATION_SUSPENDED_EVENT,
+        payload: {
+          actor: { kind: "system", code: AUTOMATION_SUSPENDED_EVENT },
+          causation: [created.id],
+          detail: {
+            enablementId: created.id,
+            workflowName: "projectPoller",
+            environment: "default",
+            reason: "environment_not_found",
+            message: "Environment 'default' is not declared by this project",
+          },
+        },
+      },
+      {
+        kind: AUTOMATION_RESUMED_EVENT,
+        payload: {
+          causation: [created.id],
+          detail: {
+            enablementId: created.id,
+            reason: "environment_not_found",
+          },
+        },
+      },
+    ]);
+  });
+
+  it("tells every transition, through the notifications that are really stored", async () => {
+    const telling = new WorkflowEnablementsService(db, {
+      executionEnvironments: {
+        admit,
+      } as unknown as ExecutionEnvironmentsService,
+      resolveTarget: vi.fn(async () => ({
+        artifact,
+        requirements: [],
+        permissions: [],
+        documents: [],
+      })),
+      ensureTriggerDefinitions: vi.fn(async () => undefined),
+      assertWorkflowAccess,
+      ...surfacing,
+      notifications: new UserNotificationsService(db),
     });
+    const automation = await enable("toldEveryTime");
+    const told = async () =>
+      (
+        await db
+          .selectFrom("user_notification_events")
+          .select("kind")
+          .where("tenant_id", "=", tenantId)
+          .where("external_user_id", "=", automation.identity.externalUserId)
+          .orderBy("created_at")
+          .orderBy("id")
+          .execute()
+      ).map((notice) => notice.kind);
+    // Paused, running again, paused again: three notices, not one.
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(telling.revalidate(automation)).rejects.toMatchObject({
+      reason: "environment_not_found",
+    });
+    await telling.revalidate(automation);
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(telling.revalidate(automation)).rejects.toMatchObject({
+      reason: "environment_not_found",
+    });
+    expect(await told()).toEqual([
+      "automation_suspended",
+      "automation_resumed",
+      "automation_suspended",
+    ]);
+    await telling.revalidate(automation);
+  });
+
+  it("a suspension is a state the check answers the same way: every reason is denied again at once", async () => {
+    const connection = await db
+      .insertInto("connections")
+      .values({
+        tenant_id: tenantId,
+        label: "Shared",
+        name: "shared-inbox",
+        principal_kind: "tenant_service",
+        provider_kind: "mail",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    const binding = {
+      connectionId: connection.id,
+      alias: "inbox",
+      providerKind: "mail",
+      principalKind: "tenant_service" as const,
+      capabilities: ["mail:read"],
+    };
+    /** What the world answers while a condition lasts. */
+    const world: {
+      member: Identity | null;
+      workflow: Error | null;
+      environment: Error | null;
+      connection: Error | "narrowed" | null;
+    } = { member: null, workflow: null, environment: null, connection: null };
+    const checking = new WorkflowEnablementsService(db, {
+      executionEnvironments: {
+        admit: async () => {
+          if (world.environment) throw world.environment;
+          return { environmentName: "default" };
+        },
+      } as unknown as ExecutionEnvironmentsService,
+      connectionAdmission: {
+        admitSnapshot: async () => {
+          if (world.connection instanceof Error) throw world.connection;
+          return [
+            world.connection === "narrowed"
+              ? { ...binding, capabilities: [] }
+              : binding,
+          ];
+        },
+      } as unknown as ConnectionAdmissionService,
+      resolveTarget: vi.fn(async () => ({
+        artifact,
+        requirements: [],
+        permissions: declared,
+        documents: [],
+      })),
+      ensureTriggerDefinitions: vi.fn(async () => undefined),
+      assertWorkflowAccess: async () => {
+        if (world.workflow) throw world.workflow;
+      },
+      resolveMemberIdentity: async () => world.member,
+      ...surfacing,
+    });
+    /** A scoped member's automation, so their membership is resolved. */
+    const holder: Identity = {
+      tenantId,
+      externalUserId: "invariant-holder",
+      scope: [{ kind: "workflow", projectId, name: "*" }],
+      executionScope: [{ projectId, name: "default" }],
+      projectPermissions: [{ projectId, permission: "sessions:*" }],
+    };
+    // What makes a check answer each reason: its time is up, or the world
+    // answers differently.
+    const conditions = {
+      expired: "expired",
+      member_removed: { member: null },
+      permission_revoked: { member: { ...holder, projectPermissions: [] } },
+      workflow_denied: { workflow: new AccessDeniedError() },
+      environment_denied: {
+        environment: new EnvironmentAccessDeniedError("default"),
+      },
+      environment_not_found: {
+        environment: new EnvironmentNotFoundError("default"),
+      },
+      environment_incompatible: {
+        environment: new EnvironmentIncompatibleError("default", [
+          "Workload 'workflow' is not declared",
+        ]),
+      },
+      environment_policy_invalid: {
+        environment: new EnvironmentPolicyInvalidError("not valid JSON"),
+      },
+      connection_unavailable: {
+        connection: new AuthenticationRequiredError("default", []),
+      },
+      connection_permission_denied: {
+        connection: new ConnectionPermissionDeniedError(),
+      },
+      connection_capability_changed: { connection: "narrowed" },
+    } satisfies Record<
+      WorkflowEnablementSuspensionReason,
+      Partial<typeof world> | "expired"
+    >;
+    declared = ["sessions:write"];
+    try {
+      for (const [reason, condition] of Object.entries(conditions)) {
+        world.member = holder;
+        world.workflow = null;
+        world.environment = null;
+        world.connection = null;
+        const preview = await checking.preview({
+          identity: holder,
+          projectId,
+          workflowName: `invariant-${reason}`,
+        });
+        const created = await checking.create({
+          identity: holder,
+          projectId,
+          workflowName: `invariant-${reason}`,
+          consentDigest: preview.consentDigest,
+        });
+        await db
+          .insertInto("workflow_enablement_connections")
+          .values({
+            enablement_id: created.id,
+            alias: binding.alias,
+            connection_id: binding.connectionId,
+            provider_kind: binding.providerKind,
+            principal_kind: binding.principalKind,
+            capabilities: JSON.stringify(binding.capabilities),
+          })
+          .execute();
+        const automation = { identity: holder, enablementId: created.id };
+        await checking.revalidate(automation);
+
+        if (condition === "expired")
+          await db
+            .updateTable("workflow_enablements")
+            .set({ expires_at: new Date(Date.now() - 1_000) })
+            .where("id", "=", created.id)
+            .execute();
+        else Object.assign(world, condition);
+        // However it comes to be suspended: by its own check, or by the
+        // check a changed connection asks for.
+        if (reason.startsWith("connection_"))
+          expect(
+            await checking.recheckConnection({
+              identity: holder,
+              connectionId: connection.id,
+            }),
+          ).toBeGreaterThanOrEqual(1);
+        else
+          await expect(checking.revalidate(automation)).rejects.toMatchObject({
+            reason,
+          });
+        expect(await state(automation)).toEqual({
+          status: "suspended",
+          suspensionReason: reason,
+        });
+        // Checked again at once, nothing having changed: the same denial,
+        // no resume, nothing more recorded.
+        for (let again = 0; again < 2; again += 1)
+          await expect(checking.revalidate(automation)).rejects.toMatchObject({
+            reason,
+          });
+        expect((await recorded(created.id)).map((event) => event.type)).toEqual(
+          ["created", "suspended"],
+        );
+        await checking.disable(automation);
+      }
+    } finally {
+      declared = [];
+    }
+  });
+
+  it("suspends nothing for a connection that failed at use and is still usable", async () => {
+    const automation = await enable("usesAHealthyConnection");
+    const connection = await db
+      .insertInto("connections")
+      .values({
+        tenant_id: tenantId,
+        label: "Healthy",
+        principal_kind: "member",
+        owner_external_user_id: automation.identity.externalUserId,
+        provider_kind: "mail",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await db
+      .insertInto("workflow_enablement_connections")
+      .values({
+        enablement_id: automation.enablementId,
+        alias: "inbox",
+        connection_id: connection.id,
+        provider_kind: "mail",
+        principal_kind: "member",
+        capabilities: JSON.stringify(["mail:read"]),
+      })
+      .execute();
+    const admitSnapshot = vi.fn(async () => [
+      {
+        connectionId: connection.id,
+        alias: "inbox",
+        providerKind: "mail",
+        principalKind: "member" as const,
+        capabilities: ["mail:read"],
+      },
+    ]);
+    const connected = new WorkflowEnablementsService(db, {
+      executionEnvironments: {
+        admit,
+      } as unknown as ExecutionEnvironmentsService,
+      connectionAdmission: {
+        admitSnapshot,
+      } as unknown as ConnectionAdmissionService,
+      resolveTarget: vi.fn(async () => ({
+        artifact,
+        requirements: [],
+        permissions: [],
+        documents: [],
+      })),
+      ensureTriggerDefinitions: vi.fn(async () => undefined),
+      assertWorkflowAccess,
+      ...surfacing,
+    });
+    // A call through it failed for a passing reason: the check still
+    // passes, so nothing is suspended, and nothing resumes and fails again.
+    expect(
+      await connected.recheckConnection({
+        identity: automation.identity,
+        connectionId: connection.id,
+      }),
+    ).toBe(0);
+    expect(await state(automation)).toMatchObject({ status: "active" });
+    // A check that could not run suspends nothing and is not thrown at
+    // whoever changed the connection.
+    admitSnapshot.mockRejectedValueOnce(new Error("The store did not answer"));
+    expect(
+      await connected.recheckConnection({
+        identity: automation.identity,
+        connectionId: connection.id,
+      }),
+    ).toBe(0);
+    expect(await state(automation)).toMatchObject({ status: "active" });
+    expect(
+      (await recorded(automation.enablementId)).map((event) => event.type),
+    ).toEqual(["created"]);
+  });
+
+  it("never fails a member's sign-in on a check that could not run", async () => {
+    const first = await enable("signInFirst");
+    const second = await enable("signInSecond");
+    // Both are one member's, suspended.
+    const member = first.identity;
+    await db
+      .updateTable("workflow_enablements")
+      .set({
+        owner_external_user_id: member.externalUserId,
+        status: "suspended",
+        suspension_reason: "connection_unavailable",
+      })
+      .where("id", "in", [first.enablementId, second.enablementId])
+      .execute();
+    // The first one's check cannot run; the second one's passes.
+    admit.mockRejectedValueOnce(new Error("The store did not answer"));
+    expect(await service.reenableEligibleForMember({ identity: member })).toBe(
+      1,
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    const states = await db
+      .selectFrom("workflow_enablements")
+      .select("status")
+      .where("id", "in", [first.enablementId, second.enablementId])
+      .execute();
+    expect(states.map((row) => row.status).sort()).toEqual([
+      "active",
+      "suspended",
+    ]);
+    await service.recheckSuspended({ tenantId, projectId });
   });
 });

@@ -81,7 +81,6 @@ describe("an automation Work suspended or resumed (ADR 0368)", () => {
     enablementId: "enablement-1",
     workflowName: "pollInbox",
     environment: "review",
-    owner: "project",
   };
   /** One of the two events as a run receives it. */
   const event = (kind: string, detail: Json) => ({
