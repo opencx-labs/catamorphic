@@ -1,7 +1,9 @@
 import {
   AccessDeniedError,
+  REMOTE_OPERATION_MAX_BYTES,
   RemoteExecutorLeaseLostError,
   RemoteOperationResultSchema,
+  RemoteOperationTooLargeError,
   RemoteReceiptRefusedError,
   SealedRemoteOperationSchema,
 } from "@catamorphic/core";
@@ -186,9 +188,10 @@ export function registerClientRunnerRoutes(
   typed.post(
     "/client-runners/complete",
     {
-      // A receipt carries a whole result: a 1 MiB process read or a
-      // downloaded file, escaped as JSON. Same bound as worker receipts.
-      bodyLimit: 64 * 1024 * 1024,
+      // A receipt carries one operation's answer, which the queue caps
+      // (ADR 0366), with room for its envelope. Same bound as worker
+      // receipts.
+      bodyLimit: REMOTE_OPERATION_MAX_BYTES + 64 * 1024,
       schema: {
         body: Lease.extend({
           jobId: z.string().uuid(),
@@ -199,6 +202,7 @@ export function registerClientRunnerRoutes(
           200: z.object({ ok: z.boolean() }),
           403: ErrorSchema,
           409: ErrorSchema,
+          413: ErrorSchema,
           503: ErrorSchema,
         },
       },
@@ -223,6 +227,10 @@ export function registerClientRunnerRoutes(
           error instanceof RemoteExecutorLeaseLostError
         )
           return reply.status(409).send({ error: error.message });
+        // More than the queue carries: the runner reports the operation
+        // as failed instead, in these words.
+        if (error instanceof RemoteOperationTooLargeError)
+          return reply.status(413).send({ error: error.message });
         throw error;
       }
     },

@@ -245,11 +245,7 @@ import {
   readProgramFile,
   withProgram,
 } from "./program-reader.js";
-import {
-  DEFAULT_CHECKOUT_COMMAND,
-  DEFAULT_CHECKOUT_TIMEOUT_MINUTES,
-  DEFAULT_SETUP_TIMEOUT_MINUTES,
-} from "./project-environments-service.js";
+import { DEFAULT_SETUP_TIMEOUT_MINUTES } from "./project-environments-service.js";
 import { requireTenantProject } from "./projects-service.js";
 import {
   NothingToProposeError,
@@ -266,14 +262,12 @@ import {
   withReplicaClaim,
 } from "./replica-claims.js";
 import {
-  checkoutSandboxBase,
   configureSandboxGateway,
   removeSandboxGateway,
   removeSessionCredentials,
   SESSION_DIRECTORY,
   sandboxGrantDirectory,
   sandboxProjectDirectory,
-  seedSandboxBase,
   seedSandboxRepository,
 } from "./sandbox-git.js";
 import {
@@ -448,6 +442,12 @@ import type {
 } from "./waited-events.js";
 import { PollPacer, type WorkWakeups } from "./work-wakeups.js";
 import { EnvironmentCapacityError } from "./worker-capacity.js";
+import {
+  CHECKOUT_NEEDS_GATEWAY,
+  type CheckoutGateway,
+  deliverSandboxBase,
+  fetchSandboxBase,
+} from "./workspace-base.js";
 import type { WorkspaceCheckoutsService } from "./workspace-checkouts.js";
 import {
   type PendingSessionEvent,
@@ -9288,112 +9288,28 @@ export class AgentSessionsService {
   private checkoutGateway(input: {
     projectId: string;
     sessionId: string;
-  }): string | undefined {
+  }): CheckoutGateway | undefined {
     if (!this.checkouts) return undefined;
     const gateway = this.sandboxGateway?.url(input)?.replace(/\/+$/, "");
-    return gateway ? `${gateway}/checkout` : undefined;
+    return gateway
+      ? { checkouts: this.checkouts, url: `${gateway}/checkout` }
+      : undefined;
   }
 
   /**
    * Whether a workspace's base is fetched by its sandbox (ADR 0353) rather
-   * than uploaded with the session's work. An Environment that names a
-   * checkout command needs it: refused, saying why, where the host cannot
-   * serve one.
+   * than uploaded with the session's work, and from where. An Environment
+   * that names a checkout command needs it: refused, saying why, where the
+   * host cannot serve one.
    */
   private fetchesBase(input: {
     projectId: string;
     sessionId: string;
     checkout?: AdmittedCheckout;
-  }): boolean {
-    if (this.checkoutGateway(input)) return true;
-    if (input.checkout)
-      throw new Error(
-        "This Environment names a checkout command (`checkout` in .work/project.json), and this host serves its sandboxes no gateway to fetch from. Remove `checkout` and Work uploads the base instead.",
-      );
-    return false;
-  }
-
-  /**
-   * Bring a workspace's base into its sandbox with the Environment's
-   * checkout command, or Work's own (ADR 0353): the commit is served from
-   * the session's copy for as long as the command runs, and no longer.
-   * Answers whether the sandbox holds its base now. A command the
-   * Environment names decides that alone, and its failure is the turn's.
-   * Work's own fetch failing (a host that names a gateway its sandboxes do
-   * not reach) answers false, and the base is uploaded as it is where no
-   * gateway is served.
-   */
-  private async fetchSandboxBase(input: {
-    tenantId: string;
-    projectId: string;
-    /** The session whose copy holds the base (ADR 0322). */
-    sessionId: string;
-    base: string;
-    provider: SandboxProvider;
-    sandboxProviderId: string;
-    checkout?: AdmittedCheckout;
-  }): Promise<boolean> {
+  }): CheckoutGateway | undefined {
     const gateway = this.checkoutGateway(input);
-    if (!this.checkouts || !gateway)
-      throw new Error("This host serves no checkouts");
-    const timeoutSeconds =
-      (input.checkout?.timeoutMinutes ?? DEFAULT_CHECKOUT_TIMEOUT_MINUTES) * 60;
-    const issued = await this.checkouts.issue({
-      tenantId: input.tenantId,
-      projectId: input.projectId,
-      sessionId: input.sessionId,
-      commit: input.base,
-      // A little past the command: its last request may still be answered.
-      ttlSeconds: timeoutSeconds + 60,
-    });
-    try {
-      await withSpan(
-        {
-          tracer,
-          name: "agent.session.workspace.checkout",
-          attributes: {
-            "catamorphic.tenant.id": input.tenantId,
-            "catamorphic.project.id": input.projectId,
-            "catamorphic.agent.session.id": input.sessionId,
-            // Whether the Environment names the command, or Work's runs.
-            "catamorphic.workspace.checkout.named": Boolean(input.checkout),
-          },
-        },
-        () =>
-          checkoutSandboxBase({
-            provider: input.provider,
-            sandboxId: input.sandboxProviderId,
-            projectDir: this.projectDir(input.provider),
-            base: input.base,
-            checkout: {
-              url: `${gateway}/${issued.id}`,
-              token: issued.token,
-              command: input.checkout?.command ?? DEFAULT_CHECKOUT_COMMAND,
-              timeoutSeconds,
-            },
-          }),
-      );
-      return true;
-    } catch (error) {
-      if (input.checkout) throw error;
-      console.warn(
-        "[catamorphic] A sandbox could not fetch its base from the gateway; uploading it instead",
-        {
-          sessionId: input.sessionId,
-          reason: (error instanceof Error ? error.message : String(error))
-            .slice(-500)
-            .trim(),
-        },
-      );
-      return false;
-    } finally {
-      // Whatever the command did, nothing fetches with its token again.
-      await this.checkouts
-        .revoke({ id: issued.id })
-        .catch((error: unknown) =>
-          console.warn("[catamorphic] Could not end a checkout", error),
-        );
-    }
+    if (!gateway && input.checkout) throw new Error(CHECKOUT_NEEDS_GATEWAY);
+    return gateway;
   }
 
   /**
@@ -9426,6 +9342,11 @@ export class AgentSessionsService {
     const base = await this.workspaceBaseOf(row);
     // A shared subsession's checkout is its workspace session's (ADR 0322).
     const copyId = workspaceCopyId(row);
+    const gateway = this.fetchesBase({
+      projectId: input.projectId,
+      sessionId: copyId,
+      checkout: input.checkout,
+    });
     const copy = await this.projectManager.openSession({
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
@@ -9452,22 +9373,20 @@ export class AgentSessionsService {
         ...(input.afterSetup ? { afterSetup: true } : {}),
         // The base is fetched where the sandbox can reach Work (ADR 0353);
         // only what the session added to it is uploaded.
-        ...(this.fetchesBase({
-          projectId: input.projectId,
-          sessionId: copyId,
-          checkout: input.checkout,
-        })
+        ...(gateway
           ? {
               fetchBase: () =>
                 phases.run("workspace.checkout", () =>
-                  this.fetchSandboxBase({
+                  fetchSandboxBase({
+                    gateway,
                     tenantId: input.identity.tenantId,
                     projectId: input.projectId,
                     sessionId: copyId,
                     base: base.commit,
                     provider: input.provider,
-                    sandboxProviderId: input.sandboxProviderId,
-                    checkout: input.checkout,
+                    sandboxId: input.sandboxProviderId,
+                    projectDir: this.projectDir(input.provider),
+                    ...(input.checkout ? { checkout: input.checkout } : {}),
                   }),
                 ),
             }
@@ -10636,42 +10555,33 @@ export class AgentSessionsService {
     // The workspace session's copy holds the base (ADR 0322): a shared
     // subsession whose turn makes the workspace has none of its own.
     const copyId = workspaceCopyId(session);
-    await input.phases.run("workspace.checkout", async () => {
-      // Fetched while the sandbox still reaches only the gateway, with a
-      // token that ends before its network widens (ADR 0353).
-      const fetched =
-        this.fetchesBase({
-          projectId,
-          sessionId: copyId,
-          checkout: input.runtime.checkout,
-        }) &&
-        (await this.fetchSandboxBase({
-          tenantId: identity.tenantId,
-          projectId,
-          sessionId: copyId,
-          base: input.base,
-          provider,
-          sandboxProviderId: input.sandboxProviderId,
-          checkout: input.runtime.checkout,
-        }));
-      if (fetched) return;
-      const copy = await this.projectManager.openSession({
+    // Fetched while the sandbox still reaches only the gateway, with a
+    // token that ends before its network widens (ADR 0353); uploaded where
+    // it cannot fetch.
+    const gateway = this.fetchesBase({
+      projectId,
+      sessionId: copyId,
+      checkout: input.runtime.checkout,
+    });
+    await input.phases.run("workspace.checkout", () =>
+      deliverSandboxBase({
+        ...(gateway ? { gateway } : {}),
         tenantId: identity.tenantId,
         projectId,
         sessionId: copyId,
-      });
-      try {
-        await seedSandboxBase({
-          provider,
-          sandboxId: input.sandboxProviderId,
-          projectDir: this.projectDir(provider),
-          sessionCopyPath: copy.repoPath,
-          base: input.base,
-        });
-      } finally {
-        await copy.dispose();
-      }
-    });
+        base: input.base,
+        provider,
+        sandboxId: input.sandboxProviderId,
+        projectDir: this.projectDir(provider),
+        ...(input.runtime.checkout ? { checkout: input.runtime.checkout } : {}),
+        holding: () =>
+          this.projectManager.openSession({
+            tenantId: identity.tenantId,
+            projectId,
+            sessionId: copyId,
+          }),
+      }),
+    );
     await removeSessionCredentials({
       provider,
       sandboxId: input.sandboxProviderId,

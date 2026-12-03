@@ -6,6 +6,7 @@ import {
   initManagedRepository,
   nativeGit,
   nativeGitEnvironment,
+  nativeGitLines,
 } from "./native-git.js";
 
 /*
@@ -19,9 +20,13 @@ import {
  * The remote is a repository of its own, made for one request and thrown
  * away: it borrows the objects of the copy that holds the commit, ends
  * history at that commit, and advertises one branch at it. Over smart HTTP
- * `git upload-pack` serves a want only when it is reachable from what is
- * advertised, so the commit, its tree and its files can be fetched and
- * nothing else the copy holds, whatever object id a caller names.
+ * `git upload-pack` serves a commit only when it is reachable from what is
+ * advertised. It makes no such check for a tree or a file asked for by its
+ * id, and the borrowed store holds more than the commit (other chats'
+ * checkpoints, members' drafts), so {@link serveCheckout} reads what a
+ * request wants before Git is asked, and refuses anything the commit does
+ * not reach (ADR 0366). The commit, its tree and its files can be fetched
+ * and nothing else the copy holds, whatever object id a caller names.
  */
 
 const COMMIT = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
@@ -32,10 +37,25 @@ export const CHECKOUT_BRANCH = "base";
 /** How long one `git upload-pack` may run. */
 const UPLOAD_PACK_TIMEOUT_MS = 30 * 60_000;
 
+/**
+ * The object filters a fetch may ask for: leave file contents out
+ * (`blob:none`, `blob:limit=<n>`) or trees below a depth (`tree:<n>`).
+ */
+const ALLOWED_FILTERS = ["blob:none", "blob:limit", "tree"] as const;
+
+/**
+ * The most a request's list of wants may take before it is checked: about
+ * 300,000 objects asked for at once, which a checkout that left blobs out
+ * sends when it reads that many files.
+ */
+const WANTS_MAX_BYTES = 16 * 1024 * 1024;
+
 /** A repository that serves one commit of another, and nothing else. */
 export interface CheckoutSource {
   /** The bare repository `git upload-pack` serves. */
   directory: string;
+  /** The commit it serves. */
+  commit: string;
   /** Remove it. Safe to call again. */
   dispose(): Promise<void>;
 }
@@ -96,7 +116,16 @@ export async function openCheckoutSource(opts: {
       "uploadpack.allowReachableSHA1InWant",
       "true",
     ]);
-    return { directory, dispose };
+    // Only filters that name nothing of the server's: `sparse:oid=<blob>`
+    // would have Git read a blob of the borrowed store as a list of paths.
+    await nativeGit(directory, ["config", "uploadpackfilter.allow", "false"]);
+    for (const filter of ALLOWED_FILTERS)
+      await nativeGit(directory, [
+        "config",
+        `uploadpackfilter.${filter}.allow`,
+        "true",
+      ]);
+    return { directory, commit: opts.commit, dispose };
   } catch (error) {
     await dispose();
     throw error;
@@ -181,12 +210,131 @@ export async function* advertiseCheckout(opts: {
   yield* uploadPack({ ...opts, args: ["--advertise-refs"] });
 }
 
-/** What a smart HTTP `git-upload-pack` request answers with. */
-export function serveCheckout(opts: {
+/** One line as Git's protocol frames it: four hex digits of length, then it. */
+function packetLine(text: string): Uint8Array {
+  const body = new TextEncoder().encode(text);
+  return Buffer.concat([
+    Buffer.from((body.byteLength + 4).toString(16).padStart(4, "0"), "latin1"),
+    body,
+  ]);
+}
+
+/**
+ * Read a fetch request as far as the end of its wants, and answer the ids
+ * it asks for other than `commit`, with what was read, to hand on to Git.
+ * A request opens with one `want <id>` line each, then what it holds and
+ * how deep it fetches, then a flush. `refusal` is set when the request
+ * cannot be judged: a want that is not an id, or a list past its limit.
+ */
+async function readWants(input: {
+  request: AsyncIterator<Uint8Array>;
+  commit: string;
+}): Promise<{ wanted: Set<string>; read: Uint8Array[]; refusal?: string }> {
+  const wanted = new Set<string>();
+  const read: Uint8Array[] = [];
+  let bytes = 0;
+  // What is left of a line that the chunks so far did not finish.
+  let rest: Buffer = Buffer.alloc(0);
+  for (;;) {
+    const next = await input.request.next();
+    if (next.done) return { wanted, read };
+    read.push(next.value);
+    bytes += next.value.byteLength;
+    if (bytes > WANTS_MAX_BYTES)
+      return { wanted, read, refusal: "too many objects asked for at once" };
+    const data = Buffer.concat([rest, next.value]);
+    let offset = 0;
+    while (offset + 4 <= data.byteLength) {
+      const prefix = data.toString("latin1", offset, offset + 4);
+      // A flush ends the wants: what follows is what the fetcher holds.
+      if (prefix === "0000") return { wanted, read };
+      const length = /^[0-9a-f]{4}$/i.test(prefix)
+        ? Number.parseInt(prefix, 16)
+        : 0;
+      if (length < 4) return { wanted, read, refusal: "protocol error" };
+      if (offset + length > data.byteLength) break;
+      const line = data.toString("latin1", offset + 4, offset + length);
+      if (line.startsWith("want")) {
+        // Git reads an id in either case: so does this.
+        const id = /^want ([0-9a-f]{40}|[0-9a-f]{64})(?:[ \n]|$)/i
+          .exec(line)?.[1]
+          ?.toLowerCase();
+        if (!id) return { wanted, read, refusal: "protocol error" };
+        if (id !== input.commit) wanted.add(id);
+      }
+      offset += length;
+    }
+    rest = data.subarray(offset);
+  }
+}
+
+/**
+ * The first of `wanted` that `commit` does not reach in the source at
+ * `directory`, or undefined when it reaches them all. The commit's objects
+ * are listed as Git walks them and ticked off, so nothing sized by the
+ * repository is held: only the ids the request asked for.
+ */
+async function firstUnreachable(input: {
   directory: string;
+  commit: string;
+  wanted: Set<string>;
+}): Promise<string | undefined> {
+  const missing = new Set(input.wanted);
+  for await (const id of nativeGitLines({
+    cwd: input.directory,
+    // The source's history ends at the commit: the walk is one commit,
+    // its trees and its files.
+    args: ["rev-list", "--objects", "--no-object-names", input.commit],
+    managed: true,
+  })) {
+    missing.delete(id);
+    if (missing.size === 0) return undefined;
+  }
+  return missing.values().next().value;
+}
+
+/**
+ * What a smart HTTP `git-upload-pack` request answers with. The request's
+ * wants are read first (ADR 0366): one that asks only for the commit goes
+ * to Git as it is; any other object must be one the commit reaches, or the
+ * request is answered as Git answers a commit it does not serve.
+ */
+export async function* serveCheckout(opts: {
+  directory: string;
+  /** The commit the source serves. */
+  commit: string;
   /** The request's body, already decoded when it was compressed. */
   request: AsyncIterable<Uint8Array>;
   signal?: AbortSignal;
 }): AsyncGenerator<Uint8Array> {
-  return uploadPack({ ...opts, args: [] });
+  const request = opts.request[Symbol.asyncIterator]();
+  const { wanted, read, refusal } = await readWants({
+    request,
+    commit: opts.commit,
+  });
+  const unreachable =
+    refusal === undefined && wanted.size > 0
+      ? await firstUnreachable({ ...opts, wanted })
+      : undefined;
+  if (refusal !== undefined || unreachable !== undefined) {
+    await request.return?.();
+    yield packetLine(
+      `ERR upload-pack: ${refusal ?? `not our ref ${unreachable}`}`,
+    );
+    return;
+  }
+  yield* uploadPack({
+    directory: opts.directory,
+    args: [],
+    // What was read to judge it, then the rest as it arrives.
+    request: (async function* () {
+      yield* read;
+      for (;;) {
+        const next = await request.next();
+        if (next.done) return;
+        yield next.value;
+      }
+    })(),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
 }

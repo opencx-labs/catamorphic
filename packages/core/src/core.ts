@@ -343,13 +343,15 @@ export interface CatamorphicCoreConfig {
    * `<gatewayUrl>/git/<alias>/`, harnesses reach models at
    * `<gatewayUrl>/model/<alias>/`, and code reaches HTTP APIs at
    * `<gatewayUrl>/http/<alias>` (ADR 0212). A new workspace fetches the
-   * commit it stands on from `<gatewayUrl>/checkout/<id>` (ADR 0353).
-   * Absent, Git, model and HTTP aliases are not offered to sandboxes, and
-   * a workspace's base is uploaded to it instead.
+   * commit it stands on from `<gatewayUrl>/checkout/<id>` (ADR 0353), and
+   * so does a cache fill's sandbox (ADR 0366), which belongs to no session:
+   * `sessionId` is absent then. Absent, Git, model and HTTP aliases are not
+   * offered to sandboxes, and a workspace's or a fill's base is uploaded to
+   * it instead.
    */
   gatewayUrl?: (args: {
     projectId: string;
-    sessionId: string;
+    sessionId?: string;
   }) => string | undefined;
   pluginResolver?: PluginResolver;
   /**
@@ -1033,6 +1035,13 @@ export class CatamorphicCore {
       executionAllocations: this.executionAllocations,
       // Constructed further down; resolved per call.
       secrets: () => this.secrets,
+      // A fill's sandbox fetches its base where a chat's does (ADR 0366).
+      checkoutGateway: (args) => {
+        const gateway = config.gatewayUrl?.(args)?.replace(/\/+$/, "");
+        return gateway
+          ? { checkouts: this.workspaceCheckouts, url: `${gateway}/checkout` }
+          : undefined;
+      },
       retentionDays: config.caches?.retentionDays ?? 30,
       wakeups: this.wakeups,
     });

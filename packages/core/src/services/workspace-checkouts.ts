@@ -1,11 +1,13 @@
 import type { DB } from "@catamorphic/db";
 import {
   advertiseCheckout,
+  CommitNotPublishedError,
   openCheckoutSource,
   type ProjectManager,
   serveCheckout,
 } from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
+import type { Span } from "@opentelemetry/api";
 import { type Kysely, sql } from "kysely";
 import { hashBearer, randomBearer } from "./connections-service.js";
 import {
@@ -25,6 +27,11 @@ const encoder = new TextEncoder();
  * The remote holds that commit and its tree and nothing else, so the
  * token grants exactly what its holder is being handed, and it is revoked
  * when the checkout ends.
+ *
+ * A checkout may also name the project itself at a commit of its
+ * published `main` (ADR 0366): a cache fill's sandbox belongs to no
+ * session. It is served the same way, from a repository made for the
+ * request that borrows the project's origin and checks out no files.
  */
 
 /** How long a checkout may be fetched unless its issuer says otherwise. */
@@ -68,18 +75,27 @@ const NO_CHECKOUT = "00000000-0000-0000-0000-000000000000";
 const ENDED =
   "This checkout has ended. Work serves a workspace's base only while its checkout command runs: what a filtered or sparse checkout left out has to be fetched by that command (`checkout.command` of the Environment in .work/project.json).";
 
+/** What a project's checkout of a commit outside its `main` is told. */
+const NOT_PUBLISHED =
+  "This checkout names a commit that is not in the history of the project's published main, and a project's checkout serves nothing else.";
+
 export class WorkspaceCheckoutsService {
   constructor(
     private readonly db: Kysely<DB>,
     private readonly deps: { projectManager: ProjectManager },
   ) {}
 
-  /** Let one commit of a session's copy be fetched. */
+  /**
+   * Let one commit be fetched: of a session's copy, or, without a session,
+   * of the project's published `main` (ADR 0366). Which commits a project
+   * checkout may serve is decided when it is served, from the origin as it
+   * is then: one that `main` does not reach is refused.
+   */
   async issue(args: {
     tenantId: string;
     projectId: string;
     /** The session whose copy holds the commit (ADR 0322). */
-    sessionId: string;
+    sessionId?: string;
     commit: string;
     ttlSeconds?: number;
   }): Promise<IssuedCheckout> {
@@ -98,7 +114,7 @@ export class WorkspaceCheckoutsService {
       .values({
         tenant_id: args.tenantId,
         project_id: args.projectId,
-        session_id: args.sessionId,
+        session_id: args.sessionId ?? null,
         commit_sha: args.commit,
         token_hash: hashBearer(token),
         expires_at: sql<Date>`now() + make_interval(secs => ${ttl})`,
@@ -127,14 +143,18 @@ export class WorkspaceCheckoutsService {
           name: "gateway.checkout",
           attributes: { "catamorphic.git.operation": request.operation },
         },
-        () => this.serve(request),
+        (span) => this.serve({ request, span }),
       );
     } catch (error) {
       return refusal(error);
     }
   }
 
-  private async serve(request: CheckoutRequest): Promise<GitGatewayResponse> {
+  private async serve(input: {
+    request: CheckoutRequest;
+    span: Span;
+  }): Promise<GitGatewayResponse> {
+    const { request } = input;
     const token = grantFromAuthorization(request.authorization);
     const checkout = await this.db
       .selectFrom("workspace_checkouts")
@@ -147,13 +167,37 @@ export class WorkspaceCheckoutsService {
     // 403, never 401: nobody signs in to a checkout, and Git shows the
     // person a 403's text where a 401 only asks them for a username.
     if (!token || !checkout) throw new CheckoutRefusal(403, ENDED);
+    input.span.setAttributes({
+      "catamorphic.tenant.id": checkout.tenant_id,
+      "catamorphic.project.id": checkout.project_id,
+      // A session's copy, or the project's own published main (ADR 0366).
+      "catamorphic.checkout.source": checkout.session_id
+        ? "session"
+        : "project",
+    });
     if (request.operation === "upload-pack" && !request.body)
       throw new CheckoutRefusal(400, "A request body is required");
-    const repo = await this.deps.projectManager.openSession({
-      tenantId: checkout.tenant_id,
-      projectId: checkout.project_id,
-      sessionId: checkout.session_id,
-    });
+    // A session's copy, or for a project's checkout a repository that
+    // only borrows its origin: nothing is checked out to serve a commit.
+    const repo = checkout.session_id
+      ? await this.deps.projectManager.openSession({
+          tenantId: checkout.tenant_id,
+          projectId: checkout.project_id,
+          sessionId: checkout.session_id,
+        })
+      : await this.deps.projectManager
+          .openPublishedCommit({
+            tenantId: checkout.tenant_id,
+            projectId: checkout.project_id,
+            commit: checkout.commit_sha,
+          })
+          .catch((error: unknown) => {
+            // Whatever its issuer named, a project's checkout serves its
+            // published main and nothing else its origin holds.
+            if (error instanceof CommitNotPublishedError)
+              throw new CheckoutRefusal(403, NOT_PUBLISHED);
+            throw error;
+          });
     const source = await openCheckoutSource({
       repoPath: repo.repoPath,
       commit: checkout.commit_sha,
@@ -171,6 +215,7 @@ export class WorkspaceCheckoutsService {
         ? advertiseCheckout({ directory: source.directory })
         : serveCheckout({
             directory: source.directory,
+            commit: source.commit,
             request: /gzip/i.test(request.headers["content-encoding"] ?? "")
               ? gunzip(body)
               : body,
