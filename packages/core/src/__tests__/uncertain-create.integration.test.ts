@@ -11,7 +11,7 @@ import {
 } from "@catamorphic/sandbox";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
-import { Kysely, PGliteDialect, WithSchemaPlugin } from "kysely";
+import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Identity } from "../identity.js";
 import {
@@ -99,9 +99,12 @@ function gate() {
  * A machine as the providers make it: its sandboxes keep their labels, and
  * its creates and lookups share one ledger (ADR 0373). `held` makes the
  * next create wait, `began` hears it start; `failing` makes it throw after
- * making its sandbox (a
- * half-made one its own cleanup could not remove). `answers` is false for
- * a machine older than the capability.
+ * making its sandbox (a half-made one its own cleanup could not remove);
+ * `landed` hears the next create's sandbox made, and `handOver` holds its
+ * answer after that. `destroyHeld` holds the next destroy once
+ * `destroying` heard it start; `destroyFails` names one sandbox whose next
+ * destroy fails. `answers` is false for a machine older than the
+ * capability.
  */
 function machine(options: { answers?: boolean } = {}) {
   const ledger = new SandboxLabelLedger();
@@ -112,8 +115,13 @@ function machine(options: { answers?: boolean } = {}) {
     held?: Promise<void>;
     failing?: boolean;
     began?: () => void;
+    landed?: () => void;
+    handOver?: Promise<void>;
+    destroyHeld?: Promise<void>;
+    destroying?: () => void;
+    destroyFails?: string;
   } = {};
-  const make = async (opts: CreateSandboxOpts) => {
+  const made = async (opts: CreateSandboxOpts) => {
     const end = ledger.begin({ labels: opts.labels });
     try {
       const { held, failing, began } = next;
@@ -135,6 +143,16 @@ function machine(options: { answers?: boolean } = {}) {
       end();
     }
   };
+  // The machine made it and its ledger let go; its answer is on its way.
+  const make = async (opts: CreateSandboxOpts) => {
+    const { landed, handOver } = next;
+    next.landed = undefined;
+    next.handOver = undefined;
+    const handle = await made(opts);
+    landed?.();
+    if (handOver) await handOver;
+    return handle;
+  };
   const provider: SandboxProvider = {
     workspaceRoot: "/workspace",
     ...(options.answers === false
@@ -154,6 +172,15 @@ function machine(options: { answers?: boolean } = {}) {
         }),
     createSandbox: make,
     destroySandbox: async (id) => {
+      const { destroyHeld, destroying } = next;
+      next.destroyHeld = undefined;
+      next.destroying = undefined;
+      destroying?.();
+      if (destroyHeld) await destroyHeld;
+      if (next.destroyFails === id) {
+        next.destroyFails = undefined;
+        throw new Error(`The machine could not destroy ${id} now`);
+      }
       destroyed.push(id);
       sandboxes.delete(id);
     },
@@ -214,6 +241,15 @@ async function lostCreate(args: { allocationId: string; attempt: number }) {
       sandbox_provider_id: null,
     })
     .where("id", "=", args.allocationId)
+    .execute();
+}
+
+/** Nobody renewed a creator's hold: it lapsed a second ago. */
+async function lapseHold(allocationId: string) {
+  await db
+    .updateTable("execution_allocations")
+    .set({ sandbox_creation_until: sql<Date>`now() - interval '1 second'` })
+    .where("id", "=", allocationId)
     .execute();
 }
 
@@ -330,6 +366,107 @@ describe("a released Allocation's lost create (ADR 0373)", () => {
   });
 });
 
+describe("a released Allocation's lost create, held and shared (ADR 0373)", () => {
+  it("waits for a creator that still holds its create before asking", async () => {
+    const lease = await node();
+    const box = machine();
+    const allocation = await allocate(lease.id);
+    await lostCreate({ allocationId: allocation.id, attempt: 1 });
+    // A create its host started a moment ago: its grace has not run out.
+    await db
+      .updateTable("execution_allocations")
+      .set({ sandbox_creation_until: sql<Date>`now() + interval '2 minutes'` })
+      .where("id", "=", allocation.id)
+      .execute();
+    await allocations.release({ identity, allocationId: allocation.id });
+    expect(
+      await cleanupWorkerAllocations({
+        db,
+        workerNode: lease,
+        provider: box.provider,
+      }),
+    ).toBe(0);
+    expect(box.asked).toEqual([]);
+    await lapseHold(allocation.id);
+    expect(
+      await cleanupWorkerAllocations({
+        db,
+        workerNode: lease,
+        provider: box.provider,
+      }),
+    ).toBe(1);
+    expect(box.asked).toEqual([`allocationId=${allocation.id}`]);
+  });
+
+  it("destroys every sandbox the machine names, and gives the room back only once all are gone", async () => {
+    const lease = await node();
+    const box = machine();
+    const allocation = await allocate(lease.id);
+    await lostCreate({ allocationId: allocation.id, attempt: 2 });
+    const first = await box.provider.createSandbox({
+      labels: labelsOf({ allocationId: allocation.id, attempt: 1 }),
+    });
+    const second = await box.provider.createSandbox({
+      labels: labelsOf({ allocationId: allocation.id, attempt: 2 }),
+    });
+    await allocations.release({ identity, allocationId: allocation.id });
+    box.next.destroyFails = first.providerId;
+    await expect(
+      cleanupWorkerAllocations({
+        db,
+        workerNode: lease,
+        provider: box.provider,
+      }),
+    ).rejects.toThrow("could not be destroyed");
+    // The one that went is gone; the room and nothing recorded stay.
+    expect(box.destroyed).toEqual([second.providerId]);
+    const kept = await row(allocation.id);
+    expect(kept.sandbox_provider_id).toBeNull();
+    expect(kept.capacity_released_at).toBeNull();
+    // The next pass asks again and finds what is left.
+    expect(
+      await cleanupWorkerAllocations({
+        db,
+        workerNode: lease,
+        provider: box.provider,
+      }),
+    ).toBe(1);
+    expect(box.sandboxes.size).toBe(0);
+    expect((await row(allocation.id)).capacity_released_at).not.toBeNull();
+  });
+
+  it("finds a sandbox a release before attempts made, once its Allocation is released", async () => {
+    const lease = await node();
+    const box = machine();
+    const allocation = await allocate(lease.id);
+    // As the migration leaves a create stuck before it: attempt 0.
+    await lostCreate({ allocationId: allocation.id, attempt: 0 });
+    const older = await box.provider.createSandbox({
+      labels: { allocationId: allocation.id },
+    });
+    // While it is active, today's rule: it is not asked about, nor made again.
+    const workspace = allocationSandboxProvider({
+      db,
+      allocation,
+      provider: box.provider,
+      workerLeaseToken: lease.token,
+    });
+    await expect(workspace.createSandbox({})).rejects.toThrow(
+      "already in progress",
+    );
+    expect(box.asked).toEqual([]);
+    await allocations.release({ identity, allocationId: allocation.id });
+    expect(
+      await cleanupWorkerAllocations({
+        db,
+        workerNode: lease,
+        provider: box.provider,
+      }),
+    ).toBe(1);
+    expect(box.destroyed).toEqual([older.providerId]);
+  });
+});
+
 describe("an active Allocation's lost create (ADR 0373)", () => {
   const guarded = (args: {
     allocation: ExecutionAllocation;
@@ -415,6 +552,63 @@ describe("an active Allocation's lost create (ADR 0373)", () => {
     const fresh = await workspace.createSandbox({});
     expect(box.destroyed).toEqual([landed.providerId]);
     expect(fresh.providerId).not.toBe(landed.providerId);
+  });
+
+  it("never lets a slow creator record a sandbox it was given up for while it is destroyed", async () => {
+    const lease = await node();
+    const box = machine();
+    const allocation = await allocate(lease.id);
+    const workspace = guarded({
+      allocation,
+      provider: box.provider,
+      token: lease.token,
+    });
+    // The machine made it; the creator has not recorded it yet.
+    const landed = gate();
+    const handOver = gate();
+    box.next.landed = landed.open;
+    box.next.handOver = handOver.opened;
+    const slow = workspace.createSandbox({}).catch((error: unknown) => error);
+    await landed.opened;
+    // Its renewals stopped arriving: the hold lapsed while it is alive.
+    await lapseHold(allocation.id);
+    const destroying = gate();
+    const destroyHeld = gate();
+    box.next.destroying = destroying.open;
+    box.next.destroyHeld = destroyHeld.opened;
+    const resolving = resolveLostCreate({
+      db,
+      allocationId: allocation.id,
+      provider: box.provider,
+    });
+    // The resolver destroys what the machine named; the creator wakes now.
+    await destroying.opened;
+    handOver.open();
+    const failure = await slow;
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure)).toContain("given up");
+    destroyHeld.open();
+    expect(await resolving).toBe("resolved");
+    const after = await row(allocation.id);
+    // Nothing points at the destroyed sandbox, and the next create may go.
+    expect(after.sandbox_provider_id).toBeNull();
+    expect(after.sandbox_creation_started).toBe(false);
+    expect(box.sandboxes.size).toBe(0);
+  });
+
+  it("keeps today's rule for a create stuck before attempts were numbered", async () => {
+    const lease = await node();
+    const box = machine();
+    const allocation = await allocate(lease.id);
+    await lostCreate({ allocationId: allocation.id, attempt: 0 });
+    expect(
+      await resolveLostCreate({
+        db,
+        allocationId: allocation.id,
+        provider: box.provider,
+      }),
+    ).toBe("pending");
+    expect(box.asked).toEqual([]);
   });
 
   it("never asks while the creator still holds its create", async () => {
@@ -559,9 +753,20 @@ describe("a control plane that dies mid-create (ADR 0373)", () => {
         .catch((error: unknown) => error);
       await began.opened;
       await allocations.release({ identity, allocationId: allocation.id });
-      // The next replica's cleanup: the create still runs on the worker.
+      // While the first replica lives, its hold keeps the machine unasked.
       const next = replica([SANDBOX_CAPABILITIES.sandboxesByLabel]);
       const remote = { id, remote: true as const };
+      expect(
+        await cleanupWorkerAllocations({
+          db,
+          workerNode: remote,
+          provider: next,
+        }),
+      ).toBe(0);
+      expect(box.asked).toEqual([]);
+      // It dies: nobody renews its hold, which lapses.
+      await lapseHold(allocation.id);
+      // The next replica's cleanup: the create still runs on the worker.
       expect(
         await cleanupWorkerAllocations({
           db,

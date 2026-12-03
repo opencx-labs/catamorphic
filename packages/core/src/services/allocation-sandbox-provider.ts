@@ -319,9 +319,11 @@ export function allocationSandboxProvider(args: {
           workerNodeId: allocation.workerNodeId ?? "",
         },
       });
-      // Recorded unless this attempt was given up meanwhile, whose sandbox
-      // the one who gave it up destroys. A released Allocation's is still
-      // recorded, so its cleanup destroys it.
+      // Recorded only while this creator still holds its attempt: once a
+      // resolver took it (its hold lapsed while this create was slow), the
+      // sandbox is the resolver's to find and destroy, never one the
+      // Allocation points at. A released Allocation's is still recorded
+      // while held, so its cleanup destroys it.
       const recorded = await db
         .updateTable("execution_allocations")
         .set({
@@ -331,6 +333,7 @@ export function allocationSandboxProvider(args: {
         .where("id", "=", allocation.id)
         .where("sandbox_creation_started", "=", true)
         .where("sandbox_creation_attempt", "=", attempt)
+        .where("sandbox_creation_until", "is not", null)
         .returning("id")
         .executeTakeFirst();
       if (!recorded)
@@ -928,6 +931,17 @@ async function retireAllocation(args: {
         ? [allocation.sandbox_provider_id]
         : [];
       if (uncertain) {
+        // Taken from its creator first, once its hold lapsed: a create a
+        // live creator still makes is recorded, and a dead one's has its
+        // grace before the machine is asked.
+        if (
+          !(await takeLostCreate({
+            db: args.db,
+            allocationId: allocation.id,
+            status: "released",
+          }))
+        )
+          return false;
         // Asked by the Allocation's own label: every attempt's, and
         // closed there for any create still on its way.
         const answer = await askMachine({
@@ -937,13 +951,15 @@ async function retireAllocation(args: {
         });
         if (answer.kind === "creating") return false;
         if (answer.kind === "sandboxes") {
-          // Recorded first: a destroy that fails leaves the next pass the
-          // ordinary path.
-          const [first] = answer.sandboxIds;
-          if (first)
+          // One is recorded first: a destroy that fails leaves the next
+          // pass the ordinary path. Several are recorded as none, so the
+          // next pass asks again (the label stays closed) and finds what
+          // is left.
+          const [only, ...more] = answer.sandboxIds;
+          if (only && more.length === 0)
             await args.db
               .updateTable("execution_allocations")
-              .set({ sandbox_provider_id: first })
+              .set({ sandbox_provider_id: only })
               .where("id", "=", allocation.id)
               .where("sandbox_provider_id", "is", null)
               .where("maintenance_claim", "=", claim.token)
@@ -952,8 +968,8 @@ async function retireAllocation(args: {
           await held();
         }
       }
-      for (const sandboxId of sandboxIds)
-        await args.provider.destroySandbox(sandboxId);
+      // Every one is tried; the room comes back only once all are gone.
+      await destroyAll({ provider: args.provider, sandboxIds });
       await args.db
         .deleteFrom("deployment_runtimes")
         .where("binding_id", "=", allocation.id)
@@ -968,6 +984,57 @@ async function retireAllocation(args: {
       return true;
     },
   });
+}
+
+/** Destroy each sandbox, every one tried; throws if any failed. */
+async function destroyAll(args: {
+  provider: SandboxProvider;
+  sandboxIds: readonly string[];
+}): Promise<void> {
+  const failures: unknown[] = [];
+  for (const sandboxId of args.sandboxIds)
+    await args.provider
+      .destroySandbox(sandboxId)
+      .catch((error: unknown) => failures.push(error));
+  if (failures.length > 0)
+    throw new AggregateError(
+      failures,
+      `${failures.length} of ${args.sandboxIds.length} sandbox(es) could not be destroyed: ${String(failures[0])}`,
+    );
+}
+
+/**
+ * Take an Allocation's lost create from its creator (ADR 0373), in one
+ * conditional update: its hold is cleared where it lapsed (or was already
+ * let go) and no sandbox was recorded, for `attempt` when given. A creator
+ * that loses this race records nothing and throws, and the machine is
+ * asked about the sandbox it made. False while the creator holds it.
+ */
+async function takeLostCreate(args: {
+  db: Kysely<DB>;
+  allocationId: string;
+  status: "active" | "released";
+  attempt?: number;
+}): Promise<boolean> {
+  const taken = await args.db
+    .updateTable("execution_allocations")
+    .set({ sandbox_creation_until: null })
+    .where("id", "=", args.allocationId)
+    .where("status", "=", args.status)
+    .where("sandbox_creation_started", "=", true)
+    .where("sandbox_provider_id", "is", null)
+    .$if(args.attempt !== undefined, (query) =>
+      query.where("sandbox_creation_attempt", "=", args.attempt ?? 0),
+    )
+    .where((eb) =>
+      eb.or([
+        eb("sandbox_creation_until", "is", null),
+        eb("sandbox_creation_until", "<", sql<Date>`now()`),
+      ]),
+    )
+    .returning("id")
+    .executeTakeFirst();
+  return taken !== undefined;
 }
 
 /** How long a creator's hold on its create lasts without being renewed. */
@@ -1049,19 +1116,26 @@ export async function resolveLostCreate(args: {
 }): Promise<"resolved" | "pending"> {
   const row = await args.db
     .selectFrom("execution_allocations")
-    .select([
-      "sandbox_creation_attempt as attempt",
-      sql<boolean>`sandbox_creation_until IS NULL OR sandbox_creation_until < now()`.as(
-        "lapsed",
-      ),
-    ])
+    .select("sandbox_creation_attempt as attempt")
     .where("id", "=", args.allocationId)
     .where("status", "=", "active")
     .where("sandbox_creation_started", "=", true)
     .where("sandbox_provider_id", "is", null)
     .executeTakeFirst();
   if (!row) return "resolved";
-  if (!row.lapsed || !args.provider.sandboxesByLabel) return "pending";
+  // A create started before attempts were numbered carries no attempt
+  // label the machine could be asked by: today's rule keeps it until its
+  // Allocation is released, whose cleanup asks by its own label.
+  if (row.attempt === 0 || !args.provider.sandboxesByLabel) return "pending";
+  if (
+    !(await takeLostCreate({
+      db: args.db,
+      allocationId: args.allocationId,
+      status: "active",
+      attempt: row.attempt,
+    }))
+  )
+    return "pending";
   const answer = await askMachine({
     allocationId: args.allocationId,
     provider: args.provider,
@@ -1075,8 +1149,10 @@ export async function resolveLostCreate(args: {
   });
   if (answer.kind === "creating") return "pending";
   if (answer.kind === "sandboxes")
-    for (const sandboxId of answer.sandboxIds)
-      await args.provider.destroySandbox(sandboxId);
+    await destroyAll({
+      provider: args.provider,
+      sandboxIds: answer.sandboxIds,
+    });
   await args.db
     .updateTable("execution_allocations")
     .set({ sandbox_creation_started: false, sandbox_creation_until: null })
