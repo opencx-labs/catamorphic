@@ -1,6 +1,7 @@
 import type { Json } from "@catamorphic/db";
 import {
   type BaseHistory,
+  copyFromMirror,
   fetchIntoMirror,
   type GitCredentials,
   mirrorChangedFiles,
@@ -59,6 +60,11 @@ export function movePin(sessionId: string): string {
 /** The mirror ref that keeps the base a session just moved off. */
 export function previousPin(sessionId: string): string {
   return `refs/work/previous/${sessionId}`;
+}
+
+/** The mirror ref that keeps a commit a session's own was compared with. */
+export function comparedPin(sessionId: string): string {
+  return `refs/work/compared/${sessionId}`;
 }
 
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
@@ -387,6 +393,44 @@ export class SessionWorkspaces {
     return (await differ()) ?? "unknown";
   }
 
+  /**
+   * Make a commit of the project's repository readable in a session's
+   * copy, for a comparison with the session's own (the base of a pull
+   * request, say). A chat on a project that follows a repository holds
+   * the commit it stands on and not the commits around it (ADR 0371), so
+   * one it is asked about is fetched from the code host by its id. Only a
+   * commit the code host serves arrives: an id that names something else
+   * the origin holds (another chat's checkpoint) is refused there.
+   */
+  async bring(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+    /** The session's copy on this machine. */
+    repoPath: string;
+  }): Promise<void> {
+    const scope = {
+      tenantId: input.identity.tenantId,
+      projectId: input.projectId,
+    };
+    const pin = comparedPin(input.sessionId);
+    await this.fetch({
+      identity: input.identity,
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      ref: input.commit,
+      pin,
+    });
+    await copyFromMirror({
+      mirrorPath: this.mirrorPath(scope),
+      pin,
+      repoPath: input.repoPath,
+      into: "refs/work/compared",
+      history: await this.history(scope),
+    });
+  }
+
   /** Forget a closed session's pins. */
   async release(input: {
     tenantId: string;
@@ -398,5 +442,6 @@ export class SessionWorkspaces {
     await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });
     await unpinMirrorRef({ mirrorPath, pin: movePin(input.sessionId) });
     await unpinMirrorRef({ mirrorPath, pin: previousPin(input.sessionId) });
+    await unpinMirrorRef({ mirrorPath, pin: comparedPin(input.sessionId) });
   }
 }

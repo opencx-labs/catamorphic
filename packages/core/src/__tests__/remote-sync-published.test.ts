@@ -19,7 +19,8 @@ import {
 } from "../services/followed-repository.js";
 import { ProjectsService } from "../services/projects-service.js";
 import { RemoteSyncService } from "../services/remote-sync-service.js";
-import { SessionWorkspaces } from "../services/session-workspaces.js";
+import { basePin, SessionWorkspaces } from "../services/session-workspaces.js";
+import { changedPaths } from "../services/sessions/changed-paths.js";
 import { fakeCodeHost, gitHttpServer } from "./code-host-fixture.js";
 
 const db = new Kysely<DB>({
@@ -316,5 +317,75 @@ describe("published sync of an attached project (ADR 0170)", () => {
         to: to.commit,
       }),
     ).toBe("unknown");
+  }, 60_000);
+  it("compares a chat's commit with a commit of the repository the chat does not stand on", async () => {
+    const url = `${server.url}/company.git`;
+    const workspaces = new SessionWorkspaces({
+      projectManager: manager,
+      origin: async () => ({ url, branch: "main" }),
+      history: (input) =>
+        baseHistoryOf({ db, projectManager: manager, ...input }),
+    });
+    // A pull request: one commit on a branch of the code host's main.
+    const base = (await nativeGit(codeHost, ["rev-parse", "main"])).trim();
+    const work = await fs.mkdtemp(path.join(temp, "feature-"));
+    await nativeGit(temp, ["clone", "-q", codeHost, work]);
+    await fs.writeFile(path.join(work, "feature.ts"), "export {};\n");
+    await nativeGit(work, ["add", "."]);
+    await nativeGit(work, [...author, "commit", "-qm", "A pull request"]);
+    await nativeGit(work, ["push", "-q", codeHost, "HEAD:refs/heads/feature"]);
+    const sessionId = crypto.randomUUID();
+    const head = await workspaces.fetch({
+      identity,
+      projectId,
+      sessionId,
+      ref: "feature",
+      pin: basePin(sessionId),
+    });
+    await manager.setSessionBase({
+      ...scope,
+      sessionId,
+      pin: basePin(sessionId),
+      commit: head.commit,
+      history: await workspaces.history(scope),
+    });
+    const copy = await manager.openSession({ ...scope, sessionId });
+    try {
+      // The chat stands on the head alone: the pull request's base is a
+      // commit of the repository its copy never held.
+      const compare = () =>
+        changedPaths({ repoPath: copy.repoPath, from: base, to: head.commit });
+      expect(await compare()).toMatchObject({ complete: false, paths: [] });
+      await workspaces.bring({
+        identity,
+        projectId,
+        sessionId,
+        commit: base,
+        repoPath: copy.repoPath,
+      });
+      expect(await compare()).toEqual({
+        paths: ["feature.ts"],
+        truncated: false,
+        complete: true,
+      });
+      // The chat's own history is as it was: its checkpoint, on the head.
+      expect(
+        (
+          await nativeGit(copy.repoPath, ["rev-list", "--count", "HEAD"])
+        ).trim(),
+      ).toBe("2");
+      // A commit the code host does not have is not brought.
+      await expect(
+        workspaces.bring({
+          identity,
+          projectId,
+          sessionId,
+          commit: "1".repeat(40),
+          repoPath: copy.repoPath,
+        }),
+      ).rejects.toThrow(/Could not fetch/);
+    } finally {
+      await copy.dispose();
+    }
   }, 60_000);
 });

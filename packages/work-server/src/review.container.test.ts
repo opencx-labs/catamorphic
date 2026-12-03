@@ -765,12 +765,7 @@ describe.skipIf(!enabled)(
       const project = { id: projectIds.get(input.repository) ?? "" };
       await core.db
         .updateTable("projects")
-        .set({
-          remote_url: `${github.url}/${input.repository}.git`,
-          remote_branch: "main",
-          default_branch: "main",
-          remote_ownership: "attached",
-        })
+        .set({ remote_url: null, remote_ownership: null })
         .where("id", "=", project.id)
         .execute();
       const deployed = await core.deployment.deploy(
@@ -807,6 +802,19 @@ describe.skipIf(!enabled)(
           },
         },
       );
+      // Linked to the repository only once its program is written: a project
+      // that follows a repository refuses a deploy onto its main (ADRs 0170,
+      // 0371). This stands in for the files having been merged there.
+      await core.db
+        .updateTable("projects")
+        .set({
+          remote_url: `${github.url}/${input.repository}.git`,
+          remote_branch: "main",
+          default_branch: "main",
+          remote_ownership: "attached",
+        })
+        .where("id", "=", project.id)
+        .execute();
       expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
       const mainHead = deployed.commitSha ?? "";
       // GitHub's main is the project's published main, as after a sync:

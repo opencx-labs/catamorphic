@@ -1786,6 +1786,7 @@ export class CatamorphicCore {
               resolveMember: this.resolveMember,
             }),
           projectManager: this.projectManager,
+          bringCommit: (input) => this.sessionWorkspaces.bring(input),
         },
       );
       this.sessionTerminals = new SessionTerminalsService({
