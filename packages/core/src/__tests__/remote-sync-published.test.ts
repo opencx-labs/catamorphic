@@ -274,4 +274,47 @@ describe("published sync of an attached project (ADR 0170)", () => {
       }),
     ).toBe("whole");
   }, 60_000);
+  it("says what changed between two bases on a replica that never held the old one, or that it is not known", async () => {
+    const url = `${server.url}/company.git`;
+    const workspaces = new SessionWorkspaces({
+      projectManager: manager,
+      origin: async () => ({ url, branch: "main" }),
+      history: (input) =>
+        baseHistoryOf({ db, projectManager: manager, ...input }),
+    });
+    const sessionId = crypto.randomUUID();
+    const mirror = manager.mirrorPath(scope);
+    if (!mirror) throw new Error("no mirror");
+    const old = (await nativeGit(codeHost, ["rev-parse", "main"])).trim();
+    await commitTo(codeHost, "moved.md");
+    // This replica's mirror was made after the chat last moved: it holds
+    // the new base, which it has just fetched, and not the old one.
+    await fs.rm(mirror, { recursive: true, force: true });
+    const to = await workspaces.fetch({
+      identity,
+      projectId,
+      sessionId,
+      ref: "main",
+      pin: "refs/work/move/next",
+    });
+    expect(
+      await workspaces.changedFiles({
+        identity,
+        projectId,
+        sessionId,
+        from: old,
+        to: to.commit,
+      }),
+    ).toEqual({ files: ["moved.md"], total: 1 });
+    // A base the code host no longer has cannot be compared.
+    expect(
+      await workspaces.changedFiles({
+        identity,
+        projectId,
+        sessionId,
+        from: "1".repeat(40),
+        to: to.commit,
+      }),
+    ).toBe("unknown");
+  }, 60_000);
 });

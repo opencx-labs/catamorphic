@@ -56,6 +56,11 @@ export function movePin(sessionId: string): string {
   return `refs/work/move/${sessionId}`;
 }
 
+/** The mirror ref that keeps the base a session just moved off. */
+export function previousPin(sessionId: string): string {
+  return `refs/work/previous/${sessionId}`;
+}
+
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
   const parsed = SessionWorkspaceRequestSchema.safeParse(value);
   if (!parsed.success)
@@ -128,7 +133,12 @@ export function workspaceMoveNote(input: {
   outcome:
     | { status: "moved"; head: string }
     | { status: "conflict"; head: string; files: string[] };
-  changed: { files: string[]; total: number } | null;
+  /**
+   * The files that differ between the two bases; `unknown` when they could
+   * not be read, which is said and never shown as no difference; null when
+   * there was no earlier base to compare with.
+   */
+  changed: { files: string[]; total: number } | "unknown" | null;
 }): string {
   const short = (commit: string) => commit.slice(0, 12);
   const from = input.from
@@ -150,7 +160,11 @@ export function workspaceMoveNote(input: {
       "Your commits were rebased onto it, on the branch you were on, and your uncommitted changes are in your working tree as before.",
     );
   }
-  if (input.changed && input.changed.total > 0) {
+  if (input.changed === "unknown") {
+    lines.push(
+      "What changed between the two bases could not be read here: compare them yourself if it matters (git diff --name-only between the two commits, once you have fetched both).",
+    );
+  } else if (input.changed && input.changed.total > 0) {
     const more = input.changed.total - input.changed.files.length;
     lines.push(
       `Changed between the two bases: ${input.changed.files.join(", ")}${more > 0 ? ` and ${more} more` : ""}.`,
@@ -333,20 +347,44 @@ export class SessionWorkspaces {
     }
   }
 
+  /**
+   * The files that differ between a session's old base and its new one,
+   * or `unknown`. The new base was just fetched. The old one is a commit
+   * the repository holds, pinned in the mirror of the replica that fetched
+   * it: where this mirror lacks it (another replica moved the chat), it is
+   * fetched by its id first.
+   */
   async changedFiles(input: {
-    tenantId: string;
+    identity: Identity;
     projectId: string;
+    sessionId: string;
     from: string;
     to: string;
-  }): Promise<{ files: string[]; total: number } | null> {
-    const mirrorPath = this.deps.projectManager.mirrorPath(input);
-    if (!mirrorPath) return null;
-    return mirrorChangedFiles({
-      mirrorPath,
-      from: input.from,
-      to: input.to,
-      limit: 30,
+    bindings?: readonly ResolvedConnectionBinding[];
+  }): Promise<{ files: string[]; total: number } | "unknown"> {
+    const mirrorPath = this.deps.projectManager.mirrorPath({
+      tenantId: input.identity.tenantId,
+      projectId: input.projectId,
     });
+    if (!mirrorPath) return "unknown";
+    const differ = () =>
+      mirrorChangedFiles({
+        mirrorPath,
+        from: input.from,
+        to: input.to,
+        limit: 30,
+      });
+    const held = await differ();
+    if (held) return held;
+    await this.fetch({
+      identity: input.identity,
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      ref: input.from,
+      pin: previousPin(input.sessionId),
+      ...(input.bindings ? { bindings: input.bindings } : {}),
+    }).catch(() => null);
+    return (await differ()) ?? "unknown";
   }
 
   /** Forget a closed session's pins. */
@@ -359,5 +397,6 @@ export class SessionWorkspaces {
     if (!mirrorPath) return;
     await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });
     await unpinMirrorRef({ mirrorPath, pin: movePin(input.sessionId) });
+    await unpinMirrorRef({ mirrorPath, pin: previousPin(input.sessionId) });
   }
 }

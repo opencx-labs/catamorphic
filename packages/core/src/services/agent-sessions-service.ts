@@ -9291,12 +9291,14 @@ export class AgentSessionsService {
       changed: fromCommit
         ? await workspaces
             .changedFiles({
-              tenantId: identity.tenantId,
+              identity,
               projectId,
+              sessionId: session.id,
               from: fromCommit,
               to: to.commit,
+              bindings,
             })
-            .catch(() => null)
+            .catch((): "unknown" => "unknown")
         : null,
     });
   }

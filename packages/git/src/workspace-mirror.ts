@@ -282,16 +282,31 @@ export async function unpinMirrorRef(opts: {
   );
 }
 
-/** Files that differ between two commits of the mirror, at most `limit`. */
+/**
+ * Files that differ between two commits of the mirror, at most `limit`, or
+ * null when the mirror cannot read one of the two: not known is never
+ * answered as "nothing changed".
+ */
 export async function mirrorChangedFiles(opts: {
   mirrorPath: string;
   from: string;
   to: string;
   limit?: number;
-}): Promise<{ files: string[]; total: number }> {
+}): Promise<{ files: string[]; total: number } | null> {
   // Commit ids only: never a path, a revision expression, or an option.
-  if (!COMMIT.test(opts.from) || !COMMIT.test(opts.to))
-    return { files: [], total: 0 };
+  if (!COMMIT.test(opts.from) || !COMMIT.test(opts.to)) return null;
+  for (const commit of [opts.from, opts.to])
+    if (
+      !(await nativeGit(opts.mirrorPath, [
+        "cat-file",
+        "-e",
+        `${commit}^{tree}`,
+      ]).then(
+        () => true,
+        () => false,
+      ))
+    )
+      return null;
   const output = await nativeGit(opts.mirrorPath, [
     "diff",
     "--name-only",
@@ -300,7 +315,7 @@ export async function mirrorChangedFiles(opts: {
     "--end-of-options",
     opts.from,
     opts.to,
-  ]).catch(() => "");
+  ]);
   const all = output.split("\0").filter(Boolean);
   return { files: all.slice(0, opts.limit ?? 50), total: all.length };
 }

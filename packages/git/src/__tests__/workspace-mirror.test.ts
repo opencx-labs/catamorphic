@@ -152,6 +152,13 @@ describe("workspace refs (ADR 0178)", () => {
     expect(
       await mirrorChangedFiles({ mirrorPath, from: head, to: next }),
     ).toEqual({ files: ["app.ts", "new.ts"], total: 2 });
+    // A commit the mirror does not hold: not known, never "no difference".
+    expect(
+      await mirrorChangedFiles({ mirrorPath, from: "1".repeat(40), to: next }),
+    ).toBeNull();
+    expect(
+      await mirrorChangedFiles({ mirrorPath, from: next, to: next }),
+    ).toEqual({ files: [], total: 0 });
     await manager.setSessionBase({
       ...args,
       pin,
