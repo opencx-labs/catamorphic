@@ -10,6 +10,8 @@ import {
   SANDBOX_CAPABILITIES,
   SANDBOX_VOLUME_KEY_PATTERN,
   type SandboxCapability,
+  type SandboxesByLabel,
+  type SandboxLabel,
   type SandboxProcessProvider,
   type SandboxProvider,
   SealedOperationOpenError,
@@ -218,6 +220,13 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
     key: z.string().min(1).max(255),
     from: transferSchema,
   }),
+  // Which sandboxes carry one label (ADR 0373): sent only to executors that
+  // offer `sandboxes.byLabel`. Answering `none` closes the label there.
+  z.object({
+    kind: z.literal("sandbox.byLabel"),
+    key: z.string().min(1).max(100),
+    value: z.string().min(1).max(500),
+  }),
   // Background processes (ADR 0174): short request/response operations; a
   // follower reads again from the cursor the last read returned.
   z.object({
@@ -310,6 +319,17 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type RemoteOperation = z.infer<typeof RemoteOperationSchema>;
+/** An executor's answer to `sandbox.byLabel` (ADR 0373). */
+const sandboxesByLabelSchema: z.ZodType<SandboxesByLabel> =
+  z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("sandboxes"),
+      sandboxIds: z.array(z.string().min(1)).min(1),
+    }),
+    z.object({ kind: z.literal("creating") }),
+    z.object({ kind: z.literal("none") }),
+  ]);
+
 const statusSchema = z.enum([
   "creating",
   "started",
@@ -856,6 +876,16 @@ function forwardingSandboxProvider(args: {
     narrowEgress: async (args) => {
       await call({ kind: "egress.narrow", ...args });
     },
+    // Asked only of executors offering `sandboxes.byLabel` (ADR 0373); an
+    // older one keeps today's rule, since nobody can ask it.
+    ...(args.capabilities?.includes(SANDBOX_CAPABILITIES.sandboxesByLabel)
+      ? {
+          sandboxesByLabel: async (label: SandboxLabel) =>
+            sandboxesByLabelSchema.parse(
+              await call({ kind: "sandbox.byLabel", ...label }),
+            ),
+        }
+      : {}),
     // Asked only of executors offering `caches.archive` (ADR 0360).
     saveVolume: async (args) =>
       volumeArchiveSchema.parse(await call({ kind: "volume.save", ...args })),

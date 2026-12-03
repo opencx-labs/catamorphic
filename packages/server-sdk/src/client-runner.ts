@@ -473,6 +473,17 @@ async function executeClientOperation({
       await provider.narrowEgress(args);
       return null;
     }
+    case "sandbox.byLabel": {
+      // Asked only where this machine offered `sandboxes.byLabel` (ADR 0373).
+      if (!provider.sandboxesByLabel)
+        throw new Error(
+          "This machine cannot say which sandboxes carry a label",
+        );
+      return provider.sandboxesByLabel({
+        key: operation.key,
+        value: operation.value,
+      });
+    }
     case "volume.save": {
       const save = archiveOf(provider, operation.key).saveVolume;
       if (!save) throw new Error(NO_ARCHIVES_ERROR);
