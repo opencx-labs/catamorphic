@@ -709,6 +709,23 @@ export const TriggerRunSchema = z.object({
   onConflict: EnrollmentConflictPolicySchema.optional(),
 });
 
+/** Run an enabled automation now (ADR 0370). */
+export const RunEnablementSchema = z.object({
+  input: JsonValueSchema.optional(),
+  correlationKey: CorrelationKeySchema.optional(),
+  onConflict: EnrollmentConflictPolicySchema.optional(),
+});
+
+/** The run an enabled automation started, and whose it is. */
+export const EnablementRunSchema = z.object({
+  runId: z.string().uuid(),
+  status: RunStatusSchema,
+  workflowName: z.string(),
+  enablementId: z.string().uuid(),
+  /** Who the run belongs to: the automation's owner, never the caller. */
+  owner: WorkflowEnablementOwnerSchema,
+});
+
 export const EnvironmentListQuerySchema = z.object({
   workload: z.enum(["agent", "workflow"]),
   agentId: z.string().min(1).optional(),

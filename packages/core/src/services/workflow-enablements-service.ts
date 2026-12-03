@@ -1421,20 +1421,30 @@ export class WorkflowEnablementsService {
     );
   }
 
-  /** A member manages their own; everything else takes `automations:write`. */
+  /**
+   * Whether this identity may turn this automation on, pause it and run it
+   * now: a member manages their own; everything else takes
+   * `automations:write`.
+   */
+  mayManage(input: {
+    identity: Identity;
+    projectId: string;
+    owner: WorkflowEnablementOwner;
+  }): boolean {
+    return (
+      (input.owner.type === "member" &&
+        input.owner.externalUserId === input.identity.externalUserId) ||
+      this.mayManageProjectAutomations(input)
+    );
+  }
+
   private assertMayManage(
     identity: Identity,
     projectId: string,
     owner: WorkflowEnablementOwner,
   ): void {
-    if (
-      owner.type === "member" &&
-      owner.externalUserId === identity.externalUserId
-    ) {
-      return;
-    }
-    if (this.mayManageProjectAutomations({ identity, projectId })) return;
-    throw new AccessDeniedError();
+    if (!this.mayManage({ identity, projectId, owner }))
+      throw new AccessDeniedError();
   }
 
   private async lockRetainedSource(input: {

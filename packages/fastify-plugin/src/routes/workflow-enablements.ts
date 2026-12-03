@@ -21,16 +21,20 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import type { RouteContext } from "../app.js";
+import { PersonRequiredError } from "../callers.js";
 import { resolveIdentity } from "../http-identity.js";
 import {
   AuthenticationRequiredSchema,
+  EnablementRunSchema,
   ErrorSchema,
   ProjectIdParamsSchema,
   PublishedRevisionSchema,
+  RunEnablementSchema,
   WorkflowEnablementOwnerSchema,
   WorkflowEnablementPreviewSchema,
   WorkflowEnablementSchema,
 } from "../schemas.js";
+import { replyForTriggerError } from "./run-errors.js";
 
 const EnablementParamsSchema = ProjectIdParamsSchema.extend({
   enablementId: z.string().uuid(),
@@ -59,10 +63,19 @@ export function registerWorkflowEnablementRoutes(
 ): void {
   const typed = app.withTypeProvider<ZodTypeProvider>();
   const service = () => ctx.core?.workflowEnablements;
+  // The owner defaults to the caller as a member; the setup identity is
+  // nobody, so what it enables is the project's (ADR 0370).
+  const requireOwner = (owner: { type: string } | undefined) => {
+    if (ctx.callers === "setup" && owner?.type !== "project")
+      throw new PersonRequiredError(
+        'The setup identity is nobody, so it owns no automations. Pass "owner": { "type": "project" }: the automation then runs as the project.',
+      );
+  };
 
   typed.route({
     method: "GET",
     url: "/projects/:projectId/workflow-enablements",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       querystring: z.object({ workflowName: z.string().optional() }),
@@ -102,6 +115,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "POST",
     url: "/projects/:projectId/workflow-enablement-preview",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       body: PreviewBodySchema,
@@ -120,6 +134,7 @@ export function registerWorkflowEnablementRoutes(
           .status(503)
           .send({ error: "Workflow enablements unavailable" });
       }
+      requireOwner(request.body.owner);
       try {
         return reply.send(
           await workflowEnablements.preview({
@@ -137,6 +152,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "POST",
     url: "/projects/:projectId/workflow-enablements",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       body: PreviewBodySchema.extend({
@@ -162,6 +178,7 @@ export function registerWorkflowEnablementRoutes(
           .status(503)
           .send({ error: "Workflow enablements unavailable" });
       }
+      requireOwner(request.body.owner);
       try {
         return reply.status(201).send(
           await workflowEnablements.create({
@@ -179,6 +196,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/workflow-enablements/:enablementId",
+    config: { setup: true },
     schema: {
       params: EnablementParamsSchema,
       response: {
@@ -212,6 +230,7 @@ export function registerWorkflowEnablementRoutes(
     typed.route({
       method: "POST",
       url: `/projects/:projectId/workflow-enablements/:enablementId/${action}`,
+      config: { setup: true },
       schema: {
         params: EnablementParamsSchema,
         response: {
@@ -250,6 +269,64 @@ export function registerWorkflowEnablementRoutes(
       },
     });
   }
+
+  typed.route({
+    method: "POST",
+    url: "/projects/:projectId/workflow-enablements/:enablementId/runs",
+    config: { setup: true },
+    schema: {
+      description:
+        "Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to whoever may manage the automation and run its workflow. Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead.",
+      params: EnablementParamsSchema,
+      body: RunEnablementSchema,
+      response: {
+        201: EnablementRunSchema,
+        400: ErrorSchema,
+        403: ErrorSchema,
+        404: ErrorSchema,
+        409: PreviewConflictSchema,
+        422: ErrorSchema,
+        428: AuthenticationRequiredSchema,
+        429: ErrorSchema,
+        503: ErrorSchema,
+      },
+    },
+    handler: async (request, reply) => {
+      if (!ctx.core?.workflowEnablements) {
+        return reply
+          .status(503)
+          .send({ error: "Workflow enablements unavailable" });
+      }
+      try {
+        const { run, enablement } = await ctx.core.runs.runEnablement({
+          identity: resolveIdentity(request),
+          projectId: request.params.projectId,
+          enablementId: request.params.enablementId,
+          ...(request.body.input === undefined
+            ? {}
+            : { input: request.body.input }),
+          ...(request.body.correlationKey === undefined
+            ? {}
+            : { correlationKey: request.body.correlationKey }),
+          ...(request.body.onConflict === undefined
+            ? {}
+            : { onConflict: request.body.onConflict }),
+        });
+        return reply.status(201).send({
+          runId: run.id,
+          status: run.status,
+          workflowName: enablement.workflowName,
+          enablementId: enablement.id,
+          owner: enablement.owner,
+        });
+      } catch (error) {
+        return (
+          replyForTriggerError(error, reply) ??
+          handleEnablementError(error, reply)
+        );
+      }
+    },
+  });
 
   typed.route({
     method: "POST",
@@ -342,6 +419,7 @@ export function registerWorkflowEnablementRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/published-revisions",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       querystring: z.object({

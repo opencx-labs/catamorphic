@@ -112,6 +112,7 @@ export function registerWebhookRoutes(
   typed.route({
     method: "GET",
     url: "/projects/:projectId/webhooks",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema,
       response: { 200: z.array(WebhookSchema), 503: ErrorSchema },
@@ -136,6 +137,7 @@ export function registerWebhookRoutes(
   typed.route({
     method: "POST",
     url: "/projects/:projectId/webhooks/:name/rotate",
+    config: { setup: true },
     schema: {
       params: ProjectIdParamsSchema.extend({ name: z.string().min(1) }),
       response: { 200: WebhookSchema, 404: ErrorSchema, 503: ErrorSchema },

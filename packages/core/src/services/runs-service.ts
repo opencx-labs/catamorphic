@@ -1441,6 +1441,69 @@ export class RunsService {
     return this.triggerEnabled(args, dispatchFacts(dispatch));
   }
 
+  /**
+   * Start a run of an enabled automation now, as the automation itself
+   * (ADR 0370). The run belongs to the enablement exactly as a scheduled or
+   * event firing of it would: its owner's identity (the project principal
+   * for a project automation), unattended, at the commit and Environment it
+   * was consented to, whoever asked. Allowed to whoever may manage that
+   * automation (its own member, or `automations:write`) and may run its
+   * workflow. A workflow bound to a host-only kind still starts only by
+   * the host's dispatch (ADR 0327).
+   */
+  async runEnablement(args: {
+    identity: Identity;
+    projectId: string;
+    enablementId: string;
+    input?: Json;
+    correlationKey?: string;
+    onConflict?: EnrollmentConflictPolicy;
+  }): Promise<{ run: Run; enablement: WorkflowEnablement }> {
+    return withSpan(
+      {
+        tracer,
+        name: "workflow_enablement.run",
+        attributes: {
+          "catamorphic.tenant.id": args.identity.tenantId,
+          "user.id": args.identity.externalUserId,
+          "catamorphic.project.id": args.projectId,
+          "catamorphic.workflow_enablement.id": args.enablementId,
+        },
+      },
+      async (span) => {
+        const service = this.deps.workflowEnablements?.();
+        if (!service)
+          throw new Error("Workflow enablements are not configured");
+        const enablement = await service.get({
+          identity: args.identity,
+          enablementId: args.enablementId,
+        });
+        if (enablement.projectId !== args.projectId)
+          throw new WorkflowEnablementNotFoundError();
+        span.setAttribute("catamorphic.workflow.name", enablement.workflowName);
+        if (
+          !service.mayManage({
+            identity: args.identity,
+            projectId: enablement.projectId,
+            owner: enablement.owner,
+          })
+        )
+          throw new AccessDeniedError();
+        await this.assertTriggerAccess({
+          identity: args.identity,
+          projectId: enablement.projectId,
+          workflowName: enablement.workflowName,
+          commitSha: enablement.commitSha,
+        });
+        const run = await this.triggerEnabled(
+          { ...args, workflowName: enablement.workflowName },
+          {},
+        );
+        return { run, enablement };
+      },
+    );
+  }
+
   private async triggerEnabled(
     args: TriggerProductionRunInput & {
       enablementId: string;
