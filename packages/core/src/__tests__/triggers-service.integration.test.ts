@@ -965,6 +965,64 @@ export const inert = defineWorkflow(({ defineBoundary }) => ({
       }),
     ).toMatchObject({ status: "suspended", suspensionReason: "expired" });
   });
+
+  it("reaches a suspended enablement, whose check the firing runs again, and never a disabled one (ADR 0368)", async () => {
+    const preview = await core.workflowEnablements.preview({
+      identity,
+      projectId,
+      workflowName: "escalateTicket",
+    });
+    const second = await core.workflowEnablements.create({
+      identity,
+      projectId,
+      workflowName: "escalateTicket",
+      consentDigest: preview.consentDigest,
+      temporary: true,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const listed = async () =>
+      (
+        await core.triggers.storedActiveActivations({
+          identity,
+          projectId,
+          kind: "ticket.created",
+        })
+      ).some((activation) => activation.enablementId === second.id);
+    const fire = (ticketId: string) =>
+      core.triggers.fire({
+        identity,
+        projectId,
+        kind: "ticket.created",
+        payload: { ticketId },
+        workflows: ["escalateTicket"],
+      });
+    const others = (await fire("T-before")).runs.length - 1;
+    // Work suspended it for an answer that no longer holds.
+    await db
+      .updateTable("workflow_enablements")
+      .set({
+        status: "suspended",
+        suspension_reason: "environment_not_found",
+      })
+      .where("id", "=", second.id)
+      .execute();
+    // It stays among what a dispatcher schedules and fires.
+    expect(await listed()).toBe(true);
+    expect((await fire("T-resumes")).runs).toHaveLength(others + 1);
+    expect(
+      await core.workflowEnablements.get({
+        identity,
+        enablementId: second.id,
+      }),
+    ).toMatchObject({ status: "active", suspensionReason: null });
+
+    await core.workflowEnablements.disable({
+      identity,
+      enablementId: second.id,
+    });
+    expect(await listed()).toBe(false);
+    expect((await fire("T-after")).runs).toHaveLength(others);
+  });
 });
 
 /** The host webhook kind, hand-rolled from core's config schema (ADR 0171). */

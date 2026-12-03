@@ -8,6 +8,7 @@ import type {
   StoredTriggerActivation,
   TriggerFireResult,
 } from "./triggers-service.js";
+import { WorkflowEnablementSuspendedError } from "./workflow-enablements-service.js";
 
 const tracer = getTracer("@catamorphic/core");
 
@@ -259,6 +260,32 @@ export class SchedulesService {
         );
         enrolled += 1;
       } catch (error) {
+        // A suspended enablement's check answered a typed denial again
+        // (ADR 0368). That is an answer, not a failure: this occurrence of
+        // a recurring schedule is skipped and the next one asks again, so
+        // occurrences never pile up behind a suspension. A one-time
+        // schedule has no next one and keeps trying like any failure.
+        if (
+          error instanceof WorkflowEnablementSuspendedError &&
+          (await this.recurs(occurrence.activationId))
+        ) {
+          await this.db
+            .updateTable("schedule_occurrences")
+            .set({
+              status: "skipped",
+              completed_at: now,
+              lease_owner: null,
+              lease_expires_at: null,
+              error: error.message,
+              updated_at: now,
+            })
+            .where("activation_id", "=", occurrence.activationId)
+            .where("scheduled_for", "=", occurrence.scheduledFor)
+            .where("status", "=", "leased")
+            .where("lease_owner", "=", this.workerId)
+            .execute();
+          continue;
+        }
         await this.db
           .updateTable("schedule_occurrences")
           .set({
@@ -280,6 +307,16 @@ export class SchedulesService {
       }
     }
     return enrolled;
+  }
+
+  /** Whether an activation's schedule has a later occurrence to come. */
+  private async recurs(activationId: string): Promise<boolean> {
+    const binding = await this.db
+      .selectFrom("schedule_bindings")
+      .select("next_fire_at")
+      .where("activation_id", "=", activationId)
+      .executeTakeFirst();
+    return Boolean(binding?.next_fire_at);
   }
 
   private async claimPending(

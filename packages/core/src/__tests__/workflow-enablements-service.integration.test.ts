@@ -3,7 +3,16 @@ import { migrateToLatest } from "@catamorphic/db";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   EVERY_ARTIFACT,
   type Identity,
@@ -11,13 +20,30 @@ import {
   PROJECT_PRINCIPAL_ID,
 } from "../identity.js";
 import { AccessDeniedError } from "../services/artifact-scope.js";
+import type { ConnectionAdmissionService } from "../services/connection-admission.js";
 import {
+  AuthenticationRequiredError,
+  ConnectionPermissionDeniedError,
+  ConnectionUnavailableError,
+} from "../services/connections-service.js";
+import {
+  EnvironmentAccessDeniedError,
   EnvironmentBindingUnavailableError,
+  EnvironmentIncompatibleError,
+  EnvironmentNotFoundError,
   EnvironmentPolicyInvalidError,
   type ExecutionEnvironmentsService,
+  NoCompatibleEnvironmentError,
 } from "../services/execution-environments-service.js";
+import {
+  PROJECT_EVENT_SOURCE,
+  ProjectEventsService,
+} from "../services/project-events-service.js";
 import { EnvironmentCapacityError } from "../services/worker-capacity.js";
 import {
+  AUTOMATION_RESUMED_EVENT,
+  AUTOMATION_SUSPENDED_EVENT,
+  REVALIDATION_ACTOR,
   WorkflowEnablementConflictError,
   WorkflowEnablementConsentRequiredError,
   WorkflowEnablementSuspendedError,
@@ -61,6 +87,33 @@ const admit = vi.fn(async () => ({ environmentName: "default" }));
 let resolvedMemberA: Identity | null = memberA;
 /** What the workflow under test declares in `permissions`. */
 let declared: string[] = [];
+const assertWorkflowAccess = vi.fn(
+  async ({
+    identity,
+    workflowName,
+  }: {
+    identity: Identity;
+    workflowName: string;
+  }) => {
+    if (
+      !identityCovers(identity, {
+        kind: "workflow",
+        projectId,
+        name: workflowName,
+      })
+    ) {
+      throw new AccessDeniedError();
+    }
+  },
+);
+/** What a suspension and its end tell people, and whom. */
+const publish = vi.fn(async (_notice: { kind: string }) => undefined);
+const automationManagers = vi.fn(async () => ["manager-a", "manager-b"]);
+const surfacing = {
+  events: new ProjectEventsService(db),
+  notifications: { publish },
+  automationManagers,
+};
 
 beforeAll(async () => {
   await migrateToLatest({ db, schema });
@@ -79,20 +132,11 @@ beforeAll(async () => {
       documents: [],
     })),
     ensureTriggerDefinitions: vi.fn(async () => undefined),
-    assertWorkflowAccess: vi.fn(async ({ identity, workflowName }) => {
-      if (
-        !identityCovers(identity, {
-          kind: "workflow",
-          projectId,
-          name: workflowName,
-        })
-      ) {
-        throw new AccessDeniedError();
-      }
-    }),
+    assertWorkflowAccess,
     resolveMemberIdentity: vi.fn(async ({ externalUserId }) =>
       externalUserId === "member-a" ? resolvedMemberA : memberB,
     ),
+    ...surfacing,
   });
 });
 
@@ -443,6 +487,7 @@ describe("WorkflowEnablementsService", () => {
         ensureTriggerDefinitions: vi.fn(async () => undefined),
         assertWorkflowAccess: vi.fn(async () => undefined),
         resolveMemberIdentity: vi.fn(async () => current),
+        ...surfacing,
       });
       await expect(
         resolving.revalidate({ identity: holder, enablementId: created.id }),
@@ -492,5 +537,463 @@ describe("WorkflowEnablementsService", () => {
     } finally {
       declared = [];
     }
+  });
+});
+
+describe("suspension is a typed answer, checked again (ADR 0368)", () => {
+  let warn: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    admit.mockReset();
+    admit.mockImplementation(async () => ({ environmentName: "default" }));
+    publish.mockClear();
+    automationManagers.mockClear();
+    warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A member's own automation of a workflow no other test enables. */
+  async function enable(workflowName: string) {
+    const identity: Identity = {
+      tenantId,
+      externalUserId: `owner-of-${workflowName}`,
+    };
+    const preview = await service.preview({
+      identity,
+      projectId,
+      workflowName,
+    });
+    const created = await service.create({
+      identity,
+      projectId,
+      workflowName,
+      consentDigest: preview.consentDigest,
+    });
+    return { identity, enablementId: created.id, workflowName };
+  }
+
+  const recorded = (enablementId: string) =>
+    db
+      .selectFrom("workflow_enablement_events")
+      .select([
+        "event_type as type",
+        "reason",
+        "actor_external_user_id as actor",
+        "metadata",
+      ])
+      .where("enablement_id", "=", enablementId)
+      .orderBy("id")
+      .execute();
+
+  const projectEvents = async (enablementId: string) =>
+    (
+      await db
+        .selectFrom("project_events")
+        .select(["source", "kind", "payload"])
+        .where("project_id", "=", projectId)
+        .where("source", "=", PROJECT_EVENT_SOURCE)
+        .orderBy("sequence")
+        .execute()
+    ).filter((event) => JSON.stringify(event.payload).includes(enablementId));
+
+  const state = async (input: { identity: Identity; enablementId: string }) => {
+    const { status, suspensionReason } = await service.get(input);
+    return { status, suspensionReason };
+  };
+
+  it("a failure that is no typed answer fails that firing and leaves the enablement active", async () => {
+    const automation = await enable("pollInbox");
+    // What a replica answers while its origin cache refills, an Environment
+    // answer that folds in machines that are only full or offline, and a
+    // database that did not answer the workflow check.
+    const cold = new Error(`Object not found: ${"c".repeat(40)}`);
+    const noRoom = new NoCompatibleEnvironmentError({
+      default: ["No machine for it is online and open to this work"],
+    });
+    const database = new Error("terminating connection");
+    admit.mockRejectedValueOnce(cold);
+    await expect(service.revalidate(automation)).rejects.toBe(cold);
+    admit.mockRejectedValueOnce(noRoom);
+    await expect(service.revalidate(automation)).rejects.toBe(noRoom);
+    assertWorkflowAccess.mockRejectedValueOnce(database);
+    await expect(service.revalidate(automation)).rejects.toBe(database);
+
+    expect(await state(automation)).toEqual({
+      status: "active",
+      suspensionReason: null,
+    });
+    expect(await recorded(automation.enablementId)).toMatchObject([
+      { type: "created" },
+    ]);
+    expect(await projectEvents(automation.enablementId)).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    // The next firing checks again and runs.
+    await expect(service.revalidate(automation)).resolves.toMatchObject({
+      enablement: { status: "active" },
+    });
+  });
+
+  it.each([
+    [
+      "environment_denied",
+      new EnvironmentAccessDeniedError("default"),
+    ] as const,
+    ["environment_not_found", new EnvironmentNotFoundError("default")] as const,
+    [
+      "environment_incompatible",
+      new EnvironmentIncompatibleError("default", [
+        "No machine open to this work has 64 GB of memory",
+      ]),
+    ] as const,
+    [
+      "environment_policy_invalid",
+      new EnvironmentPolicyInvalidError("Project manifest is not valid JSON"),
+    ] as const,
+  ])(
+    "suspends for %s, says so, and resumes when the check passes",
+    async (reason, denial) => {
+      const automation = await enable(`denied-${reason}`);
+      admit.mockRejectedValueOnce(denial);
+      const refused = await service
+        .revalidate(automation)
+        .catch((error) => error);
+      expect(refused).toBeInstanceOf(WorkflowEnablementSuspendedError);
+      expect(refused).toMatchObject({ reason });
+      expect(await state(automation)).toEqual({
+        status: "suspended",
+        suspensionReason: reason,
+      });
+
+      // The server's log names the project, the workflow and the reason.
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = String(warn.mock.calls[0]?.[0]);
+      expect(line).toContain(projectId);
+      expect(line).toContain(automation.workflowName);
+      expect(line).toContain(reason);
+      expect(line).toContain(denial.message);
+      // Recorded as Work's, with the cause in the words it was given.
+      expect(await recorded(automation.enablementId)).toMatchObject([
+        { type: "created" },
+        {
+          type: "suspended",
+          reason,
+          actor: REVALIDATION_ACTOR,
+          metadata: { detail: denial.message },
+        },
+      ]);
+      // A project event a workflow can bind and an operator can list.
+      expect(await projectEvents(automation.enablementId)).toMatchObject([
+        {
+          source: PROJECT_EVENT_SOURCE,
+          kind: AUTOMATION_SUSPENDED_EVENT,
+          payload: {
+            actor: { kind: "system", code: AUTOMATION_SUSPENDED_EVENT },
+            causation: [automation.enablementId],
+            detail: {
+              enablementId: automation.enablementId,
+              workflowName: automation.workflowName,
+              environment: "default",
+              owner: "member",
+              reason,
+              message: denial.message,
+            },
+          },
+        },
+      ]);
+      // Its member is told, in the words of the cause.
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(publish.mock.calls[0]?.[0]).toMatchObject({
+        identity: {
+          tenantId,
+          externalUserId: automation.identity.externalUserId,
+        },
+        kind: "automation_suspended",
+        title: `${automation.workflowName} is paused`,
+        body: expect.stringContaining(denial.message),
+        projectId,
+      });
+
+      // The same answer again writes and says nothing more.
+      admit.mockRejectedValueOnce(denial);
+      await expect(service.revalidate(automation)).rejects.toMatchObject({
+        reason,
+      });
+      expect(await recorded(automation.enablementId)).toHaveLength(2);
+      expect(await projectEvents(automation.enablementId)).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenCalledTimes(1);
+
+      // The next check passes: it is active again, and that is recorded.
+      await expect(service.revalidate(automation)).resolves.toMatchObject({
+        enablement: { status: "active", suspensionReason: null },
+      });
+      expect(await state(automation)).toEqual({
+        status: "active",
+        suspensionReason: null,
+      });
+      expect((await recorded(automation.enablementId)).at(-1)).toMatchObject({
+        type: "resumed",
+        reason,
+        actor: REVALIDATION_ACTOR,
+      });
+      expect(
+        (await projectEvents(automation.enablementId)).at(-1),
+      ).toMatchObject({
+        kind: AUTOMATION_RESUMED_EVENT,
+        payload: {
+          causation: [automation.enablementId],
+          detail: { enablementId: automation.enablementId, reason },
+        },
+      });
+      expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({
+        kind: "automation_resumed",
+      });
+    },
+  );
+
+  it("records a new reason when the answer changes while suspended", async () => {
+    const automation = await enable("changingAnswer");
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(service.revalidate(automation)).rejects.toMatchObject({
+      reason: "environment_not_found",
+    });
+    admit.mockRejectedValueOnce(new EnvironmentAccessDeniedError("default"));
+    await expect(service.revalidate(automation)).rejects.toMatchObject({
+      reason: "environment_denied",
+    });
+    expect(await state(automation)).toEqual({
+      status: "suspended",
+      suspensionReason: "environment_denied",
+    });
+    expect(
+      (await recorded(automation.enablementId)).map((event) => event.reason),
+    ).toEqual([null, "environment_not_found", "environment_denied"]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    await service.revalidate(automation);
+  });
+
+  it("types the workflow and connection checks the same way", async () => {
+    const automation = await enable("usesAConnection");
+    const connection = await db
+      .insertInto("connections")
+      .values({
+        tenant_id: tenantId,
+        label: "Inbox",
+        principal_kind: "member",
+        owner_external_user_id: automation.identity.externalUserId,
+        provider_kind: "mail",
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await db
+      .insertInto("workflow_enablement_connections")
+      .values({
+        enablement_id: automation.enablementId,
+        alias: "inbox",
+        connection_id: connection.id,
+        provider_kind: "mail",
+        principal_kind: "member",
+        capabilities: JSON.stringify(["mail:read"]),
+      })
+      .execute();
+    const admitSnapshot = vi.fn(async () => [
+      {
+        connectionId: connection.id,
+        alias: "inbox",
+        providerKind: "mail",
+        principalKind: "member" as const,
+        capabilities: ["mail:read"],
+      },
+    ]);
+    const connected = new WorkflowEnablementsService(db, {
+      executionEnvironments: {
+        admit,
+      } as unknown as ExecutionEnvironmentsService,
+      connectionAdmission: {
+        admitSnapshot,
+      } as unknown as ConnectionAdmissionService,
+      resolveTarget: vi.fn(async () => ({
+        artifact,
+        requirements: [],
+        permissions: [],
+        documents: [],
+      })),
+      ensureTriggerDefinitions: vi.fn(async () => undefined),
+      assertWorkflowAccess,
+      ...surfacing,
+    });
+
+    // A store that did not answer is no answer about the connection.
+    const store = new Error("The store did not answer");
+    admitSnapshot.mockRejectedValueOnce(store);
+    await expect(connected.revalidate(automation)).rejects.toBe(store);
+    expect(await state(automation)).toMatchObject({ status: "active" });
+
+    for (const [denial, reason] of [
+      [new ConnectionPermissionDeniedError(), "connection_permission_denied"],
+      [new ConnectionUnavailableError("inbox"), "connection_unavailable"],
+      [
+        new AuthenticationRequiredError("default", []),
+        "connection_unavailable",
+      ],
+    ] as const) {
+      admitSnapshot.mockRejectedValueOnce(denial);
+      await expect(connected.revalidate(automation)).rejects.toMatchObject({
+        reason,
+      });
+      expect(await state(automation)).toEqual({
+        status: "suspended",
+        suspensionReason: reason,
+      });
+    }
+    // The connection allows less than was consented to.
+    admitSnapshot.mockResolvedValueOnce([
+      {
+        connectionId: connection.id,
+        alias: "inbox",
+        providerKind: "mail",
+        principalKind: "member" as const,
+        capabilities: [],
+      },
+    ]);
+    await expect(connected.revalidate(automation)).rejects.toMatchObject({
+      reason: "connection_capability_changed",
+    });
+    // The workflow check: only "not allowed" suspends.
+    assertWorkflowAccess.mockRejectedValueOnce(new AccessDeniedError());
+    await expect(connected.revalidate(automation)).rejects.toMatchObject({
+      reason: "workflow_denied",
+    });
+    await expect(connected.revalidate(automation)).resolves.toMatchObject({
+      enablement: { status: "active" },
+    });
+  });
+
+  it("never checks or resumes an enablement a person disabled", async () => {
+    const automation = await enable("turnedOff");
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(service.revalidate(automation)).rejects.toMatchObject({
+      reason: "environment_not_found",
+    });
+    // A person turns it off while it is suspended.
+    await service.disable(automation);
+    admit.mockClear();
+    publish.mockClear();
+
+    // Every check would pass now, and none runs.
+    await expect(service.revalidate(automation)).rejects.toMatchObject({
+      reason: "disabled",
+    });
+    expect(admit).not.toHaveBeenCalled();
+    // Nor does a publish's check of the project's suspended enablements
+    // reach it.
+    await service.recheckSuspended({ tenantId, projectId });
+    expect(await state(automation)).toEqual({
+      status: "disabled",
+      suspensionReason: null,
+    });
+    expect(
+      (await recorded(automation.enablementId)).map((event) => event.type),
+    ).toEqual(["created", "suspended", "disabled"]);
+    expect(publish).not.toHaveBeenCalled();
+    await expect(service.reenable(automation)).rejects.toMatchObject({
+      reason: "disabled",
+    });
+  });
+
+  it("a person's own turning on is recorded as theirs", async () => {
+    const automation = await enable("turnedBackOn");
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(service.revalidate(automation)).rejects.toMatchObject({
+      reason: "environment_not_found",
+    });
+    // Still denied: it stays suspended and the person is told why.
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(service.reenable(automation)).rejects.toMatchObject({
+      reason: "environment_not_found",
+    });
+    expect(await service.reenable(automation)).toMatchObject({
+      status: "active",
+      suspensionReason: null,
+    });
+    expect((await recorded(automation.enablementId)).at(-1)).toMatchObject({
+      type: "reenabled",
+      actor: automation.identity.externalUserId,
+    });
+  });
+
+  it("checks a project's suspended enablements again on request, as a publish does", async () => {
+    // Whatever earlier cases left suspended is settled first.
+    await service.recheckSuspended({ tenantId, projectId });
+    const fixed = await enable("fixedByAPublish");
+    const stillDenied = await enable("stillDenied");
+    const unanswered = await enable("unanswered");
+    for (const automation of [fixed, stillDenied, unanswered]) {
+      admit.mockRejectedValueOnce(new EnvironmentNotFoundError("review"));
+      await expect(service.revalidate(automation)).rejects.toMatchObject({
+        reason: "environment_not_found",
+      });
+    }
+    // In the order they were made: one passes, one is still denied, one
+    // check cannot run.
+    const failure = new Error("The store did not answer");
+    admit
+      .mockResolvedValueOnce({ environmentName: "default" })
+      .mockRejectedValueOnce(new EnvironmentNotFoundError("review"))
+      .mockRejectedValueOnce(failure);
+    warn.mockClear();
+    expect(await service.recheckSuspended({ tenantId, projectId })).toBe(1);
+    expect(await state(fixed)).toMatchObject({ status: "active" });
+    expect(await state(stillDenied)).toEqual({
+      status: "suspended",
+      suspensionReason: "environment_not_found",
+    });
+    expect(await state(unanswered)).toEqual({
+      status: "suspended",
+      suspensionReason: "environment_not_found",
+    });
+    // Only the check that could not run is logged; nothing was suspended.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[1]).toBe(failure);
+  });
+
+  it("tells the people who manage automations about the project's own", async () => {
+    const admin: Identity = {
+      tenantId,
+      externalUserId: "admin",
+      ...projectAdmin(projectId),
+      executionScope: [{ projectId, name: "default" }],
+    };
+    const preview = await service.preview({
+      identity: admin,
+      projectId,
+      workflowName: "projectPoller",
+      owner: { type: "project" },
+      environment: "default",
+    });
+    const created = await service.create({
+      identity: admin,
+      projectId,
+      workflowName: "projectPoller",
+      owner: { type: "project" },
+      environment: "default",
+      consentDigest: preview.consentDigest,
+    });
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("default"));
+    await expect(
+      service.revalidate({ identity: admin, enablementId: created.id }),
+    ).rejects.toMatchObject({ reason: "environment_not_found" });
+    expect(
+      publish.mock.calls.map(([notice]) => notice).map((notice) => notice.kind),
+    ).toEqual(["automation_suspended", "automation_suspended"]);
+    expect(automationManagers).toHaveBeenCalledWith({ tenantId, projectId });
+    expect((await projectEvents(created.id))[0]).toMatchObject({
+      payload: { detail: { owner: "project" } },
+    });
   });
 });

@@ -1528,6 +1528,9 @@ export class CatamorphicCore {
       resolveMemberIdentity: this.resolveMember,
       // Constructed later; read per call.
       onConsented: (input) => this.publishedRevisions.retryAfterConsent(input),
+      events: this.projectEvents,
+      notifications: this.notifications,
+      automationManagers: (input) => this.automationManagers(input),
     });
     this.schedules = new SchedulesService(this.db, this.triggers);
 

@@ -576,7 +576,12 @@ export class TriggersService {
     }));
   }
 
-  /** Active runtime instances of pinned trigger definitions, including temporary source. */
+  /**
+   * Active runtime instances of pinned trigger definitions, including
+   * temporary source. Those of a suspended enablement are among them: its
+   * next firing checks it again, and a schedule keeps its clock meanwhile
+   * (ADR 0368). Never those of a disabled one.
+   */
   async storedActiveActivations(args: {
     identity: Identity;
     projectId: string;
@@ -615,7 +620,7 @@ export class TriggersService {
       .where("definition.project_id", "=", args.projectId)
       .where("definition.trigger_kind", "=", args.kind)
       .where("activation.status", "=", "active")
-      .where("enablement.status", "=", "active")
+      .where("enablement.status", "!=", "disabled")
       .where(({ or, eb }) =>
         or([
           eb("enablement.expires_at", "is", null),
@@ -899,7 +904,9 @@ export class TriggersService {
             .where("definition.project_id", "=", args.projectId)
             .where("definition.trigger_kind", "=", kind.name)
             .where("activation.status", "=", "active")
-            .where("enablement.status", "=", "active")
+            // A suspended enablement is a target too: its check runs
+            // again, and it starts a run only if that passes (ADR 0368).
+            .where("enablement.status", "!=", "disabled")
             .execute();
           targets = activations.map((activation) => ({
             enablementId: activation.enablement_id,

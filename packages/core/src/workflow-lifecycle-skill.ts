@@ -186,6 +186,20 @@ skipped. Runs already going keep the commit they started on. Temporary
 enablements never follow. Turn \`follow\` off to pin a workflow to a reviewed
 commit.
 
+Before each run, Work checks that the automation may still run as it was turned
+on. Only a definite answer pauses it: its owner left the project or lost a
+permission, the workflow or the Environment; the published project no longer
+declares the Environment, its settings are invalid, or it cannot run the
+workflow; a connection is gone or allows less. A failure that says none of
+these (the database, the network, a machine that is full or offline) fails that
+one start, and the next one checks again. A paused automation is not stuck: it
+is checked again every time something would start it and after every published
+revision, and it resumes by itself once the check passes. Only an automation a
+person turned off stays off. Work records \`project.automation-suspended\` and
+\`project.automation-resumed\` for the project, with the workflow, the reason
+and the cause in words in \`input.payload.detail\`; bind them in a project
+workflow to alert whoever runs the project and to close the alert.
+
 A project that keeps its own data (a database reached through a secret) has a
 deploy workflow: one that binds the \`project.deploy\` trigger in its own source.
 No configuration names it. \`deploy\` was removed from \`.work/project.json\`, and

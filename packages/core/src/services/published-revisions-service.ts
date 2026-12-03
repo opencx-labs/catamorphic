@@ -5,6 +5,7 @@ import { WorkflowSourceInvalidError } from "@catamorphic/parser";
 import { type Kysely, type Selectable, sql } from "kysely";
 import { type Identity, mayUseProject } from "../identity.js";
 import { AccessDeniedError } from "./artifact-scope.js";
+import { PROJECT_EVENT_SOURCE } from "./project-events-service.js";
 import { ReplicaClaimBusyError, withReplicaClaim } from "./replica-claims.js";
 import { toJson } from "./run-coordinator.js";
 import {
@@ -48,9 +49,6 @@ export type PublishedRevisionReportEntry = WorkflowEnablementFollowOutcome & {
  * and the revision goes live only once every run it started succeeded.
  */
 export const PROJECT_DEPLOY_EVENT = "project.deploy";
-
-/** The source of the project's own events. */
-export const PROJECT_EVENT_SOURCE = "project";
 
 /** One project automation that listens for a revision's deploy. */
 export interface DeployListener {
@@ -854,6 +852,20 @@ export class PublishedRevisionsService {
             ),
         );
     }
+    // What the revision fixed (an Environment declared again, a policy
+    // made valid) resumes the project's suspended automations now, without
+    // waiting for something to start them (ADR 0368).
+    await this.deps.enablements
+      .recheckSuspended({
+        tenantId: row.tenant_id,
+        projectId: row.project_id,
+      })
+      .catch((error: unknown) =>
+        console.warn(
+          "[catamorphic] Could not check suspended automations again",
+          error,
+        ),
+      );
     if (retrying && !options.newer) {
       const attempts = row.attempts + 1;
       await this.db

@@ -582,6 +582,19 @@ background processes, are gone with it and never automatically replayed.
 Members' program drafts live in the project origin (ADR 0191), never on a
 replica, so losing one loses no draft.
 
+A replica that starts with an empty data folder refills its copy of each
+project's origin on first use. A read that arrives meanwhile waits for the
+refill, and one that fails (the store, the network) fails only the work that
+made it: a firing fails and is tried again, and no automation is paused for
+it. Work pauses an automation only on a definite answer (its owner lost
+access, the project no longer declares its Environment, a connection is gone),
+checks it again whenever something would start it and after each published
+revision, and resumes it once the check passes (ADR 0368). Each pause is a
+warning in the server's log that names the project, the workflow and the
+reason (`Automation suspended`), a notification to the people who manage the
+automation, and a `project.automation-suspended` project event; alert on any
+of the three.
+
 ## A member's This machine
 
 Declare a project Environment with `device: "member"`, workload `agent`,
