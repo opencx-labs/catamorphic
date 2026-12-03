@@ -46,7 +46,9 @@ const SANDBOX_UNKNOWN_ERROR =
 const OPERATOR_SECRET = "loss-test-operator-secret-with-32-characters";
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
-type Plan = (facts: MachinePlanFacts) => readonly DesiredMachine[];
+type Plan = (
+  facts: MachinePlanFacts,
+) => readonly DesiredMachine[] | Promise<readonly DesiredMachine[]>;
 type Worker = Awaited<ReturnType<typeof startWorkWorker>>;
 
 interface PlatformEvent {
@@ -1673,12 +1675,40 @@ it.skipIf(!process.env.DATABASE_URL)(
       expect(wait.unfit).toBe(
         `'${name}', the only machine online and open to this work, cannot run it: It sets memory (memoryMb), which this machine's sandboxes cannot limit`,
       );
-      // A message for it is work with no machine: the next pass reads it.
-      await fleet.send(chat, "run true");
-      await fleet.plan((facts) => {
+      // A message for it is work with no machine: a pass that starts after
+      // it waits reads it. A request for a pass joins one already running
+      // on this replica (`WorkMachines.pass`), so a pass that read the facts
+      // before the message was queued answers without the chat. Hold one
+      // such pass to force that order, then ask until a pass begun after
+      // the message has answered.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered = false;
+      const before = fleet.plan(async (facts) => {
         seen.work = facts.work;
+        entered = true;
+        await held;
         return [desk];
       });
+      await expect.poll(() => entered).toBe(true);
+      expect(seen.work).toEqual([]);
+      await fleet.send(chat, "run true");
+      release();
+      await before;
+      await expect
+        .poll(
+          async () => {
+            await fleet.plan((facts) => {
+              seen.work = facts.work;
+              return [desk];
+            });
+            return seen.work.map((work) => work.id);
+          },
+          { timeout: 30_000, interval: 250 },
+        )
+        .toEqual([chat]);
       expect(seen.work).toEqual([
         expect.objectContaining({
           id: chat,
