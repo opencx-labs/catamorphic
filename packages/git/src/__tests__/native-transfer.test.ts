@@ -368,12 +368,13 @@ describe.each([
           ),
         ).toBe(false);
       });
-      // A large snapshot is stored as a pack, never object by object.
+      // A large snapshot is stored as a pack, never object by object:
+      // one of its seven hundred files is in the pack alone.
       if (store) {
         expect(await packsStored()).toBe(1);
         expect(
           await store.has(
-            `origins/${TENANT}/${PROJECT}/objects/${upstream.main}`,
+            `origins/${TENANT}/${PROJECT}/objects/${await git(upstream.url, ["rev-parse", `${upstream.main}:src/group-1/file-1.ts`])}`,
           ),
         ).toBe(false);
       }
@@ -810,15 +811,21 @@ describe("an origin in an object store (ADR 0356)", () => {
       await repo.writeFile(`data/${index % 25}/${index}.txt`, `row ${index}\n`);
     const large = await repo.commit("Large", AUTHOR);
     await push({ dev: repo, remote, tenantId: TENANT, projectId: PROJECT });
+    // A file of the large commit: only the pack holds it. The commit and
+    // the project's program are stored singly as well (ADR 0371).
+    const packed = await git(repo.repoPath, [
+      "rev-parse",
+      `${large}:data/7/7.txt`,
+    ]);
     await repo.dispose();
-    return { small, large };
+    return { small, large, packed };
   }
 
   it("stores a small save as single objects and a large one as a pack on top of them", async () => {
-    const { small, large } = await mixedHistory();
+    const { small, packed } = await mixedHistory();
     const keys = await store.list(`${TENANT}/${PROJECT}/`);
     expect(keys).toContain(`${TENANT}/${PROJECT}/objects/${small}`);
-    expect(keys).not.toContain(`${TENANT}/${PROJECT}/objects/${large}`);
+    expect(keys).not.toContain(`${TENANT}/${PROJECT}/objects/${packed}`);
     expect(keys.filter((key) => key.includes("/packs/"))).toHaveLength(1);
     expect(
       keys.filter((key) => key.includes("/pack-parts/")).length,
@@ -898,10 +905,10 @@ describe("an origin in an object store (ADR 0356)", () => {
   });
 
   it("brings a pack again when its file is gone, though its mark says it arrived", async () => {
-    const { large } = await mixedHistory();
+    const { large, packed } = await mixedHistory();
     const reader = backend("reader");
     await reader.withOrigin(TENANT, PROJECT, (origin) =>
-      origin.readObject(large),
+      origin.readObject(packed),
     );
     // Something removed the pack from under the cache: a cleaner, a
     // restore that skipped large files.
@@ -991,7 +998,7 @@ describe("an origin in an object store (ADR 0356)", () => {
     await store.put(abandoned, new Uint8Array([1]));
     await store.put(underWay, new Uint8Array([1]));
     // The first large save to this origin from this process clears them.
-    await mixedHistory();
+    const { packed } = await mixedHistory();
     expect(await store.has(abandoned)).toBe(false);
     expect(await store.has(underWay)).toBe(true);
     expect((await store.list(`${base}/pack-parts/`)).length).toBeGreaterThan(1);
@@ -999,10 +1006,9 @@ describe("an origin in an object store (ADR 0356)", () => {
     // On disk: scratch and a temporary pack from a transfer that died,
     // in a cache this process has not worked in yet.
     const reader = backend("sweeper");
-    await reader.withOrigin(TENANT, PROJECT, async (origin) => {
-      const tip = await origin.resolveRef("refs/heads/main");
-      await origin.readObject(tip ?? "");
-    });
+    await reader.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.readObject(packed),
+    );
     const caches: string[] = [];
     for await (const found of fs.glob(
       path.join(directory, "sweeper", "**", "*.git"),

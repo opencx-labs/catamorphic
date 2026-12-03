@@ -76,7 +76,11 @@ Git's plain listing nothing to leave out, so each move would store the whole
 tree again; the origin lists with `--objects-edge-aggressive`, as Git's own
 server does for a client whose history is cut. A chat's pull request push
 asks the remote what the two have in common first (`push.negotiate`), for the
-same reason. The program is read by walking to its folder (`.work/`) alone.
+same reason. The program is read by walking to its folder (`.work/`) alone,
+and when a commit of `main` is stored as a pack, the commit, its root folder
+and that folder are stored as single objects too (within the limits a small
+save has): a replica that has not fetched the pack reads roles, workflows and
+apps at once, and fetches the pack when a chat needs the repository's files.
 
 Considered and rejected: a partial clone in the origin (a promisor remote
 that fetches on demand: the server's reads would depend on the code host

@@ -452,7 +452,7 @@ fresh one with an empty disk at any time.
    never its history (ADR 0371), so size the disk for the files of one
    commit of the largest repository plus its chats' files; a snapshot is
    downloaded again, from Postgres, the first time an empty replica needs
-   it. Postgres holds the same: budget one commit's files per attached
+   it for a chat; the project's program (`.work/`) is read without it. Postgres holds the same: budget one commit's files per attached
    repository, plus what changes with each merge to its default branch. A
    project attached before this version still holds its whole history
    until the repository is attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow

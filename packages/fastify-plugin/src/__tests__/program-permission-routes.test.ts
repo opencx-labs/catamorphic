@@ -206,37 +206,21 @@ describe("program permissions on project routes (ADR 0158)", () => {
     expect(response.json().error).toContain("Record the changes");
   });
 
-  it("routes a server project attached to a code host to pull requests (ADR 0170)", async () => {
-    const attached = (localPath: string | null) => {
-      const core = fakeCore();
-      core.projects.get.mockResolvedValue({
-        id: PROJECT_ID,
-        remoteUrl: "https://github.com/acme/company.git",
-        remoteOwnership: "attached",
-      });
-      return {
-        ...core,
-        projectManager: { localPath: vi.fn(async () => localPath) },
-      };
-    };
-    const onServer = attached(null);
-    const refused = await appFor(member("program:publish"), onServer).inject({
+  it("answers 409 with the way forward when the deploy refuses a project attached to a code host (ADRs 0170, 0371)", async () => {
+    // The refusal is the deploy's own, on every surface: this route only
+    // carries it. `remote-sync-published.test.ts` holds the rule itself.
+    const core = fakeCore();
+    core.deployment.deploy.mockRejectedValueOnce(
+      new DeploymentBlockedError(
+        "This project's program is published from https://github.com/acme/company.git. Open a pull request there, or propose the change.",
+      ),
+    );
+    const refused = await appFor(member("program:publish"), core).inject({
       method: "POST",
       url: `/api/projects/${PROJECT_ID}/deploy`,
       payload: {},
     });
     expect(refused.statusCode).toBe(409);
     expect(refused.json().error).toContain("pull request");
-    expect(onServer.deployment.deploy).not.toHaveBeenCalled();
-    // A person's own checkout of the repository publishes locally.
-    const onDesktop = attached("/Users/me/company");
-    const published = await appFor(member("program:publish"), onDesktop).inject(
-      {
-        method: "POST",
-        url: `/api/projects/${PROJECT_ID}/deploy`,
-        payload: {},
-      },
-    );
-    expect(published.statusCode).toBe(200);
   });
 });

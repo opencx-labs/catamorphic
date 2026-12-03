@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
+import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
 import {
   type GitObjectType,
   parseCommit,
@@ -535,8 +536,58 @@ export class ObjectOriginRepo implements OriginRepo {
         }
         const { bytes } = await this.cache.uploadPack({ ...range, shallow });
         span.setAttribute("catamorphic.git.pack_bytes", bytes);
+        if (input.ref === "refs/heads/main")
+          await this.storeProgramSingly(input).catch((error: unknown) =>
+            console.warn(
+              `[catamorphic] Could not store the program of ${input.commit.slice(0, 12)} for reading without its pack`,
+              error,
+            ),
+          );
       },
     );
+  }
+
+  /**
+   * Store the program of a commit of `main` that was stored as a pack one
+   * object at a time as well: the commit, the root folder, and the
+   * program's folder with everything in it. Single objects are read with
+   * no pack and no disk, so a replica that has not fetched the pack (a
+   * new one, or one just restarted) reads roles, workflows and apps at
+   * once, and fetches the pack when a chat needs the repository's files.
+   * A program too large to store that way is read from the pack as before.
+   */
+  private async storeProgramSingly(input: {
+    repoPath: string;
+    commit: string;
+  }): Promise<void> {
+    const objects = [
+      input.commit,
+      (
+        await nativeGit(input.repoPath, [
+          "rev-parse",
+          "--verify",
+          `${input.commit}^{tree}`,
+        ])
+      ).trim(),
+    ];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: [
+        "ls-tree",
+        "-r",
+        "-t",
+        "--end-of-options",
+        input.commit,
+        "--",
+        PROJECT_WORKSPACE_ROOT,
+      ],
+    })) {
+      const [, type, oid] = line.split("\t")[0]?.split(" ") ?? [];
+      // A nested repository's commit is a link, not an object held here.
+      if (oid && SHA_RE.test(oid) && type !== "commit") objects.push(oid);
+      if (objects.length > SINGLE_OBJECTS_MAX) return;
+    }
+    await this.storeSingly({ repoPath: input.repoPath, objects });
   }
 
   /**

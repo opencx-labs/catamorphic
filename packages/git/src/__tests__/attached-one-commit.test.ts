@@ -41,12 +41,20 @@ const git = async (cwd: string, args: readonly string[]) =>
   (await nativeGit(cwd, args)).trim();
 
 /** A store that counts what is written to it. */
-function countingStore(): { store: ObjectStore; puts: () => string[] } {
+function countingStore(): {
+  store: ObjectStore;
+  puts: () => string[];
+  gets: () => string[];
+} {
   const inner = new InMemoryObjectStore();
   const written: string[] = [];
+  const read: string[] = [];
   return {
     store: {
-      get: (key) => inner.get(key),
+      get: (key) => {
+        read.push(key);
+        return inner.get(key);
+      },
       has: (key) => inner.has(key),
       put: (key, data, opts) => {
         written.push(key);
@@ -57,6 +65,7 @@ function countingStore(): { store: ObjectStore; puts: () => string[] } {
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     },
     puts: () => [...written],
+    gets: () => [...read],
   };
 }
 
@@ -137,6 +146,7 @@ interface Fixture {
   /** Another replica of the same origin, with nothing on its own disk. */
   replica(): { backend: RemoteBackend; manager: ProjectManager };
   puts(): string[];
+  gets(): string[];
 }
 
 async function makeFixture(kind: Kind): Promise<Fixture> {
@@ -167,6 +177,7 @@ async function makeFixture(kind: Kind): Promise<Fixture> {
     ...first,
     replica: () => make(`replica-${++replicas}`),
     puts: counted.puts,
+    gets: counted.gets,
   };
 }
 
@@ -910,5 +921,46 @@ describe.each<Kind>(["filesystem", "object-store"])(
       expect(wide.files).toEqual(narrow.files);
       expect(wide.asked).toBeGreaterThan(20);
     }, 120_000);
+
+    it.runIf(kind === "object-store")(
+      "reads the program on a replica that has not fetched the snapshot's pack",
+      async () => {
+        await attach(fixture);
+        // Six hundred files: the snapshot is a pack.
+        expect(fixture.puts().some((key) => key.includes("/pack-parts/"))).toBe(
+          true,
+        );
+        const before = fixture.gets().length;
+        const other = fixture.replica();
+        const program = await other.manager.openPublished({
+          tenantId: TENANT,
+          projectId: PROJECT,
+        });
+        expect(await program.readFile(".work/project.json")).toBe("{}\n");
+        expect(
+          await program.readAllFilesAtRef("HEAD", { prefix: ".work/" }),
+        ).toEqual({ ".work/project.json": "{}\n" });
+        expect(await program.log()).toMatchObject([{ historyEnds: true }]);
+        // No part of the pack was read, and nothing was written to disk.
+        expect(
+          fixture
+            .gets()
+            .slice(before)
+            .filter((key) => key.includes("/pack-parts/")),
+        ).toEqual([]);
+        await expect(
+          fs.access(path.join(fixture.temp, "replica-1", "cache")),
+        ).rejects.toThrow();
+        // A file outside the program is in the pack, which arrives then.
+        expect(await program.readFile("CHANGES.md")).toBe("round 3\n");
+        expect(
+          fixture
+            .gets()
+            .slice(before)
+            .some((key) => key.includes("/pack-parts/")),
+        ).toBe(true);
+      },
+      120_000,
+    );
   },
 );
