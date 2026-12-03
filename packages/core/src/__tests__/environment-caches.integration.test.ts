@@ -1884,9 +1884,30 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
     ).toMatchObject({ storageMb: 0, cacheFillStorageMb: 0 });
   });
 
-  it("refuses a fill the machine's budget cannot take: no fill sandbox, nothing held", async () => {
+  it("refuses a fill the machine's budget cannot take beside another running fill: no fill sandbox, nothing more held", async () => {
     const { lease, fake } = await addMachine("small-budget");
-    await reportDisk(lease.id, 3);
+    // Ten MiB of budget and the whole disk free, so the measured free
+    // space alone would take the 4 MiB cache: only what another running
+    // fill holds (8 MiB, for another cache, under a live Allocation) leaves
+    // too little budget.
+    await reportDisk(lease.id, 10);
+    const other = await admitted(lease.id);
+    await db!
+      .insertInto("environment_cache_fills")
+      .values({
+        tenant_id: tenantId,
+        project_id: projectId,
+        environment_name: "review",
+        cache_name: "other",
+        worker_node_id: lease.id,
+        reason: "chat",
+        status: "running",
+        generation: "997",
+        allocation_id: other.id,
+        reserved_mb: 8,
+      })
+      .execute();
+    expect(await storageOn(lease.id)).toBe(8);
     const chat = await workspace(lease.id);
     expect(chat.prepared[0]).toMatchObject({ outcome: "no-room" });
     expect(
@@ -1894,8 +1915,10 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
         (entry) => entry.opts.labels?.purpose === "cache-fill",
       ),
     ).toEqual([]);
-    expect(await rowsOf(lease.id)).toEqual([]);
-    expect(await storageOn(lease.id)).toBe(0);
+    expect(
+      (await rowsOf(lease.id)).filter((row) => row.cache_name === "pnpm"),
+    ).toEqual([]);
+    expect(await storageOn(lease.id)).toBe(8);
   });
 
   it("gives the room back however a fill ends: failed, its work ending, or found dead past its work", async () => {

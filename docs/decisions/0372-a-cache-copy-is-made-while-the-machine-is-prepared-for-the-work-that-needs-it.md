@@ -82,11 +82,14 @@ why. Only the work's own ending fails its preparation.
 
 **A fill holds the cache's size on its machine while it runs; admission
 counts it.** The fill's row is inserted holding `reserved_mb` (the cache's
-`sizeMb`) only in the transaction that takes the machine's row lock and
-finds that much room above the full floor by the rule admission applies
-(ADR 0336), so a new workspace and a fill never both count on the same
-free space; otherwise the outcome is `no-room` and no fill sandbox is
-made. The machine's usage counts a fill's `reserved_mb` while its row runs
+`sizeMb`) only where it fits by the rule admission applies to a workspace
+(ADR 0336); otherwise the outcome is `no-room` and no fill sandbox is
+made. Its size counts against the machine's disk budget beside every
+reservation there, in the transaction that takes the machine's row lock
+admission takes, so a fill and a new workspace never both count on the
+same budget. The free space it is checked against is the machine's latest
+report, as for any workspace: room reserved and not yet written is not
+taken from it, the same gap two workspaces admitted back to back have. The machine's usage counts a fill's `reserved_mb` while its row runs
 and the work it fills for still holds its capacity: settling the row
 however it ends gives the room back with no second statement, and a row a
 dead process left holds nothing past its work. The work's own Allocation

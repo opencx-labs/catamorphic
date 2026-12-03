@@ -840,12 +840,15 @@ export class CacheFillsService {
 
   /**
    * The fill's row, holding the cache's size on its machine (ADR 0372):
-   * inserted only where the machine's disk takes that much more above its
-   * full floor, judged as admission judges a workspace (ADR 0336) and under
-   * the machine's row lock admission takes, so a new workspace and a fill
-   * never both count on the same free space. Admission counts the row's
-   * `reserved_mb` while it runs and its work holds its capacity; settling
-   * the row gives the room back. Undefined when it does not fit.
+   * inserted only where it fits as admission judges a workspace (ADR
+   * 0336). The size counts against the machine's disk budget beside every
+   * reservation there, under the machine's row lock admission takes, so a
+   * fill and a new workspace never both count on the same budget. The free
+   * space it is checked against is the machine's latest report, as for any
+   * workspace: room reserved and not yet written is not taken from it.
+   * Admission counts the row's `reserved_mb` while it runs and its work
+   * holds its capacity; settling the row gives the room back. Undefined
+   * when it does not fit.
    */
   private async reserve(args: {
     plan: FillPlan;

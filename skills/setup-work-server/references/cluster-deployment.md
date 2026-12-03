@@ -888,9 +888,11 @@ takes its place. Workflow runs start down to the lower critical
 floor (by default 1%, at most 1 GiB), so a server whose chats stopped still
 runs the workflows that free or replace machines, and nothing starts into a
 truly full disk. A cache fill holds its cache's size on its machine while
-it runs, and admission counts it: it starts only while the machine's free
-space less that size stays above the floor and its reservations fit the
-budget, and the work it was made for starts without the cache otherwise. A stock server's
+it runs, and admission counts it against the machine's disk budget, under
+the same lock: it starts only while its reservations fit the budget and
+the machine's latest reported free space less that size stays above the
+floor, as for any workspace, and the work it was made for starts without
+the cache otherwise. A stock server's
 database usually shares the measured filesystem: its growth counts too. An Environment's `storageMb` is reserved like memory, within
 the disk less its floor, and admitted only while free space less it stays
 above the floor; it is enforced only by microsandbox. A report the server
