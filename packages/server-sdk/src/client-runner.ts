@@ -1,5 +1,8 @@
 import type { KeyObject } from "node:crypto";
 import {
+  assertReceiptCarried,
+  fitCommandResult,
+  isCommandResult,
   OPERATION_NOT_OPENED_ERROR,
   openRemoteOperation,
   type RemoteOperation,
@@ -300,7 +303,18 @@ export function startClientRunner(args: {
       }
       if (operation.kind === "destroy")
         ownedSandboxes.delete(operation.sandboxId);
-      receipt = { jobId: job.id, response: response ?? null };
+      // A command that ran never fails for the size of what it printed:
+      // output past what a receipt holds is trimmed, keeping its end.
+      const answer =
+        operation.kind === "execute" && isCommandResult(response)
+          ? fitCommandResult(response)
+          : (response ?? null);
+      // Any other answer the queue would not carry is never sent (ADR
+      // 0366): the operation fails naming its kind and size, and its
+      // controller hears that instead of waiting out a receipt nobody
+      // could record.
+      assertReceiptCarried({ kind: operation.kind, response: answer });
+      receipt = { jobId: job.id, response: answer };
     } catch (error) {
       receipt = {
         jobId: job.id,

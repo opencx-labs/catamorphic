@@ -16,7 +16,6 @@ import {
   mirrorChangedFiles,
   parseWorkspaceRef,
   seedPackInstallScript,
-  seedPackParts,
 } from "../workspace-mirror.js";
 
 /** A folder for an object-store origin's packs on this machine. */
@@ -257,18 +256,20 @@ describe("workspace refs (ADR 0178)", () => {
   it("builds a shallow seed pack a fresh repository can check out", async () => {
     const base = await commit({ "app.ts": "two\n" }, "Base");
     const head = await commit({ "app.ts": "three\n" }, "Session work");
-    const { pack, shallow } = await buildSeedPack({
+    const pack = await buildSeedPack({
       repoPath: work,
       head,
       base,
     });
+    const { shallow } = pack;
     expect(shallow).toHaveLength(1);
 
     const sandbox = path.join(dir, "sandbox");
     await fs.mkdir(sandbox);
     await nativeGit(sandbox, ["init", "-q", "-b", "main"]);
-    for (const part of seedPackParts({ pack, name: "seed.b64" }))
+    for await (const part of pack.parts({ name: "seed.b64" }))
       await fs.writeFile(path.join(dir, part.name), part.content);
+    await pack.dispose();
     await execute(
       "bash",
       [

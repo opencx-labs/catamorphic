@@ -1278,7 +1278,17 @@ command ends). The commit is served from the session's copy, so a project
 without a repository is served from Work's own `main`. An Environment's
 `checkout.command` replaces the default fetch. Without `gatewayUrl`, or when a
 sandbox cannot reach it, core uploads the base to the sandbox in parts; an
-Environment that names a checkout command needs the gateway.
+Environment that names a checkout command needs the gateway. A cache fill's
+sandbox fetches the same way (ADR 0366): its checkout names the project at a
+commit of its published `main`, served from the project's origin, and
+`gatewayUrl` is called with `projectId` alone, since a fill has no session. A
+`gatewayUrl` function must therefore answer without a `sessionId`.
+
+The operations queue carries at most `REMOTE_OPERATION_MAX_BYTES` (24 MiB of
+JSON) in one operation or receipt (ADR 0366). A provider call that would
+queue more is refused with `RemoteOperationTooLargeError`, naming the
+operation's kind and size, and an executor reports a larger result as a
+failed operation in the same words. Send large content in parts.
 
 Models through the gateway (ADR 0180): a provider whose connection is a model
 key sets `model: { api, baseUrl, headers({ material }) }`

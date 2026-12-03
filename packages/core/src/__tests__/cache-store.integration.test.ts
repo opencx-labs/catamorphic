@@ -173,7 +173,12 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     const commands: Array<{ sandboxId: string; command: string }> = [];
     const destroyed: string[] = [];
     const transfers: string[] = [];
-    const behavior = { imageBuilds: 0, fillExit: 0 };
+    const behavior = {
+      imageBuilds: 0,
+      fillExit: 0,
+      /** Runs as a sandbox is made, before the machine answers. */
+      onCreate: async (_opts: CreateSandboxOpts) => {},
+    };
     const mounts = new Map<string, readonly string[]>();
     let sequence = 0;
     const transferOf = (transfer: {
@@ -187,6 +192,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       workspaceRoot: "/workspace",
       capabilities: offered,
       createSandbox: async (opts) => {
+        await behavior.onCreate(opts);
         sequence += 1;
         const id = `${name}-sandbox-${sequence}`;
         created.push({ id, opts });
@@ -1057,6 +1063,83 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       expect(filledOn(c.fake)).toBe(1);
       // Asking once more answers the prepared machine as it is.
       expect((await prepare(c.lease.id)).status).toBe("succeeded");
+    });
+
+    it("leaves what its successor holds alone when a run that stalled past its claim wakes (ADR 0366)", async () => {
+      const c = await addMachine("c");
+      const { id } = await prepare(c.lease.id);
+      const held = async () =>
+        (
+          await db!
+            .selectFrom("execution_allocations")
+            .select("id")
+            .where("root_workload_id", "=", id)
+            .where("status", "in", ["active", "stopped"])
+            .execute()
+        ).map((row) => row.id);
+      // Each run is held while its machine makes the sandbox.
+      const gates = [0, 1].map(() => {
+        let open = () => {};
+        let entered = () => {};
+        const wait = new Promise<void>((resolve) => {
+          open = resolve;
+        });
+        const inside = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        return { open, entered, wait, inside };
+      });
+      let runs = 0;
+      c.fake.behavior.onCreate = async (opts) => {
+        if (opts.labels?.purpose !== "machine-prepare") return;
+        const gate = gates[runs];
+        runs += 1;
+        gate?.entered();
+        await gate?.wait;
+      };
+      // The first run's replica stalls: it renews nothing in time.
+      const stalled = new MachinePreparationsService({
+        db: db!,
+        cacheFills: fills,
+        executionEnvironments: environments,
+        executionAllocations: allocations(),
+        claimRenewMs: 60 * 60_000,
+      });
+      await stalled.dispatch();
+      await gates[0]?.inside;
+      const first = await held();
+      expect(first).toHaveLength(1);
+      // Its claim lapses and another replica takes the step: what the
+      // first run held is given back with the claim, and the second run
+      // holds an Allocation of its own.
+      await db!
+        .updateTable("machine_preparations")
+        .set({ claimed_until: sql<Date>`now() - interval '1 minute'` })
+        .where("id", "=", id)
+        .execute();
+      expect(await preparations.dispatch()).toBe(1);
+      await gates[1]?.inside;
+      const second = await held();
+      expect(second).toHaveLength(1);
+      expect(second).not.toEqual(first);
+      // The first run wakes and ends. It no longer holds the row: it
+      // releases nothing of its successor's and records nothing.
+      gates[0]?.open();
+      await stalled.drain();
+      expect(await held()).toEqual(second);
+      expect(
+        await db!
+          .selectFrom("machine_preparations")
+          .select(["status", "attempts", "image_at"])
+          .where("id", "=", id)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: "running", attempts: 2, image_at: null });
+      // The second run ends as any does, holding nothing after.
+      gates[1]?.open();
+      await preparations.drain();
+      expect(await held()).toEqual([]);
+      c.fake.behavior.onCreate = async () => {};
+      expect((await settle(c.lease.id)).status).toBe("succeeded");
     });
 
     it("restores a prepared machine's caches from the store when it holds them", async () => {

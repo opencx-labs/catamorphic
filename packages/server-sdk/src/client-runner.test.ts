@@ -1,5 +1,9 @@
 import {
+  isCommandResult,
   OPERATION_NOT_OPENED_ERROR,
+  REMOTE_OPERATION_MAX_BYTES,
+  RemoteOperationResultSchema,
+  RemoteOperationTooLargeError,
   sealRemoteOperation,
 } from "@catamorphic/core";
 import {
@@ -224,6 +228,78 @@ describe("client runner transport (ADR 0187)", () => {
         error: "The result could not be delivered: Too large",
       },
     ]);
+  });
+
+  it("trims a command's output to what a receipt holds, keeping its end: a command that ran never fails for its size (ADR 0366)", async () => {
+    const { provider } = recordingProvider();
+    // Colour codes: 5 characters each, 10 bytes as JSON. Under 16 MiB as
+    // the sandbox counted it, over 24 MiB as it travels.
+    const coloured = "\u001b[31m".repeat(3 * 1024 * 1024);
+    const printed = `${coloured}\nlast line: exit status 3`;
+    expect(printed.length).toBeLessThan(16 * 1024 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(printed))).toBeGreaterThan(
+      REMOTE_OPERATION_MAX_BYTES,
+    );
+    provider.executeCommand = async () => ({ exitCode: 3, result: printed });
+    const plane = controlPlane([execute("job-1", "make test")]);
+    const runner = startClientRunner({
+      provider,
+      transport: plane.transport,
+      keys: RUNNER_KEYS,
+      sandboxes: new Set(["sandbox-1"]),
+    });
+    await until(() => plane.receipts.length === 1, "the receipt");
+    await runner.stop();
+    const [receipt] = plane.receipts;
+    // The command's own status and the end of what it printed, in a
+    // receipt the queue carries; no failure, so nothing runs it again.
+    expect(receipt?.error).toBeUndefined();
+    const response = RemoteOperationResultSchema.parse(receipt?.response);
+    if (!isCommandResult(response)) throw new Error("not a command's result");
+    expect(response.exitCode).toBe(3);
+    expect(response.result.endsWith("\nlast line: exit status 3")).toBe(true);
+    expect(response.result).toMatch(
+      /^\[Work left out the first \d+ characters of this output: one result carries at most \d+ bytes\]\n/,
+    );
+    const carried = Buffer.byteLength(JSON.stringify(response));
+    expect(carried).toBeLessThanOrEqual(REMOTE_OPERATION_MAX_BYTES);
+    // Nearly all a receipt holds was kept.
+    expect(carried).toBeGreaterThan(REMOTE_OPERATION_MAX_BYTES * 0.9);
+  });
+
+  it("never sends any other result larger than the queue carries: the operation fails, naming its kind and size (ADR 0366)", async () => {
+    const { provider } = recordingProvider();
+    const whole = "A".repeat(REMOTE_OPERATION_MAX_BYTES);
+    provider.downloadFile = async () => whole;
+    const id = "job-1";
+    const plane = controlPlane([
+      {
+        id,
+        operation: sealRemoteOperation({
+          operationId: id,
+          executor: EXECUTOR,
+          operation: {
+            kind: "download",
+            sandboxId: "sandbox-1",
+            path: "/workspace/a-whole-pack",
+          },
+          publicKey: KEYS.publicKey,
+        }),
+      },
+    ]);
+    const runner = startClientRunner({
+      provider,
+      transport: plane.transport,
+      keys: RUNNER_KEYS,
+      sandboxes: new Set(["sandbox-1"]),
+    });
+    await until(() => plane.receipts.length === 1, "the failure receipt");
+    await runner.stop();
+    const [receipt] = plane.receipts;
+    expect(receipt?.response).toBeUndefined();
+    const named = RemoteOperationTooLargeError.from(receipt?.error ?? "");
+    expect(named).toMatchObject({ kind: "download", what: "receipt" });
+    expect(named?.bytes).toBeGreaterThan(REMOTE_OPERATION_MAX_BYTES);
   });
 
   it("ends the session only on the control plane's definite answer", async () => {

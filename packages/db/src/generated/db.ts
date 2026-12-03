@@ -1752,7 +1752,7 @@ export interface WorkspaceCheckouts {
   id: Generated<string>;
   project_id: string;
   revoked_at: Timestamp | null;
-  session_id: string;
+  session_id: string | null;
   tenant_id: string;
   token_hash: string;
 }

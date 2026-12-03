@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,7 +6,7 @@ import {
   initManagedRepository,
   markManagedRepository,
   nativeGit,
-  nativeGitEnvironment,
+  nativeGitStream,
   TRANSFER_TIMEOUT_MS,
   wasStopped,
 } from "./native-git.js";
@@ -429,6 +428,33 @@ export async function rebaseInProgress(repoPath: string): Promise<boolean> {
 }
 
 /**
+ * A seed pack as it stands on this machine's disk: built once, read one
+ * part at a time, and removed by {@link SeedPack.dispose}. Nothing sized by
+ * the repository is ever held in this process's memory.
+ */
+export interface SeedPack {
+  /** How many objects the pack holds; an empty one need not travel. */
+  objects: number;
+  /** The pack's size in bytes. */
+  bytes: number;
+  /** The commits a receiver must record as shallow. */
+  shallow: string[];
+  /**
+   * The pack as the files to upload beside each other: see
+   * {@link seedPackParts}. Each pull reads and encodes one part.
+   */
+  parts(opts: { name: string }): AsyncGenerator<SeedPackPart>;
+  /** Remove the pack from disk. Safe to call again. */
+  dispose(): Promise<void>;
+}
+
+/** One uploaded file of a seed pack: base64, whole groups. */
+export interface SeedPackPart {
+  name: string;
+  content: string;
+}
+
+/**
  * A packfile holding `head` and its history back to `base`, and the
  * commits a receiver must record as shallow. A sandbox seeded from it has
  * the real commits (so `git log`, `diff`, and pushes of new branches work)
@@ -439,6 +465,10 @@ export async function rebaseInProgress(repoPath: string): Promise<boolean> {
  * ADR 0353), so the pack holds only what the session added: its commits,
  * and the files of the saved tree that differ from the base's. `objects`
  * counts what the pack holds; an empty one need not travel.
+ *
+ * Git writes the pack to a file in a folder of its own (ADR 0366): it is
+ * never collected in this process, so a pack of any size can be built, and
+ * its caller reads it back a part at a time and disposes of it.
  */
 export async function buildSeedPack(opts: {
   repoPath: string;
@@ -446,7 +476,7 @@ export async function buildSeedPack(opts: {
   base: string;
   tree?: string;
   holdsBase?: boolean;
-}): Promise<{ pack: Uint8Array; shallow: string[]; objects: number }> {
+}): Promise<SeedPack> {
   for (const id of [opts.head, opts.base, ...(opts.tree ? [opts.tree] : [])])
     if (!COMMIT.test(id)) throw new Error("A seed pack names full object ids");
   const objects = path.resolve(
@@ -457,11 +487,13 @@ export async function buildSeedPack(opts: {
   );
   if (/[\n"]/.test(objects))
     throw new Error("The repository's path cannot be packed from");
-  const directory = await fs.mkdtemp(path.join(tmpdir(), "work-seed-"));
+  const folder = await fs.mkdtemp(path.join(tmpdir(), "work-seed-"));
+  const dispose = () => fs.rm(folder, { recursive: true, force: true });
   try {
     // A repository of its own that borrows the copy's objects and ends
     // history at the base, so the walk below stops there without a ref or
     // a shallow file ever being written into the copy itself.
+    const directory = path.join(folder, "repository");
     await initManagedRepository({
       path: directory,
       bare: true,
@@ -482,64 +514,102 @@ export async function buildSeedPack(opts: {
           `^${(await nativeGit(directory, ["rev-parse", "--verify", `${opts.base}^{tree}`])).trim()}`,
         ]
       : [opts.base];
-    const pack = await gitOutput({
-      cwd: directory,
-      args: ["pack-objects", "--revs", "--stdout", "--quiet"],
-      // The base itself too: a head that left it still needs it as its
-      // ref. Left out, with everything it reaches, when the receiver
-      // holds it.
-      input: `${[...held, opts.head, ...(opts.tree ? [opts.tree] : [])].join("\n")}\n`,
-    });
-    return { pack, shallow: [opts.base], objects: packObjectCount(pack) };
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    const file = path.join(folder, "pack");
+    const out = await fs.open(file, "w");
+    try {
+      await nativeGitStream({
+        cwd: directory,
+        args: ["pack-objects", "--revs", "--stdout", "--quiet"],
+        // The base itself too: a head that left it still needs it as its
+        // ref. Left out, with everything it reaches, when the receiver
+        // holds it.
+        input: `${[...held, opts.head, ...(opts.tree ? [opts.tree] : [])].join("\n")}\n`,
+        // Each chunk is on disk before Git is read again.
+        onOutput: async (chunk) => {
+          await out.writeFile(chunk);
+        },
+        managed: true,
+      });
+    } finally {
+      await out.close();
+    }
+    return {
+      objects: await packObjectCount(file),
+      bytes: (await fs.stat(file)).size,
+      shallow: [opts.base],
+      parts: ({ name }) => seedPackParts({ file, name }),
+      dispose,
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
   }
 }
 
 /** How many objects a packfile says it holds (its header's count). */
-function packObjectCount(pack: Uint8Array): number {
-  if (pack.byteLength < 12) return 0;
-  return new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(
-    8,
-  );
+async function packObjectCount(file: string): Promise<number> {
+  const handle = await fs.open(file, "r");
+  try {
+    const header = Buffer.alloc(12);
+    const { bytesRead } = await handle.read(header, 0, 12, 0);
+    return bytesRead < 12 ? 0 : header.readUInt32BE(8);
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
  * The bytes of a seed pack one uploaded part holds: a multiple of three,
  * so every part is whole base64 groups and the parts decode joined, and
- * small enough that a part's operation stays far under what a queue row
- * can carry (4 MiB of text).
+ * small enough that a part's operation stays far under what the operations
+ * queue carries (4 MiB of text; the queue's own cap is
+ * `REMOTE_OPERATION_MAX_BYTES`).
  */
-const SEED_PART_BYTES = 3 * 1024 * 1024;
+export const SEED_PART_BYTES = 3 * 1024 * 1024;
 
 /** Digits in a part's number: parts sort by name whatever their count. */
 const SEED_PART_DIGITS = 6;
 
 /**
- * A seed pack as the files to upload beside each other: base64, in parts
- * named `<name>.000000`, `<name>.000001`, and so on, which
+ * A seed pack file as the files to upload beside each other: base64, in
+ * parts named `<name>.000000`, `<name>.000001`, and so on, which
  * {@link seedPackInstallScript} reads back in order. One file per upload
- * keeps every operation small whatever the pack's size, and each part is
- * encoded on its own, so no string grows with the pack either.
+ * keeps every operation small whatever the pack's size. A part is read
+ * from the file and encoded only when it is asked for, into one buffer
+ * that every part shares, so this process holds one part at a time however
+ * large the pack is (ADR 0366). An empty file has no parts.
  */
-export function seedPackParts(opts: {
-  pack: Uint8Array;
+export async function* seedPackParts(opts: {
+  file: string;
   name: string;
-}): { name: string; content: string }[] {
-  const bytes = Buffer.from(
-    opts.pack.buffer,
-    opts.pack.byteOffset,
-    opts.pack.byteLength,
-  );
-  const parts: { name: string; content: string }[] = [];
-  for (let start = 0; start < bytes.byteLength; start += SEED_PART_BYTES)
-    parts.push({
-      name: `${opts.name}.${String(parts.length).padStart(SEED_PART_DIGITS, "0")}`,
-      content: bytes
-        .subarray(start, start + SEED_PART_BYTES)
-        .toString("base64"),
-    });
-  return parts;
+}): AsyncGenerator<SeedPackPart> {
+  const handle = await fs.open(opts.file, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(SEED_PART_BYTES);
+    for (let index = 0; ; index++) {
+      // A read may answer less than was asked: a part is filled, or the
+      // file has ended.
+      let filled = 0;
+      while (filled < SEED_PART_BYTES) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          filled,
+          SEED_PART_BYTES - filled,
+          null,
+        );
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      if (filled === 0) return;
+      yield {
+        name: `${opts.name}.${String(index).padStart(SEED_PART_DIGITS, "0")}`,
+        content: buffer.toString("base64", 0, filled),
+      };
+      if (filled < SEED_PART_BYTES) return;
+    }
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -580,30 +650,4 @@ function assertPinRef(ref: string): void {
   if (!/^refs\/[A-Za-z0-9._/-]+$/.test(ref) || ref.includes("..")) {
     throw new Error(`Invalid mirror ref '${ref}'`);
   }
-}
-
-/** Run Git and collect its binary standard output (a pack may be large). */
-async function gitOutput(opts: {
-  cwd: string;
-  args: readonly string[];
-  input?: string;
-}): Promise<Uint8Array> {
-  const env = await nativeGitEnvironment({ cwd: opts.cwd });
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      "git",
-      ["-C", opts.cwd, ...opts.args],
-      {
-        encoding: "buffer",
-        maxBuffer: 2 * 1024 * 1024 * 1024,
-        timeout: 15 * 60_000,
-        env,
-      },
-      (error, stdout) => {
-        if (error) reject(error);
-        else resolve(new Uint8Array(stdout));
-      },
-    );
-    child.stdin?.end(opts.input ?? "");
-  });
 }
