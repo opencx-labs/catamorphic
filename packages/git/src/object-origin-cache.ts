@@ -555,6 +555,47 @@ export class ObjectOriginCache {
     );
   }
 
+  /**
+   * Gather the parents of the commits this cache ends a history at, below
+   * `commit`, whose marks the store no longer has (ADR 0371): what a
+   * repository fetching or borrowing `commit` from here is about to be
+   * told. A cache that already held what stands on such a commit (it
+   * gathered that before the commit was made ordinary, or a pack written
+   * before then said so) would tell it a history ends there. The walk
+   * stops at `whole`, histories held whole; one mark is looked up per line
+   * it meets.
+   */
+  async reopenBelow(input: {
+    commit: string;
+    /** Asked only when a walk is needed. */
+    whole: () => Promise<readonly string[]>;
+  }): Promise<void> {
+    const directory = await this.exists();
+    if (!directory) return;
+    const cut = await readBoundary(path.join(directory, "shallow"));
+    if (cut.size === 0) return;
+    const whole = await input.whole();
+    const lifted: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: directory,
+      args: [
+        "rev-list",
+        "--ignore-missing",
+        input.commit,
+        ...(whole.length > 0 ? ["--not", ...whole] : []),
+      ],
+    })) {
+      const commit = line.trim();
+      if (
+        commit !== input.commit &&
+        cut.has(commit) &&
+        !(await this.store.has(this.boundaryKey(commit)))
+      )
+        lifted.push(commit);
+    }
+    for (const commit of lifted) await this.materialize(commit);
+  }
+
   /** The parents a commit this cache holds names, whatever its `shallow` says. */
   private async namedParents(input: {
     directory: string;

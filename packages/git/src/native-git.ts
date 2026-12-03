@@ -7,6 +7,7 @@ import {
   addBoundary,
   boundaryFileBeside,
   readBoundary,
+  removeBoundary,
 } from "./history-boundary.js";
 
 const execute = promisify(execFile);
@@ -653,44 +654,64 @@ export async function learnBorrowedBoundary(opts: {
 
 /**
  * The parents of each of `commits` that the repository at `repoPath` holds
- * with its history (ADR 0371): the commit is there, its history does not
- * end at it, and every parent is there too. A commit that falls short of
- * any of that, or has no parents, is not in the answer.
+ * with their history (ADR 0371): every parent the commit's own text names
+ * is there, and each one's history, walked to where this repository's
+ * history ends or to `bases`, is whole. Asked of the commit itself, not of
+ * whether this repository's `shallow` file lists it: a copy may have been
+ * told that a commit is a snapshot (by what it borrows) while it holds the
+ * commit's parents itself. A commit with no parents, or one that falls
+ * short, is not in the answer.
  */
 export async function heldParents(opts: {
   repoPath: string;
   commits: readonly string[];
+  bases?: readonly string[];
 }): Promise<Map<string, string[]>> {
   const held = new Map<string, string[]>();
-  if (opts.commits.length === 0) return held;
-  const ends = await readBoundary(
-    boundaryFileBeside(await objectsDirectory(opts.repoPath)),
-  );
-  const present = (id: string) =>
-    nativeGit(opts.repoPath, ["cat-file", "-e", `${id}^{commit}`]).then(
+  const id = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
+  const bases = (opts.bases ?? []).filter((base) => id.test(base));
+  for (const commit of opts.commits) {
+    if (!id.test(commit)) continue;
+    const text = await nativeGit(opts.repoPath, [
+      "cat-file",
+      "commit",
+      commit,
+    ]).catch(() => null);
+    if (text === null) continue;
+    const header = text.slice(0, Math.max(0, text.indexOf("\n\n")));
+    const parents = header
+      .split("\n")
+      .filter((line) => line.startsWith("parent "))
+      .map((line) => line.slice(7).trim())
+      .filter((parent) => id.test(parent));
+    if (parents.length === 0) continue;
+    const whole = await nativeGit(opts.repoPath, [
+      "rev-list",
+      "--objects",
+      "--quiet",
+      ...parents,
+      ...(bases.length > 0 ? ["--not", ...bases] : []),
+    ]).then(
       () => true,
       () => false,
     );
-  for (const commit of opts.commits) {
-    if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(commit) || ends.has(commit))
-      continue;
-    if (!(await present(commit))) continue;
-    const [, ...parents] = (
-      await nativeGit(opts.repoPath, [
-        "rev-list",
-        "--parents",
-        "--no-walk",
-        commit,
-      ])
-    )
-      .trim()
-      .split(" ");
-    if (parents.length === 0) continue;
-    let all = true;
-    for (const parent of parents) if (!(await present(parent))) all = false;
-    if (all) held.set(commit, parents);
+    if (whole) held.set(commit, parents);
   }
   return held;
+}
+
+/**
+ * Stop ending the history of the repository at `repoPath` at `commits`: it
+ * holds their parents with their history (see {@link heldParents}).
+ */
+export async function forgetBoundary(opts: {
+  repoPath: string;
+  commits: readonly string[];
+}): Promise<void> {
+  await removeBoundary({
+    file: boundaryFileBeside(await objectsDirectory(opts.repoPath)),
+    commits: opts.commits,
+  });
 }
 
 /** The object folders a repository borrows from, as its alternates name them. */

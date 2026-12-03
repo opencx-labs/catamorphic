@@ -741,8 +741,9 @@ export class OriginObjects {
 
   /**
    * Whether commit `sha` is one of `tips` or reachable from them. Walks
-   * newest first and stops at commits clearly older than `sha` (a day of
-   * clock skew allowed) or after `limit` commits, so a lookup costs the
+   * newest first and stops at commits made clearly before `sha` (committer
+   * time, which a rebase sets anew; a day of clock skew allowed) or after
+   * `limit` commits, so a lookup costs the
    * history since that commit, not the project's age. Anything it cannot
    * prove reachable answers false: a commit the origin does not hold, one
    * that is no commit, or one that lies beyond where the recorded history
@@ -763,7 +764,7 @@ export class OriginObjects {
     };
     const target = await commitOrAbsent(input.sha);
     if (!target) return false;
-    const floor = target.author.timestamp - 86_400;
+    const floor = target.committedAt - 86_400;
     const limit = input.limit ?? 20_000;
     const seen = new Set<string>();
     const queue: Array<{ sha: string; time: number; parents: string[] }> = [];
@@ -774,7 +775,7 @@ export class OriginObjects {
       if (commit)
         queue.push({
           sha,
-          time: commit.author.timestamp,
+          time: commit.committedAt,
           parents: commit.parents,
         });
     };
@@ -835,12 +836,13 @@ export class OriginObjects {
  * and none of it answers true here. Reachability ends where the recorded
  * history does: a commit beyond it is not known to be published.
  *
- * An origin on this machine's disk is asked through Git, which is exact.
- * An origin in an object store is walked in this process, and that walk
- * has two limits a caller must know: it gives up after 20,000 commits, and
- * it does not look behind a commit authored more than a day before the one
- * it seeks. A commit past either answers "not published", which refuses a
- * base or a read; it never grants one.
+ * Asked of the Git program wherever the origin has it: on this machine's
+ * disk, or in an object store's cache on this machine, which gathers both
+ * commits first. Exact either way. An origin with neither is walked in
+ * this process ({@link OriginObjects.isReachable}), which gives up after
+ * 20,000 commits and does not look behind a commit made more than a day
+ * before the one it seeks; past either it answers "not published", which
+ * refuses a base or a read and never grants one.
  */
 export async function isPublishedCommit(input: {
   origin: OriginRepo;

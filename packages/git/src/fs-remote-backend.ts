@@ -19,6 +19,7 @@ import {
 } from "./history-boundary.js";
 import {
   borrowObjects,
+  forgetBoundary,
   gitErrorText,
   heldParents,
   initManagedRepository,
@@ -403,7 +404,11 @@ export class FsOriginRepo implements OriginRepo {
           },
         );
         if (cured > 0) span.setAttribute("catamorphic.git.cured", cured);
-        await this.fetchFrom({ repoPath: input.repoPath, ids: [input.commit] });
+        // Git rewrites the boundary file as it fetches: it takes its turn
+        // with every other write of the file in this process.
+        await withBoundaryFile(path.join(this.gitdir, "shallow"), () =>
+          this.fetchFrom({ repoPath: input.repoPath, ids: [input.commit] }),
+        );
       },
     );
   }
@@ -464,10 +469,11 @@ export class FsOriginRepo implements OriginRepo {
     );
     if (ends.size === 0) return 0;
     const main = await this.resolveRef("refs/heads/main");
+    const whole = await this.mainHistories();
     const candidates: string[] = [];
     // `main` itself may be the commit, taken from a chat by the code host;
     // what it reaches is left out of the walk below.
-    if (main && marked.has(main) && !ends.has(main)) candidates.push(main);
+    if (main && marked.has(main)) candidates.push(main);
     const arriving: string[] = [];
     for await (const line of nativeGitLines({
       cwd: input.repoPath,
@@ -477,17 +483,27 @@ export class FsOriginRepo implements OriginRepo {
         input.commit,
         "--not",
         ...(main ? [main] : []),
-        ...(await this.mainHistories()),
+        ...whole,
       ],
     })) {
       const commit = line.trim();
-      if (marked.has(commit) && !ends.has(commit)) arriving.push(commit);
+      if (marked.has(commit)) arriving.push(commit);
     }
     // Oldest first: a deeper one is whole before one that stands on it.
     candidates.push(...arriving.reverse());
+    // Asked of each commit's own parents: the sender may list one in its
+    // own `shallow` file because it borrowed that line, and hold the
+    // parents all the same. Such a line is dropped there first, so Git
+    // does not send it back as a boundary.
     const parents = await heldParents({
       repoPath: input.repoPath,
       commits: candidates,
+      bases: [...(main && !marked.has(main) ? [main] : []), ...whole],
+    });
+    if (parents.size === 0) return 0;
+    await forgetBoundary({
+      repoPath: input.repoPath,
+      commits: [...parents.keys()],
     });
     let cured = 0;
     const file = path.join(this.gitdir, "shallow");

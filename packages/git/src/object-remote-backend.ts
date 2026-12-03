@@ -17,6 +17,7 @@ import {
 import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
 import {
   borrowObjects,
+  forgetBoundary,
   gitErrorText,
   heldParents,
   nativeGit,
@@ -417,6 +418,40 @@ export class ObjectOriginRepo implements OriginRepo {
       .filter((commit) => SHA_RE.test(commit));
   }
 
+  /**
+   * Asked of Git in this machine's cache, once both commits are gathered
+   * there: exact, and it ends where the recorded history does. A commit
+   * the store does not hold is no one's ancestor.
+   */
+  async isAncestor(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean> {
+    if (!SHA_RE.test(input.ancestor) || !SHA_RE.test(input.descendant))
+      return false;
+    if (input.ancestor === input.descendant) return true;
+    for (const sha of [input.descendant, input.ancestor]) {
+      const object = await this.readObject(sha).catch(absentObject);
+      if (object?.type !== "commit") return false;
+    }
+    await this.cache.materialize(input.descendant);
+    await this.cache.materialize(input.ancestor);
+    return nativeGit(await this.cache.directory(), [
+      "merge-base",
+      "--is-ancestor",
+      input.ancestor,
+      input.descendant,
+    ]).then(
+      () => true,
+      (error: unknown) => {
+        // Git said no; anything else is a failure, never an answer.
+        if (error instanceof Error && "code" in error && error.code === 1)
+          return false;
+        throw error;
+      },
+    );
+  }
+
   async hasObject(sha: string): Promise<boolean> {
     if (await this.cache.has(sha)) return true;
     if (await this.store.has(this.objectKey(sha))) return true;
@@ -516,7 +551,7 @@ export class ObjectOriginRepo implements OriginRepo {
           if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
         // A commit first stored here as a snapshot that arrives now with
         // its parents stops being one, before anything above it is stored.
-        const cured = await this.cureBoundaries({
+        const { cured, lone } = await this.cureBoundaries({
           repoPath: input.repoPath,
           commit: input.commit,
           bases,
@@ -525,16 +560,23 @@ export class ObjectOriginRepo implements OriginRepo {
             `Could not store the history of ${input.commit.slice(0, 12)}: ${gitErrorText(error)}`,
           );
         });
-        if (cured.length > 0)
-          span.setAttribute("catamorphic.git.cured", cured.length);
+        if (cured.length + lone.length > 0)
+          span.setAttribute(
+            "catamorphic.git.cured",
+            cured.length + lone.length,
+          );
         if (main === input.commit) return;
         const stored = await this.storeRange({
           repoPath: input.repoPath,
           commit: input.commit,
           // A commit just made ordinary is stored with its history: what
-          // stands on it is stored on it, as on any base.
+          // stands on it is stored on it, as on any base. One whose mark
+          // was all the store held is not a base: it is stored here.
           bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
         });
+        // Stored now with its parents: its lone mark goes last.
+        for (const commit of lone)
+          await this.store.delete(this.cache.boundaryKey(commit));
         if (stored.objects > 0)
           span.setAttribute("catamorphic.git.objects", stored.objects);
         if (stored.packBytes === undefined) return;
@@ -606,50 +648,62 @@ export class ObjectOriginRepo implements OriginRepo {
    * mark) that arrive now from a repository holding them with their
    * parents (ADR 0371): a pull request's head a reviewing chat stored
    * before its author's checkpoint arrived, or a `main` that followed a
-   * chat's commit. Each one's parents are stored first, as their own
-   * range, and only then does its mark go: a stop in between leaves the
-   * mark, and the objects already stored unreached and harmless. Asked
-   * only when the sending repository ends a history somewhere: one mark
-   * looked up per arriving commit and per base. Returns the commits made
-   * ordinary.
+   * chat's commit. Whether the sender holds the parents is asked of the
+   * commit itself, not of the sender's `shallow` file, which may list the
+   * commit because the sender borrowed that mark; such a line is dropped
+   * there first. Each held commit's parents are stored first, as their
+   * own range, and only then does its mark go: a stop in between leaves
+   * the mark, and the objects already stored unreached and harmless. A
+   * mark whose commit the store never received (a save that stopped after
+   * its mark) is `lone`: the commit is no base, the arriving range stores
+   * it with its parents, and its mark goes after that. Asked only when
+   * the sending repository ends a history somewhere: one mark looked up
+   * per arriving commit and per base.
    */
   private async cureBoundaries(input: {
     repoPath: string;
     commit: string;
     bases: readonly string[];
-  }): Promise<string[]> {
+  }): Promise<{ cured: string[]; lone: string[] }> {
+    const none = { cured: [], lone: [] };
     const ends = await readBoundary(
       boundaryFileBeside(await objectsDirectory(input.repoPath)),
     );
-    if (ends.size === 0) return [];
+    if (ends.size === 0) return none;
     const arriving: string[] = [];
     for await (const line of nativeGitLines({
       cwd: input.repoPath,
       args: ["rev-list", input.commit, "--not", ...input.bases],
-    })) {
-      const commit = line.trim();
-      if (!ends.has(commit)) arriving.push(commit);
-    }
+    }))
+      arriving.push(line.trim());
     // A base may be the commit (`main` taken from a chat by the code
     // host). Oldest first: a deeper one is whole before one on top of it.
     const marked: string[] = [];
-    for (const commit of [
-      ...input.bases.filter((sha) => !ends.has(sha)),
-      ...arriving.reverse(),
-    ])
+    for (const commit of [...input.bases, ...arriving.reverse()])
       if (await this.isBoundary(commit)) marked.push(commit);
-    if (marked.length === 0) return [];
+    if (marked.length === 0) return none;
     const parents = await heldParents({
       repoPath: input.repoPath,
       commits: marked,
+      bases: input.bases.filter((sha) => !marked.includes(sha)),
+    });
+    if (parents.size === 0) return none;
+    await forgetBoundary({
+      repoPath: input.repoPath,
+      commits: [...parents.keys()],
     });
     // What the walk to each one's parents may leave out: the bases that
     // stay as they are, and what is already made ordinary.
     const bases = input.bases.filter((sha) => !parents.has(sha));
     const cured: string[] = [];
+    const lone: string[] = [];
     for (const commit of marked) {
       const of = parents.get(commit);
       if (!of) continue;
+      if (!(await this.hasObject(commit))) {
+        if (!input.bases.includes(commit)) lone.push(commit);
+        continue;
+      }
       for (const parent of of)
         await this.storeRange({
           repoPath: input.repoPath,
@@ -659,7 +713,7 @@ export class ObjectOriginRepo implements OriginRepo {
       await this.store.delete(this.cache.boundaryKey(commit));
       cured.push(commit);
     }
-    return cured;
+    return { cured, lone };
   }
 
   /**
@@ -821,12 +875,18 @@ export class ObjectOriginRepo implements OriginRepo {
       },
       async () => {
         await this.cache.materialize(input.commit);
+        let listed: Promise<string[]> | undefined;
+        const whole = () => {
+          listed ??= this.mainHistories();
+          return listed;
+        };
+        await this.cache.reopenBelow({ commit: input.commit, whole });
         if (input.borrow) {
           await borrowObjects({
             repoPath: input.repoPath,
             objects: await this.cache.objects(),
             commits: [input.commit],
-            whole: () => this.mainHistories(),
+            whole,
           });
           return;
         }

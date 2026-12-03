@@ -324,8 +324,9 @@ export interface OriginRepo {
   /**
    * Whether `ancestor` is `descendant` or in its recorded history, asked
    * of the Git program: exact, whatever the history's length or its
-   * commits' dates. Only an origin that is a repository on this machine's
-   * disk has it; others are walked in this process, within bounds.
+   * commits' dates. An origin on this machine's disk asks its repository;
+   * an object store asks its cache once both commits are gathered there.
+   * An origin without it is walked in this process, within bounds.
    */
   isAncestor?(input: {
     ancestor: string;

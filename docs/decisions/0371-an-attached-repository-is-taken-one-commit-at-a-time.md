@@ -60,13 +60,18 @@ stores that commit as a snapshot first. When a copy that holds it with its
 parents later sends a commit that reaches it, the origin stores those
 parents first, as their own range, then takes the mark off, then stores what
 arrived. A stop in between leaves the mark and some objects nothing reaches.
-It is asked only when the sending copy's own history ends somewhere (a copy
-of a followed repository): one mark looked up per arriving commit and per
-base. A replica's cache that ended a history at such a commit finds the mark
-gone the next time it gathers a commit through it, gathers the parents and
-stops ending the history there; a process keeps a mark it learned for a
-minute. A copy that was told a commit is a snapshot and is not told again
-sees less history, never a parent that is not there.
+Whether the copy holds the parents is asked of the commit's own text: a copy
+that borrowed the mark lists the commit in its `shallow` file while holding
+its parents, and that line is dropped there first. A mark whose commit the
+store never received (a save that stopped after writing it) makes no base:
+the arriving range stores the commit with its parents, and the mark goes
+after. It is asked only when the sending copy's own history ends somewhere
+(a copy of a followed repository): one mark looked up per arriving commit
+and per base. Before a replica sends a commit, it looks up the marks of the
+lines its own `shallow` file would report for it; one that is gone has its
+parents gathered and its line dropped. A process keeps a mark it learned for
+a minute. A copy that was already told a commit is a snapshot and is not
+told again sees less history, never a parent that is not there.
 
 **A repository that borrows objects is told where the histories it reads
 end.** Git's alternates carry objects and not the `shallow` file (run on Git
@@ -92,10 +97,13 @@ record, not ancestry, is what says a commit was published
 (`isPublishedCommit`): a deployment pinned at an earlier commit still reads,
 and the head of a pull request a chat started from, which is a boundary
 commit too, is not mistaken for one. Where a history is held, an origin on
-disk is asked through Git, which is exact; an origin in an object store is
-walked in the server's process, which gives up after 20,000 commits and does
-not look behind a commit authored more than a day before the one it seeks. A
-commit past either limit is refused as a base or a read, never granted.
+disk is asked through Git, which is exact, and so is an origin in an object
+store, in its cache once both commits are gathered there. Only reading the
+program or a draft at a commit by its id walks in the server's process
+(`mayReadCommit`), which gives up after 20,000
+commits and does not look behind a commit made (committer time, which a
+rebase sets anew) more than a day before the one it seeks; a commit past
+either limit is refused, never granted.
 
 **Only what changed is stored and sent.** A commit with no parents gives
 Git's plain listing nothing to leave out, so each move would store the whole
@@ -133,10 +141,11 @@ does it).
   branch, or lets the code host serve a commit by its id; the next pass
   follows. A code host that could not be asked at all is an error for that
   pass, not `diverged`.
-- Known limit: a replica that installs a pack written before a commit was
-  made ordinary, after it already gathered what stands on that commit, keeps
-  ending the history there until something is gathered through it again. It
-  shows less history, never a parent that is missing.
+- Known limit: a copy already told that a commit is a snapshot (by a
+  replica before the commit was made ordinary, or by a pack written before
+  then) keeps that line until it is sent the commit's history again; the
+  replica itself corrects its line before its next send. It shows less
+  history, never a parent that is missing.
 - A lock on a repository's `shallow` file that a stopped process left is
   taken over after a minute, with a log line. Work's own writes and the Git
   commands that rewrite the file take turns in the process, so a lock found

@@ -53,11 +53,14 @@ function countingStore(): {
   gets: () => string[];
   /** Refuse deleting the keys `refuse` accepts, until it is cleared. */
   refuseDeletes: (refuse: ((key: string) => boolean) | null) => void;
+  /** Refuse writing the keys `refuse` accepts, until it is cleared. */
+  refusePuts: (refuse: ((key: string) => boolean) | null) => void;
 } {
   const inner = new InMemoryObjectStore();
   const written: string[] = [];
   const read: string[] = [];
   let refused: ((key: string) => boolean) | null = null;
+  let unwritable: ((key: string) => boolean) | null = null;
   return {
     store: {
       get: (key) => {
@@ -66,6 +69,8 @@ function countingStore(): {
       },
       has: (key) => inner.has(key),
       put: (key, data, opts) => {
+        if (unwritable?.(key))
+          return Promise.reject(new Error(`The store refused writing ${key}`));
         written.push(key);
         return inner.put(key, data, opts);
       },
@@ -81,6 +86,9 @@ function countingStore(): {
     gets: () => [...read],
     refuseDeletes: (refuse) => {
       refused = refuse;
+    },
+    refusePuts: (refuse) => {
+      unwritable = refuse;
     },
   };
 }
@@ -164,6 +172,7 @@ interface Fixture {
   puts(): string[];
   gets(): string[];
   refuseDeletes(refuse: ((key: string) => boolean) | null): void;
+  refusePuts(refuse: ((key: string) => boolean) | null): void;
 }
 
 async function makeFixture(kind: Kind): Promise<Fixture> {
@@ -196,6 +205,7 @@ async function makeFixture(kind: Kind): Promise<Fixture> {
     puts: counted.puts,
     gets: counted.gets,
     refuseDeletes: counted.refuseDeletes,
+    refusePuts: counted.refusePuts,
   };
 }
 
@@ -308,6 +318,38 @@ async function expectRestored(input: {
   expect((await git(copy, ["rev-list", sha])).split("\n")).toEqual(
     input.history,
   );
+}
+
+/** Where a repository records that its history ends. */
+async function boundaryOf(repoPath: string): Promise<string[]> {
+  const file = path.resolve(
+    repoPath,
+    await git(repoPath, ["rev-parse", "--git-path", "shallow"]),
+  );
+  return (await fs.readFile(file, "utf8").catch(() => ""))
+    .split("\n")
+    .filter(Boolean);
+}
+
+/**
+ * An author's chat with two commits on the snapshot `main` is at, the
+ * second pushed to the code host as a pull request before the chat saves.
+ */
+async function authorWithPullRequest(fixture: Fixture) {
+  const base = await fixture.host.main();
+  const author = await chatCopy({ fixture, name: "author" });
+  await git(author.copy, ["reset", "--quiet", "--hard", base]);
+  await author.repo.writeFile("one.txt", "one\n");
+  const one = await author.repo.commit("One", AUTHOR);
+  await author.repo.writeFile("two.txt", "two\n");
+  const two = await author.repo.commit("Two", AUTHOR);
+  await git(author.copy, [
+    "push",
+    "--quiet",
+    fixture.host.url,
+    `${two}:refs/heads/pull`,
+  ]);
+  return { ...author, base, one, two };
 }
 
 describe.each<Kind>(["filesystem", "object-store"])(
@@ -694,20 +736,22 @@ describe.each<Kind>(["filesystem", "object-store"])(
       // its base, and the review stands on the whole head too.
       for (const [index, backend] of [fixture.backend, cold.backend].entries())
         for (const borrow of [true, false]) {
-          await expectRestored({
-            fixture,
-            backend,
-            name: `author-${index}-${borrow}`,
-            branch: "sessions/author",
-            history: [two, one, base],
-            borrow,
-          });
+          // The review first: a replica that gathered it while the head
+          // was cut tells no copy that its history ends there now.
           await expectRestored({
             fixture,
             backend,
             name: `review-${index}-${borrow}`,
             branch: "sessions/review",
             history: [review, two, one, base],
+            borrow,
+          });
+          await expectRestored({
+            fixture,
+            backend,
+            name: `author-${index}-${borrow}`,
+            branch: "sessions/author",
+            history: [two, one, base],
             borrow,
           });
         }
@@ -765,6 +809,59 @@ describe.each<Kind>(["filesystem", "object-store"])(
         fixture,
         backend: fixture.replica().backend,
         name: "main-on-cold",
+        branch: "sessions/chat",
+        history: [two, one, base],
+        borrow: false,
+      });
+    }, 180_000);
+
+    it("makes ordinary a commit the sending copy was told is a snapshot, when it holds the commit's parents", async () => {
+      await attach(fixture);
+      const base = await fixture.host.main();
+      const chat = await chatCopy({ fixture, name: "chat" });
+      await git(chat.copy, ["reset", "--quiet", "--hard", base]);
+      await chat.repo.writeFile("one.txt", "one\n");
+      const one = await chat.repo.commit("One", AUTHOR);
+      await chat.repo.writeFile("two.txt", "two\n");
+      const two = await chat.repo.commit("Two", AUTHOR);
+      await git(chat.copy, [
+        "push",
+        "--quiet",
+        fixture.host.url,
+        `${two}:refs/heads/main`,
+      ]);
+      expect(await follow(fixture)).toMatchObject({ main: two });
+      // The chat's base moves onto main as it is now, before the chat
+      // saves: borrowing it, the copy is told main is a snapshot.
+      await fetchRemote({
+        dev: chat.repo,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        borrow: true,
+      });
+      expect(await boundaryOf(chat.copy)).toContain(two);
+
+      await push({
+        dev: chat.repo,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        remoteBranch: "sessions/chat",
+        localSha: two,
+      });
+      expect(
+        await origin(fixture.backend, (repo) => repo.isBoundary(two)),
+      ).toBe(false);
+      // The copy holds the parents itself: its history goes on past it.
+      expect(await boundaryOf(chat.copy)).not.toContain(two);
+      expect(await git(chat.copy, ["rev-list", two])).toBe(
+        [two, one, base].join("\n"),
+      );
+      await expectRestored({
+        fixture,
+        backend: fixture.replica().backend,
+        name: "chat-on-cold",
         branch: "sessions/chat",
         history: [two, one, base],
         borrow: false,
@@ -1608,7 +1705,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
       180_000,
     );
 
-    it("answers whether a commit was published exactly where Git can, and within its stated bounds where it cannot", async () => {
+    it("answers whether a commit was published exactly, whatever the dates of the commits after it", async () => {
       const created = await fixture.manager.create(TENANT, PROJECT, {
         name: "dated",
       });
@@ -1646,14 +1743,63 @@ describe.each<Kind>(["filesystem", "object-store"])(
         projectId: PROJECT,
         localSha: tip,
       });
-      // On disk, Git decides. In an object store the walk does not look
-      // behind a commit authored more than a day before the one it seeks,
-      // so it does not find this one: it refuses, and never grants.
+      // Git decides, on disk and in an object store's cache alike: the
+      // dates of the commits between do not matter.
       expect(
         await origin(fixture.backend, (origin) =>
           isPublishedCommit({ origin, commit: recent }),
         ),
-      ).toBe(kind === "filesystem");
+      ).toBe(true);
     }, 120_000);
   },
 );
+
+describe("an object-store origin whose save stopped after a mark (ADR 0371)", () => {
+  let fixture: Fixture;
+
+  beforeEach(async () => {
+    fixture = await makeFixture("object-store");
+  });
+
+  afterEach(async () => {
+    await fs.rm(fixture.temp, { recursive: true, force: true });
+  });
+
+  it("stores a commit whose mark was all the store held, with its parents, when its author's save brings them", async () => {
+    await attach(fixture);
+    const author = await authorWithPullRequest(fixture);
+    // A reviewing chat's first save stops once the head's mark is written.
+    fixture.refusePuts((key) => !key.includes("/shallow/"));
+    await expect(reviewOn({ fixture, head: author.two })).rejects.toThrow();
+    fixture.refusePuts(null);
+    expect(
+      await origin(fixture.backend, async (repo) => ({
+        boundary: await repo.isBoundary(author.two),
+        held: await repo.hasObject(author.two),
+      })),
+    ).toEqual({ boundary: true, held: false });
+
+    await push({
+      dev: author.repo,
+      remote: fixture.backend,
+      tenantId: TENANT,
+      projectId: PROJECT,
+      remoteBranch: "sessions/author",
+      localSha: author.two,
+    });
+    expect(
+      await origin(fixture.backend, async (repo) => ({
+        boundary: await repo.isBoundary(author.two),
+        held: await repo.hasObject(author.two),
+      })),
+    ).toEqual({ boundary: false, held: true });
+    await expectRestored({
+      fixture,
+      backend: fixture.replica().backend,
+      name: "author-on-cold",
+      branch: "sessions/author",
+      history: [author.two, author.one, author.base],
+      borrow: false,
+    });
+  }, 180_000);
+});
