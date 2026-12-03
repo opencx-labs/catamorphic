@@ -818,6 +818,11 @@ export class ModelGatewayService {
   /** Calls this process has taken and not finished answering. */
   private open = 0;
   private stopping = false;
+  /**
+   * Replica memory (a): who waits, while this process stops, for the calls
+   * it took to finish. Each is a call this process is serving; another
+   * replica neither sees nor needs them, and a crash loses only the wait.
+   */
   private readonly idle = new Set<() => void>();
 
   constructor(
