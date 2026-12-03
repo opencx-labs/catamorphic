@@ -372,4 +372,5 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0365](0365-a-deployment-is-prepared-once-per-machine.md) | A deployment is prepared once per machine, and every run starts from that copy | Accepted (amends 0047, 0204, 0336; builds on 0334) |
 | [0367](0367-a-restart-is-invisible-to-a-running-turn.md) | A restart of a few seconds is invisible to a running turn: grants fenced by the attempt, an attempt keeps its agent definition, a stopping server leaves its turns first | Proposed (amends 0190, 0198, 0293, 0357) |
 | [0368](0368-a-suspension-is-a-typed-answer-checked-again.md) | A suspension is a typed answer, checked again | Accepted (amends 0325, 0330, 0355, 0356) |
+| [0369](0369-placement-says-why-and-a-silent-machine-is-noticed.md) | Placement says why, and a machine that does not connect is noticed | Proposed (amends 0167, 0258, 0349, 0350, 0364) |
 | [0370](0370-setup-is-calls-to-the-running-server.md) | Setup is calls to the running server, and the setup mount serves what a route opts into | Proposed (amends 0059, 0158, 0172; builds on 0368) |

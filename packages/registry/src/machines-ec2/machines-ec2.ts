@@ -32,10 +32,18 @@ import type {
  *   image             an AMI id, or "resolve:ssm:<public parameter>"
  *   subnetId          the subnet machines start in
  *   securityGroupIds  optional; the subnet's VPC default otherwise
+ *   associatePublicIp optional; true gives the machine a public address,
+ *                     for a subnet that assigns none and has no NAT
  *   rootVolumeGb      optional; gp3, encrypted, deleted with the machine
  *   rootDeviceName    optional; "/dev/sda1" (Ubuntu) by default
  *   market            "on-demand" (default) or "spot"; Spot cannot stop
  *   instanceProfile   optional; an instance profile name for the machine
+ *
+ * A worker needs two routes: out to its package sources and image
+ * registry, and to the Work server's public URL. In a subnet that gives
+ * machines no public address and has no NAT, a machine has neither, and
+ * its worker never connects: set `associatePublicIp`, or give the subnet a
+ * NAT gateway (and the registry's endpoints).
  *
  * Credentials are the server's own (its role, or the environment), through
  * the AWS SDK's default chain, unless `client` passes others.
@@ -46,6 +54,12 @@ export interface Ec2MachineOptions {
   image: string;
   subnetId: string;
   securityGroupIds?: readonly string[];
+  /**
+   * Give the machine a public address at launch. For a subnet that assigns
+   * none by itself and routes to an internet gateway with no NAT: without
+   * it, a machine there reaches nothing and its worker never connects.
+   */
+  associatePublicIp?: boolean;
   rootVolumeGb?: number;
   rootDeviceName?: string;
   market?: "on-demand" | "spot";
@@ -138,6 +152,9 @@ function machineOptions(args: {
     return { invalid: "rootVolumeGb is a whole number of at least 8" };
   if (market !== "on-demand" && market !== "spot")
     return { invalid: 'market is "on-demand" or "spot"' };
+  const publicIp = value.associatePublicIp;
+  if (publicIp !== undefined && typeof publicIp !== "boolean")
+    return { invalid: "associatePublicIp is true or false" };
   const deviceName = text("rootDeviceName");
   const profile = text("instanceProfile");
   return {
@@ -147,6 +164,7 @@ function machineOptions(args: {
     ...(Array.isArray(groups)
       ? { securityGroupIds: groups.filter((id) => typeof id === "string") }
       : {}),
+    ...(publicIp === true ? { associatePublicIp: true } : {}),
     ...(typeof size === "number" ? { rootVolumeGb: size } : {}),
     ...(deviceName ? { rootDeviceName: deviceName } : {}),
     market,
@@ -280,10 +298,29 @@ export function ec2Machines(
             InstanceType: instanceType,
             MinCount: 1,
             MaxCount: 1,
-            SubnetId: options.subnetId,
-            ...(options.securityGroupIds
-              ? { SecurityGroupIds: [...options.securityGroupIds] }
-              : {}),
+            // A public address is a property of the network interface:
+            // EC2 then takes the subnet and the security groups there,
+            // and refuses them beside it.
+            ...(options.associatePublicIp
+              ? {
+                  NetworkInterfaces: [
+                    {
+                      DeviceIndex: 0,
+                      SubnetId: options.subnetId,
+                      AssociatePublicIpAddress: true,
+                      DeleteOnTermination: true,
+                      ...(options.securityGroupIds
+                        ? { Groups: [...options.securityGroupIds] }
+                        : {}),
+                    },
+                  ],
+                }
+              : {
+                  SubnetId: options.subnetId,
+                  ...(options.securityGroupIds
+                    ? { SecurityGroupIds: [...options.securityGroupIds] }
+                    : {}),
+                }),
             UserData: userData.toString("base64"),
             // IMDSv2 only, one hop: the sandboxes on the machine cannot
             // reach its instance metadata or any role it has.

@@ -601,6 +601,7 @@ async function createWorkServerInner(
     sandboxProvider,
     placement: { workers: () => workers.placements() },
     roomFreed: () => roomFreed(),
+    machinesOnDemand: Boolean(hooks.machines),
   });
   disposers.push(() => machine.stop());
   // A process on a shared database is a full replica from its first second,

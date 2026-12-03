@@ -40,6 +40,11 @@ export interface PlacementWaitTarget {
    * takes.
    */
   workerNodeId?: string;
+  /**
+   * Why the machines online and open to it cannot run it (ADR 0369), when
+   * some are and it waits for one that can: said when the wait gives up.
+   */
+  unfit?: string;
 }
 
 /** One piece of work waiting for a machine, as the database sees it now. */
@@ -59,6 +64,8 @@ export interface PlacementWait {
    * "waiting for a machine".
    */
   machine?: PlacementWaitMachine;
+  /** Why the machines online cannot run it, when some are (ADR 0369). */
+  unfit?: string;
 }
 
 /** A machine being made ready for waiting work, and how far along it is. */
@@ -124,6 +131,7 @@ export class PlacementWaitsService {
         requirements: JSON.stringify(target.requirements),
         reason: target.reason,
         worker_node_id: target.workerNodeId ?? null,
+        unfit: target.unfit ?? null,
         retry_at: sql<Date>`now() + interval '5 seconds'`,
         expires_at:
           args.limitMinutes === null
@@ -139,6 +147,7 @@ export class PlacementWaitsService {
           requirements: (eb) => eb.ref("excluded.requirements"),
           reason: (eb) => eb.ref("excluded.reason"),
           worker_node_id: (eb) => eb.ref("excluded.worker_node_id"),
+          unfit: (eb) => eb.ref("excluded.unfit"),
           waiting_since: sql<Date>`CASE WHEN ${stale} THEN now() ELSE placement_waits.waiting_since END`,
           expires_at: expiresAt,
           last_tried_at: sql<Date>`now()`,
@@ -266,6 +275,7 @@ const waitColumns = [
   "environment_name",
   "reason",
   "machine",
+  "unfit",
   sql<boolean>`retry_at <= now()`.as("due"),
   sql<boolean>`coalesce(expires_at <= now(), false)`.as("expired"),
   sql<
@@ -280,6 +290,7 @@ function waitFromRow(row: {
   environment_name: string;
   reason: string;
   machine: unknown;
+  unfit: string | null;
   due: boolean;
   expired: boolean;
   limit_minutes: number | null;
@@ -287,6 +298,7 @@ function waitFromRow(row: {
   const machine = PlacementWaitMachineSchema.safeParse(row.machine).data;
   return {
     ...(machine ? { machine } : {}),
+    ...(row.unfit ? { unfit: row.unfit } : {}),
     rootWorkloadId: row.root_workload_id,
     environmentName: row.environment_name,
     reason: row.reason === "unavailable" ? "unavailable" : "capacity",

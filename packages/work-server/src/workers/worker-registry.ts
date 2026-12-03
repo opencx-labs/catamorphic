@@ -601,6 +601,15 @@ export class WorkWorkerRegistry {
   }
 
   /**
+   * A machine's install says it reached the server, with its enrollment
+   * code, before it installs anything (ADR 0369). It consumes nothing and
+   * answers nothing: see {@link MachineStore.hello}.
+   */
+  hello(args: { code: string }): Promise<void> {
+    return this.machines.hello(args);
+  }
+
+  /**
    * Worker: exchange a one-time code for a machine credential, registering
    * the public key its operations will be sealed to (ADR 0207).
    */
@@ -1270,7 +1279,8 @@ export class WorkWorkerRegistry {
    * Operator: end a worker's authority now. Its credential, any rotated one
    * still pending, and its key stop working. A machine enrolled by hand is
    * known no more; one the machines hook made is destroyed by the next
-   * pass, and made again if the plan still names it.
+   * pass, and made again if the plan still names it, whether or not its
+   * worker ever enrolled.
    */
   async revoke(args: { name: string }): Promise<boolean> {
     const row = await this.deps.db.transaction().execute(async (trx) => {
@@ -1313,7 +1323,15 @@ export class WorkWorkerRegistry {
         await this.machines.forget({ name, transaction: trx });
       return worker;
     });
-    if (!row) return false;
+    if (!row) {
+      // A machine the hook made whose worker never enrolled has no
+      // authority to end: it is taken out of service all the same, so the
+      // next pass destroys it and the plan makes it again (ADR 0369).
+      const machine = await this.machines.row({ name: args.name });
+      return machine?.managed && machine.phase === "starting"
+        ? this.retireMachine({ name: args.name })
+        : false;
+    }
     await this.retireRevoked({ name: args.name, nodeId: row.node_id });
     return true;
   }
@@ -1543,6 +1561,47 @@ export class WorkWorkerRegistry {
           admission_revision: null,
           lease_expires_at: sql`now()`,
         })
+        .where("id", "=", nodeId)
+        .where("tenant_id", "=", this.deps.tenantId)
+        .where("authority_id", "=", this.deps.authorityId)
+        .execute();
+      return true;
+    });
+  }
+
+  /**
+   * A machine someone stopped on its platform is started again (ADR 0369):
+   * it becomes `resuming` as it is, keeping its worker, its credential and
+   * every Allocation it holds, as after a reboot, and takes no new work
+   * until its worker connects. Under its node's row lock, and only while
+   * its worker is still not connected: one that called again meanwhile is
+   * running after all. False when it was kept as it is.
+   */
+  async resumeStoppedOutside(args: {
+    name: string;
+    at: string;
+  }): Promise<boolean> {
+    const nodeId = `${WORKER_NODE_PREFIX}${args.name}`;
+    return this.deps.db.transaction().execute(async (trx) => {
+      const node = await trx
+        .selectFrom("worker_nodes")
+        .select(sql<boolean>`enabled AND lease_expires_at > now()`.as("live"))
+        .where("id", "=", nodeId)
+        .where("tenant_id", "=", this.deps.tenantId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!node || node.live) return false;
+      const moved = await this.machines.setPhase({
+        name: args.name,
+        phase: "resuming",
+        from: ["running"],
+        at: args.at,
+        transaction: trx,
+      });
+      if (!moved) return false;
+      await trx
+        .updateTable("worker_nodes")
+        .set({ admission_revision: null })
         .where("id", "=", nodeId)
         .where("tenant_id", "=", this.deps.tenantId)
         .where("authority_id", "=", this.deps.authorityId)

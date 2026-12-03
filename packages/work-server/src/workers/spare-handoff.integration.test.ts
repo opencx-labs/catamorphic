@@ -111,13 +111,20 @@ afterAll(async () => {
 });
 
 describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
-  const place = (args: {
+  interface Work {
     project?: string;
     chatKey?: string;
     fill?: boolean;
     workerNodeId?: string;
     environment?: string;
-  }) =>
+  }
+  /** The machine the work is placed on, if it is placed. */
+  const place = async (args: Work) => {
+    const placed = await answer(args);
+    return placed?.kind === "placed" ? placed.binding : undefined;
+  };
+  /** The host's whole answer. */
+  const answer = (args: Work) =>
     machine?.environmentProvider.get({
       tenantId,
       projectId: args.project ?? projectId,
@@ -214,7 +221,7 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
       holding: { workspaces: 1 },
     });
     // Placed again, the other key finds no machine: it waits for one.
-    expect(await place({ chatKey: loser })).toBeUndefined();
+    expect(await answer({ chatKey: loser })).toEqual({ kind: "absent" });
     // The winner's later work lands there, on a machine now its own.
     const again = await place({ chatKey: winner });
     expect(again).toMatchObject({
@@ -235,7 +242,7 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
       for: [{ project: projectId }],
       spare: true,
     });
-    expect(await place({})).toBeUndefined();
+    expect(await answer({})).toEqual({ kind: "absent" });
     expect(
       await place({ project: otherProject, chatKey: "pr-1" }),
     ).toBeUndefined();
@@ -267,7 +274,9 @@ describe.skipIf(!db)("handing a spare to a chat key (ADR 0360)", () => {
         ?.workerNodeId,
     ).toBe("worker.keyed-1");
     // Other keyless work of the project still does not land there.
-    expect(await place({ workerNodeId: "worker.keyed-1" })).toBeUndefined();
+    expect(await answer({ workerNodeId: "worker.keyed-1" })).toEqual({
+      kind: "absent",
+    });
     // Nor another project's fill.
     expect(
       await place({

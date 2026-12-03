@@ -156,11 +156,14 @@ describe.skipIf(!connectionString)(
           get: async ({ allocationBindingId }) =>
             !allocationBindingId || allocationBindingId === binding.id
               ? {
-                  descriptor: binding,
-                  workerNodeId: lease.id,
-                  sandboxProvider: provider,
+                  kind: "placed",
+                  binding: {
+                    descriptor: binding,
+                    workerNodeId: lease.id,
+                    sandboxProvider: provider,
+                  },
                 }
-              : undefined,
+              : { kind: "absent" },
         },
         credentialVault: new MemoryCredentialVault(),
         resolveMemberIdentity: async ({ tenantId, externalUserId }) => ({

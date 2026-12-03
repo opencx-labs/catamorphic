@@ -358,8 +358,8 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
         {
           get: ({ allocationBindingId }) =>
             !allocationBindingId || allocationBindingId === "machine"
-              ? binding
-              : undefined,
+              ? { kind: "placed", binding }
+              : { kind: "absent" },
         },
         undefined,
         { gatewayHosts: [GATEWAY_HOST] },

@@ -457,7 +457,17 @@ export function signInCapability(input: {
   harness: SignInHarness;
   member: string;
 }): string {
-  return `sign-in:${input.harness}:${input.member}`;
+  return `${SIGN_IN_CAPABILITY_PREFIX}${input.harness}:${input.member}`;
+}
+
+const SIGN_IN_CAPABILITY_PREFIX = "sign-in:";
+
+/**
+ * Whether a capability says a member is signed in on a machine. Unlike what
+ * a machine is, it comes and goes: a machine without it may have it later.
+ */
+export function isSignInCapability(capability: string): boolean {
+  return capability.startsWith(SIGN_IN_CAPABILITY_PREFIX);
 }
 
 export interface ExecOpts {

@@ -24,6 +24,11 @@ const machines = {
 };
 ```
 
+A worker needs two routes: out to its package sources and image registry,
+and to the Work server's public URL. In a subnet that assigns no public
+address and has no NAT gateway, set `associatePublicIp: true` (in `defaults`
+or a plan entry's `options`), or its worker never connects.
+
 EC2 deduplicates launches by the Work enrollment's client token. On-demand
 instances keep their encrypted root disk across stops and starts. Use a
 plan that drains and destroys Spot instances when idle. EC2's APIs may

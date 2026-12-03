@@ -134,7 +134,9 @@ brain become replicas. Never add a replica just for capacity.
    credential in `/data/worker-credential` and the private key in
    `/data/worker-key` (both owner-only), and refuses to start if
    `DATABASE_URL`, `WORK_SECRET`, or `WORK_VAULT_KEY` is set. It dials out;
-   open no inbound port.
+   open no inbound port. A worker needs two routes: out to its package
+   sources and image registry, and to the server's public URL. A machine
+   with neither (no public address in a subnet with no NAT) never connects.
 3. Check `GET /_work/operator/machines` for `worker.build-1` with
    `available: true`, and `GET /_work/operator/workers` for its last contact
    (its last call to any replica).
@@ -254,6 +256,22 @@ permit it. An empty list serves nobody. Work prefers a matching chat-key
 machine, then a dedicated owner, then a shared machine and then open
 capacity. The Environment's `strict` setting limits fallback.
 
+Placement says why it did not place work (ADR 0369). With no machine online
+and open to the work, or none with room now, the work waits as its
+Environment allows. When every machine online and open to it can never run
+it (it asks for more memory than the machine offers, or for storage the
+machine cannot reserve) and no other will come, it fails at once and names
+the machine and each requirement it does not meet: `Environment 'review'
+cannot be placed: 'pr-12', the only machine online and open to this work,
+cannot run it: It asks for 57,344 MB of memory and this machine offers
+47,442 MB`. No other comes when one of those machines is the work's own
+(its chat key's or its person's machine), or when the server makes no
+machines. Where only shared machines are online and a machines hook may
+still make one that fits, the work waits, and its wait and its failure say
+why the machines online do not fit. Keep an Environment's
+`requirements.resources` within what its machine type offers a workspace,
+and leave out `storageMb` on machines that report no disk.
+
 Shared workers need sandbox isolation unless their host sets `trusted: true`.
 Only a machine for a single person can hold that person's harness sign-ins.
 When a chat idles past `idleReleaseMinutes`, Work saves its workspace and
@@ -323,6 +341,11 @@ plan: compose(
   replaceNeverEnrolled({ minutes: 20 }),
 )
 ```
+
+`replaceNeverEnrolled` replaces a machine that never connected once
+(`attempts`, default 1). When its replacement does not connect either, it is
+kept: a machine made the same way would fail the same way. Each machine's
+facts carry `replacedUnconnected`, the count a plan of your own reads.
 
 A plan entry's `project` names the project that accounts for the machine:
 its events (`machine.stopped`, `machine.disk-low` and the rest) reach that
@@ -423,6 +446,20 @@ closes, is archived or moves Environment, and retired when its machine is
 destroyed, reset for new owners or lost. A missing worker becomes
 unreachable and then lost. Work retires its work and chats continue from
 their last save when capacity returns. The plan gets the loss facts and can keep the name to replace it.
+A machine someone stopped on its platform is not lost: when the hook's
+`describe` reports it stopped and the plan wants it running, Work calls
+`start`, and it comes back with its disk and its chats' workspaces as after
+a reboot (ADR 0369). A hook with no `start` gets a notice saying so.
+
+A machine that was created and whose worker has not connected after five
+minutes gets a notice and one log line (ADR 0369), with what its platform
+reports. The install script calls `POST /api/workers/hello` with the
+enrollment code before it installs anything, so the notice tells a machine
+with no route to the server's public URL (nothing arrived) from one whose
+install is slow or failed (the hello arrived). An install script of your own
+should make the same call; it always answers 204 and consumes nothing. Fix
+the cause, then revoke the machine (`DELETE /_work/operator/workers/:name`)
+and the plan makes it again.
 A change of principals that would expose the previous owner's state
 waits for safe reset before the new owner can use it.
 
@@ -437,6 +474,8 @@ Hand-enrolled machines are visible to the plan. It can update their
 placement and reason. Use `POST /_work/operator/workers` to issue a code
 and `PATCH /_work/operator/workers/:name` for placement changes. Use
 `DELETE /_work/operator/workers/:name` to revoke the worker immediately.
+Revoking a machine the hook made whose worker never connected destroys it,
+and the plan makes it again.
 
 ## Add a control-plane replica
 

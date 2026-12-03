@@ -302,7 +302,7 @@ describeIf("Environment caches (ADR 0334)", () => {
                     requirements,
                   ).compatible,
               );
-        if (!chosen) return undefined;
+        if (!chosen) return { kind: "absent" };
         const binding: EnvironmentRuntimeBinding = {
           descriptor: {
             ...descriptor,
@@ -313,7 +313,7 @@ describeIf("Environment caches (ADR 0334)", () => {
           workerLeaseToken: chosen.lease.token,
           sandboxProvider: chosen.fake.provider,
         };
-        return binding;
+        return { kind: "placed", binding };
       },
     });
     fillDeps = {

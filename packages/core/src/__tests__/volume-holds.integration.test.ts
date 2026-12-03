@@ -163,12 +163,15 @@ describeIf("volumes and exclusive holds (ADR 0208)", () => {
     new ExecutionEnvironmentsService(
       new ProjectEnvironmentsService(db!, projectManager),
       {
-        get: ({ requirements }) =>
-          bindings.find(
-            (binding) =>
+        get: ({ requirements }) => {
+          const binding = bindings.find(
+            (candidate) =>
               !requirements ||
-              environmentSatisfies(binding.descriptor, requirements).compatible,
-          ),
+              environmentSatisfies(candidate.descriptor, requirements)
+                .compatible,
+          );
+          return binding ? { kind: "placed", binding } : { kind: "absent" };
+        },
       },
     );
 

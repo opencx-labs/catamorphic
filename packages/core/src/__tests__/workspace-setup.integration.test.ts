@@ -178,8 +178,8 @@ describeIf("workspace setup in chats (ADR 0208)", () => {
     const environmentProvider: EnvironmentProvider = {
       get: ({ allocationBindingId }) =>
         !allocationBindingId || allocationBindingId === "machine"
-          ? binding
-          : undefined,
+          ? { kind: "placed", binding }
+          : { kind: "absent" },
     };
     const projectEnvironments = new ProjectEnvironmentsService(
       db,

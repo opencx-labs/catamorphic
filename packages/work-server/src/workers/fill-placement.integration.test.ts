@@ -59,6 +59,7 @@ beforeAll(async () => {
     for: null,
     trusted: true,
     accepting: true,
+    leaving: false,
     admissionRevision: null,
   };
   machine = await registerWorkMachine({
@@ -104,13 +105,15 @@ afterAll(async () => {
 
 describe.skipIf(!db)("placing a cache fill (ADR 0336)", () => {
   it("places it where its size fits above the full floor, which the first machine lacks", async () => {
-    const place = (fill?: { storageMb: number }) =>
-      machine?.environmentProvider.get({
+    const place = async (fill?: { storageMb: number }) => {
+      const answer = await machine?.environmentProvider.get({
         tenantId,
         pool: { pool: "review" },
         requirements: { workload: "agent" },
         ...(fill ? { fill } : {}),
       });
+      return answer?.kind === "placed" ? answer.binding : undefined;
+    };
     // A workspace that reserves nothing fits on either: the first.
     expect((await place())?.workerNodeId).toBe("worker.a");
     // A 512 MiB fill would take the first under its floor.

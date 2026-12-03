@@ -141,15 +141,18 @@ describe("native checkouts a chat owns (ADR 0215)", () => {
           // A machine that claims what the fenced Environment needs, so
           // only the folder itself can refuse its setup's network.
           get: () => ({
-            descriptor: {
-              id: "local",
-              label: "Test Environment",
-              trust: "local",
-              isolation: "none",
-              workloads: ["agent", "workflow"],
-              agentTopologies: ["native"],
-              capabilities: ["network.policy", "network.setup"],
-              resources: {},
+            kind: "placed",
+            binding: {
+              descriptor: {
+                id: "local",
+                label: "Test Environment",
+                trust: "local",
+                isolation: "none",
+                workloads: ["agent", "workflow"],
+                agentTopologies: ["native"],
+                capabilities: ["network.policy", "network.setup"],
+                resources: {},
+              },
             },
           }),
         },
