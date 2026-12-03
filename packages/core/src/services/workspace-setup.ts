@@ -663,7 +663,7 @@ export async function narrowSandboxEgress(input: {
 }
 
 /** How long past its own timeout a setup's network may stay wide. */
-const WIDENING_GRACE_MS = 60_000;
+export const WIDENING_GRACE_MS = 60_000;
 
 /**
  * Run `run` with the sandbox on the setup's network (ADR 0257), then
@@ -672,7 +672,7 @@ const WIDENING_GRACE_MS = 60_000;
  * happen, and refuses the widening should it arrive after its narrowing.
  * Narrowing that fails stops the sandbox and throws, whatever `run` did.
  */
-async function onSetupNetwork<T>(input: {
+export async function onSetupNetwork<T>(input: {
   provider: SandboxProvider;
   sandboxId: string;
   egress: SandboxEgress;

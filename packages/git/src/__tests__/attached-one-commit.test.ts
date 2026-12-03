@@ -18,7 +18,11 @@ import {
   isPublishedCommit,
   OriginObjects,
 } from "../origin-objects.js";
-import { PROGRAM_READER_ID, ProjectManager } from "../project-manager.js";
+import {
+  CommitNotPublishedError,
+  PROGRAM_READER_ID,
+  ProjectManager,
+} from "../project-manager.js";
 import type { RemoteBackend } from "../types.js";
 import { type BaseHistory, fetchIntoMirror } from "../workspace-mirror.js";
 
@@ -32,6 +36,8 @@ const person = [
 ];
 const AUTHOR = { name: "Member", email: "member@example.test" };
 const SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+/** A project of the same tenant whose origin has no `main`. */
+const EMPTY_PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987655";
 const OTHER_SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456790";
 
 /** Files in the repository: more than a save stores singly, so it is a pack. */
@@ -319,6 +325,72 @@ describe.each<Kind>(["filesystem", "object-store"])(
             isPublishedCommit({ origin: repo, commit: pinned }),
           ),
         ).toBe(true);
+    }, 120_000);
+
+    it("says a commit was published when main stood on it, and a draft, an unknown id or an origin with no main never were", async () => {
+      await attach(fixture);
+      const first = await fixture.host.main();
+      const between = await fixture.host.commit("src/between.ts", "{}\n");
+      const second = await fixture.host.commit("src/later.ts", "{}\n");
+      expect(await follow(fixture)).toMatchObject({ main: second });
+      // A member's draft on the tip of main: in the same origin, never main.
+      const drafted = await origin(fixture.backend, async (repo) => {
+        const objects = new OriginObjects(repo, new GitObjectCache());
+        const sha = await objects.writeCommit({
+          tree: (await objects.commit(second)).tree,
+          parents: [second],
+          author: AUTHOR,
+          message: "Draft",
+        });
+        await repo.updateRef({
+          ref: "refs/work/drafts/ada",
+          sha,
+          expected: null,
+        });
+        return sha;
+      });
+      const unknown = "e".repeat(40);
+      const published = (commit: string) =>
+        origin(fixture.backend, (repo) =>
+          isPublishedCommit({ origin: repo, commit }),
+        );
+      // The tip of main, and a tip main was published at before.
+      expect(await published(second)).toBe(true);
+      expect(await published(first)).toBe(true);
+      // A commit of the code host main moved past between two follows was
+      // never main here, and its history was not copied.
+      expect(await published(between)).toBe(false);
+      expect(await published(drafted)).toBe(false);
+      expect(await published(unknown)).toBe(false);
+      // A project whose origin has no main published nothing.
+      expect(
+        await fixture.backend.withOrigin(TENANT, EMPTY_PROJECT, (repo) =>
+          isPublishedCommit({ origin: repo, commit: second }),
+        ),
+      ).toBe(false);
+
+      // A published commit is served, from this replica and a cold one;
+      // the rest are refused, whatever a caller names.
+      const scope = { tenantId: TENANT, projectId: PROJECT };
+      for (const manager of [fixture.manager, fixture.replica().manager]) {
+        for (const commit of [second, first]) {
+          const repo = await manager.openPublishedCommit({ ...scope, commit });
+          try {
+            expect(
+              await git(repo.repoPath, [
+                "show",
+                `${commit}:.work/project.json`,
+              ]),
+            ).toBe("{}");
+          } finally {
+            await repo.dispose();
+          }
+        }
+        for (const commit of [between, drafted, unknown])
+          await expect(
+            manager.openPublishedCommit({ ...scope, commit }),
+          ).rejects.toBeInstanceOf(CommitNotPublishedError);
+      }
     }, 120_000);
 
     it("lets a copy that borrows the origin read to where history ends, on every replica", async () => {

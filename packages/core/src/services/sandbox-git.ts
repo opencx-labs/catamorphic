@@ -5,8 +5,8 @@ import {
   buildSeedPack,
   isSessionBranchName,
   nativeGit,
+  type SeedPack,
   seedPackInstallScript,
-  seedPackParts,
   shellQuote,
 } from "@catamorphic/git";
 import {
@@ -90,17 +90,20 @@ const SEED_PACKS = "seed-*.pack.b64";
 /**
  * Upload a seed pack into the session directory, one part an operation,
  * so no operation grows with the pack (ADR 0353), and answer the name its
- * parts carry. Each upload has a name of its own: parts an interrupted
- * upload left behind are never read into a later pack.
+ * parts carry. Each part is read from the pack's file and encoded only
+ * once the part before it was uploaded (ADR 0366), so this process holds
+ * one part however large the pack is. Each upload has a name of its own:
+ * parts an interrupted upload left behind are never read into a later
+ * pack.
  */
 async function uploadSeedPack(input: {
   provider: SandboxProvider;
   sandboxId: string;
-  pack: Uint8Array;
+  pack: SeedPack;
 }): Promise<string> {
   const directory = `${input.provider.workspaceRoot}/${SESSION_DIRECTORY}`;
   const name = SEED_PACKS.replace("*", randomUUID());
-  for (const part of seedPackParts({ pack: input.pack, name }))
+  for await (const part of input.pack.parts({ name }))
     await input.provider.uploadFiles(
       input.sandboxId,
       { [part.name]: part.content },
@@ -222,87 +225,99 @@ async function restoreSessionWork(input: {
       `${input.checkpoint}^{tree}`,
     ])
   ).trim();
-  const { pack, shallow, objects } = await buildSeedPack({
+  const pack = await buildSeedPack({
     repoPath: input.sessionCopyPath,
     head: input.head,
     base: input.base,
     tree,
     holdsBase,
   });
-  // A session that added nothing to its base has nothing to send.
-  const uploaded =
-    objects > 0 ? await uploadSeedPack({ ...input, pack }) : undefined;
-  const branch = shellQuote(input.branch);
-  await run({
-    ...input,
-    cwd: input.projectDir,
-    what: "seed the sandbox repository",
-    command: [
-      "(git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b main)",
-      ...(uploaded ? [installSeedPack({ name: uploaded, shallow })] : []),
-      // The agent's branch at its HEAD. After a setup, what it changed in
-      // tracked files stays (a trusted procedure copied over the change's
-      // own, ADR 0324) unless the agent's commits changed the same files.
-      input.afterSetup
-        ? `(git checkout -q -B ${branch} ${input.head} 2>/dev/null || git checkout -q -f -B ${branch} ${input.head})`
-        : `git checkout -q -f -B ${branch} ${input.head}`,
-      ...(input.afterSetup ? [] : ["git clean -fdq"]),
-      // Then what the agent had not committed, in the working tree alone:
-      // every path whose saved content differs from its HEAD's, so the
-      // index still says what is committed and the saved work wins over a
-      // setup's change to the same file.
-      `if [ "$(git rev-parse ${input.head}^{tree})" != ${tree} ]; then git diff-tree -r --no-renames --name-only -z ${input.head} ${tree} | GIT_LITERAL_PATHSPECS=1 git restore -q --source=${tree} --worktree --pathspec-from-file=- --pathspec-file-nul; fi`,
-      `git update-ref refs/work/base ${input.base}`,
-      `git update-ref refs/work/synced "$(git ${AGENT} commit-tree ${tree} -m synced)"`,
-      // From here on a checkout without a repository is one that lost it.
-      // Nothing was uploaded for a session that added nothing to its
-      // base, so the session directory may not be there yet.
-      `mkdir -p ../${SESSION_DIRECTORY}`,
-      `: > ../${SESSION_DIRECTORY}/${SEEDED_FILE}`,
-      originScript(input.originUrl),
-    ].join(" && "),
-  });
+  try {
+    // A session that added nothing to its base has nothing to send.
+    const uploaded =
+      pack.objects > 0 ? await uploadSeedPack({ ...input, pack }) : undefined;
+    const branch = shellQuote(input.branch);
+    await run({
+      ...input,
+      cwd: input.projectDir,
+      what: "seed the sandbox repository",
+      command: [
+        "(git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b main)",
+        ...(uploaded
+          ? [installSeedPack({ name: uploaded, shallow: pack.shallow })]
+          : []),
+        // The agent's branch at its HEAD. After a setup, what it changed in
+        // tracked files stays (a trusted procedure copied over the change's
+        // own, ADR 0324) unless the agent's commits changed the same files.
+        input.afterSetup
+          ? `(git checkout -q -B ${branch} ${input.head} 2>/dev/null || git checkout -q -f -B ${branch} ${input.head})`
+          : `git checkout -q -f -B ${branch} ${input.head}`,
+        ...(input.afterSetup ? [] : ["git clean -fdq"]),
+        // Then what the agent had not committed, in the working tree alone:
+        // every path whose saved content differs from its HEAD's, so the
+        // index still says what is committed and the saved work wins over a
+        // setup's change to the same file.
+        `if [ "$(git rev-parse ${input.head}^{tree})" != ${tree} ]; then git diff-tree -r --no-renames --name-only -z ${input.head} ${tree} | GIT_LITERAL_PATHSPECS=1 git restore -q --source=${tree} --worktree --pathspec-from-file=- --pathspec-file-nul; fi`,
+        `git update-ref refs/work/base ${input.base}`,
+        `git update-ref refs/work/synced "$(git ${AGENT} commit-tree ${tree} -m synced)"`,
+        // From here on a checkout without a repository is one that lost it.
+        // Nothing was uploaded for a session that added nothing to its
+        // base, so the session directory may not be there yet.
+        `mkdir -p ../${SESSION_DIRECTORY}`,
+        `: > ../${SESSION_DIRECTORY}/${SEEDED_FILE}`,
+        originScript(input.originUrl),
+      ].join(" && "),
+    });
+  } finally {
+    await pack.dispose();
+  }
 }
 
 /**
  * Seed the sandbox repository with the workspace's base commit alone (ADR
  * 0257): all a setup on its own network may see. Uploaded as one shallow
- * pack, so it needs no grant and no gateway: how a host whose sandboxes
- * cannot fetch gets its base (ADR 0353). It leaves `refs/work/base` unset,
- * so that seeding still brings the session's saved work once the sandbox
- * is narrow again.
+ * pack in parts, so it needs no grant and no gateway: how a host whose
+ * sandboxes cannot fetch gets its base (ADR 0353). `repoPath` is any
+ * repository on this machine that holds the commit: a session's copy, or
+ * one that only borrows the project's origin (a cache fill, ADR 0366). It
+ * leaves `refs/work/base` unset, so that seeding still brings the session's
+ * saved work once the sandbox is narrow again.
  */
 export async function seedSandboxBase(input: {
   provider: SandboxProvider;
   sandboxId: string;
   projectDir: string;
-  sessionCopyPath: string;
+  repoPath: string;
   base: string;
 }): Promise<void> {
-  const { pack, shallow } = await buildSeedPack({
-    repoPath: input.sessionCopyPath,
+  const pack = await buildSeedPack({
+    repoPath: input.repoPath,
     head: input.base,
     base: input.base,
   });
-  const root = input.provider.workspaceRoot;
-  const uploaded = await uploadSeedPack({ ...input, pack });
-  // Paths relative to the workspace root, the command's folder: only that
-  // is resolved for commands on every provider.
-  const project = path.posix.relative(root, input.projectDir);
-  await run({
-    ...input,
-    cwd: root,
-    what: "seed the sandbox with its base",
-    command: [
-      `mkdir -p ${shellQuote(project)}`,
-      `cd ${shellQuote(project)}`,
-      "(git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b main)",
-      installSeedPack({ name: uploaded, shallow }),
-      `git checkout -q -f --detach ${input.base}`,
-      // Nothing but the base: ignored files too.
-      "git clean -ffdqx",
-    ].join(" && "),
-  });
+  try {
+    const root = input.provider.workspaceRoot;
+    const uploaded = await uploadSeedPack({ ...input, pack });
+    // Paths relative to the workspace root, the command's folder: only that
+    // is resolved for commands on every provider.
+    const project = path.posix.relative(root, input.projectDir);
+    await run({
+      ...input,
+      cwd: root,
+      what: "seed the sandbox with its base",
+      command: [
+        `mkdir -p ${shellQuote(project)}`,
+        `cd ${shellQuote(project)}`,
+        "(git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b main)",
+        installSeedPack({ name: uploaded, shallow: pack.shallow }),
+        `git checkout -q -f --detach ${input.base}`,
+        // Nothing but the base: ignored files too.
+        "git clean -ffdqx",
+      ].join(" && "),
+    });
+  } finally {
+    await pack.dispose();
+  }
 }
 
 /** The Git remote a checkout command fetches a workspace's base from. */

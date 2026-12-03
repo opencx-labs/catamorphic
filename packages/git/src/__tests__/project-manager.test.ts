@@ -4,10 +4,12 @@ import os, { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
+import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import { nativeGit } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
-import { ProjectManager } from "../project-manager.js";
+import { isPublishedCommit } from "../origin-objects.js";
+import { CommitNotPublishedError, ProjectManager } from "../project-manager.js";
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -93,6 +95,101 @@ describe("ProjectManager", () => {
     }
     await expect(fs.access(isolatedPath)).rejects.toThrow();
   });
+
+  it.each(["filesystem", "object-store"] as const)(
+    "opens a published commit as a bare repository that borrows its %s origin (ADR 0366)",
+    async (kind) => {
+      const remote =
+        kind === "filesystem"
+          ? new FsRemoteBackend(path.join(tmpDir, "origins"))
+          : new ObjectRemoteBackend({
+              cachePath: originCache(),
+              store: new InMemoryObjectStore(),
+            });
+      manager = new ProjectManager(
+        new FsBackend(path.join(tmpDir, "copies")),
+        remote,
+      );
+      const args = { tenantId: TENANT, projectId: PROJECT };
+      const created = await manager.create(TENANT, PROJECT, { name: "P" });
+      await created.dispose();
+      const publish = async (content: string) => {
+        const done = await manager.publishFiles({
+          ...args,
+          files: { "README.md": content },
+          message: content.trim(),
+          author: { name: "Test", email: "test@example.com" },
+        });
+        if (done.status !== "deployed") throw new Error("not published");
+        return done.commitSha;
+      };
+      const first = await publish("first\n");
+      const second = await publish("second\n");
+      // A member's draft is in the same origin, and is not main's.
+      const draft = await manager.openDraft({ ...args, externalUserId: "ada" });
+      await draft.writeFile("README.md", "draft\n");
+      await draft.dispose();
+      const drafted = await remote.withOrigin(TENANT, PROJECT, (origin) =>
+        origin.resolveRef("refs/work/drafts/ada"),
+      );
+      expect(drafted).toMatch(/^[0-9a-f]{40}$/);
+
+      const repo = await manager.openPublishedCommit({
+        ...args,
+        commit: second,
+      });
+      try {
+        // No working tree: a bare repository, with the commit's files only
+        // as objects it reads from its origin.
+        expect(
+          (
+            await nativeGit(repo.repoPath, [
+              "rev-parse",
+              "--is-bare-repository",
+            ])
+          ).trim(),
+        ).toBe("true");
+        expect(await fs.readdir(repo.repoPath)).not.toContain("README.md");
+        expect(
+          await nativeGit(repo.repoPath, ["show", `${second}:README.md`]),
+        ).toBe("second\n");
+        // Borrowed, not copied: it holds no object of its own.
+        const counted = await nativeGit(repo.repoPath, ["count-objects", "-v"]);
+        expect(counted).toMatch(/^count: 0$/m);
+        expect(counted).toMatch(/^in-pack: 0$/m);
+      } finally {
+        await repo.dispose();
+      }
+      await expect(fs.access(repo.repoPath)).rejects.toThrow();
+      // A project that follows no repository keeps its whole history, and
+      // the answer is ancestry: any commit main reaches, and nothing else
+      // the origin holds or not.
+      const published = (commit: string) =>
+        remote.withOrigin(TENANT, PROJECT, (origin) =>
+          isPublishedCommit({ origin, commit }),
+        );
+      expect(await published(second)).toBe(true);
+      expect(await published(first)).toBe(true);
+      expect(await published(drafted ?? "")).toBe(false);
+      expect(await published("e".repeat(40))).toBe(false);
+      expect(
+        await remote.withOrigin(
+          TENANT,
+          "f1e2d3c4-b5a6-7890-dcba-fedcba987655",
+          (origin) => isPublishedCommit({ origin, commit: second }),
+        ),
+      ).toBe(false);
+      const earlier = await manager.openPublishedCommit({
+        ...args,
+        commit: first,
+      });
+      await earlier.dispose();
+      for (const commit of [drafted ?? "", "e".repeat(40)])
+        await expect(
+          manager.openPublishedCommit({ ...args, commit }),
+        ).rejects.toBeInstanceOf(CommitNotPublishedError);
+    },
+  );
 
   it("importExisting opens a Git checkout without writing a manifest", async () => {
     const rootPath = path.join(tmpDir, "existing");
