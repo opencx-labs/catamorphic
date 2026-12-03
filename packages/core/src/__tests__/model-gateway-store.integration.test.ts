@@ -358,6 +358,53 @@ describeIf("the model gateway's store (ADR 0180)", () => {
     });
   });
 
+  it("keeps a turn as unheld as it was through a claim that could hold nothing (ADR 0367)", async () => {
+    const store = dbModelGatewayStore(db);
+    const queue = new TurnQueue(db, new SessionLog(db));
+    const fixture = await grant();
+    // Nobody has held the turn for longer than its grant lasts unheld.
+    await db
+      .updateTable("agent_turns")
+      .set({
+        lease_owner: null,
+        lease_expires_at: sql`now() - make_interval(secs => ${UNHELD_SECONDS + 30})`,
+      })
+      .where("id", "=", fixture.turnId)
+      .execute();
+    expect(await store.liveGrant({ token: fixture.token })).toBeUndefined();
+    // A replica claims it, finds its machine not connected (or its owner
+    // unable to act), and hands it straight back, again and again.
+    for (const replica of ["replica-2", "replica-3"]) {
+      const claim = await queue.claim({
+        workerId: replica,
+        sessionId: fixture.sessionId,
+      });
+      if (!claim) throw new Error("The turn was not claimed");
+      expect(claim.recovered).toBe(true);
+      await queue.handBack({
+        turnId: fixture.turnId,
+        leaseToken: claim.leaseToken,
+        unheldSince: claim.unheldSince,
+      });
+      // The claims held nothing: its model stays cut off.
+      expect(
+        await store.liveGrant({ token: fixture.token }),
+        replica,
+      ).toBeUndefined();
+    }
+    // It is claimable at once all the same, and a holder that keeps it has
+    // its attempt's model again.
+    expect(
+      await queue.claim({
+        workerId: "replica-4",
+        sessionId: fixture.sessionId,
+      }),
+    ).toMatchObject({ recovered: true });
+    expect(await store.liveGrant({ token: fixture.token })).toMatchObject({
+      turnId: fixture.turnId,
+    });
+  });
+
   it("denies new calls as soon as cancellation, finalization or attempt replacement is persisted", async () => {
     const store = dbModelGatewayStore(db);
     for (const cause of [

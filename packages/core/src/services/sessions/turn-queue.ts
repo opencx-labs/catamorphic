@@ -24,6 +24,12 @@ export interface ClaimedTurn {
   leaseToken: string;
   /** It was already past `queued`: another holder's lease lapsed. */
   recovered: boolean;
+  /**
+   * When it was last held, for a recovered turn: when its last holder's
+   * lease ran out or it was handed back. A claim that can hold nothing
+   * hands it back as unheld since then (ADR 0367).
+   */
+  unheldSince: Date | null;
 }
 
 export type TurnCommandKind =
@@ -100,6 +106,7 @@ export class TurnQueue {
           turn: turnFromRow(lapsed),
           leaseToken,
           recovered: true,
+          unheldSince: lapsed.lease_expires_at,
         };
       }
       const busy = await trx
@@ -173,7 +180,7 @@ export class TurnQueue {
         workerId: input.workerId,
         leaseToken,
       });
-      return { turn, leaseToken, recovered: false };
+      return { turn, leaseToken, recovered: false, unheldSince: null };
     });
   }
 
@@ -411,11 +418,24 @@ export class TurnQueue {
     return Boolean(row);
   }
 
-  /** Hand a turn back at once, for a replica to take over (a stopping process). */
-  async handBack(input: { turnId: string; leaseToken: string }): Promise<void> {
+  /**
+   * Hand a turn back at once, for a replica to take over (a stopping
+   * process). A claim that could hold nothing (its owner cannot act, its
+   * machine is not connected) says since when the turn was unheld before
+   * it: the turn is as unheld as it was, so claiming it again and again
+   * never keeps alive what ends for a turn nobody holds (ADR 0367).
+   */
+  async handBack(input: {
+    turnId: string;
+    leaseToken: string;
+    unheldSince?: Date | null;
+  }): Promise<void> {
     await this.db
       .updateTable("agent_turns")
-      .set({ lease_expires_at: sql`now()`, lease_owner: null })
+      .set({
+        lease_expires_at: input.unheldSince ?? sql`now()`,
+        lease_owner: null,
+      })
       .where("id", "=", input.turnId)
       .where("lease_token", "=", input.leaseToken)
       .execute();

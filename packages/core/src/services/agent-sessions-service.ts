@@ -1764,9 +1764,10 @@ export class AgentSessionsService {
    * settle here. All of it within `timeoutMs` (default 15 s): what is
    * still held then is handed back, never left for its lease to lapse.
    * `handBack: "all"` is for a host that starts again (a desktop
-   * restarting to update, ADR 0246): every turn is handed back, and the
-   * next process continues one whose runner went with this one, as after
-   * a crash (ADR 0198).
+   * restarting to update, ADR 0246): every turn is handed back at once,
+   * with no time served (nobody could take it meanwhile, and a restart
+   * never waits on work), and the next process continues one whose runner
+   * went with this one, as after a crash (ADR 0198).
    */
   async stopLocalTurns(
     input: {
@@ -1821,6 +1822,8 @@ export class AgentSessionsService {
             ? location.kind === "sandbox_process" &&
               remoteAllocations.has(location.allocationId)
             : remoteSessions.has(sessionId))),
+      // Only where another process can take a turn while this one stops.
+      serve: input.handBack !== "all",
       ...(input.serveUntil ? { serveUntil: input.serveUntil } : {}),
     });
     this.feed.close();
