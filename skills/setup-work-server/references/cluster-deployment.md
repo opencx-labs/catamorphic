@@ -264,13 +264,16 @@ machine cannot reserve) and no other will come, it fails at once and names
 the machine and each requirement it does not meet: `Environment 'review'
 cannot be placed: 'pr-12', the only machine online and open to this work,
 cannot run it: It asks for 57,344 MB of memory and this machine offers
-47,442 MB`. No other comes when one of those machines is the work's own
-(its chat key's or its person's machine), or when the server makes no
-machines. Where only shared machines are online and a machines hook may
-still make one that fits, the work waits, and its wait and its failure say
-why the machines online do not fit. Keep an Environment's
-`requirements.resources` within what its machine type offers a workspace,
-and leave out `storageMb` on machines that report no disk.
+47,442 MB`. With a machines hook, no other comes only when one of those
+machines is the one made for the chat's own key; a project's pool, a spare
+or a person's machine may be joined by one the plan sizes for the wait, so
+that work waits, and its wait and its failure say why the machines online
+do not fit. With no machines hook, no other comes when none of the enrolled
+machines could run it by its last offer, online or not. Keep an Environment's
+`requirements.resources` within what its machine type offers a workspace.
+`storageMb` is reserved on a machine that reports its disk, which every
+stock backend does from its first measurement; work that reserves storage
+waits for that first report on a machine that has just connected.
 
 Shared workers need sandbox isolation unless their host sets `trusted: true`.
 Only a machine for a single person can hold that person's harness sign-ins.
@@ -343,7 +346,7 @@ plan: compose(
 ```
 
 `replaceNeverEnrolled` replaces a machine that never connected once
-(`attempts`, default 1). When its replacement does not connect either, it is
+(`attempts`, default 1), whatever `minutes` is. When its replacement does not connect either, it is
 kept: a machine made the same way would fail the same way. Each machine's
 facts carry `replacedUnconnected`, the count a plan of your own reads.
 
@@ -449,7 +452,9 @@ their last save when capacity returns. The plan gets the loss facts and can keep
 A machine someone stopped on its platform is not lost: when the hook's
 `describe` reports it stopped and the plan wants it running, Work calls
 `start`, and it comes back with its disk and its chats' workspaces as after
-a reboot (ADR 0369). A hook with no `start` gets a notice saying so.
+a reboot (ADR 0369). A hook with no `start` gets a notice saying so. A machine whose `start`
+never answers is lost once it has been resuming for its loss limit and ten
+minutes more.
 
 A machine that was created and whose worker has not connected after five
 minutes gets a notice and one log line (ADR 0369), with what its platform
@@ -457,7 +462,8 @@ reports. The install script calls `POST /api/workers/hello` with the
 enrollment code before it installs anything, so the notice tells a machine
 with no route to the server's public URL (nothing arrived) from one whose
 install is slow or failed (the hello arrived). An install script of your own
-should make the same call; it always answers 204 and consumes nothing. Fix
+should make the same call; it always answers 204 and consumes nothing. The
+script uses `curl`, or `wget` where an image has only that. Fix
 the cause, then revoke the machine (`DELETE /_work/operator/workers/:name`)
 and the plan makes it again.
 A change of principals that would expose the previous owner's state
