@@ -284,7 +284,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
   async createSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
     // Begun before anything is made (ADR 0373): a label answered `none`
     // refuses it, and while it runs its labels answer `creating`.
-    const end = this.creations.begin(opts.labels);
+    const end = this.creations.begin({ labels: opts.labels });
     try {
       return await this.makeSandbox(opts);
     } finally {

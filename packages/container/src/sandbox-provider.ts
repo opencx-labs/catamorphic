@@ -791,7 +791,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
     // Begun before anything is made, an image build included (ADR 0373):
     // a label answered `none` refuses it, and while it runs its labels
     // answer `creating`.
-    const end = this.labelled.begin(opts.labels);
+    const end = this.labelled.begin({ labels: opts.labels });
     try {
       return await this.makeSandbox(opts);
     } finally {

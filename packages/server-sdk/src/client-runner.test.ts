@@ -4,6 +4,7 @@ import {
   REMOTE_OPERATION_MAX_BYTES,
   type RemoteOperation,
   RemoteOperationResultSchema,
+  RemoteOperationSchema,
   RemoteOperationTooLargeError,
   sealRemoteOperation,
 } from "@catamorphic/core";
@@ -427,6 +428,24 @@ function sealed(id: string, operation: RemoteOperation): Job {
 }
 
 describe("which sandboxes carry a label (ADR 0373)", () => {
+  it("is never asked about a label many sandboxes share", () => {
+    for (const key of ["projectId", "purpose", "workerNodeId", "fillFor"])
+      expect(
+        RemoteOperationSchema.safeParse({
+          kind: "sandbox.byLabel",
+          key,
+          value: "shared",
+        }).success,
+      ).toBe(false);
+    expect(
+      RemoteOperationSchema.safeParse({
+        kind: "sandbox.byLabel",
+        key: "allocationId",
+        value: "a-1",
+      }).success,
+    ).toBe(true);
+  });
+
   it("answers from its provider, and refuses a create delivered after it said none", async () => {
     const ledger = new SandboxLabelLedger();
     const made: string[] = [];
@@ -434,7 +453,7 @@ describe("which sandboxes carry a label (ADR 0373)", () => {
     const provider: SandboxProvider = {
       ...base,
       createSandbox: async (opts) => {
-        const end = ledger.begin(opts.labels);
+        const end = ledger.begin({ labels: opts.labels });
         try {
           made.push(opts.labels?.allocationId ?? "");
           return {

@@ -114,7 +114,7 @@ function machine(options: { answers?: boolean } = {}) {
     began?: () => void;
   } = {};
   const make = async (opts: CreateSandboxOpts) => {
-    const end = ledger.begin(opts.labels);
+    const end = ledger.begin({ labels: opts.labels });
     try {
       const { held, failing, began } = next;
       next.held = undefined;

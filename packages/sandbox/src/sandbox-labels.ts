@@ -9,9 +9,26 @@ export type SandboxesByLabel =
   | { kind: "creating" }
   | { kind: "none" };
 
-/** One label, as a create carries it and a lookup asks for it. */
+/**
+ * The only labels a machine is asked about and closes (ADR 0373): each
+ * names one sandbox's maker, never something many sandboxes share (a
+ * project, a purpose, a machine), which would refuse every create there.
+ */
+export const SANDBOX_LOOKUP_KEYS = [
+  "allocationId",
+  "allocationCreate",
+  "fill",
+] as const;
+
+export type SandboxLookupKey = (typeof SANDBOX_LOOKUP_KEYS)[number];
+
+export function isSandboxLookupKey(key: string): key is SandboxLookupKey {
+  return SANDBOX_LOOKUP_KEYS.some((known) => known === key);
+}
+
+/** One label, as a lookup asks for it. */
 export interface SandboxLabel {
-  key: string;
+  key: SandboxLookupKey;
   value: string;
 }
 
@@ -20,14 +37,15 @@ export interface SandboxLabel {
  * 0373), and only those: never a sandbox made for it by something else (a
  * cache fill's own sandbox is labelled `fillFor`).
  */
-export const ALLOCATION_LABEL = "allocationId";
+export const ALLOCATION_LABEL = "allocationId" satisfies SandboxLookupKey;
 
 /**
  * The label of one create attempt of an Allocation's sandbox (ADR 0373):
  * `<allocation id>/<attempt>`. An active Allocation whose create was lost
  * asks about that attempt alone, so closing it leaves the next attempt free.
  */
-export const ALLOCATION_CREATE_LABEL = "allocationCreate";
+export const ALLOCATION_CREATE_LABEL =
+  "allocationCreate" satisfies SandboxLookupKey;
 
 /** The value of {@link ALLOCATION_CREATE_LABEL} for one attempt. */
 export function allocationCreateLabel(args: {
@@ -39,7 +57,7 @@ export function allocationCreateLabel(args: {
 
 /** A create carried a label this machine already answered `none` for. */
 export class SandboxLabelClosedError extends Error {
-  constructor(label: SandboxLabel) {
+  constructor(label: { key: string; value: string }) {
     super(
       `This machine already said it holds no sandbox labelled ${label.key}=${label.value}; a create for it is refused`,
     );
@@ -55,7 +73,7 @@ export class SandboxLabelClosedError extends Error {
  */
 const CLOSED_FOR_MS = 24 * 60 * 60_000;
 
-function pairOf(label: SandboxLabel): string {
+function pairOf(label: { key: string; value: string }): string {
   return JSON.stringify([label.key, label.value]);
 }
 
@@ -77,20 +95,26 @@ export class SandboxLabelLedger {
   private readonly running = new Map<string, number>();
   private readonly closed = new Map<string, number>();
 
-  constructor(private readonly now: () => number = Date.now) {}
+  private readonly now: () => number;
+
+  constructor(args: { now?: () => number } = {}) {
+    this.now = args.now ?? Date.now;
+  }
 
   /**
    * A create with these labels starts. Throws
    * {@link SandboxLabelClosedError} when any was answered `none`; otherwise
    * answers the function that ends it, called once whatever the create did
-   * (after a failed create has removed what it made).
+   * (after a failed create has removed what it made). Only the labels a
+   * machine can be asked about are tracked.
    */
-  begin(labels: Readonly<Record<string, string>> | undefined): () => void {
+  begin(args: {
+    labels: Readonly<Record<string, string>> | undefined;
+  }): () => void {
     this.forget();
-    const entries = Object.entries(labels ?? {}).map(([key, value]) => ({
-      key,
-      value,
-    }));
+    const entries = Object.entries(args.labels ?? {})
+      .filter(([key]) => isSandboxLookupKey(key))
+      .map(([key, value]) => ({ key, value }));
     for (const label of entries)
       if (this.closed.has(pairOf(label)))
         throw new SandboxLabelClosedError(label);
@@ -119,6 +143,11 @@ export class SandboxLabelLedger {
     label: SandboxLabel;
     find: (label: SandboxLabel) => Promise<string[]>;
   }): Promise<SandboxesByLabel> {
+    // Typed callers cannot ask otherwise; a forwarded one is refused here.
+    if (!isSandboxLookupKey(args.label.key))
+      throw new Error(
+        `A machine is asked only about ${SANDBOX_LOOKUP_KEYS.join(", ")}`,
+      );
     this.forget();
     const pair = pairOf(args.label);
     if (this.running.has(pair)) return { kind: "creating" };

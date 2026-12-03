@@ -8,6 +8,7 @@ import {
   PROCESS_SIGNALS,
   redactUrlCredentials,
   SANDBOX_CAPABILITIES,
+  SANDBOX_LOOKUP_KEYS,
   SANDBOX_VOLUME_KEY_PATTERN,
   type SandboxCapability,
   type SandboxesByLabel,
@@ -224,7 +225,9 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
   // offer `sandboxes.byLabel`. Answering `none` closes the label there.
   z.object({
     kind: z.literal("sandbox.byLabel"),
-    key: z.string().min(1).max(100),
+    // Only a label naming one sandbox's maker: closing a shared one would
+    // refuse every create on the machine.
+    key: z.enum(SANDBOX_LOOKUP_KEYS),
     value: z.string().min(1).max(500),
   }),
   // Background processes (ADR 0174): short request/response operations; a
