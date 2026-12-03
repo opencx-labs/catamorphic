@@ -1,5 +1,6 @@
 import type { KeyObject } from "node:crypto";
 import {
+  assertReceiptCarried,
   OPERATION_NOT_OPENED_ERROR,
   openRemoteOperation,
   type RemoteOperation,
@@ -300,6 +301,13 @@ export function startClientRunner(args: {
       }
       if (operation.kind === "destroy")
         ownedSandboxes.delete(operation.sandboxId);
+      // An answer the queue would not carry is never sent (ADR 0366): the
+      // operation fails naming its kind and size, and its controller hears
+      // that instead of waiting out a receipt nobody could record.
+      assertReceiptCarried({
+        kind: operation.kind,
+        response: response ?? null,
+      });
       receipt = { jobId: job.id, response: response ?? null };
     } catch (error) {
       receipt = {

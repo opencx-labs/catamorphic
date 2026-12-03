@@ -659,6 +659,7 @@ export {
   RegistryItemSchema,
 } from "./services/registry-capability.js";
 export {
+  assertReceiptCarried,
   clientExecutor,
   EXECUTOR_RESTARTED_ERROR,
   ExecutorKeyMissingError,
@@ -669,6 +670,7 @@ export {
   OPERATION_NOT_OPENED_ERROR,
   OperationWakeups,
   openRemoteOperation,
+  REMOTE_OPERATION_MAX_BYTES,
   RETIRED_KEY_RETENTION_MS,
   type RemoteExecutorLease,
   RemoteExecutorLeaseLostError,
@@ -676,6 +678,7 @@ export {
   RemoteOperationQueue,
   RemoteOperationResultSchema,
   RemoteOperationSchema,
+  RemoteOperationTooLargeError,
   RemoteReceiptRefusedError,
   RemoteSandboxUnknownError,
   registerExecutorKey,

@@ -72,6 +72,7 @@ export {
   PROGRAM_READER_ID,
   PROJECT_GITIGNORE,
   ProjectManager,
+  type PublishedCommit,
 } from "./project-manager.js";
 export { RefMovedError } from "./ref-moved-error.js";
 export {
@@ -121,6 +122,9 @@ export {
   mirrorChangedFiles,
   moveCheckoutBase,
   parseWorkspaceRef,
+  SEED_PART_BYTES,
+  type SeedPack,
+  type SeedPackPart,
   seedPackInstallScript,
   seedPackParts,
   shellQuote,

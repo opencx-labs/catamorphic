@@ -364,6 +364,87 @@ export const RemoteOperationResultSchema = z.union([
 ]);
 
 /**
+ * The most one operation, or one receipt, may hold: its JSON in bytes,
+ * before it is sealed (ADR 0366). The queue is a table of rows, and a row is
+ * written, rewritten and deleted once per operation, so anything sized by a
+ * repository must arrive in parts or by another road (a checkout by Git, a
+ * cache archive by its own transfer). The largest thing that legitimately
+ * travels whole today is a preview's request or response body, 16 MiB, which
+ * is 21.4 MiB as base64 inside its description; a member's personal files
+ * are at most 16.7 MiB the same way, and a seed part or a save's chunk is
+ * 4 MiB. 24 MiB leaves room for the largest of those and refuses the rest.
+ */
+export const REMOTE_OPERATION_MAX_BYTES = 24 * 1024 * 1024;
+
+/**
+ * An operation, or the receipt of one, is larger than the queue carries
+ * ({@link REMOTE_OPERATION_MAX_BYTES}). Nothing was queued or recorded:
+ * the caller sends less at once.
+ */
+export class RemoteOperationTooLargeError extends Error {
+  readonly kind: string;
+  readonly bytes: number;
+  readonly what: "operation" | "receipt";
+
+  constructor(args: {
+    kind: string;
+    bytes: number;
+    what: "operation" | "receipt";
+  }) {
+    super(
+      `The ${args.what} of a '${args.kind}' operation is ${args.bytes} bytes; the queue carries at most ${REMOTE_OPERATION_MAX_BYTES} in one ${args.what}. Send it in parts.`,
+    );
+    this.name = "RemoteOperationTooLargeError";
+    this.kind = args.kind;
+    this.bytes = args.bytes;
+    this.what = args.what;
+  }
+
+  /** The error a receipt's text names, when an executor reported one. */
+  static from(text: string): RemoteOperationTooLargeError | undefined {
+    const match =
+      /The (operation|receipt) of a '([^']+)' operation is (\d+) bytes; the queue carries at most/.exec(
+        text,
+      );
+    const what = match?.[1];
+    const kind = match?.[2];
+    if ((what !== "operation" && what !== "receipt") || !kind) return undefined;
+    return new RemoteOperationTooLargeError({
+      kind,
+      bytes: Number(match?.[3]),
+      what,
+    });
+  }
+}
+
+/** A receipt's response as JSON, in bytes. */
+function receiptBytes(response: unknown): number {
+  return Buffer.byteLength(JSON.stringify(response ?? null));
+}
+
+/** Whether the queue carries a receipt's response. */
+function receiptCarried(response: unknown): boolean {
+  return receiptBytes(response) <= REMOTE_OPERATION_MAX_BYTES;
+}
+
+/**
+ * Refuse a receipt's response the queue would not carry: for an executor
+ * to ask before it sends one, and for the queue before it records one.
+ */
+export function assertReceiptCarried(args: {
+  kind: string;
+  response: unknown;
+}): void {
+  const bytes = receiptBytes(args.response);
+  if (bytes > REMOTE_OPERATION_MAX_BYTES)
+    throw new RemoteOperationTooLargeError({
+      kind: args.kind,
+      bytes,
+      what: "receipt",
+    });
+}
+
+/**
  * An operation as the queue stores and delivers it (ADR 0207): its kind in
  * the clear, everything else sealed to its executor's key. Postgres, its
  * log and its backups never see the operation itself.
@@ -386,17 +467,29 @@ function operationAad(args: {
   return JSON.stringify([args.operationId, args.executor, args.kind]);
 }
 
-/** Controller side: seal one operation to its executor's public key. */
+/**
+ * Controller side: seal one operation to its executor's public key. One
+ * larger than the queue carries is refused before anything is sealed
+ * ({@link RemoteOperationTooLargeError}).
+ */
 export function sealRemoteOperation(args: {
   operationId: string;
   executor: string;
   operation: RemoteOperation;
   publicKey: string;
 }): SealedRemoteOperation {
+  const plaintext = JSON.stringify(args.operation);
+  const bytes = Buffer.byteLength(plaintext);
+  if (bytes > REMOTE_OPERATION_MAX_BYTES)
+    throw new RemoteOperationTooLargeError({
+      kind: args.operation.kind,
+      bytes,
+      what: "operation",
+    });
   return {
     kind: args.operation.kind,
     sealed: sealOperation({
-      plaintext: JSON.stringify(args.operation),
+      plaintext,
       recipientPublicKey: args.publicKey,
       aad: operationAad({ ...args, kind: args.operation.kind }),
     }),
@@ -1087,6 +1180,14 @@ export class RemoteOperationQueue {
     if (!publicKey) throw new ExecutorKeyMissingError(args.label);
     // The id is chosen here, before the row exists: the seal is bound to it.
     const id = randomUUID();
+    // Refused here, before any row, when it is more than the queue carries
+    // (ADR 0366): the caller hears which operation and how large.
+    const sealed = sealRemoteOperation({
+      operationId: id,
+      executor: args.executor,
+      operation: args.operation,
+      publicKey,
+    });
     // Its answer is sealed to a key only this wait holds.
     const reply = generateExecutorKeyPair();
     await this.db
@@ -1096,14 +1197,7 @@ export class RemoteOperationQueue {
         executor: args.executor,
         lease_token: args.leaseToken,
         reply_key: reply.publicKey,
-        operation: toJson(
-          sealRemoteOperation({
-            operationId: id,
-            executor: args.executor,
-            operation: args.operation,
-            publicKey,
-          }),
-        ),
+        operation: toJson(sealed),
         expires_at: sql`now() + make_interval(secs => ${Math.ceil(timeoutMs / 1000)})`,
       })
       .execute();
@@ -1137,6 +1231,9 @@ export class RemoteOperationQueue {
               throw new OperationNotOpenedError();
             if (job.error === SANDBOX_UNKNOWN_ERROR)
               throw new RemoteSandboxUnknownError(args.label);
+            // Its answer was more than the queue carries (ADR 0366).
+            const tooLarge = RemoteOperationTooLargeError.from(job.error ?? "");
+            if (tooLarge) throw tooLarge;
             throw new Error(job.error ?? "Remote execution failed");
           }
           if (Date.now() - leaseCheckedAt >= LEASE_CHECK_MS) {
@@ -1297,7 +1394,10 @@ export class RemoteOperationQueue {
    * Executor side: record one operation's outcome and drop its payload, and
    * wake its controller if it waits in this process. An error is stored
    * without any URL's credentials (ADR 0207). Idempotent: a receipt retried
-   * after its response was lost succeeds.
+   * after its response was lost succeeds. A response larger than the queue
+   * carries is refused with {@link RemoteOperationTooLargeError} and nothing
+   * is recorded (ADR 0366): the executor reports the operation as failed
+   * instead, in those words, so its controller hears why.
    */
   async complete(
     args: RemoteExecutorLease & {
@@ -1306,6 +1406,19 @@ export class RemoteOperationQueue {
       error?: string;
     },
   ): Promise<void> {
+    if (args.error === undefined && !receiptCarried(args.response)) {
+      const row = await this.db
+        .selectFrom("remote_operations")
+        .select(sql<string | null>`operation->>'kind'`.as("kind"))
+        .where("id", "=", args.operationId)
+        .where("executor", "=", args.executor)
+        .where("lease_token", "=", args.leaseToken)
+        .executeTakeFirst();
+      assertReceiptCarried({
+        kind: row?.kind ?? "unknown",
+        response: args.response,
+      });
+    }
     const status = args.error === undefined ? "completed" : "failed";
     const error =
       args.error === undefined

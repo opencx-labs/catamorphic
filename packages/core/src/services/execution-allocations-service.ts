@@ -666,6 +666,38 @@ export class ExecutionAllocationsService {
       .executeTakeFirst();
     return row ? mapAllocation(row) : undefined;
   }
+
+  /**
+   * Release every Allocation a workload still holds (ADR 0366): what an
+   * attempt of a cache fill or a machine preparation left behind when its
+   * replica stopped, or when it ended without giving it back. A workload
+   * that has ended, or begins again, holds nothing. Answers what was
+   * released with the sandbox each named, which its machine's cleanup
+   * destroys. Safe to repeat.
+   */
+  async releaseRooted(args: {
+    tenantId: string;
+    rootWorkloadId: string;
+    reason?: AllocationReleaseReason;
+    transaction?: Transaction<DB>;
+  }): Promise<Array<{ id: string; sandboxProviderId: string | null }>> {
+    const rows = await (args.transaction ?? this.db)
+      .updateTable("execution_allocations")
+      .set({
+        status: "released",
+        released_at: new Date(),
+        release_reason: args.reason ?? "retired",
+      })
+      .where("tenant_id", "=", args.tenantId)
+      .where("root_workload_id", "=", args.rootWorkloadId)
+      .where("status", "in", ["active", "stopped"])
+      .returning(["id", "sandbox_provider_id"])
+      .execute();
+    return rows.map((row) => ({
+      id: row.id,
+      sandboxProviderId: row.sandbox_provider_id,
+    }));
+  }
 }
 
 function allocationStatus(value: string): ExecutionAllocationStatus {

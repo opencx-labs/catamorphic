@@ -276,7 +276,7 @@ export class MachinePreparationsService {
   }
 
   private async expire(): Promise<void> {
-    await this.deps.db
+    const expired = await this.deps.db
       .updateTable("machine_preparations")
       .set({
         status: "failed",
@@ -288,7 +288,15 @@ export class MachinePreparationsService {
       .where(
         sql<boolean>`queued_at < now() - make_interval(mins => ${QUEUE_LIMIT_MINUTES})`,
       )
+      .returning(["id", "tenant_id"])
       .execute();
+    // A preparation that ends waiting holds nothing (ADR 0366): what a run
+    // of it left before it went back to the queue goes with it.
+    for (const row of expired)
+      await this.deps.executionAllocations.releaseRooted({
+        tenantId: row.tenant_id,
+        rootWorkloadId: row.id,
+      });
   }
 
   /**
@@ -336,6 +344,14 @@ export class MachinePreparationsService {
       for (const row of due) {
         const refresh = row.status === "succeeded";
         if (!refresh && row.attempts >= MACHINE_PREPARATION_ATTEMPTS) {
+          // What its last run left on the machine goes too (ADR 0366): the
+          // machine's cleanup destroys a released Allocation's sandbox and
+          // gives its reservation back.
+          await this.deps.executionAllocations.releaseRooted({
+            tenantId: row.tenant_id,
+            rootWorkloadId: row.id,
+            transaction: trx,
+          });
           await trx
             .updateTable("machine_preparations")
             .set({
@@ -456,6 +472,18 @@ export class MachinePreparationsService {
         .execute();
     } finally {
       clearInterval(renew);
+      // However this run ended, an image step keeps nothing on its machine
+      // (ADR 0366): its sandbox was only made to bring the image there. A
+      // run whose claim moved leaves that to the run that took it.
+      if (!lost.signal.aborted)
+        await this.deps.executionAllocations
+          .releaseRooted({ tenantId: row.tenant_id, rootWorkloadId: row.id })
+          .catch((error: unknown) =>
+            console.warn(
+              `[catamorphic] Could not release what machine preparation ${row.id} held`,
+              error,
+            ),
+          );
     }
     await this.settle({ id: row.id }).catch(() => {});
   }
@@ -476,6 +504,12 @@ export class MachinePreparationsService {
       tenantId: row.tenant_id,
       projectId: row.project_id,
       environment: row.environment_name,
+    });
+    // A run an earlier replica left gives back what it holds before
+    // anything here can fail or wait (ADR 0366).
+    const earlier = await this.deps.executionAllocations.releaseRooted({
+      tenantId: row.tenant_id,
+      rootWorkloadId: row.id,
     });
     const commit = await this.deps.cacheFills.liveRevision({
       tenantId: row.tenant_id,
@@ -524,7 +558,11 @@ export class MachinePreparationsService {
     const image = admission.sandbox.image;
     // The machine's own image needs no preparing.
     if (!image) return { commit, caches };
-    await this.retireEarlier({ identity, row, machine });
+    // The sandbox an earlier run left; the machine's own cleanup destroys
+    // a released Allocation's sandbox too.
+    for (const { sandboxProviderId } of earlier)
+      if (sandboxProviderId)
+        await machine.destroySandbox(sandboxProviderId).catch(() => {});
     const policy = admissionPolicy({ admission, connections: [] });
     const allocation = await this.deps.executionAllocations
       .create({
@@ -601,31 +639,6 @@ export class MachinePreparationsService {
       await this.deps.executionAllocations
         .release({ identity, allocationId: allocation.id, reason: "retired" })
         .catch(() => {});
-    }
-  }
-
-  /** Release what an earlier run of this preparation left on its machine. */
-  private async retireEarlier(args: {
-    identity: Identity;
-    row: PreparationRow;
-    machine: { destroySandbox(id: string): Promise<void> };
-  }): Promise<void> {
-    const left = await this.deps.db
-      .selectFrom("execution_allocations")
-      .select(["id", "sandbox_provider_id"])
-      .where("root_workload_id", "=", args.row.id)
-      .where("status", "=", "active")
-      .execute();
-    for (const row of left) {
-      if (row.sandbox_provider_id)
-        await args.machine
-          .destroySandbox(row.sandbox_provider_id)
-          .catch(() => {});
-      await this.deps.executionAllocations.release({
-        identity: args.identity,
-        allocationId: row.id,
-        reason: "retired",
-      });
     }
   }
 

@@ -25,6 +25,11 @@ const encoder = new TextEncoder();
  * The remote holds that commit and its tree and nothing else, so the
  * token grants exactly what its holder is being handed, and it is revoked
  * when the checkout ends.
+ *
+ * A checkout may also name the project itself at a commit of its
+ * published `main` (ADR 0366): a cache fill's sandbox belongs to no
+ * session. It is served the same way, from a repository made for the
+ * request that borrows the project's origin and checks out no files.
  */
 
 /** How long a checkout may be fetched unless its issuer says otherwise. */
@@ -74,12 +79,17 @@ export class WorkspaceCheckoutsService {
     private readonly deps: { projectManager: ProjectManager },
   ) {}
 
-  /** Let one commit of a session's copy be fetched. */
+  /**
+   * Let one commit be fetched: of a session's copy, or, without a session,
+   * of the project's published `main` (ADR 0366). Which commits a project
+   * checkout may serve is decided when it is served, from the origin as it
+   * is then: one that `main` does not reach is refused.
+   */
   async issue(args: {
     tenantId: string;
     projectId: string;
     /** The session whose copy holds the commit (ADR 0322). */
-    sessionId: string;
+    sessionId?: string;
     commit: string;
     ttlSeconds?: number;
   }): Promise<IssuedCheckout> {
@@ -98,7 +108,7 @@ export class WorkspaceCheckoutsService {
       .values({
         tenant_id: args.tenantId,
         project_id: args.projectId,
-        session_id: args.sessionId,
+        session_id: args.sessionId ?? null,
         commit_sha: args.commit,
         token_hash: hashBearer(token),
         expires_at: sql<Date>`now() + make_interval(secs => ${ttl})`,
@@ -149,11 +159,19 @@ export class WorkspaceCheckoutsService {
     if (!token || !checkout) throw new CheckoutRefusal(403, ENDED);
     if (request.operation === "upload-pack" && !request.body)
       throw new CheckoutRefusal(400, "A request body is required");
-    const repo = await this.deps.projectManager.openSession({
-      tenantId: checkout.tenant_id,
-      projectId: checkout.project_id,
-      sessionId: checkout.session_id,
-    });
+    // A session's copy, or for a project's checkout a repository that
+    // only borrows its origin: nothing is checked out to serve a commit.
+    const repo = checkout.session_id
+      ? await this.deps.projectManager.openSession({
+          tenantId: checkout.tenant_id,
+          projectId: checkout.project_id,
+          sessionId: checkout.session_id,
+        })
+      : await this.deps.projectManager.openPublishedCommit({
+          tenantId: checkout.tenant_id,
+          projectId: checkout.project_id,
+          commit: checkout.commit_sha,
+        });
     const source = await openCheckoutSource({
       repoPath: repo.repoPath,
       commit: checkout.commit_sha,
