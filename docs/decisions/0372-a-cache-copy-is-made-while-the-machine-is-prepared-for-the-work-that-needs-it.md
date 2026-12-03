@@ -78,9 +78,10 @@ the live revision again, on its 8-hour cycle (ADR 0360).
 
 **The attempt records it (ADR 0354).** A `cache.fill` phase per cache made
 or waited for, with `cache` and `outcome`: `restored`, `filled`, `joined`,
-`failed`, `no-room` or `waited-out`. A session of a shared workspace waits
-for its maker the usual 10 minutes plus the fill timeouts the Environment
-declares at the live revision.
+`failed`, `no-room` or `waited-out`. A turn that waits for another
+session changing a shared workspace (its setup claim, ADR 0324, and the
+claim that makes its sandbox, ADR 0322) waits as long as before plus the
+fill timeouts the Environment declares at the live revision.
 
 **A machine preparation makes its caches the same way** under its own
 Allocation, then makes its image's sandbox. It succeeds when every cache
