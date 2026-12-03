@@ -59,6 +59,19 @@ const WorkerName = z
   .regex(/^[a-z0-9][a-z0-9-]{0,62}$/, "Use lowercase letters, digits, dashes");
 
 /** What a worker reports about itself when it connects. */
+const KNOWN_WORKER_CAPABILITIES: readonly string[] = [
+  ...Object.values(SANDBOX_CAPABILITIES),
+  ...Object.values(MACHINE_CAPABILITIES),
+];
+const SIGN_IN_CAPABILITY = /^sign-in:(claude-code|codex):\S{1,255}$/;
+
+function isKnownWorkerCapability(capability: string): boolean {
+  return (
+    KNOWN_WORKER_CAPABILITIES.includes(capability) ||
+    SIGN_IN_CAPABILITY.test(capability)
+  );
+}
+
 export const WorkerOfferSchema = z.strictObject({
   isolation: z.enum(["process", "sandbox"]),
   resourceLimits: z
@@ -72,21 +85,15 @@ export const WorkerOfferSchema = z.strictObject({
    * containers, an enforced egress policy.
    */
   capabilities: z
-    .array(
-      z.union([
-        // What its sandboxes can be given (ADR 0176) and what the machine
-        // offers beside its provider (ADR 0184), named by the same
-        // constants the providers list, so a new one is never refused.
-        z.enum([
-          ...Object.values(SANDBOX_CAPABILITIES),
-          ...Object.values(MACHINE_CAPABILITIES),
-        ]),
-        // A member signed in to a harness on it: the fact, never the value.
-        z.string().regex(/^sign-in:(claude-code|codex):\S{1,255}$/),
-      ]),
-    )
+    .array(z.string().max(300))
     .max(10_000)
-    .default([]),
+    .default([])
+    // What its sandboxes can be given (ADR 0176), what the machine offers
+    // beside its provider (ADR 0184), and a member signed in to a harness
+    // on it (the fact, never the value). One this release does not know is
+    // dropped, never refused (ADR 0373): a worker newer than its control
+    // plane still connects, offering what the control plane understands.
+    .transform((offered) => offered.filter(isKnownWorkerCapability)),
   capacity: z.strictObject({
     workspaces: z.number().int().positive().max(1_000),
     cpuMillis: z.number().int().positive().optional(),
