@@ -1004,9 +1004,10 @@ export async function refreshPublished(input: {
     projectId: input.projectId,
     remoteBranch: branch,
   });
-  return fetched.sha
-    ? input.repo.resolveRef(publishedRef(branch)).catch(() => null)
-    : null;
+  // The fetch just wrote the tracking ref, so a failure to read it back is
+  // a failure, never "no such branch": only an origin without the branch
+  // answers null.
+  return fetched.sha ? input.repo.resolveRef(publishedRef(branch)) : null;
 }
 
 /**

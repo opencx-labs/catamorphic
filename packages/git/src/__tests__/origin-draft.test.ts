@@ -25,6 +25,7 @@ import {
   ProjectManager,
   RefMovedError,
   type RemoteBackend,
+  refreshPublished,
 } from "../index.js";
 import { nativeGit, nativeGitBytes } from "../native-git.js";
 import {
@@ -759,6 +760,49 @@ for (const [label, makeOrigin] of [
       expect(
         await (await published()).readFilesAtRef(absent, { prefix: "docs/" }),
       ).toEqual({});
+    });
+
+    it("throws a published branch it could not read back in a checkout, and answers null only for one the origin lacks", async () => {
+      const checkout = await manager.open(TENANT, PROJECT);
+      try {
+        const main = await refreshPublished({
+          repo: checkout,
+          remote: origin,
+          tenantId: TENANT,
+          projectId: PROJECT,
+        });
+        expect(main).toMatch(/^[0-9a-f]{40}$/);
+        expect(
+          await refreshPublished({
+            repo: checkout,
+            remote: origin,
+            tenantId: TENANT,
+            projectId: PROJECT,
+            branch: "no-such-branch",
+          }),
+        ).toBeNull();
+        // The checkout as it is when Git cannot answer for it.
+        const failing = new Proxy(checkout, {
+          get(repo, key) {
+            if (key === "resolveRef")
+              return async () => {
+                throw new Error("Git did not answer");
+              };
+            const value = Reflect.get(repo, key, repo);
+            return typeof value === "function" ? value.bind(repo) : value;
+          },
+        });
+        await expect(
+          refreshPublished({
+            repo: failing,
+            remote: origin,
+            tenantId: TENANT,
+            projectId: PROJECT,
+          }),
+        ).rejects.toThrow("Git did not answer");
+      } finally {
+        await checkout.dispose();
+      }
     });
 
     it("accepts a publish base only from the published history", async () => {

@@ -989,6 +989,33 @@ describe("an origin in an object store (ADR 0356)", () => {
     }
   });
 
+  it("never makes its cache again because the cache could not be looked at", async () => {
+    const { large } = await mixedHistory();
+    const reader = backend("reader");
+    const read = () =>
+      reader.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+    await read();
+    const folder = path.join(directory, "reader", TENANT, PROJECT);
+    const generations = async () =>
+      (await fs.readdir(folder)).filter((name) => name.endsWith(".git"));
+    const held = await generations();
+    expect(held).toHaveLength(1);
+    // What names the cache's repository can no longer be read: a link to
+    // itself, which fails for any reader.
+    const current = path.join(folder, "current");
+    const named = await fs.readFile(current, "utf8");
+    await fs.rm(current);
+    await fs.symlink("current", current);
+    // Before: the failed read was taken for "no cache", a new one was made
+    // and the one that held the history was deleted.
+    await expect(read()).rejects.toMatchObject({ code: "ELOOP" });
+    expect(await generations()).toEqual(held);
+    await fs.rm(current);
+    await fs.writeFile(current, named);
+    expect((await read()).type).toBe("commit");
+    expect(await generations()).toEqual(held);
+  });
+
   it("brings a pack again when its file is gone, though its mark says it arrived", async () => {
     const { large } = await mixedHistory();
     const reader = backend("reader");

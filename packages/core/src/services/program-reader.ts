@@ -232,9 +232,18 @@ export async function readProgramFile(
     const files = await repo.readFilesAtRef(ref, { prefix: path });
     return files[path] ?? null;
   }
-  try {
-    return await repo.readFile(path);
-  } catch {
-    return null;
-  }
+  // Only "no file there" is absence. A read that fails is thrown, so a
+  // manifest that could not be read is never taken for a project without
+  // one, which would run on the default Environment policy.
+  return repo.readFile(path).catch((error: unknown) => {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" ||
+        error.code === "ENOTDIR" ||
+        error.code === "EISDIR")
+    )
+      return null;
+    throw error;
+  });
 }

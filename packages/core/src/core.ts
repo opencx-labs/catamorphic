@@ -1594,11 +1594,12 @@ export class CatamorphicCore {
       publishedHead: async ({ tenantId, projectId }) => {
         const remote = this.projectManager.remoteBackend;
         if (!remote) return null;
-        return remote
-          .withOrigin(tenantId, projectId, (origin) =>
-            origin.resolveRef("refs/heads/main"),
-          )
-          .catch(() => null);
+        // An origin without `main` answers null itself. A read that fails
+        // is thrown: taken for "no main", the revision would be dropped
+        // without a word and no automation would follow it.
+        return remote.withOrigin(tenantId, projectId, (origin) =>
+          origin.resolveRef("refs/heads/main"),
+        );
       },
       notifications: this.notifications,
       automationManagers: (input) => this.automationManagers(input),
