@@ -20,11 +20,11 @@ import type {
 } from "@catamorphic/sandbox";
 import {
   accessTier,
-  awaitsSignIn,
   closestUnfit,
   describeDisk,
   diskBudgetMb,
   MACHINE_CAPABILITIES,
+  notYet,
   placementOrder,
   poolMatches,
   servesOnlyThisOwner,
@@ -119,7 +119,11 @@ export async function registerWorkMachine(args: {
       "network.egress",
       ...(args.sandboxProvider.capabilities ?? []),
       ...(args.capabilities ?? []),
-      ...(firstDisk ? [MACHINE_CAPABILITIES.disk] : []),
+      ...(firstDisk
+        ? [MACHINE_CAPABILITIES.disk]
+        : args.disk
+          ? [MACHINE_CAPABILITIES.diskPending]
+          : []),
       ...signIns,
     ],
     resources: {
@@ -248,15 +252,16 @@ export async function registerWorkMachine(args: {
             : []),
         ];
         // Open to the work now: online and taking work (or holding the
-        // Allocation asked about). It takes this work where it also has
-        // its owner's sign-in, when the work runs on one (ADR 0199).
+        // Allocation asked about). It takes this work unless it lacks
+        // something that comes by itself: its owner's sign-in, where the
+        // work runs on one (ADR 0199), or its first disk report.
         const open =
           node.available &&
           (!policy || policy.accepting || holdsAllocation(node.id));
         const takes =
           open &&
           reasons.length === 0 &&
-          !awaitsSignIn(node.descriptor, requirements);
+          !notYet(node.descriptor, requirements);
         return [{ ...entry, tier, reasons, open, takes }];
       });
       // Among machines as narrow as each other, one prepared for the

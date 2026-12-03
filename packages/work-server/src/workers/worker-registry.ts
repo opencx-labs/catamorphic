@@ -910,10 +910,17 @@ export class WorkWorkerRegistry {
       capabilities: [
         "network.egress",
         ...args.offer.capabilities.filter(
-          (capability) => capability !== MACHINE_CAPABILITIES.disk,
+          (capability) =>
+            capability !== MACHINE_CAPABILITIES.disk &&
+            capability !== MACHINE_CAPABILITIES.diskPending,
         ),
-        // It reports its disk, so admission reserves storage here (ADR 0336).
-        ...(args.offer.disk ? [MACHINE_CAPABILITIES.disk] : []),
+        // It reports its disk, so admission reserves storage here (ADR
+        // 0336); or it will, with its first measurement (ADR 0369).
+        ...(args.offer.disk
+          ? [MACHINE_CAPABILITIES.disk]
+          : args.offer.capabilities.includes(MACHINE_CAPABILITIES.diskPending)
+            ? [MACHINE_CAPABILITIES.diskPending]
+            : []),
       ],
       resources: {
         ...(args.offer.capacity.cpuMillis

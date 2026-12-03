@@ -253,7 +253,13 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
       capabilities: [
         ...offeredCapabilities(provider.capabilities),
         ...execution.machineCapabilities,
-        ...(disk ? [MACHINE_CAPABILITIES.disk] : []),
+        // It measures its disk: said even before the first measurement,
+        // so work that reserves storage waits for it (ADR 0369).
+        ...(disk
+          ? [MACHINE_CAPABILITIES.disk]
+          : provider.disk
+            ? [MACHINE_CAPABILITIES.diskPending]
+            : []),
         ...signInCapabilities(execution.signInRoot),
       ],
       capacity: execution.capacity,

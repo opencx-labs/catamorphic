@@ -230,7 +230,14 @@ export class MicrosandboxSandboxProvider implements SandboxProvider {
         prune: (args) => this.pruneVolumes(args),
         removeAll: (args) => this.removeAllVolumes(args),
       };
-    if (stateDirectory) this.disk = { paths: async () => [stateDirectory] };
+    if (stateDirectory)
+      this.disk = {
+        paths: async () => {
+          // There from a machine's first measurement (ADR 0369).
+          fs.mkdirSync(stateDirectory, { recursive: true });
+          return [stateDirectory];
+        },
+      };
     // No `network.setup` (ADR 0257): a VM's network policy is fixed when
     // it is created.
     this.capabilities = [

@@ -8,6 +8,7 @@ import { LocalProcessSandboxProvider } from "@catamorphic/local-process";
 import {
   type EnvironmentBinding,
   type EnvironmentRequirements,
+  MACHINE_CAPABILITIES,
   signInCapability,
 } from "@catamorphic/sandbox";
 import pg from "pg";
@@ -446,6 +447,73 @@ describe.skipIf(!db)("placement says why (ADR 0369)", () => {
     ).toMatchObject({
       kind: "incompatible",
       unfit: { machine: { id: "worker.only-small" }, machines: 1 },
+    });
+  });
+
+  it("waits for a machine's first disk report rather than calling it unable to reserve storage", async () => {
+    if (!db) throw new Error("not set up");
+    const made = await server({ machinesOnDemand: true });
+    const key = { project: projectId, key: "pr-disk" };
+    // It connected before its first measurement: it says it measures.
+    await made.worker({
+      name: "pr-disk",
+      lane: "storage",
+      for: [key],
+      capabilities: [MACHINE_CAPABILITIES.diskPending],
+    });
+    const asks: EnvironmentRequirements = {
+      workload: "agent",
+      resources: { memoryMb: 32_768, storageMb: 81_920 },
+    };
+    const place = () =>
+      made.place({ lane: "storage", chatKey: key.key, requirements: asks });
+    // The chat's own machine, online, and not "never": its report comes.
+    expect(await place()).toEqual({ kind: "absent" });
+    const lease = leases.get("pr-disk");
+    if (!lease) throw new Error("not registered");
+    const GIB = 1024 ** 3;
+    await new WorkerNodesService(db).reportDisk({
+      lease,
+      disk: {
+        path: "/var/lib/work",
+        totalBytes: 200 * GIB,
+        freeBytes: 180 * GIB,
+        floorBytes: 10 * GIB,
+        criticalBytes: GIB,
+        measuredAt: new Date().toISOString(),
+      },
+    });
+    // Reported: it reserves storage from then on, with no reconnect.
+    expect(await place()).toMatchObject({
+      kind: "placed",
+      binding: {
+        workerNodeId: "worker.pr-disk",
+        descriptor: {
+          capabilities: expect.arrayContaining([MACHINE_CAPABILITIES.disk]),
+          resources: { storageMb: 190 * 1024 },
+        },
+      },
+    });
+    // A machine that measures no disk at all can never reserve storage.
+    await made.worker({
+      name: "pr-nodisk",
+      lane: "storage",
+      for: [{ project: projectId, key: "pr-nodisk" }],
+    });
+    expect(
+      await made.place({
+        lane: "storage",
+        chatKey: "pr-nodisk",
+        requirements: asks,
+      }),
+    ).toMatchObject({
+      kind: "incompatible",
+      unfit: {
+        machine: { id: "worker.pr-nodisk" },
+        reasons: [
+          "It asks for 81,920 MB of storage, which this machine can neither limit nor reserve (it reports no disk)",
+        ],
+      },
     });
   });
 
