@@ -13,7 +13,11 @@ import {
   objectHeader,
   writeWrappedObject,
 } from "./git-objects.js";
-import { addBoundary } from "./history-boundary.js";
+import {
+  addBoundary,
+  readBoundary,
+  removeBoundary,
+} from "./history-boundary.js";
 import {
   gitErrorText,
   initManagedRepository,
@@ -175,7 +179,9 @@ async function withCacheLock<T>(
  * objects. The cache writes those of the commits it installs into its own
  * `shallow` file before it places them, so Git here never finds a commit
  * whose parents are missing without knowing they were never copied, and a
- * repository that borrows from the cache learns the same from that file.
+ * repository that borrows from the cache learns the same from that file. A
+ * commit listed there whose mark the store no longer has had its parents
+ * stored since: gathering through it brings them, and the line goes.
  */
 export class ObjectOriginCache {
   private readonly store: ObjectStore;
@@ -316,7 +322,12 @@ export class ObjectOriginCache {
     // left behind goes first.
     const present = await this.exists();
     if (present) await this.sweepScratch(present);
-    if (await this.has(commit)) return;
+    if (
+      present &&
+      (await this.has(commit)) &&
+      !(await this.reopened({ directory: present, commit }))
+    )
+      return;
     const directory = await this.ensure();
     await withCacheLock(directory, async () => {
       await this.materializeLocked({
@@ -509,6 +520,39 @@ export class ObjectOriginCache {
     await fs.writeFile(path.join(folder, input.id), `${input.pack}\n`);
   }
 
+  /**
+   * Whether `commit`, which this cache holds and records as where a
+   * history ends, has had its parents stored since (ADR 0371): its mark is
+   * gone from the store, so this cache gathers them and stops ending the
+   * history there. One look at the store, and only for a commit this
+   * cache lists.
+   */
+  private async reopened(input: {
+    directory: string;
+    commit: string;
+  }): Promise<boolean> {
+    const cut = await readBoundary(path.join(input.directory, "shallow"));
+    return (
+      cut.has(input.commit) &&
+      !(await this.store.has(this.boundaryKey(input.commit)))
+    );
+  }
+
+  /** The parents a commit this cache holds names, whatever its `shallow` says. */
+  private async namedParents(input: {
+    directory: string;
+    commit: string;
+  }): Promise<string[]> {
+    const object = await objectContent({
+      gitdir: input.directory,
+      name: input.commit,
+    });
+    if (object?.type !== "commit") return [];
+    return parseCommit(object.data).parents.filter((oid) =>
+      OBJECT_ID.test(oid),
+    );
+  }
+
   private async materializeLocked(input: {
     directory: string;
     commit: string;
@@ -517,7 +561,19 @@ export class ObjectOriginCache {
     const { directory, commit } = input;
     const held = async (oid: string) =>
       (await objectHeader({ gitdir: directory, name: oid })) !== null;
-    if (await held(commit)) return;
+    /** Held commits this cache ended a history at, whose parents are stored now. */
+    const reopened: string[] = [];
+    /**
+     * What a held object leads the walk to: nothing, unless it is a
+     * commit whose history this cache ended and the store no longer does.
+     */
+    const beyond = async (oid: string): Promise<string[]> => {
+      if (!(await this.reopened({ directory, commit: oid }))) return [];
+      reopened.push(oid);
+      return this.namedParents({ directory, commit: oid });
+    };
+    if ((await held(commit)) && !(await this.reopened({ directory, commit })))
+      return;
     const scratch = await fs.mkdtemp(path.join(directory, "incoming-"));
     try {
       await initManagedRepository({ path: scratch, bare: true });
@@ -533,7 +589,7 @@ export class ObjectOriginCache {
           frontier,
           OBJECT_CONCURRENCY,
           async (oid) => {
-            if (await held(oid)) return [];
+            if (await held(oid)) return beyond(oid);
             const stored = await this.store.get(this.objectKey(oid));
             if (!stored) {
               // Not a single object: it is in a pack this machine lacks.
@@ -542,7 +598,7 @@ export class ObjectOriginCache {
                 installing: input.installing,
               });
               await refreshed;
-              if (await held(oid)) return [];
+              if (await held(oid)) return beyond(oid);
               throw new Error(
                 `The project's origin store is missing object ${oid}, which ${commit.slice(0, 12)} needs`,
               );
@@ -578,7 +634,11 @@ export class ObjectOriginCache {
           frontier.push(oid);
         }
       }
-      if (fetched.length === 0) return;
+      const file = path.join(directory, "shallow");
+      if (fetched.length === 0) {
+        await removeBoundary({ file, commits: reopened });
+        return;
+      }
       // One pack, placed whole: an object is never here without what it
       // reaches, whatever stops this part way.
       const pack = await writePack({
@@ -589,6 +649,8 @@ export class ObjectOriginCache {
       });
       await this.endHistoryAt(directory, ends);
       await placePack({ directory, pack });
+      // Their parents are here now, with what they reach.
+      await removeBoundary({ file, commits: reopened });
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });
     }

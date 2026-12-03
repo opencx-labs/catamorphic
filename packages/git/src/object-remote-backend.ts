@@ -17,6 +17,7 @@ import { boundaryFileBeside, readBoundary } from "./history-boundary.js";
 import {
   borrowObjects,
   gitErrorText,
+  heldParents,
   nativeGit,
   nativeGitLines,
   objectsDirectory,
@@ -254,7 +255,8 @@ export class ObjectRemoteBackend implements RemoteBackend {
  * - `refs/heads/<branch>`: the 40-char commit SHA as the body.
  * - `shallow/<sha>`: a commit recorded without its parents (ADR 0371).
  *   Written before the commit's objects, so whoever can read the commit
- *   can read that its history ends there.
+ *   can read that its history ends there. Deleted only once the commit's
+ *   parents are stored, when a copy that holds them sends them.
  * - `followed/<sha>` and `history/<sha>`: the commits `main` stood on
  *   while it followed a code host. Looked up by id; no listing of refs
  *   reads them, however many there come to be.
@@ -501,51 +503,36 @@ export class ObjectOriginRepo implements OriginRepo {
           moving && (await held(moving))
             ? null
             : await this.resolveRef("refs/heads/main");
-        if (main === input.commit) return;
         const bases = [moving, main].filter(
           (sha): sha is string => sha !== null,
         );
         for (const sha of [...bases])
           if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
-        const boundary = await this.recordBoundary({
+        // A commit first stored here as a snapshot that arrives now with
+        // its parents stops being one, before anything above it is stored.
+        const cured = await this.cureBoundaries({
           repoPath: input.repoPath,
           commit: input.commit,
           bases,
         }).catch((error: unknown) => {
           throw new Error(
-            `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+            `Could not store the history of ${input.commit.slice(0, 12)}: ${gitErrorText(error)}`,
           );
         });
-        // A commit that ends the arriving history and that this origin
-        // already holds with its parents is a base too: it is left out of
-        // what is stored, and a pack built on it says so, so whoever
-        // installs the pack gathers that commit's own history first. Sent
-        // again, it would sit in the pack without its parents and without
-        // a mark.
-        bases.push(...boundary.held);
-        const range = { repoPath: input.repoPath, commit: input.commit, bases };
-        const shallow = boundary.recorded;
-        const objects: string[] = [];
-        try {
-          for await (const line of newObjects(range)) {
-            objects.push(line.slice(0, 40));
-            if (objects.length > SINGLE_OBJECTS_MAX) break;
-          }
-        } catch (error) {
-          throw new Error(
-            `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
-          );
-        }
-        if (objects.length === 0) return;
-        if (
-          objects.length <= SINGLE_OBJECTS_MAX &&
-          (await this.storeSingly({ repoPath: input.repoPath, objects }))
-        ) {
-          span.setAttribute("catamorphic.git.objects", objects.length);
-          return;
-        }
-        const { bytes } = await this.cache.uploadPack({ ...range, shallow });
-        span.setAttribute("catamorphic.git.pack_bytes", bytes);
+        if (cured.length > 0)
+          span.setAttribute("catamorphic.git.cured", cured.length);
+        if (main === input.commit) return;
+        const stored = await this.storeRange({
+          repoPath: input.repoPath,
+          commit: input.commit,
+          // A commit just made ordinary is stored with its history: what
+          // stands on it is stored on it, as on any base.
+          bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
+        });
+        if (stored.objects > 0)
+          span.setAttribute("catamorphic.git.objects", stored.objects);
+        if (stored.packBytes === undefined) return;
+        span.setAttribute("catamorphic.git.pack_bytes", stored.packBytes);
         if (input.ref === "refs/heads/main")
           await this.storeProgramSingly(input).catch((error: unknown) =>
             console.warn(
@@ -555,6 +542,118 @@ export class ObjectOriginRepo implements OriginRepo {
           );
       },
     );
+  }
+
+  /**
+   * Store `commit` and what it reaches from the repository at `repoPath`,
+   * leaving out what `bases` reach there: marks first, then a few objects
+   * one by one, or one pack. Answers how many objects it found to store,
+   * and the pack's size when it stored one.
+   */
+  private async storeRange(input: {
+    repoPath: string;
+    commit: string;
+    bases: readonly string[];
+  }): Promise<{ objects: number; packBytes?: number }> {
+    const bases = [...input.bases];
+    const boundary = await this.recordBoundary({
+      repoPath: input.repoPath,
+      commit: input.commit,
+      bases,
+    }).catch((error: unknown) => {
+      throw new Error(
+        `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+      );
+    });
+    // A commit that ends the arriving history and that this origin
+    // already holds, with its parents or as a snapshot, is a base too: it is left out of
+    // what is stored, and a pack built on it says so, so whoever
+    // installs the pack gathers that commit's own history first. Sent
+    // again, it would sit in the pack without its parents and without
+    // a mark.
+    bases.push(...boundary.held);
+    const range = { repoPath: input.repoPath, commit: input.commit, bases };
+    const shallow = boundary.recorded;
+    const objects: string[] = [];
+    try {
+      for await (const line of newObjects(range)) {
+        objects.push(line.slice(0, 40));
+        if (objects.length > SINGLE_OBJECTS_MAX) break;
+      }
+    } catch (error) {
+      throw new Error(
+        `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+      );
+    }
+    if (objects.length === 0) return { objects: 0 };
+    if (
+      objects.length <= SINGLE_OBJECTS_MAX &&
+      (await this.storeSingly({ repoPath: input.repoPath, objects }))
+    )
+      return { objects: objects.length };
+    const { bytes } = await this.cache.uploadPack({ ...range, shallow });
+    return { objects: objects.length, packBytes: bytes };
+  }
+
+  /**
+   * Make ordinary the commits this origin stored as snapshots (with a
+   * mark) that arrive now from a repository holding them with their
+   * parents (ADR 0371): a pull request's head a reviewing chat stored
+   * before its author's checkpoint arrived, or a `main` that followed a
+   * chat's commit. Each one's parents are stored first, as their own
+   * range, and only then does its mark go: a stop in between leaves the
+   * mark, and the objects already stored unreached and harmless. Asked
+   * only when the sending repository ends a history somewhere: one mark
+   * looked up per arriving commit and per base. Returns the commits made
+   * ordinary.
+   */
+  private async cureBoundaries(input: {
+    repoPath: string;
+    commit: string;
+    bases: readonly string[];
+  }): Promise<string[]> {
+    const ends = await readBoundary(
+      boundaryFileBeside(await objectsDirectory(input.repoPath)),
+    );
+    if (ends.size === 0) return [];
+    const arriving: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: ["rev-list", input.commit, "--not", ...input.bases],
+    })) {
+      const commit = line.trim();
+      if (!ends.has(commit)) arriving.push(commit);
+    }
+    // A base may be the commit (`main` taken from a chat by the code
+    // host). Oldest first: a deeper one is whole before one on top of it.
+    const marked: string[] = [];
+    for (const commit of [
+      ...input.bases.filter((sha) => !ends.has(sha)),
+      ...arriving.reverse(),
+    ])
+      if (await this.isBoundary(commit)) marked.push(commit);
+    if (marked.length === 0) return [];
+    const parents = await heldParents({
+      repoPath: input.repoPath,
+      commits: marked,
+    });
+    // What the walk to each one's parents may leave out: the bases that
+    // stay as they are, and what is already made ordinary.
+    const bases = input.bases.filter((sha) => !parents.has(sha));
+    const cured: string[] = [];
+    for (const commit of marked) {
+      const of = parents.get(commit);
+      if (!of) continue;
+      for (const parent of of)
+        await this.storeRange({
+          repoPath: input.repoPath,
+          commit: parent,
+          bases: [...bases, ...cured],
+        });
+      await this.store.delete(this.cache.boundaryKey(commit));
+      cured.push(commit);
+    }
+    return cured;
   }
 
   /**
@@ -605,8 +704,9 @@ export class ObjectOriginRepo implements OriginRepo {
    * the repository they come from, before any of their objects. A commit
    * this origin already holds keeps the history it was stored with: it is
    * never cut afterwards (another chat's commits may stand on it). Returns
-   * the arriving commits that are boundary commits here (`recorded`), and
-   * those this origin holds with their parents (`held`).
+   * the arriving commits that are boundary commits here and not yet stored
+   * (`recorded`), and those this origin already holds, with their parents
+   * or as a snapshot (`held`).
    */
   private async recordBoundary(input: {
     repoPath: string;
@@ -626,7 +726,10 @@ export class ObjectOriginRepo implements OriginRepo {
     const recorded: string[] = [];
     const held: string[] = [];
     for (const commit of arriving) {
-      if (await this.isBoundary(commit)) recorded.push(commit);
+      // A snapshot already stored is held as it was stored: a commit found
+      // in the store is there with everything it reaches.
+      if (await this.isBoundary(commit))
+        ((await this.hasObject(commit)) ? held : recorded).push(commit);
       else if (await this.hasObject(commit)) held.push(commit);
       else {
         await this.store.put(

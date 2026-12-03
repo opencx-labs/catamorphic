@@ -651,6 +651,48 @@ export async function learnBorrowedBoundary(opts: {
     }).catch(() => {});
 }
 
+/**
+ * The parents of each of `commits` that the repository at `repoPath` holds
+ * with its history (ADR 0371): the commit is there, its history does not
+ * end at it, and every parent is there too. A commit that falls short of
+ * any of that, or has no parents, is not in the answer.
+ */
+export async function heldParents(opts: {
+  repoPath: string;
+  commits: readonly string[];
+}): Promise<Map<string, string[]>> {
+  const held = new Map<string, string[]>();
+  if (opts.commits.length === 0) return held;
+  const ends = await readBoundary(
+    boundaryFileBeside(await objectsDirectory(opts.repoPath)),
+  );
+  const present = (id: string) =>
+    nativeGit(opts.repoPath, ["cat-file", "-e", `${id}^{commit}`]).then(
+      () => true,
+      () => false,
+    );
+  for (const commit of opts.commits) {
+    if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(commit) || ends.has(commit))
+      continue;
+    if (!(await present(commit))) continue;
+    const [, ...parents] = (
+      await nativeGit(opts.repoPath, [
+        "rev-list",
+        "--parents",
+        "--no-walk",
+        commit,
+      ])
+    )
+      .trim()
+      .split(" ");
+    if (parents.length === 0) continue;
+    let all = true;
+    for (const parent of parents) if (!(await present(parent))) all = false;
+    if (all) held.set(commit, parents);
+  }
+  return held;
+}
+
 /** The object folders a repository borrows from, as its alternates name them. */
 export async function borrowedObjects(repoPath: string): Promise<string[]> {
   const own = await objectsDirectory(repoPath);

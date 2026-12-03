@@ -51,10 +51,13 @@ function countingStore(): {
   store: ObjectStore;
   puts: () => string[];
   gets: () => string[];
+  /** Refuse deleting the keys `refuse` accepts, until it is cleared. */
+  refuseDeletes: (refuse: ((key: string) => boolean) | null) => void;
 } {
   const inner = new InMemoryObjectStore();
   const written: string[] = [];
   const read: string[] = [];
+  let refused: ((key: string) => boolean) | null = null;
   return {
     store: {
       get: (key) => {
@@ -67,11 +70,18 @@ function countingStore(): {
         return inner.put(key, data, opts);
       },
       list: (prefix) => inner.list(prefix),
-      delete: (key, opts) => inner.delete(key, opts),
+      delete: (key, opts) => {
+        if (refused?.(key))
+          return Promise.reject(new Error(`The store refused deleting ${key}`));
+        return inner.delete(key, opts);
+      },
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     },
     puts: () => [...written],
     gets: () => [...read],
+    refuseDeletes: (refuse) => {
+      refused = refuse;
+    },
   };
 }
 
@@ -153,6 +163,7 @@ interface Fixture {
   replica(): { backend: RemoteBackend; manager: ProjectManager };
   puts(): string[];
   gets(): string[];
+  refuseDeletes(refuse: ((key: string) => boolean) | null): void;
 }
 
 async function makeFixture(kind: Kind): Promise<Fixture> {
@@ -184,6 +195,7 @@ async function makeFixture(kind: Kind): Promise<Fixture> {
     replica: () => make(`replica-${++replicas}`),
     puts: counted.puts,
     gets: counted.gets,
+    refuseDeletes: counted.refuseDeletes,
   };
 }
 
@@ -211,6 +223,92 @@ const origin = <T>(
     ? (origin: O) => Promise<T>
     : never,
 ) => backend.withOrigin(TENANT, PROJECT, fn);
+
+/**
+ * A chat's copy, as Work keeps one: it borrows the origin, stands on the
+ * snapshot `main` is at, and its history ends where the origin's does.
+ */
+async function chatCopy(input: {
+  fixture: Fixture;
+  name: string;
+  backend?: RemoteBackend;
+  branch?: string;
+}) {
+  const copy = path.join(input.fixture.temp, input.name);
+  await initManagedRepository({ path: copy });
+  const repo = new NativeProjectRepo(PROJECT, copy, async () => {}, {
+    managed: true,
+  });
+  await fetchRemote({
+    dev: repo,
+    remote: input.backend ?? input.fixture.backend,
+    tenantId: TENANT,
+    projectId: PROJECT,
+    ...(input.branch ? { remoteBranch: input.branch } : {}),
+    borrow: true,
+  });
+  return { copy, repo };
+}
+
+/**
+ * A chat that starts on a pull request's head, as a reviewing chat does:
+ * the head alone, fetched from the code host, with one commit of its own
+ * on it saved to the origin. The head is stored there as a snapshot.
+ */
+async function reviewOn(input: { fixture: Fixture; head: string }) {
+  const copy = path.join(input.fixture.temp, "review");
+  await initManagedRepository({ path: copy });
+  await git(copy, [
+    "fetch",
+    "--quiet",
+    "--depth=1",
+    input.fixture.host.url,
+    input.head,
+  ]);
+  await git(copy, ["reset", "--quiet", "--hard", input.head]);
+  const repo = new NativeProjectRepo(PROJECT, copy, async () => {}, {
+    managed: true,
+  });
+  await repo.writeFile("review.md", "Looks right.\n");
+  const review = await repo.commit("Review", AUTHOR);
+  await push({
+    dev: repo,
+    remote: input.fixture.backend,
+    tenantId: TENANT,
+    projectId: PROJECT,
+    remoteBranch: "sessions/review",
+    localSha: review,
+  });
+  return review;
+}
+
+/** A copy restored from the origin holds `head` with the history named. */
+async function expectRestored(input: {
+  fixture: Fixture;
+  backend: RemoteBackend;
+  name: string;
+  branch: string;
+  history: readonly string[];
+  borrow: boolean;
+}) {
+  const copy = path.join(input.fixture.temp, input.name);
+  await initManagedRepository({ path: copy });
+  const repo = new NativeProjectRepo(PROJECT, copy, async () => {}, {
+    managed: true,
+  });
+  const { sha } = await fetchRemote({
+    dev: repo,
+    remote: input.backend,
+    tenantId: TENANT,
+    projectId: PROJECT,
+    remoteBranch: input.branch,
+    borrow: input.borrow,
+  });
+  if (!sha) throw new Error(`${input.branch} is not in the origin`);
+  expect((await git(copy, ["rev-list", sha])).split("\n")).toEqual(
+    input.history,
+  );
+}
 
 describe.each<Kind>(["filesystem", "object-store"])(
   "a project attached to a repository takes one commit of it (%s origin)",
@@ -537,6 +635,213 @@ describe.each<Kind>(["filesystem", "object-store"])(
         ),
       ).toBe(false);
     }, 120_000);
+
+    it("makes a pull request's head ordinary when its author's checkpoint brings its parents after a review stored it as a snapshot", async () => {
+      await attach(fixture);
+      const base = await fixture.host.main();
+      // The author's chat: two commits on main, pushed to the code host as
+      // a pull request before its checkpoint reaches the origin.
+      const author = await chatCopy({ fixture, name: "author" });
+      await git(author.copy, ["reset", "--quiet", "--hard", base]);
+      await author.repo.writeFile("one.txt", "one\n");
+      const one = await author.repo.commit("One", AUTHOR);
+      await author.repo.writeFile("two.txt", "two\n");
+      const two = await author.repo.commit("Two", AUTHOR);
+      await git(author.copy, [
+        "push",
+        "--quiet",
+        fixture.host.url,
+        `${two}:refs/heads/pull`,
+      ]);
+      // A reviewing chat starts on the head first: it is a snapshot here.
+      const review = await reviewOn({ fixture, head: two });
+      expect(
+        await origin(fixture.backend, (repo) => repo.isBoundary(two)),
+      ).toBe(true);
+      // A second replica reads the review while the head is still cut.
+      const cold = fixture.replica();
+      await expectRestored({
+        fixture,
+        backend: cold.backend,
+        name: "review-on-cold",
+        branch: "sessions/review",
+        history: [review, two],
+        borrow: true,
+      });
+
+      await push({
+        dev: author.repo,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        remoteBranch: "sessions/author",
+        localSha: two,
+      });
+      // The head arrived with its parents: it is an ordinary commit now.
+      expect(
+        await origin(fixture.backend, (repo) => repo.isBoundary(two)),
+      ).toBe(false);
+      const log = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/sessions/author"),
+      );
+      expect(log.map((entry) => entry.sha).sort()).toEqual(
+        [base, one, two].sort(),
+      );
+      expect(log.find((entry) => entry.sha === two)?.historyEnds).toBe(
+        undefined,
+      );
+      // The author's chat restored anywhere replays its own two commits on
+      // its base, and the review stands on the whole head too.
+      for (const [index, backend] of [fixture.backend, cold.backend].entries())
+        for (const borrow of [true, false]) {
+          await expectRestored({
+            fixture,
+            backend,
+            name: `author-${index}-${borrow}`,
+            branch: "sessions/author",
+            history: [two, one, base],
+            borrow,
+          });
+          await expectRestored({
+            fixture,
+            backend,
+            name: `review-${index}-${borrow}`,
+            branch: "sessions/review",
+            history: [review, two, one, base],
+            borrow,
+          });
+        }
+    }, 180_000);
+
+    it("makes a main that followed a chat's commit ordinary when the chat's checkpoint brings its parents", async () => {
+      await attach(fixture);
+      const base = await fixture.host.main();
+      const chat = await chatCopy({ fixture, name: "chat" });
+      await git(chat.copy, ["reset", "--quiet", "--hard", base]);
+      await chat.repo.writeFile("one.txt", "one\n");
+      const one = await chat.repo.commit("One", AUTHOR);
+      await chat.repo.writeFile("two.txt", "two\n");
+      const two = await chat.repo.commit("Two", AUTHOR);
+      // Merged by fast-forward on the code host, and followed, before the
+      // chat's checkpoint reaches the origin: a snapshot.
+      await git(chat.copy, [
+        "push",
+        "--quiet",
+        fixture.host.url,
+        `${two}:refs/heads/main`,
+      ]);
+      expect(await follow(fixture)).toMatchObject({
+        status: "moved",
+        main: two,
+      });
+      expect(
+        await origin(fixture.backend, (repo) => repo.isBoundary(two)),
+      ).toBe(true);
+
+      await push({
+        dev: chat.repo,
+        remote: fixture.backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        remoteBranch: "sessions/chat",
+        localSha: two,
+      });
+      expect(
+        await origin(fixture.backend, (repo) => repo.isBoundary(two)),
+      ).toBe(false);
+      const log = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/main"),
+      );
+      expect(
+        log.map((entry) => [entry.sha, entry.historyEnds ?? false]),
+      ).toEqual(
+        expect.arrayContaining([
+          [two, false],
+          [one, false],
+          [base, true],
+        ]),
+      );
+      await expectRestored({
+        fixture,
+        backend: fixture.replica().backend,
+        name: "main-on-cold",
+        branch: "sessions/chat",
+        history: [two, one, base],
+        borrow: false,
+      });
+    }, 180_000);
+
+    it("keeps the mark when the cure stops after the parents are stored, and a later arrival completes it", async () => {
+      await attach(fixture);
+      const base = await fixture.host.main();
+      const author = await chatCopy({ fixture, name: "author" });
+      await git(author.copy, ["reset", "--quiet", "--hard", base]);
+      await author.repo.writeFile("one.txt", "one\n");
+      const one = await author.repo.commit("One", AUTHOR);
+      await author.repo.writeFile("two.txt", "two\n");
+      const two = await author.repo.commit("Two", AUTHOR);
+      await git(author.copy, [
+        "push",
+        "--quiet",
+        fixture.host.url,
+        `${two}:refs/heads/pull`,
+      ]);
+      const review = await reviewOn({ fixture, head: two });
+      // The mark cannot be taken off: the store refuses, or another
+      // process holds the boundary file's lock.
+      const lock =
+        kind === "filesystem"
+          ? path.join(
+              await origin(fixture.backend, async (repo) => repo.gitdir),
+              "shallow.lock",
+            )
+          : null;
+      if (lock) await fs.writeFile(lock, "");
+      else fixture.refuseDeletes((key) => key.includes("/shallow/"));
+      const save = () =>
+        push({
+          dev: author.repo,
+          remote: fixture.backend,
+          tenantId: TENANT,
+          projectId: PROJECT,
+          remoteBranch: "sessions/author",
+          localSha: two,
+        });
+      await expect(save()).rejects.toThrow();
+      // The parents are stored, unreached; the head is still a snapshot,
+      // and nothing moved.
+      expect(
+        await origin(fixture.backend, async (repo) => ({
+          parent: await repo.hasObject(one),
+          boundary: await repo.isBoundary(two),
+          author: await repo.resolveRef("refs/heads/sessions/author"),
+        })),
+      ).toEqual({ parent: true, boundary: true, author: null });
+      await expectRestored({
+        fixture,
+        backend: fixture.backend,
+        name: "review-meanwhile",
+        branch: "sessions/review",
+        history: [review, two],
+        borrow: true,
+      });
+
+      // The next save completes it.
+      if (lock) await fs.rm(lock);
+      else fixture.refuseDeletes(null);
+      await save();
+      expect(
+        await origin(fixture.backend, (repo) => repo.isBoundary(two)),
+      ).toBe(false);
+      await expectRestored({
+        fixture,
+        backend: fixture.replica().backend,
+        name: "author-after",
+        branch: "sessions/author",
+        history: [two, one, base],
+        borrow: false,
+      });
+    }, 180_000);
 
     it("leaves a main the code host does not have where it is, until the code host has it", async () => {
       await attach(fixture);

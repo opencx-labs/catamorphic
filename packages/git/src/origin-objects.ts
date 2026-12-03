@@ -96,6 +96,9 @@ export class DraftBinaryResolutionError extends Error {
   }
 }
 
+/** How long a process keeps that a commit ends its origin's history. */
+const BOUNDARY_KEPT_MS = 60_000;
+
 /**
  * Immutable objects read from origins, bounded by bytes and evicted least
  * recently used. One per process is plenty; losing it only costs re-reads.
@@ -107,20 +110,30 @@ export class GitObjectCache {
   >();
   private bytes = 0;
   /**
-   * Whether a commit is where its origin's recorded history ends. Decided
-   * when the commit first arrives and never changed, so an answer keeps.
+   * Whether a commit is where its origin's recorded history ends, and when
+   * that was read. A mark only ever goes, once the commit's parents are
+   * stored with it (ADR 0371): "not where it ends" keeps for good, and
+   * "where it ends" for a minute, so a process that learned a mark another
+   * one took away reads the commit's history again soon after. Until then
+   * it sees less history, never a parent that is not there.
    */
-  private readonly ends = new Map<string, boolean>();
+  private readonly ends = new Map<string, { value: boolean; at: number }>();
 
   constructor(private readonly maxBytes = 64 * 1024 * 1024) {}
 
   boundary(key: string): boolean | undefined {
-    return this.ends.get(key);
+    const known = this.ends.get(key);
+    if (!known) return undefined;
+    if (known.value && Date.now() - known.at > BOUNDARY_KEPT_MS) {
+      this.ends.delete(key);
+      return undefined;
+    }
+    return known.value;
   }
 
   setBoundary(key: string, value: boolean): void {
     if (this.ends.size >= 100_000) this.ends.clear();
-    this.ends.set(key, value);
+    this.ends.set(key, { value, at: Date.now() });
   }
 
   get(key: string): { type: GitObjectType; data: Uint8Array } | undefined {

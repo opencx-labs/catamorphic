@@ -303,8 +303,9 @@ export interface OriginRepo {
   /**
    * Whether `commit` is where recorded history ends (ADR 0371): it was
    * read from a code host as a snapshot, and its parents were never
-   * copied. Decided when the commit first arrives here and never changed:
-   * a commit held with its parents stays a commit with parents.
+   * copied. Set when the commit first arrives here; it only ever goes, when
+   * the commit's parents arrive and are stored with it. A commit held with
+   * its parents stays a commit with parents.
    */
   isBoundary(commit: string): Promise<boolean>;
   /**

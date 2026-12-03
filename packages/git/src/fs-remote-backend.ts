@@ -9,16 +9,22 @@ import {
   writeLooseObject,
 } from "./git-objects.js";
 import {
+  boundaryFileBeside,
   FOLLOWED_REF_PREFIX,
   HISTORY_REF_PREFIX,
   readBoundary,
+  removeBoundary,
+  withBoundaryFile,
 } from "./history-boundary.js";
 import {
   borrowObjects,
   gitErrorText,
+  heldParents,
   initManagedRepository,
   markManagedRepository,
   nativeGit,
+  nativeGitLines,
+  objectsDirectory,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
@@ -375,6 +381,8 @@ export class FsOriginRepo implements OriginRepo {
    * lacks travels, as one pack. Where that repository's history ends at a
    * boundary, Git ends this one's there too (`--update-shallow`), leaving
    * alone every commit this origin's refs already reach with its parents.
+   * A commit this origin first stored as a snapshot, which arrives now with
+   * its parents, stops being one ({@link cureBoundaries}).
    */
   async receive(input: { repoPath: string; commit: string }): Promise<void> {
     assertObjectId(input.commit);
@@ -385,34 +393,112 @@ export class FsOriginRepo implements OriginRepo {
         name: "git.origin.receive",
         attributes: { "catamorphic.git.origin": "filesystem" },
       },
-      async () => {
-        await nativeGit(
-          this.gitdir,
-          [
-            // Version 2 serves a commit by its id; nothing is repacked
-            // behind the copies that borrow from this origin.
-            "-c",
-            "protocol.version=2",
-            "-c",
-            "gc.auto=0",
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--update-shallow",
-            "--end-of-options",
-            input.repoPath,
-            input.commit,
-          ],
-          undefined,
-          { timeoutMs: TRANSFER_TIMEOUT_MS },
-        ).catch((error: unknown) => {
-          throw new Error(
-            `Could not copy ${input.commit.slice(0, 12)} into the project's origin: ${gitErrorText(error)}`,
-          );
-        });
+      async (span) => {
+        const cured = await this.cureBoundaries(input).catch(
+          (error: unknown) => {
+            throw new Error(
+              `Could not copy the history of ${input.commit.slice(0, 12)} into the project's origin: ${gitErrorText(error)}`,
+            );
+          },
+        );
+        if (cured > 0) span.setAttribute("catamorphic.git.cured", cured);
+        await this.fetchFrom({ repoPath: input.repoPath, ids: [input.commit] });
       },
     );
+  }
+
+  /** Fetch `ids` from the repository at `repoPath`, ending history where it does. */
+  private async fetchFrom(input: {
+    repoPath: string;
+    ids: readonly string[];
+  }): Promise<void> {
+    await nativeGit(
+      this.gitdir,
+      [
+        // Version 2 serves a commit by its id; nothing is repacked
+        // behind the copies that borrow from this origin.
+        "-c",
+        "protocol.version=2",
+        "-c",
+        "gc.auto=0",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--update-shallow",
+        "--end-of-options",
+        input.repoPath,
+        ...input.ids,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    ).catch((error: unknown) => {
+      throw new Error(
+        `Could not copy ${input.ids.map((id) => id.slice(0, 12)).join(", ")} into the project's origin: ${gitErrorText(error)}`,
+      );
+    });
+  }
+
+  /**
+   * Make ordinary the commits this origin recorded as snapshots that the
+   * arriving `commit` reaches and the sending repository holds with their
+   * parents (ADR 0371): a pull request's head a reviewing chat stored
+   * before its author's checkpoint arrived, or a `main` that followed a
+   * chat's commit. Each one's parents are fetched first, as their own
+   * range (Git does not send what lies behind a commit this origin says
+   * it holds), and only then is it taken off the boundary: a stop in
+   * between leaves the mark, and the objects already fetched unreferenced
+   * and harmless. Asked only when both repositories end a history
+   * somewhere; the walk costs the sending copy's own commits. Returns how
+   * many were made ordinary.
+   */
+  private async cureBoundaries(input: {
+    repoPath: string;
+    commit: string;
+  }): Promise<number> {
+    const marked = await this.boundary();
+    if (marked.size === 0) return 0;
+    const ends = await readBoundary(
+      boundaryFileBeside(await objectsDirectory(input.repoPath)),
+    );
+    if (ends.size === 0) return 0;
+    const main = await this.resolveRef("refs/heads/main");
+    const candidates: string[] = [];
+    // `main` itself may be the commit, taken from a chat by the code host;
+    // what it reaches is left out of the walk below.
+    if (main && marked.has(main) && !ends.has(main)) candidates.push(main);
+    const arriving: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: [
+        "rev-list",
+        "--ignore-missing",
+        input.commit,
+        "--not",
+        ...(main ? [main] : []),
+        ...(await this.mainHistories()),
+      ],
+    })) {
+      const commit = line.trim();
+      if (marked.has(commit) && !ends.has(commit)) arriving.push(commit);
+    }
+    // Oldest first: a deeper one is whole before one that stands on it.
+    candidates.push(...arriving.reverse());
+    const parents = await heldParents({
+      repoPath: input.repoPath,
+      commits: candidates,
+    });
+    let cured = 0;
+    const file = path.join(this.gitdir, "shallow");
+    for (const commit of candidates) {
+      const of = parents.get(commit);
+      if (!of) continue;
+      await withBoundaryFile(file, () =>
+        this.fetchFrom({ repoPath: input.repoPath, ids: of }),
+      );
+      if (await removeBoundary({ file, commits: [commit] })) cured++;
+    }
+    return cured;
   }
 
   /**

@@ -43,14 +43,30 @@ project reports `diverged` until the code host has that commit. So that none
 is written, `DeploymentService.deploy` itself refuses a project attached to a
 repository that existed before Work.
 
-**Where recorded history ends is one fact per commit, decided when the commit
-first enters the origin and never changed.** A bare origin keeps it where Git
-does, in its `shallow` file. An object-store origin keeps one mark per commit,
+**Where recorded history ends is one fact per commit, set when the commit
+first enters the origin; a mark only ever goes, and only once the commit's
+parents are stored with it.** A bare origin keeps it where Git does, in its
+`shallow` file. An object-store origin keeps one mark per commit,
 `shallow/<id>`, written before the commit's objects, so whoever can read the
 commit can read the mark; a pack's description names the marks of its
 commits, and a replica's cache writes them into its own `shallow` file before
 it places what it installs. A commit already held with its parents is never
 cut afterwards: another chat's commits may stand on it.
+
+**A snapshot whose parents arrive later becomes an ordinary commit.** A
+reviewing chat that starts on a pull request's head before its author's
+checkpoint reaches the origin, or a `main` that follows a chat's commit,
+stores that commit as a snapshot first. When a copy that holds it with its
+parents later sends a commit that reaches it, the origin stores those
+parents first, as their own range, then takes the mark off, then stores what
+arrived. A stop in between leaves the mark and some objects nothing reaches.
+It is asked only when the sending copy's own history ends somewhere (a copy
+of a followed repository): one mark looked up per arriving commit and per
+base. A replica's cache that ended a history at such a commit finds the mark
+gone the next time it gathers a commit through it, gathers the parents and
+stops ending the history there; a process keeps a mark it learned for a
+minute. A copy that was told a commit is a snapshot and is not told again
+sees less history, never a parent that is not there.
 
 **A repository that borrows objects is told where the histories it reads
 end.** Git's alternates carry objects and not the `shallow` file (run on Git
@@ -117,6 +133,10 @@ does it).
   branch, or lets the code host serve a commit by its id; the next pass
   follows. A code host that could not be asked at all is an error for that
   pass, not `diverged`.
+- Known limit: a replica that installs a pack written before a commit was
+  made ordinary, after it already gathered what stands on that commit, keeps
+  ending the history there until something is gathered through it again. It
+  shows less history, never a parent that is missing.
 - A lock on a repository's `shallow` file that a stopped process left is
   taken over after a minute, with a log line. Work's own writes and the Git
   commands that rewrite the file take turns in the process, so a lock found

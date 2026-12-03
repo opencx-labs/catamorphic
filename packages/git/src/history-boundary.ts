@@ -119,19 +119,67 @@ export async function addBoundary(input: {
   return withBoundaryFile(input.file, () => write(input.file, wanted));
 }
 
+/**
+ * Take `commits` off the boundary `file` lists: commits whose parents the
+ * repository now holds with everything they reach (ADR 0371). Only ever
+ * called once those are stored, so a reader that sees the shorter list
+ * finds every parent it walks to. Replaced whole through Git's lock, as
+ * {@link addBoundary} does. Returns whether anything was taken off.
+ */
+export async function removeBoundary(input: {
+  file: string;
+  commits: Iterable<string>;
+}): Promise<boolean> {
+  const unwanted = new Set(input.commits);
+  if (unwanted.size === 0) return false;
+  const present = await readBoundary(input.file);
+  if (![...unwanted].some((commit) => present.has(commit))) return false;
+  return withBoundaryFile(input.file, () =>
+    rewrite(input.file, (commits) =>
+      commits.filter((commit) => !unwanted.has(commit)),
+    ),
+  );
+}
+
 async function write(file: string, wanted: readonly string[]) {
+  return rewrite(file, (present) => {
+    const missing = wanted.filter((commit) => !present.includes(commit));
+    return missing.length === 0 ? present : [...present, ...missing];
+  });
+}
+
+/**
+ * Replace the boundary `file` with what `change` makes of the commits it
+ * lists, under Git's lock. Nothing is written when nothing changed; a list
+ * that ends up empty removes the file, as Git does.
+ */
+async function rewrite(
+  file: string,
+  change: (present: string[]) => string[],
+): Promise<boolean> {
   const lock = `${file}.lock`;
   await fs.mkdir(path.dirname(file), { recursive: true });
   const handle = await takeLock(lock);
   try {
-    const present = await readBoundary(file);
-    const missing = wanted.filter((commit) => !present.has(commit));
-    if (missing.length === 0) {
+    const present = [...(await readBoundary(file))];
+    const next = change(present);
+    if (
+      next.length === present.length &&
+      next.every((commit) => present.includes(commit))
+    ) {
       await handle.close();
       await fs.rm(lock, { force: true });
       return false;
     }
-    await handle.writeFile(`${[...present, ...missing].sort().join("\n")}\n`);
+    if (next.length === 0) {
+      // As Git leaves it: no file, no boundary.
+      await handle.close();
+      await fs.rm(file, { force: true });
+      await fs.rm(lock, { force: true });
+      read.delete(file);
+      return true;
+    }
+    await handle.writeFile(`${[...next].sort().join("\n")}\n`);
     await handle.close();
     await fs.rename(lock, file);
     read.delete(file);
