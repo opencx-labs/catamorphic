@@ -94,9 +94,18 @@ export async function remoteDefaultBranch(opts: {
 }
 
 /**
+ * What Git says when a remote refuses a commit asked for by id because it
+ * does not have it, or does not serve it. Only this is "not served".
+ */
+const NOT_SERVED =
+  /not our ref|unadvertised object|couldn't find remote ref|could not find remote ref/i;
+
+/**
  * Whether a network remote serves `commit` when asked for it by id: the
  * commit alone, into a repository that holds nothing and is thrown away.
- * A commit the remote never had is refused; that is the answer.
+ * A commit the remote never had is refused; that is the answer. A fetch
+ * that fails any other way (the network, a credential) is thrown: a remote
+ * that could not be asked has not said the commit is missing.
  */
 export async function remoteServesCommit(opts: {
   url: string;
@@ -128,7 +137,13 @@ export async function remoteServesCommit(opts: {
       { timeoutMs: TRANSFER_TIMEOUT_MS },
     ).then(
       () => true,
-      () => false,
+      (error: unknown) => {
+        const said = gitErrorText(error);
+        if (NOT_SERVED.test(said)) return false;
+        throw new Error(
+          `Could not ask the repository for ${opts.commit.slice(0, 12)}: ${said}`,
+        );
+      },
     );
   } finally {
     await fs.rm(probe, { recursive: true, force: true });

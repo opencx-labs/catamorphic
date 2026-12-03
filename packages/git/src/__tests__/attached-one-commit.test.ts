@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { followRemoteBranch } from "../follow.js";
+import { followRemoteBranch, remoteServesCommit } from "../follow.js";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { fetchRemote, push } from "../git-sync.js";
@@ -360,6 +360,16 @@ describe.each<Kind>(["filesystem", "object-store"])(
           () => "not known",
         ),
       ).toBe("not known");
+      // The origin's own readers say the same as Git, though the origin
+      // holds both commits: a snapshot has no parents to walk.
+      expect(
+        await origin(other.backend, (repo) =>
+          new OriginObjects(repo, new GitObjectCache()).isReachable({
+            sha: first,
+            tips: [second],
+          }),
+        ),
+      ).toBe(false);
       // The copy learned the boundary of what it reads, and no more.
       expect(
         (await fs.readFile(path.join(copy, ".git", "shallow"), "utf8")).trim(),
@@ -497,6 +507,28 @@ describe.each<Kind>(["filesystem", "object-store"])(
           repo.resolveRef("refs/heads/main"),
         ),
       ).toBe(written);
+
+      // The code host was asked for that commit and said it has none such.
+
+      // A code host that could not be asked has said nothing: that is an
+
+      // error, never "diverged".
+
+      expect(
+        await remoteServesCommit({ url: fixture.host.url, commit: written }),
+      ).toBe(false);
+
+      expect(
+        await remoteServesCommit({ url: fixture.host.url, commit: base }),
+      ).toBe(true);
+
+      await expect(
+        remoteServesCommit({
+          url: path.join(fixture.temp, "gone.git"),
+
+          commit: written,
+        }),
+      ).rejects.toThrow(/Could not ask the repository/);
 
       // The commit reaches the code host (as a branch someone pushed for a
       // pull request): nothing of it can be lost now, and main follows.
