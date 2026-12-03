@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-03
-- **Amends:** 0334, 0354, 0360, 0366
+- **Amends:** 0322, 0324, 0334, 0354, 0360, 0366
 
 ## Context
 
@@ -30,6 +30,17 @@ sandbox is destroyed before the work's sandbox is made, which then mounts
 the copy read only. Nothing about it is placed or queued: a fill has no
 admission, no wait, no requeue and no Allocation of its own.
 
+**Only a machine that takes the project's own trusted work fills.** The
+machine the work runs on is asked as a preparation would be
+(`machineAdmits`, the project's own keyless work): a machine kept for the
+project or one of its chat keys fills; one kept for a member runs that
+member's work on a host they control, so it only restores from the store
+(a read) and never fills, and nothing it holds is ever saved. Whether the
+machine isolates the project's work, and so whether setup secrets may
+reach the fill command, is answered the same way (`getRuntimeBinding` with
+`prepare`): a machine kept for one chat key serves the project's work
+alone, plain containers or not.
+
 **The fill's sandbox is the trusted fill's, under the work's reservation.**
 It is made with the live revision's image, containers and Environment
 network (read through `sandboxAt`, whatever revision the work was admitted
@@ -40,7 +51,9 @@ fill command alone; setup secrets reach only that command, and only where
 the machine isolates the project's work. The work's own sandbox does not
 exist yet, so its network never widens, and the work's code (a pull
 request's head) never runs there. Every step proves that the work's
-Allocation is still active and its machine still holds its lease. It is
+Allocation is still active and its machine still holds its lease, and a
+check every 15 seconds stops a running fill command once it is not; the
+work's own ending (a cancelled turn or run) stops it too. It is
 labeled `purpose=cache-fill`, `fill=<fill id>` and `fillFor=<allocation>`,
 never `allocationId`, so nothing takes it for the work's own sandbox. Its
 row records that its creation started before the create is asked
@@ -51,18 +64,22 @@ machine, is ADR 0373's; that branch closes it for fills too.
 
 **One maker per cache and machine.** The copy is made under a replica claim
 per project, Environment, cache and machine (ADR 0193). Other work that
-needs it waits on the claim for the fill's timeout plus two minutes, then
-reads again: a copy made meanwhile is mounted (`joined`). A fill an earlier
-holder left running is ended, its sandbox emptied and removed, its
-generation retired at the next mount. Each attempt is a row of its own, so
-`abandoned_generations` goes.
+needs it waits while a live holder keeps the claim, with no deadline of
+its own: the holder renews it, every step it runs has its own bound, and
+a holder that died lets it lapse within a minute. The waiting work's own
+ending ends its wait. Then it reads again: a copy made meanwhile is
+mounted (`joined`). A fill an earlier holder left running is ended, its
+sandbox emptied and removed, its generation retired at the next mount. A
+holder that loses the claim mid-fill stops the fill and answers only once
+the fill has ended and its sandbox is gone. Each attempt is a row of its
+own, so `abandoned_generations` goes.
 
 **A copy that cannot be made is an optimization lost.** A fill that fails,
-times out, finds no room on the machine's disk (`diskFits` above the full
-floor, by its recent report; nothing is reserved), or is still being made
-by other work past that wait, leaves the work to start without the cache:
-it installs from the network, the attempt says so, and the agent is told
-why. After a fill failed at a revision on a machine, chats and runs there
+times out, or finds no room on the machine's disk (`diskFits` above the
+full floor, by its recent report; nothing is reserved), and anything else
+that goes wrong making one cache, leaves the work to start without that
+cache: it installs from the network, the attempt says so, and the agent is
+told why. Only the work's own ending fails its preparation. After a fill failed at a revision on a machine, chats and runs there
 start without that cache for 30 minutes before one is tried again at that
 revision; a new live revision tries at once. A fill stopped because its
 work ended is no failure. A machine preparation, which is asked for, always
@@ -73,15 +90,28 @@ merge, and a copy one merge behind still saves nearly all of an install. A
 copy is made again under the work being prepared only when the digest of
 what decides its bytes changed (the cache's path, size and command, the
 image and the checkout, recorded on the row as `declaration_digest`), or it
-is more than 24 hours old. A machine preparation makes every copy behind
-the live revision again, on its 8-hour cycle (ADR 0360).
+is more than 24 hours old. A copy's age is when its bytes were filled
+(`filled_at`): a restored copy keeps the age of the fill that saved the
+archive. So a restore takes only an archive filled from the same
+declaration within the last 24 hours: one older would be mounted as new by
+every short-lived machine and no fill would ever bring the store forward.
+A machine with no copy takes the newest such archive, one whose copy is
+made again the live revision's; otherwise it fills. A machine preparation
+makes every copy behind the live revision again, on its 8-hour cycle (ADR
+0360).
+
+**Saving is off the work's path.** A fill publishes and gives its claim
+back at once; a later dispatch pass offers a filled (never restored) copy
+of a revision the store holds no archive of, streaming it from its machine
+in the background.
 
 **The attempt records it (ADR 0354).** A `cache.fill` phase per cache made
 or waited for, with `cache` and `outcome`: `restored`, `filled`, `joined`,
-`failed`, `no-room` or `waited-out`. A turn that waits for another
-session changing a shared workspace (its setup claim, ADR 0324, and the
-claim that makes its sandbox, ADR 0322) waits as long as before plus the
-fill timeouts the Environment declares at the live revision.
+`failed` or `no-room`. A turn that waits for another session changing a
+shared workspace (its setup claim, ADR 0324, and the claim that makes its
+sandbox, ADR 0322) waits the same way, while a live holder holds it, until
+its own turn ends: the holder may fill caches first, and the fixed bound
+ADR 0324 set from the setup's timeouts is gone.
 
 **A machine preparation makes its caches the same way** under its own
 Allocation, then makes its image's sandbox. It succeeds when every cache
@@ -95,6 +125,16 @@ and the reviewer pack's scheduled `fillReviewCache`. An operator or a
 workflow that wants a machine's copies made now calls `prepareMachine`.
 The keyless placement of a preparation stays, named `prepare` and only for
 a named machine.
+
+**Cleanup.** A dispatch pass ends running fills nobody holds, and removes
+the sandboxes and check helpers that fills no longer running recorded,
+those tried longest ago first, so machines that do not answer hold no
+others back. A row whose sandbox's create was asked and never answered
+stays until the machine is asked about it. A machine retired ends its
+running fills and forgets their sandboxes. Migration 110 gives back the
+Allocations the old queue's fills held, so each machine's cleanup
+destroys their sandboxes; every replica is upgraded with it, since older
+ones read the columns it drops.
 
 Considered: filling at publish (it needs placement of its own on a busy
 machine, the problem this solves); refreshing whenever a copy is behind
@@ -112,5 +152,7 @@ workflow type and `environment_cache_requests` are gone; a fill's `reason`
 is `chat`, `run` or `prepare` and its status loses `queued`;
 `EnvironmentAdmitArgs.fill` and `EnvironmentProvider.get`'s `fill` are
 `prepare`; `accessTier` takes `prepare`; `WaitingWork.kind` loses `fill`;
-`CacheFillsService` loses `request` and `drain` and gains `prepareCaches`;
-`PhaseTimer.start` takes fields.
+`CacheFillsService` loses `request` and gains `prepareCaches`;
+`PhaseTimer.start` takes one keyed object with fields; `getRuntimeBinding`
+takes `prepare`; `withReplicaClaim` takes a `signal`; `setupClaimWaitMs`
+is gone.

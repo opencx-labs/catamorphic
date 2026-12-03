@@ -428,9 +428,11 @@ Pass `hooks.cacheStore` to share them (ADR 0360). A store has two
 functions over a stream of bytes, `save({ key, archive })` and
 `restore({ key })`, keyed by project, Environment, cache and the revision
 of `main` a trusted fill ran at. After a fill publishes a cache on a machine,
-Work saves its archive; a machine that lacks the cache restores the newest
-archive, and one whose copy is made again restores the live revision's,
-before it runs the fill command. Work records each archive's digest when it saves
+a later pass saves its archive, off the chat's path; a machine that lacks
+the cache restores the newest archive, and one whose copy is made again
+restores the live revision's, before it runs the fill command, each only
+when that archive was filled from the same declaration of the cache within
+the last day (a restored copy keeps that fill's age). Work records each archive's digest when it saves
 and accepts a restore only when the bytes that arrive are those, then runs
 the size and secret checks a filled cache passes. Otherwise the machine
 fills, as with no store. Only a trusted fill's cache is ever saved.
@@ -1284,6 +1286,9 @@ caches (ADR 0208):
   path, size, image and setup network and secrets, in a short-lived sandbox
   holding that revision alone, with no grant, within the work's resource
   limits. The work's own code never runs there and never writes a cache.
+  Only a machine that takes the project's own work (for the project, one
+  of its chat keys, or anyone) fills; a machine kept for a member restores
+  from the store at most, and nothing it holds is saved.
   The sandbox fetches that revision from the Work server with Git, as a
   chat's workspace does and with the Environment's own `checkout` command,
   so a cache is filled against the files the Environment's chats see: a
