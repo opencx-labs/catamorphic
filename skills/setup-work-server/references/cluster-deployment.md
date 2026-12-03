@@ -128,8 +128,11 @@ brain become replicas. Never add a replica just for capacity.
    control plane that cannot drive it answers `426` with
    `{ "code": "upgrade_required", "serverProtocol", "minimum" }`, and the
    worker logs which side to update and asks again every few minutes. Run
-   workers of the control plane's release: a worker older than sealed
-   operations (protocol 1) is answered `426`. The worker generates an X25519
+   workers of the control plane's release, and upgrade the control plane
+   before its workers: a worker older than sealed operations (protocol 1) is
+   answered `426`. From this release, a worker or a member's This machine
+   that offers a capability the control plane does not know still connects;
+   the control plane uses only the capabilities it knows (ADR 0373). The worker generates an X25519
    key pair when it enrolls and sends only the public key. It stores its
    credential in `/data/worker-credential` and the private key in
    `/data/worker-key` (both owner-only), and refuses to start if
@@ -825,9 +828,17 @@ outside the workspace and volumes is gone.
 Inspect `GET /_work/operator/machines` for budget, usage, and
 `acceptingWork`; `GET /_work/operator/machines/:id/workspaces` identifies
 retained allocations. Missing heartbeat or a cleanup error never frees capacity.
-An ambiguous sandbox creation stays reserved too. Inspect the backend for the
-`allocationId` label, stop and remove any matching sandbox, then use the
-loopback-only `POST /_work/operator/machines/:id/workspaces/:allocationId/confirm-destroyed`
+A sandbox creation whose answer was lost (its control plane stopped mid-create,
+or the create failed) is resolved by asking the machine (ADR 0373): cleanup
+destroys the sandboxes it names by the `allocationId` label and then frees the
+room, waits while a create for it still runs there (an image build), and frees
+the room once the machine says it holds none, after which that machine refuses
+any create for it still on its way. A chat whose create failed creates again the
+same way. Container, microsandbox and local-process machines of this release
+answer; a machine that cannot (an older worker) keeps the room reserved. For
+one of those, inspect the backend for the `allocationId` label, stop and remove
+any matching sandbox, then use the loopback-only
+`POST /_work/operator/machines/:id/workspaces/:allocationId/confirm-destroyed`
 with `{ "confirmedDestroyed": true }` only after verifying physical cleanup.
 The allocation must first be retired by closing/archiving/moving its session or
 terminating its workflow. This is operator recovery, not a way to oversubscribe.

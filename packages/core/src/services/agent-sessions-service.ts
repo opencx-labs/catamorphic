@@ -167,6 +167,7 @@ import {
   holdsReshape,
   pendingForReshape,
   replaceAllocationSandbox,
+  resolveLostCreate,
   withAllocationMaintenance,
   withAllocationSandboxPolicy,
 } from "./allocation-sandbox-provider.js";
@@ -14865,30 +14866,80 @@ export class AgentSessionsService {
               .where("status", "=", "active")
               .executeTakeFirst()
           : undefined;
+      const identity = {
+        tenantId: allocation.tenant_id,
+        externalUserId: PROJECT_PRINCIPAL_ID,
+        scope: [],
+      };
       // A workflow's or a cache fill's workspace, one being made, or one
       // whose chat is turning on this host now keeps the machine running.
+      // A chat's create that was lost (its creator let go) is settled by
+      // asking its machine (ADR 0373), so a chat that failed and was left
+      // never keeps its machine running for ever.
       if (
         !session ||
         this.drainers.has(session.id) ||
-        (allocation.sandbox_creation_started && !allocation.sandbox_provider_id)
+        (allocation.sandbox_creation_started &&
+          !allocation.sandbox_provider_id &&
+          !(await this.settleLostCreate({
+            identity,
+            allocationId: allocation.id,
+            owner: session.external_user_id,
+          })))
       ) {
         busy++;
         continue;
       }
       const outcome = await this.stopWorkspace({
-        identity: {
-          tenantId: allocation.tenant_id,
-          externalUserId: PROJECT_PRINCIPAL_ID,
-          scope: [],
-        },
+        identity,
         session,
         allocationId: allocation.id,
-        sandboxProviderId: allocation.sandbox_provider_id,
       });
       if (outcome === true) stopped++;
       else busy++;
     }
     return { stopped, busy };
+  }
+
+  /**
+   * Settle a chat's create its creator let go (ADR 0373), asking the
+   * Allocation's machine through its own provider. True once nothing about
+   * it is uncertain: the workspace has no sandbox and can be stopped.
+   */
+  private async settleLostCreate(input: {
+    identity: Identity;
+    allocationId: string;
+    owner: string;
+  }): Promise<boolean> {
+    try {
+      const allocation = await this.executionAllocations.get({
+        identity: input.identity,
+        allocationId: input.allocationId,
+      });
+      if (!allocation || !this.managedWorkspace(allocation)) return false;
+      const runtime = await this.executionEnvironments.getRuntimeBinding({
+        identity: input.identity,
+        bindingId: allocation.bindingId,
+        ...(allocation.workerNodeId
+          ? { workerNodeId: allocation.workerNodeId }
+          : {}),
+        owner: placementOwner(input.owner),
+      });
+      if (!runtime?.sandboxProvider) return false;
+      return (
+        (await resolveLostCreate({
+          db: this.db,
+          allocationId: allocation.id,
+          provider: runtime.sandboxProvider,
+        })) === "resolved"
+      );
+    } catch (error) {
+      console.warn(
+        `[catamorphic] Workspace ${input.allocationId}'s lost create was not settled`,
+        error,
+      );
+      return false;
+    }
   }
 
   /** Stop one quiet workspace under this host's claim (ADR 0361). */
@@ -14901,7 +14952,6 @@ export class AgentSessionsService {
       external_user_id: string;
     };
     allocationId: string;
-    sandboxProviderId: string | null;
   }): Promise<true | WorkspaceHold> {
     const { identity, session } = input;
     // Locks the chat and is refused while any session sharing the
@@ -14937,7 +14987,20 @@ export class AgentSessionsService {
           await held();
           const quiet = await this.db.transaction().execute(free);
           if (quiet !== true) return quiet;
-          const sandboxId = input.sandboxProviderId;
+          // Its sandbox as recorded now, under the claim: one a create
+          // recorded since the machine's workspaces were listed is saved
+          // and stopped, and one still being made keeps it (ADR 0373).
+          const recorded = await this.db
+            .selectFrom("execution_allocations")
+            .select(["sandbox_provider_id", "sandbox_creation_started"])
+            .where("id", "=", allocation.id)
+            .executeTakeFirst();
+          if (
+            recorded?.sandbox_creation_started &&
+            !recorded.sandbox_provider_id
+          )
+            return { kind: "machine" };
+          const sandboxId = recorded?.sandbox_provider_id ?? null;
           if (sandboxId) {
             const provider = await this.workspaceMachine({
               identity,

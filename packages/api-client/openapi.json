@@ -35408,20 +35408,12 @@
                     "type": "boolean"
                   },
                   "capabilities": {
+                    "maxItems": 100,
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "enum": [
-                        "images",
-                        "images.build",
-                        "containers",
-                        "network.policy",
-                        "network.setup",
-                        "volumes",
-                        "caches",
-                        "caches.archive",
-                        "commands.separate"
-                      ]
+                      "minLength": 1,
+                      "maxLength": 200
                     }
                   },
                   "publicKey": {

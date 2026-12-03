@@ -4,7 +4,6 @@ import {
   type EnvironmentRuntimeBinding,
   ExecutorPublicKeySchema,
   SANDBOX_CAPABILITIES,
-  type SandboxCapability,
 } from "@catamorphic/sandbox";
 import { type Kysely, sql } from "kysely";
 import { z } from "zod";
@@ -27,18 +26,32 @@ const resourceLimitsSchema = z.array(
   z.enum(["cpuMillis", "memoryMb", "storageMb", "gpu"]),
 );
 const isolationSchema = z.enum(["none", "process", "sandbox"]);
-const capabilitiesSchema = z.array(
-  z.enum([
-    SANDBOX_CAPABILITIES.images,
-    SANDBOX_CAPABILITIES.imageBuild,
-    SANDBOX_CAPABILITIES.containers,
-    SANDBOX_CAPABILITIES.egressPolicy,
-    SANDBOX_CAPABILITIES.setupNetwork,
-    SANDBOX_CAPABILITIES.separateCommands,
-    SANDBOX_CAPABILITIES.volumes,
-    SANDBOX_CAPABILITIES.caches,
-  ]),
-);
+/** What a member's runner may offer to the work placed on it. */
+const MEMBER_CAPABILITIES = [
+  SANDBOX_CAPABILITIES.images,
+  SANDBOX_CAPABILITIES.imageBuild,
+  SANDBOX_CAPABILITIES.containers,
+  SANDBOX_CAPABILITIES.egressPolicy,
+  SANDBOX_CAPABILITIES.setupNetwork,
+  SANDBOX_CAPABILITIES.separateCommands,
+  SANDBOX_CAPABILITIES.volumes,
+  SANDBOX_CAPABILITIES.caches,
+] as const;
+type MemberCapability = (typeof MEMBER_CAPABILITIES)[number];
+
+/**
+ * The capabilities a member's runner offered that this release uses. One
+ * it does not know is dropped, never refused (ADR 0373): a runner newer
+ * than its server still connects, offering what the server understands.
+ */
+export function memberCapabilities(offered: unknown): MemberCapability[] {
+  return z
+    .array(z.string())
+    .parse(offered)
+    .filter((capability): capability is MemberCapability =>
+      MEMBER_CAPABILITIES.some((known) => known === capability),
+    );
+}
 /** Authenticated member clients provide execution, never database access. */
 export class ClientRunnersService {
   private readonly queue: RemoteOperationQueue;
@@ -61,8 +74,11 @@ export class ClientRunnersService {
     isolation?: "none" | "process" | "sandbox";
     /** The runner's provider runs background processes (ADR 0174). */
     processes?: boolean;
-    /** What its sandboxes can be given: images, image builds (ADR 0176). */
-    capabilities?: readonly SandboxCapability[];
+    /**
+     * What its sandboxes can be given: images, image builds (ADR 0176).
+     * Names this release does not know are dropped (ADR 0373).
+     */
+    capabilities?: readonly string[];
     /**
      * The runner's X25519 public key: every operation for this connection is
      * sealed to it (ADR 0207). Its private key stays on the member's machine.
@@ -82,9 +98,7 @@ export class ClientRunnersService {
     const resourceLimits = toJson(
       resourceLimitsSchema.parse(args.resourceLimits ?? []),
     );
-    const capabilities = toJson(
-      capabilitiesSchema.parse(args.capabilities ?? []),
-    );
+    const capabilities = toJson(memberCapabilities(args.capabilities ?? []));
     const row = await this.db.transaction().execute(async (trx) => {
       const registered = await trx
         .insertInto("client_runners")
@@ -251,7 +265,7 @@ export class ClientRunnersService {
       label: "This machine",
       workspaceRoot: runner.workspace_root,
       processes: runner.processes,
-      capabilities: capabilitiesSchema.parse(runner.capabilities),
+      capabilities: memberCapabilities(runner.capabilities),
       attributes: {
         "catamorphic.tenant.id": args.tenantId,
         "catamorphic.project.id": args.projectId,
@@ -268,7 +282,7 @@ export class ClientRunnersService {
         agentTopologies: ["controller"],
         capabilities: [
           "network.egress",
-          ...capabilitiesSchema.parse(runner.capabilities),
+          ...memberCapabilities(runner.capabilities),
         ],
         resources: {},
       },

@@ -144,6 +144,8 @@ function machine(
     lost: new Set<string>(),
     /** What the secret scan finds in the cache. */
     scanFinds: "",
+    /** A fill sandbox's create is made, and its answer never arrives. */
+    loseFillCreate: false,
     /** Runs before each command answers. */
     onCommand: async (_sandboxId: string, _command: string) => {},
   };
@@ -168,6 +170,8 @@ function machine(
       const id = `${name}-sandbox-${sequence}`;
       created.push({ id, opts });
       events.push(`create ${id}`);
+      if (behavior.loseFillCreate && opts.labels?.purpose === "cache-fill")
+        throw new Error("The machine's answer to the create was lost");
       const skipped = (opts.volumes ?? [])
         .filter((volume) => volume.readOnly && behavior.lost.has(volume.key))
         .map((volume) => volume.key);
@@ -590,6 +594,7 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       fake.behavior.lost.clear();
       fake.behavior.onCommand = async () => {};
       fake.behavior.scanFinds = "";
+      fake.behavior.loseFillCreate = false;
       fake.events.length = 0;
       fake.uploads.length = 0;
       fake.widenings.length = 0;
@@ -1732,6 +1737,49 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       sandbox_id: null,
       sandbox_creation_started: false,
     });
+  });
+
+  it("leaves a fill whose create's answer was lost asked about by its own label (ADRs 0372, 0373)", async () => {
+    const { lease, fake } = await addMachine("lost-create");
+    fake.behavior.loseFillCreate = true;
+    const chat = await workspace(lease.id);
+    expect(outcomes(chat.prepared)).toEqual(["failed"]);
+    const [row] = await rowsOf(lease.id);
+    // The create was asked, and nothing answered which sandbox it made.
+    expect(row).toMatchObject({
+      status: "failed",
+      sandbox_creation_started: true,
+      sandbox_id: null,
+    });
+    // The machine holds it under the fill's own label, and under no
+    // Allocation's: asking by `fill` finds it, as the machine's lookup
+    // does (ADR 0373), and the chat's own sandbox is never taken for it.
+    const byFill = fake.created.filter(
+      (entry) => entry.opts.labels?.fill === row?.id,
+    );
+    expect(byFill).toHaveLength(1);
+    expect(byFill[0]?.opts.labels).toEqual({
+      purpose: "cache-fill",
+      fill: row?.id,
+      fillFor: chat.allocation.id,
+      projectId,
+    });
+    // The one sandbox carrying the Allocation's id is the chat's own.
+    expect(
+      fake.created
+        .filter(
+          (entry) => entry.opts.labels?.allocationId === chat.allocation.id,
+        )
+        .map((entry) => entry.id),
+    ).toEqual([chat.sandboxId]);
+    // Kept past retention until the machine is asked about it.
+    await db!
+      .updateTable("environment_cache_fills")
+      .set({ finished_at: sql<Date>`now() - interval '40 days'` })
+      .where("id", "=", row?.id ?? "")
+      .execute();
+    await fills.dispatch();
+    expect(await rowsOf(lease.id)).toHaveLength(1);
   });
 
   it("asks a workflow for caches:write to prepare a machine, and offers no fill of its own", async () => {

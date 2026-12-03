@@ -652,7 +652,9 @@ export interface ExecutionAllocations {
   reserved_memory_mb: Generated<number>;
   reserved_storage_mb: Generated<number>;
   root_workload_id: string;
+  sandbox_creation_attempt: Generated<number>;
   sandbox_creation_started: Generated<boolean>;
+  sandbox_creation_until: Timestamp | null;
   sandbox_provider_id: string | null;
   setup_outcome: Json | null;
   status: Generated<string>;

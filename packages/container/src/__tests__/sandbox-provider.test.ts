@@ -7,6 +7,7 @@ import {
   dockerfileDigest,
   dockerfileImageReference,
   measureDisk,
+  SandboxLabelClosedError,
   volumeKey,
 } from "@catamorphic/sandbox";
 import { afterEach, describe, expect, it } from "vitest";
@@ -409,6 +410,50 @@ describe("ContainerSandboxProvider without Docker", () => {
         fs.readFileSync(path.join(stateDirectory, "creating.json"), "utf8"),
       ),
     ).toEqual([]);
+  });
+
+  it("names the sandboxes carrying a label, never a companion or another owner's, and refuses a create for a label it said none for (ADR 0373)", async () => {
+    const { fake, provider } = await setup();
+    const machine = provider();
+    const own = await machine.createSandbox({
+      labels: { allocationId: "a-1", allocationCreate: "a-1/1" },
+    });
+    // A cache fill's own sandbox, made for the same Allocation (ADR 0372).
+    const fill = await machine.createSandbox({
+      labels: { purpose: "cache-fill", fill: "f-1", fillFor: "a-1" },
+    });
+    // An agent companion copies its sandbox's labels but is no sandbox.
+    fake.containers.set("companion", {
+      id: "companion",
+      body: {
+        Labels: { allocationId: "a-1", "work.sandbox.agent-of": own.id },
+      },
+      running: true,
+    });
+    expect(
+      await machine.sandboxesByLabel({ key: "allocationId", value: "a-1" }),
+    ).toEqual({ kind: "sandboxes", sandboxIds: [own.id] });
+    // A fill whose create's answer was lost is found by its own label, and
+    // is destroyed as any sandbox is (ADR 0372).
+    expect(
+      await machine.sandboxesByLabel({ key: "fill", value: "f-1" }),
+    ).toEqual({ kind: "sandboxes", sandboxIds: [fill.id] });
+    await machine.destroySandbox(fill.id);
+    expect(fake.containers.has(fill.id)).toBe(false);
+
+    // A create that failed removed what it made: nothing carries its label.
+    const failing = await setup({}, { failStart: "no runtime" });
+    const broken = failing.provider();
+    await expect(
+      broken.createSandbox({ labels: { allocationId: "a-2" } }),
+    ).rejects.toThrow("no runtime");
+    expect(
+      await broken.sandboxesByLabel({ key: "allocationId", value: "a-2" }),
+    ).toEqual({ kind: "none" });
+    await expect(
+      broken.createSandbox({ labels: { allocationId: "a-2" } }),
+    ).rejects.toBeInstanceOf(SandboxLabelClosedError);
+    expect(failing.fake.containers.size).toBe(0);
   });
 
   const generation = (n: number) =>
