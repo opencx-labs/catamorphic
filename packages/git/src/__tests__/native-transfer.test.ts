@@ -926,7 +926,9 @@ describe("an origin in an object store (ADR 0356)", () => {
   });
 
   it("gives a reader that waited behind another's refill of a cold cache the object", async () => {
-    const { large } = await mixedHistory();
+    // A file only the pack holds: a commit of `main` is stored singly too
+    // (ADR 0371), and reading it would never reach the pack.
+    const { packed } = await mixedHistory();
     const refilling = gate();
     const secondLooked = gate();
     const release = gate();
@@ -950,7 +952,7 @@ describe("an origin in an object store (ADR 0356)", () => {
       cachePath: path.join(directory, "cold"),
     });
     const read = () =>
-      cold.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+      cold.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(packed));
     const first = read();
     await refilling.opened;
     // The second reader looks while the pack is still arriving: the cache
@@ -960,8 +962,8 @@ describe("an origin in an object store (ADR 0356)", () => {
     await secondLooked.opened;
     release.open();
     const [one, two] = await Promise.all([first, second]);
-    expect(one.type).toBe("commit");
-    expect(two.type).toBe("commit");
+    expect(one.type).toBe("blob");
+    expect(two.type).toBe("blob");
   });
 
   it("finds an object another reader's refill brought while it looked", async () => {
@@ -1053,10 +1055,12 @@ describe("an origin in an object store (ADR 0356)", () => {
   });
 
   it("never makes its cache again because the cache could not be looked at", async () => {
-    const { large } = await mixedHistory();
+    // A file only the pack holds, so the read makes the cache: a commit of
+    // `main` is stored singly too (ADR 0371) and is read without it.
+    const { packed } = await mixedHistory();
     const reader = backend("reader");
     const read = () =>
-      reader.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(large));
+      reader.withOrigin(TENANT, PROJECT, (origin) => origin.readObject(packed));
     await read();
     const folder = path.join(directory, "reader", TENANT, PROJECT);
     const generations = async () =>
@@ -1075,7 +1079,7 @@ describe("an origin in an object store (ADR 0356)", () => {
     expect(await generations()).toEqual(held);
     await fs.rm(current);
     await fs.writeFile(current, named);
-    expect((await read()).type).toBe("commit");
+    expect((await read()).type).toBe("blob");
     expect(await generations()).toEqual(held);
   });
 
