@@ -276,7 +276,7 @@ export function registerWorkflowEnablementRoutes(
     config: { setup: true },
     schema: {
       description:
-        "Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to whoever may manage the automation and run its workflow. Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead.",
+        "Start a run of an enabled automation now, without waiting for its schedule or event. Use it to run one by hand: a first run after setup, a missed occurrence, a check that it works. The run is the automation's own, exactly as a firing would start it: it runs as the automation's owner (the project for a project automation), unattended, at the commit and Environment it was enabled with, whoever asked. Allowed to a member for their own automation and, for the project's, to whoever manages project automations (automations:write). Returns the run's id and status with the automation's workflow name and owner; read the run with GET /runs/{runId}. To deliver an event to every automation bound to a trigger kind, use the trigger's fire route instead.",
       params: EnablementParamsSchema,
       body: RunEnablementSchema,
       response: {

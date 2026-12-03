@@ -423,6 +423,42 @@ describe("project setup on the operator listener (ADR 0370)", () => {
     });
     expect((await run()).statusCode).toBe(201);
   });
+
+  it("leaves a member's own automation to that member", async () => {
+    const preview = await api(
+      "POST",
+      `/api/projects/${projectId}/workflow-enablement-preview`,
+      member,
+      { workflowName: "audit" },
+    );
+    expect(preview.statusCode, preview.body).toBe(200);
+    const own = await api(
+      "POST",
+      `/api/projects/${projectId}/workflow-enablements`,
+      member,
+      { workflowName: "audit", consentDigest: preview.json().consentDigest },
+    );
+    expect(own.statusCode, own.body).toBe(201);
+    const runs = `/api/projects/${projectId}/workflow-enablements/${own.json().id}/runs`;
+    // It runs with the member's own authority, so neither setup nor a
+    // manager starts it by hand.
+    expect((await operator("POST", runs, { input: {} })).statusCode).toBe(403);
+    expect((await api("POST", runs, manager, { input: {} })).statusCode).toBe(
+      403,
+    );
+    const started = await api("POST", runs, member, { input: {} });
+    expect(started.statusCode, started.body).toBe(201);
+    const row = await server.catamorphic.core.db
+      .selectFrom("workflow_runs")
+      .select(["external_user_id", "workflow_enablement_id"])
+      .where("id", "=", started.json().runId)
+      .executeTakeFirstOrThrow();
+    expect(row).toEqual({
+      external_user_id: own.json().owner.externalUserId,
+      workflow_enablement_id: own.json().id,
+    });
+    expect(row.external_user_id).not.toBe(PROJECT_PRINCIPAL_ID);
+  });
 });
 
 describe("a process on a shared database says what it is", () => {

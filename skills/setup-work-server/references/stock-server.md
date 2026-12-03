@@ -195,6 +195,114 @@ alone grant no execution. A member-device target needs an Environment with
 role grant for it, and a connected desktop. Never describe server-side output
 as a file saved on the member's device.
 
+## Project setup on the running server
+
+**Never construct the server for a setup task.** Every setup step is a call
+to the running server's operator listener (ADR 0370). A script that builds
+its own server against the same database (`createWorkServer` in a setup
+script, a one-off container of the server image) is not a tool: it is a
+full replica from its first second. It registers a machine, claims queued
+automations and chats and runs them in its own sandboxes, fires schedules,
+moves the work of machines it believes stopped, and, with a machine hook,
+starts and replaces machines. A server on a shared database logs one line
+at boot that says so.
+
+The operator listener serves the project API's setup routes under `/api`,
+with the operator credential as the bearer and the setup identity as the
+caller. It serves only the routes below; every other project route answers
+`404` with `"code": "not_served"` there and is called on the public API as a
+member. The setup identity is nobody, so it owns nothing: what it enables is
+the project's.
+
+Each call is `http://127.0.0.1:4701` plus the path, with
+`Authorization: Bearer <operator credential>` and, for a body,
+`Content-Type: application/json`.
+
+**Attach a repository** (a new project that follows a GitHub repository
+through the `github` service connection; add `roles` when the repository
+defines none; the response carries `project.id`):
+
+```http
+POST /_work/operator/projects
+{ "name": "Platform", "repository": "acme/platform",
+  "admission": { "mode": "invitation_only", "defaultRole": "member", "approvedDomains": [] } }
+```
+
+`GET /api/projects` lists projects with their ids for a later run of the
+same setup.
+
+**Set a project secret** (its name is declared in the project; the value is
+write-only, and `GET /api/projects/:projectId/secrets` shows that it is set,
+by whom and when; `DELETE` on the same path clears it):
+
+```http
+PUT /api/projects/:projectId/secrets/PACKAGES_TOKEN
+{ "value": "…" }
+```
+
+**Enable an automation** for the project, in two calls. The first returns
+what the automation will be allowed (its Environment, permissions, store
+paths and connections) and a `consentDigest`; the second turns it on with
+that digest and returns the automation's `id`:
+
+```http
+POST /api/projects/:projectId/workflow-enablement-preview
+{ "workflowName": "runAudit", "owner": { "type": "project" } }
+
+POST /api/projects/:projectId/workflow-enablements
+{ "workflowName": "runAudit", "owner": { "type": "project" },
+  "consentDigest": "<consentDigest from the preview>" }
+```
+
+Add `"environment": "<name>"` to both to run it somewhere other than the
+project's default Environment. `"owner": { "type": "project" }` is required
+here: without it the answer is `403` with `"code": "person_required"`.
+A `409` with `"reason": "not_published"` means the workflow is not in the
+project's published version yet, and a `409` naming a conflict means it is
+already enabled.
+
+**Re-enable a suspended automation.** List them, read `status` and
+`suspensionReason`, fix the cause, then turn it back on (`…/disable` turns
+one off):
+
+```http
+GET /api/projects/:projectId/workflow-enablements
+
+POST /api/projects/:projectId/workflow-enablements/:enablementId/reenable
+```
+
+**Run an automation now**, without waiting for its schedule or event. The
+run is the automation's own, exactly as a firing would start it: it runs as
+the project, unattended, at the commit and Environment it was enabled with,
+whoever asked. `input` is what the workflow takes; the answer carries
+`runId`, and `GET /api/runs/:runId` shows how it went:
+
+```http
+POST /api/projects/:projectId/workflow-enablements/:enablementId/runs
+{ "input": {} }
+```
+
+Members holding `automations:write` make the same call on the public API. A
+member's own automation is run by hand only by that member.
+
+**List an Environment's caches** (each cache's copies on machines, sizes,
+last use and recent fills with their errors), and the Environments
+themselves:
+
+```http
+GET /api/projects/:projectId/environment-caches
+
+GET /api/projects/:projectId/environments?workload=workflow
+```
+
+Also served to setup: `GET /api/projects/:projectId`, `GET
+/api/projects/:projectId/webhooks` and `POST
+/api/projects/:projectId/webhooks/:name/rotate` (the URLs to register with a
+sender), `GET /api/trigger-kinds`, and `GET
+/api/projects/:projectId/published-revisions` (whether a publish went
+live). People and memberships stay on `/_work/operator/users` and
+`/_work/operator/memberships`.
+
 ## Clients and invitations
 
 A credential-free invitation is the onboarding object. Members with
@@ -253,6 +361,9 @@ integration.
 
 - The operator credential proves machine access. It is not a user, role,
   session, or invitation.
+- Never construct the server for a setup task: a second process on the same
+  database is a replica that runs and moves work. Every step is a call to
+  the running server's operator listener.
 - Local auth does not grow an admin UI, first-run wizard, password reset, MFA,
   or custom hashing. If the installed version has one, stop and simplify.
 - Never expose the setup port, distribute signing secrets, or print them.

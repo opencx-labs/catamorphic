@@ -163,6 +163,7 @@ We built Work because we believe one well-built piece of software can replace mo
 ### The Work server
 
 - The Work server is a company brain composed from libraries and your own hooks. A deployment owns its entry point, dependencies and image, and pins `@catamorphic/work-server`. Anyone can ask their coding agent to set one up with the setup skill.
+- Setting a deployment up is calls to the running server, never a second server process: its loopback operator listener creates projects and people, attaches repositories, sets project secrets, enables and re-enables automations for the project, runs one now, and lists Environments and their caches. An automation run by hand runs as itself, exactly as its schedule or event would start it.
 - Sign-in: built-in local accounts, configured OAuth or OpenID Connect providers, or Google Workspace. With Google Workspace only the company's domains get in, people suspended or removed in the directory are signed out within minutes, and directory groups can map to project roles.
 - People join a project through invitation links that carry no credential, and committed role files decide what each member and agent may read and do. A company project keeps its reviewed program (documents, code, workflows, apps, roles) apart from a project store for per-customer and generated documents.
 - Agents and workflows reach MCP servers, HTTP APIs and a production database through a gateway that holds the keys.

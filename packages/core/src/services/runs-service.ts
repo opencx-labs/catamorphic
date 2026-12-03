@@ -1446,9 +1446,10 @@ export class RunsService {
    * (ADR 0370). The run belongs to the enablement exactly as a scheduled or
    * event firing of it would: its owner's identity (the project principal
    * for a project automation), unattended, at the commit and Environment it
-   * was consented to, whoever asked. Allowed to whoever may manage that
-   * automation (its own member, or `automations:write`) and may run its
-   * workflow. A workflow bound to a host-only kind still starts only by
+   * was consented to, whoever asked. Allowed to a member for their own
+   * automation and, for the project's, to whoever manages project
+   * automations (`automations:write`); either must also be allowed to run
+   * its workflow. A workflow bound to a host-only kind still starts only by
    * the host's dispatch (ADR 0327).
    */
   async runEnablement(args: {
@@ -1481,14 +1482,17 @@ export class RunsService {
         if (enablement.projectId !== args.projectId)
           throw new WorkflowEnablementNotFoundError();
         span.setAttribute("catamorphic.workflow.name", enablement.workflowName);
-        if (
-          !service.mayManage({
-            identity: args.identity,
-            projectId: enablement.projectId,
-            owner: enablement.owner,
-          })
-        )
-          throw new AccessDeniedError();
+        // A member's own automation runs with their connections, so only
+        // they start it by hand; the project's takes managing its
+        // automations.
+        const allowed =
+          enablement.owner.type === "member"
+            ? enablement.owner.externalUserId === args.identity.externalUserId
+            : service.mayManageProjectAutomations({
+                identity: args.identity,
+                projectId: enablement.projectId,
+              });
+        if (!allowed) throw new AccessDeniedError();
         await this.assertTriggerAccess({
           identity: args.identity,
           projectId: enablement.projectId,
