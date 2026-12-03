@@ -2,12 +2,15 @@ import {
   isCommandResult,
   OPERATION_NOT_OPENED_ERROR,
   REMOTE_OPERATION_MAX_BYTES,
+  type RemoteOperation,
   RemoteOperationResultSchema,
+  RemoteOperationSchema,
   RemoteOperationTooLargeError,
   sealRemoteOperation,
 } from "@catamorphic/core";
 import {
   generateExecutorKeyPair,
+  SandboxLabelLedger,
   type SandboxProvider,
 } from "@catamorphic/sandbox";
 import { describe, expect, it } from "vitest";
@@ -407,6 +410,93 @@ describe("client runner transport (ADR 0187)", () => {
     await runner.stop();
     expect(member.receipts).toEqual([
       { jobId: "job-2", error: "This runner does not reset machines" },
+    ]);
+  });
+});
+
+/** An operation sealed to this runner, as the control plane queues it. */
+function sealed(id: string, operation: RemoteOperation): Job {
+  return {
+    id,
+    operation: sealRemoteOperation({
+      operationId: id,
+      executor: EXECUTOR,
+      operation,
+      publicKey: KEYS.publicKey,
+    }),
+  };
+}
+
+describe("which sandboxes carry a label (ADR 0373)", () => {
+  it("is never asked about a label many sandboxes share", () => {
+    for (const key of ["projectId", "purpose", "workerNodeId", "fillFor"])
+      expect(
+        RemoteOperationSchema.safeParse({
+          kind: "sandbox.byLabel",
+          key,
+          value: "shared",
+        }).success,
+      ).toBe(false);
+    expect(
+      RemoteOperationSchema.safeParse({
+        kind: "sandbox.byLabel",
+        key: "allocationId",
+        value: "a-1",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("answers from its provider, and refuses a create delivered after it said none", async () => {
+    const ledger = new SandboxLabelLedger();
+    const made: string[] = [];
+    const { provider: base } = recordingProvider();
+    const provider: SandboxProvider = {
+      ...base,
+      createSandbox: async (opts) => {
+        const end = ledger.begin({ labels: opts.labels });
+        try {
+          made.push(opts.labels?.allocationId ?? "");
+          return {
+            id: "sandbox-1",
+            providerId: "sandbox-1",
+            sandboxType: "execution",
+            status: "started",
+          };
+        } finally {
+          end();
+        }
+      },
+      sandboxesByLabel: (label) =>
+        ledger.answer({ label, find: async () => [] }),
+    };
+    // The answer and a late create arrive in one poll, the answer first.
+    const plane = controlPlane([
+      sealed("job-1", {
+        kind: "sandbox.byLabel",
+        key: "allocationId",
+        value: "a-1",
+      }),
+      sealed("job-2", {
+        kind: "create",
+        options: { labels: { allocationId: "a-1" } },
+      }),
+    ]);
+    const runner = startClientRunner({
+      provider,
+      transport: plane.transport,
+      keys: RUNNER_KEYS,
+    });
+    await until(() => plane.receipts.length === 2, "both receipts");
+    await runner.stop();
+    expect(made).toEqual([]);
+    expect(plane.receipts).toEqual([
+      { jobId: "job-1", response: { kind: "none" } },
+      {
+        jobId: "job-2",
+        error: expect.stringContaining(
+          "holds no sandbox labelled allocationId=a-1",
+        ),
+      },
     ]);
   });
 });

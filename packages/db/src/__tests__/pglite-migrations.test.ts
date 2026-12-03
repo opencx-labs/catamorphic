@@ -183,6 +183,7 @@ describe("PGlite migrations", () => {
       "108_attempt_fenced_model_grants.sql",
       "111_placement_says_why.sql",
       "112_suspension_checked_sequence.sql",
+      "113_uncertain_create_attempts.sql",
     ]);
 
     const rerun = await migrateToLatest({ db });
@@ -273,6 +274,7 @@ describe("PGlite migrations", () => {
         "108_attempt_fenced_model_grants.sql",
         "111_placement_says_why.sql",
         "112_suspension_checked_sequence.sql",
+        "113_uncertain_create_attempts.sql",
       ]);
       const columns = await sql<{ count: number }>`
         SELECT COUNT(*)::int AS count

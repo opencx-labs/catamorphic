@@ -170,7 +170,14 @@ it("treats privileged runc containers as able to reach the machine (ADR 0204)", 
   // It offers containers, and no egress policy a privileged one could leave.
   expect(
     workExecution({ settings: privileged, dataDir }).provider.capabilities,
-  ).toEqual(["images", "images.build", "containers", "volumes"]);
+  ).toEqual([
+    "images",
+    "images.build",
+    "containers",
+    "volumes",
+    // Says which sandboxes carry a label (ADR 0373).
+    "sandboxes.byLabel",
+  ]);
   expect(
     agentsReachMachine(
       await resolved({ WORK_SANDBOX: "container" }, machine({ docker: true })),
@@ -250,6 +257,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "containers",
     "images.build",
     "volumes",
+    "sandboxes.byLabel",
   ]);
   expect(
     executionSettingsFromEnv({
@@ -273,6 +281,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "commands.separate",
     "containers",
     "volumes",
+    "sandboxes.byLabel",
     "caches",
     // A cache generation out as an archive and in from one (ADR 0360).
     "caches.archive",
@@ -296,6 +305,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "network.setup",
     "commands.separate",
     "volumes",
+    "sandboxes.byLabel",
     "caches",
     "caches.archive",
     "deployments.prepared",
@@ -316,6 +326,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
     "network.setup",
     "volumes",
     "deployments.prepared",
+    "sandboxes.byLabel",
   ]);
   // A plain local-process machine offers volumes under ~, and a prepared
   // copy of each deployment its workflow runs start from (ADR 0365).
@@ -326,7 +337,7 @@ it("configures images, containers and unenforced egress per backend (ADR 0176)",
       }),
       dataDir,
     }).provider.capabilities,
-  ).toEqual(["volumes", "deployments.prepared"]);
+  ).toEqual(["volumes", "deployments.prepared", "sandboxes.byLabel"]);
   for (const [env, message] of [
     [
       { ...local, WORK_IMAGE_BUILDER: "docker" },

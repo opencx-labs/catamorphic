@@ -51,13 +51,23 @@ describe("worker offers", () => {
     expect(parsed.error?.issues ?? []).toEqual([]);
   });
 
-  it("still refuse a name no provider offers", () => {
-    const parsed = WorkerOfferSchema.safeParse({
+  it("drop a name this release does not know, and connect with the rest (ADR 0373)", () => {
+    // A worker newer than its control plane offers what it has; the
+    // control plane takes what it understands and places by that alone.
+    const parsed = WorkerOfferSchema.parse({
       isolation: "sandbox",
       workspaceRoot: "/workspace",
-      capabilities: ["root.everything"],
+      capabilities: [
+        "volumes",
+        "root.everything",
+        "sign-in:codex:ada@example.com",
+        "sign-in:other-harness:ada@example.com",
+      ],
       capacity: { workspaces: 1 },
     });
-    expect(parsed.success).toBe(false);
+    expect(parsed.capabilities).toEqual([
+      "volumes",
+      "sign-in:codex:ada@example.com",
+    ]);
   });
 });

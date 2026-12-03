@@ -44,6 +44,12 @@ export const SANDBOX_CAPABILITIES = {
    * installs (ADR 0365).
    */
   preparedDeployments: "deployments.prepared",
+  /**
+   * Says which sandboxes carry a label, from the backend's own labels, and
+   * refuses a create carrying a label it answered `none` for (ADR 0373):
+   * what lets a create whose answer was lost be resolved by asking.
+   */
+  sandboxesByLabel: "sandboxes.byLabel",
 } as const;
 
 export type SandboxCapability =
