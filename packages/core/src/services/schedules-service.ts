@@ -187,6 +187,23 @@ export class SchedulesService {
           })
           .onConflict((conflict) => conflict.doNothing())
           .execute();
+        // One occurrence of a recurring schedule waits to start at a time.
+        // An older one that keeps failing (the database, the network) gives
+        // way to this one, as missed ticks already coalesce into one, so a
+        // long failure never ends with every missed occurrence running at
+        // once.
+        if (!row.fire_at)
+          await transaction
+            .updateTable("schedule_occurrences")
+            .set({
+              status: "skipped",
+              completed_at: now,
+              updated_at: now,
+            })
+            .where("activation_id", "=", row.activation_id)
+            .where("scheduled_for", "<", scheduledFor)
+            .where("status", "=", "pending")
+            .execute();
         const config: ScheduleConfig = row.fire_at
           ? { at: row.fire_at.toISOString() }
           : {

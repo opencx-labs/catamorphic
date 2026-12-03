@@ -657,9 +657,20 @@ export class TriggersService {
   /**
    * The active project automations subscribed to `kind` (ADRs 0352, 0355),
    * by activation: those whose trigger's config and `where` match
-   * `payload` as a dispatch matches them, or, without a payload, every one
-   * bound to the kind whatever it selects. A member's own automation is
+   * `payload` as a dispatch matches them. A member's own automation is
    * never one of them.
+   *
+   * With a payload this is an emitter listing who it will wait for, which
+   * is the event's arrival for a suspended listener (ADR 0368): each is
+   * checked again first, so one that resumes is listed and waited for, and
+   * one still denied is neither waited for nor handed the event later. An
+   * emitter that asks inside its own transaction (`executor`) gets the
+   * active listeners as they stand: a check there would write on a second
+   * connection while the first holds the transaction.
+   *
+   * Without a payload it answers who is bound to the kind at all, whatever
+   * they select: suspended automations too, since the listing that follows
+   * may resume them. Never a disabled one.
    */
   async projectListeners(args: {
     executor?: Kysely<DB> | Transaction<DB>;
@@ -669,6 +680,35 @@ export class TriggersService {
   }): Promise<ProjectListener[]> {
     const kind = this.registry.get(args.kind);
     if (!kind) return [];
+    const enablements = this.deps.workflowEnablements?.();
+    if (args.payload !== undefined && !args.executor && enablements) {
+      const suspended = await this.db
+        .selectFrom("workflow_enablement_triggers as activation")
+        .innerJoin(
+          "workflow_enablements as enablement",
+          "enablement.id",
+          "activation.enablement_id",
+        )
+        .innerJoin(
+          "trigger_definitions as definition",
+          "definition.id",
+          "activation.trigger_definition_id",
+        )
+        .select(["enablement.id", "enablement.tenant_id"])
+        .distinct()
+        .where("definition.project_id", "=", args.projectId)
+        .where("definition.trigger_kind", "=", kind.name)
+        .where("activation.status", "=", "active")
+        .where("enablement.status", "=", "suspended")
+        .where("enablement.owner_kind", "=", "project")
+        .orderBy("enablement.id")
+        .execute();
+      for (const row of suspended)
+        await enablements.recheck({
+          tenantId: row.tenant_id,
+          enablementId: row.id,
+        });
+    }
     const rows = await (args.executor ?? this.db)
       .selectFrom("workflow_enablement_triggers as activation")
       .innerJoin(
@@ -694,7 +734,11 @@ export class TriggersService {
       .where("definition.project_id", "=", args.projectId)
       .where("definition.trigger_kind", "=", kind.name)
       .where("activation.status", "=", "active")
-      .where("enablement.status", "=", "active")
+      .where((eb) =>
+        args.payload === undefined
+          ? eb("enablement.status", "!=", "disabled")
+          : eb("enablement.status", "=", "active"),
+      )
       .where("enablement.owner_kind", "=", "project")
       .where(({ or, eb }) =>
         or([
@@ -856,6 +900,9 @@ export class TriggersService {
         const productionDefinitions = scanned.bindings.filter(
           (binding) => binding.kind === kind.name,
         );
+        // Every enablement of the kind was suspended when the fire began:
+        // unless one resumes, the kind is not enabled, as when none exists.
+        let noneActive = false;
         let targets: Array<{
           binding: TriggerBindingInfo;
           enablementId?: string;
@@ -887,6 +934,7 @@ export class TriggersService {
             .select([
               "activation.id as activation_id",
               "activation.enablement_id",
+              "enablement.status as enablement_status",
               "enablement.consent_digest",
               "enablement.revision",
               "definition.id",
@@ -922,6 +970,11 @@ export class TriggersService {
           if (productionDefinitions.length > 0 && targets.length === 0) {
             throw new TriggerNotEnabledError(kind.name);
           }
+          noneActive =
+            productionDefinitions.length > 0 &&
+            !activations.some(
+              (activation) => activation.enablement_status === "active",
+            );
         }
         if (args.enablementIds) {
           const enabled = new Set(args.enablementIds);
@@ -1030,6 +1083,8 @@ export class TriggersService {
             throw attempt.reason;
           }
         }
+        if (noneActive && runs.length === 0)
+          throw new TriggerNotEnabledError(kind.name);
         return { kind: kind.name, mode, commitSha: scanned.commitSha, runs };
       },
     );

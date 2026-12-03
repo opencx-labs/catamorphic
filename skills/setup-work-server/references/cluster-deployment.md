@@ -589,11 +589,12 @@ made it: a firing fails and is tried again, and no automation is paused for
 it. Work pauses an automation only on a definite answer (its owner lost
 access, the project no longer declares its Environment, a connection is gone),
 checks it again whenever something would start it and after each published
-revision, and resumes it once the check passes (ADR 0368). Each pause is a
-warning in the server's log that names the project, the workflow and the
-reason (`Automation suspended`), a notification to the people who manage the
-automation, and a `project.automation-suspended` project event; alert on any
-of the three.
+revision, and resumes it once the check passes (ADR 0368). Events and webhook
+requests that arrive meanwhile wait and are delivered in order on resume. Each
+pause is a warning in the server's log that names the project, the workflow
+and the reason (`Automation suspended`), a notification to the people who
+manage the automation, and, for the project's own automations, a
+`project.automation-suspended` project event; alert on any of the three.
 
 ## A member's This machine
 

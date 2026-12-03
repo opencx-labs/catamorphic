@@ -1452,6 +1452,7 @@ export interface WorkflowEnablements {
   remote_branch: Generated<string>;
   revision: Generated<number>;
   status: Generated<string>;
+  suspension_checked_sequence: Int8 | null;
   suspension_reason: string | null;
   temporary: Generated<boolean>;
   tenant_id: string;
