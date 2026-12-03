@@ -117,13 +117,16 @@ export interface LoopbackModel {
  * every call still running. Each passing refusal is told to `onRefused`
  * as it passes back to the agent, which may retry it.
  *
- * A call the gateway did not take is sent again here, for up to a minute
- * (ADR 0367): the gateway could not be reached, or said its process is
- * stopping. A Work server that restarts is then a pause in the agent's
- * call, never an error. Only while no byte of an answer was received: an
- * answer that began and was cut still fails its call, and a provider's own
- * refusal is the agent's to retry, never this endpoint's. A call given up
- * leaves a line in this process's log.
+ * A call that got no answer is sent again here, for up to a minute (ADR
+ * 0367): no response header arrived (the gateway could not be reached, or
+ * the connection was reset), or the gateway said its process is stopping.
+ * A Work server that restarts is then a pause in the agent's call, never
+ * an error. Only before a response header: an answer that began and was
+ * cut still fails its call, and a provider's own refusal is the agent's to
+ * retry, never this endpoint's. A connection reset after the gateway had
+ * sent the call on is resent too, so a call can reach the provider twice:
+ * its cost twice, its answer to the agent once. A call given up leaves a
+ * line in this process's log.
  */
 export async function serveLoopbackModel(input: {
   access: GatewayModelAccess;
@@ -145,7 +148,8 @@ export async function serveLoopbackModel(input: {
   const { access } = input;
   const send = input.fetch ?? ((url, init) => fetch(url, init));
   const retryForMs = input.retry?.forMs ?? GATEWAY_RETRY_MS;
-  const now = input.retry?.now ?? (() => Date.now());
+  // A clock that only moves forward: the minute is not a wall clock's.
+  const now = input.retry?.now ?? (() => performance.now());
   const pause = input.retry?.pause ?? abortablePause;
   const log = input.log ?? ((line) => console.warn(line));
   const apiKey = `work-${randomBytes(24).toString("hex")}`;

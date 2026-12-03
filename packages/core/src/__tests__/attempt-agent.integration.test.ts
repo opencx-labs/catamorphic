@@ -244,14 +244,16 @@ describe("an attempt keeps the agent definition it started with (ADR 0367)", () 
     expect(parseCommittedAgentSource(JSON.parse(JSON.stringify(kept)))).toEqual(
       kept,
     );
-    expect(committedAgentEntry(kept)).toMatchObject({
+    expect(committedAgentEntry({ source: kept })).toMatchObject({
       slug: "helper",
       definition: { name: "Helper" },
       promptFile: "Be brief.",
     });
     // No committed file: the host's own agent of that name, if it has one.
     expect(
-      committedAgentEntry({ slug: "assistant", definition: null }),
+      committedAgentEntry({
+        source: { slug: "assistant", definition: null },
+      }),
     ).toBeUndefined();
     for (const other of [
       null,

@@ -17041,7 +17041,7 @@ export class AgentSessionsService {
               agentId: id,
               ...(await this.committedAgentSource(projectAgent)),
             };
-      const entry = committedAgentEntry(source);
+      const entry = committedAgentEntry({ source });
       // Hosts may provide a built-in, project-qualified assistant without a
       // source definition. A present but invalid definition must still fail.
       if (!entry) {

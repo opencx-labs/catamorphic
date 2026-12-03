@@ -178,6 +178,9 @@ const DENIED_RESPONSE_HEADERS = new Set([
   "content-encoding",
   "alt-svc",
   "forwarded",
+  // The gateway's own word that it took no call (ADR 0367): a provider's
+  // answer never carries it, or the sandbox would send its call again.
+  GATEWAY_STOPPING_HEADER,
 ]);
 
 /** Headers a `Connection` header names are hop-by-hop too. */
@@ -898,16 +901,34 @@ export class ModelGatewayService {
    */
   async stop(input: { timeoutMs: number }): Promise<void> {
     this.stopping = true;
-    if (this.open === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let settle: () => void = () => {};
-    await new Promise<void>((resolve) => {
-      settle = resolve;
-      this.idle.add(resolve);
-      timer = setTimeout(resolve, input.timeoutMs);
-    });
-    this.idle.delete(settle);
-    clearTimeout(timer);
+    await withSpan(
+      {
+        tracer,
+        name: "gateway.model.stop",
+        attributes: {
+          "catamorphic.gateway.model.open_calls": this.open,
+          "catamorphic.gateway.model.stop.timeout_ms": input.timeoutMs,
+        },
+      },
+      async (span) => {
+        if (this.open > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let settle: () => void = () => {};
+          await new Promise<void>((resolve) => {
+            settle = resolve;
+            this.idle.add(resolve);
+            timer = setTimeout(resolve, input.timeoutMs);
+          });
+          this.idle.delete(settle);
+          clearTimeout(timer);
+        }
+        // Calls still streaming when its time ran out end with the process.
+        span.setAttribute(
+          "catamorphic.gateway.model.stop.calls_cut",
+          this.open,
+        );
+      },
+    );
   }
 
   /**
