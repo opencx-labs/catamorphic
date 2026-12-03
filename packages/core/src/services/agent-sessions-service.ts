@@ -7140,10 +7140,6 @@ export class AgentSessionsService {
       .set({ agent_source: agentSource ? toJson(agentSource) : null })
       .where("id", "=", input.attempt.id)
       .execute();
-    this.attemptAgents.set(turn.id, {
-      attemptId: input.attempt.id,
-      agent: Promise.resolve(agent),
-    });
     await this.resumeDelegation({ session, turn });
     const runtime = await this.resolveExecutionRuntime(
       identity,
@@ -8253,7 +8249,15 @@ export class AgentSessionsService {
     const projectId = session.project_id;
     const sessionId = session.id;
     this.stopGrantRenewal(sessionId);
-    const agent = await this.resolveAgent(session.agent_id, projectId);
+    // The turn ends as the agent its attempt ran with (ADR 0367): a
+    // definition changed meanwhile is the next attempt's.
+    const agent = turn.activeAttemptId
+      ? await this.attemptAgent({
+          session,
+          turnId: turn.id,
+          attemptId: turn.activeAttemptId,
+        })
+      : await this.resolveAgent(session.agent_id, projectId);
     const runtime = await this.resolveExecutionRuntime(
       identity,
       projectId,
