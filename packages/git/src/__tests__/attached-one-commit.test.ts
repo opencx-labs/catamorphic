@@ -20,7 +20,7 @@ import {
 } from "../origin-objects.js";
 import { PROGRAM_READER_ID, ProjectManager } from "../project-manager.js";
 import type { RemoteBackend } from "../types.js";
-import { fetchIntoMirror } from "../workspace-mirror.js";
+import { type BaseHistory, fetchIntoMirror } from "../workspace-mirror.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -635,6 +635,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
       sessionId: string;
       ref: string;
       pin?: string;
+      history?: BaseHistory;
     }): Promise<{ commit: string; pin: string }> {
       const args = { tenantId: TENANT, projectId: PROJECT };
       const mirrorPath = input.on.mirrorPath(args);
@@ -646,7 +647,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
         url: fixture.host.url,
         ref: input.ref,
         pin,
-        history: await input.on.baseHistory(args),
+        history: input.history ?? "none",
       });
       return { commit, pin };
     }
@@ -662,7 +663,12 @@ describe.each<Kind>(["filesystem", "object-store"])(
       });
       const base = started.commit;
       expect(base).toBe(await fixture.host.main());
-      await manager.setSessionBase({ ...args, pin: started.pin, commit: base });
+      await manager.setSessionBase({
+        ...args,
+        pin: started.pin,
+        commit: base,
+        history: "none",
+      });
 
       // The agent's work: one commit of its own, and a file not committed.
       const copy = await manager.openSession(args);
@@ -770,6 +776,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
         to: next.commit,
         update: "rebase",
         author: AUTHOR,
+        history: "none",
       });
       expect(moved.status).toBe("moved");
       const rebased = await manager.openSession(args);
@@ -802,6 +809,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
           to: last.commit,
           update: "reset",
           author: AUTHOR,
+          history: "none",
         }),
       ).toEqual({ status: "moved", head: last.commit });
       const reset = await manager.openSession(args);
@@ -838,6 +846,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
         ...args,
         pin: started.pin,
         commit: head,
+        history: "none",
       });
       const copy = await fixture.manager.openSession(args);
       try {
@@ -875,6 +884,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
           projectId: PROJECT,
           sessionId: SESSION,
           commit: head,
+          history: "none",
         }),
       ).rejects.toThrow(/is not in the project's history/);
       // The project's own main is, on any replica, whatever main does next.
@@ -886,6 +896,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
         projectId: PROJECT,
         sessionId: SESSION,
         commit: main,
+        history: "none",
       });
       const onMain = await other.manager.openSession({
         tenantId: TENANT,
@@ -994,5 +1005,78 @@ describe.each<Kind>(["filesystem", "object-store"])(
       },
       120_000,
     );
+
+    it("keeps the whole history of a project that follows no repository: one with no remote, and one whose repository Work created", async () => {
+      // The project's own history, made here: three commits on main.
+      const created = await fixture.manager.create(TENANT, PROJECT, {
+        name: "own",
+      });
+      const first = await created.resolveRef("HEAD");
+      await created.dispose();
+      for (const file of ["one.md", "two.md"])
+        await fixture.manager.publishFiles({
+          tenantId: TENANT,
+          projectId: PROJECT,
+          files: { [file]: `${file}\n` },
+          message: `Add ${file}`,
+          author: AUTHOR,
+        });
+      const log = await origin(fixture.backend, (repo) =>
+        repo.log("refs/heads/main", 100),
+      );
+      expect(log).toHaveLength(3);
+      expect(log.some((entry) => entry.historyEnds)).toBe(false);
+      // A chat stands on an earlier commit of main: published by ancestry,
+      // and whole in the chat's copy.
+      const args = { tenantId: TENANT, projectId: PROJECT, sessionId: SESSION };
+      await fixture.manager.setSessionBase({
+        ...args,
+        commit: first,
+        history: "whole",
+      });
+      // Its repository on a code host, which Work created: a chat that
+      // starts on a branch there is given the branch whole, as main is.
+      const started = await start({
+        on: fixture.manager,
+        sessionId: OTHER_SESSION,
+        ref: "main",
+        history: "whole",
+      });
+      const commits = Number(await fixture.host.commits());
+      expect(commits).toBeGreaterThan(2);
+      await fixture.manager.setSessionBase({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: OTHER_SESSION,
+        pin: started.pin,
+        commit: started.commit,
+        history: "whole",
+      });
+      const copy = await fixture.manager.openSession({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: OTHER_SESSION,
+      });
+      try {
+        expect(
+          await git(copy.repoPath, ["rev-list", "--count", started.commit]),
+        ).toBe(String(commits));
+        await expect(
+          fs.access(path.join(copy.repoPath, ".git", "shallow")),
+        ).rejects.toThrow();
+      } finally {
+        await copy.dispose();
+      }
+      // Nothing in the origin was recorded without its parents.
+      expect(
+        await origin(fixture.backend, async (repo) => ({
+          base: await repo.isBoundary(started.commit),
+          main: await repo.isBoundary(log[0]?.sha ?? ""),
+          history: (
+            await repo.log(`refs/heads/sessions/${OTHER_SESSION}`, 100)
+          ).filter((entry) => !entry.historyEnds).length,
+        })),
+      ).toEqual({ base: false, main: false, history: commits + 1 });
+    }, 180_000);
   },
 );

@@ -367,6 +367,7 @@ describe("a separated sandbox's shape follows its chat's harness (ADR 0332)", ()
       workspaces: new SessionWorkspaces({
         projectManager,
         origin: async () => ({ url: remote }),
+        history: async () => "whole",
       }),
       connectionAdmission: new ModelAdmission(
         undefined as unknown as ConnectionsService,

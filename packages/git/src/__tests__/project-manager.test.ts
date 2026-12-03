@@ -181,7 +181,7 @@ it("moves session checkpoints between machine caches without publishing or mixin
     });
     const base = await main.resolveRef("HEAD");
     await main.dispose();
-    await a.setSessionBase({ ...args, commit: base });
+    await a.setSessionBase({ ...args, commit: base, history: "whole" });
     const first = await a.openSession(args);
     await first.writeFile("notes.md", "first turn");
     await first.dispose();

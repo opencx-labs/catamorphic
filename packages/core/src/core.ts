@@ -97,6 +97,10 @@ import {
 import { ExecutionEnvironmentsService } from "./services/execution-environments-service.js";
 import { ExecutionJobsService } from "./services/execution-jobs-service.js";
 import { ExecutionWorkerService } from "./services/execution-worker-service.js";
+import {
+  baseHistoryOf,
+  followedRepository,
+} from "./services/followed-repository.js";
 import { GitGatewayService } from "./services/git-gateway.js";
 import { HostCallFollowers } from "./services/host-call-waits.js";
 import { executeHostCall } from "./services/host-calls.js";
@@ -1248,6 +1252,12 @@ export class CatamorphicCore {
     this.sessionWorkspaces = new SessionWorkspaces({
       projectManager: this.projectManager,
       origin: (input) => this.remoteSync.origin(input),
+      history: (input) =>
+        baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          ...input,
+        }),
       // Constructed later, with the connection providers; read per call.
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
@@ -1256,17 +1266,12 @@ export class CatamorphicCore {
     this.deployment = new DeploymentService(
       this.projectManager,
       (input) => this.published(input),
-      async ({ tenantId, projectId }) => {
-        const project = await this.db
-          .selectFrom("projects")
-          .where("id", "=", projectId)
-          .where("tenant_id", "=", tenantId)
-          .select(["remote_url", "remote_ownership"])
-          .executeTakeFirst();
-        return project?.remote_url && project.remote_ownership !== "owned"
-          ? project.remote_url
-          : null;
-      },
+      (input) =>
+        followedRepository({
+          db: this.db,
+          projectManager: this.projectManager,
+          ...input,
+        }),
     );
     this.deploymentArtifacts = new DeploymentArtifactsService(this.db);
     this.deploymentRuntime = this.sandboxProvider

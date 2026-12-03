@@ -13,8 +13,13 @@ import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DeploymentService } from "../services/deployment-service.js";
+import {
+  baseHistoryOf,
+  followedRepository,
+} from "../services/followed-repository.js";
 import { ProjectsService } from "../services/projects-service.js";
 import { RemoteSyncService } from "../services/remote-sync-service.js";
+import { SessionWorkspaces } from "../services/session-workspaces.js";
 import { fakeCodeHost, gitHttpServer } from "./code-host-fixture.js";
 
 const db = new Kysely<DB>({
@@ -25,6 +30,7 @@ const db = new Kysely<DB>({
 });
 const identity = { tenantId: crypto.randomUUID(), externalUserId: "server" };
 const projectId = crypto.randomUUID();
+const scope = { tenantId: identity.tenantId, projectId };
 const author = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
 
 describe("published sync of an attached project (ADR 0170)", () => {
@@ -182,5 +188,90 @@ describe("published sync of an attached project (ADR 0170)", () => {
       "pulled",
     );
     expect(await divergedAt()).toBeNull();
+  }, 60_000);
+  it("gives a chat one commit only on a project that follows the repository", async () => {
+    await commitTo(codeHost, "history.md");
+    const url = `${server.url}/company.git`;
+    const workspaces = new SessionWorkspaces({
+      projectManager: manager,
+      origin: async () => ({ url, branch: "main" }),
+      history: (input) =>
+        baseHistoryOf({ db, projectManager: manager, ...input }),
+    });
+    /** How many commits a chat's base brings into the project's mirror. */
+    const fetched = async (project: string) => {
+      const mirror = manager.mirrorPath({
+        tenantId: identity.tenantId,
+        projectId: project,
+      });
+      if (!mirror) throw new Error("no mirror");
+      const base = await workspaces.fetch({
+        identity,
+        projectId: project,
+        sessionId: crypto.randomUUID(),
+        ref: "main",
+        pin: "refs/sessions/base",
+      });
+      return Number(
+        (await nativeGit(mirror, ["rev-list", "--count", base.commit])).trim(),
+      );
+    };
+    const all = Number(
+      (await nativeGit(codeHost, ["rev-list", "--count", "main"])).trim(),
+    );
+    expect(all).toBeGreaterThan(2);
+    // It follows the repository: the code host keeps the history.
+    expect(
+      await followedRepository({ db, projectManager: manager, ...scope }),
+    ).toBe(url);
+    expect(await fetched(projectId)).toBe(1);
+
+    // A repository Work created: its main is written and merged here, so
+    // its chats, like its main, keep every commit.
+    const owned = crypto.randomUUID();
+    await manager.create(identity.tenantId, owned, { name: "Owned" });
+    await db
+      .insertInto("projects")
+      .values({
+        id: owned,
+        tenant_id: identity.tenantId,
+        name: "Owned",
+        remote_url: url,
+        remote_ownership: "owned",
+        remote_branch: "main",
+        default_branch: "main",
+      })
+      .execute();
+    expect(
+      await followedRepository({
+        db,
+        projectManager: manager,
+        tenantId: identity.tenantId,
+        projectId: owned,
+      }),
+    ).toBeNull();
+    expect(await fetched(owned)).toBe(all);
+
+    // A project with no repository at all, and a person's own folder.
+    const unlinked = crypto.randomUUID();
+    await db
+      .insertInto("projects")
+      .values({ id: unlinked, tenant_id: identity.tenantId, name: "Own" })
+      .execute();
+    expect(
+      await baseHistoryOf({
+        db,
+        projectManager: manager,
+        tenantId: identity.tenantId,
+        projectId: unlinked,
+      }),
+    ).toBe("whole");
+    expect(
+      await baseHistoryOf({
+        db,
+        projectManager: { localPath: async () => "/Users/someone/company" },
+        ...scope,
+      }),
+    ).toBe("whole");
   }, 60_000);
 });

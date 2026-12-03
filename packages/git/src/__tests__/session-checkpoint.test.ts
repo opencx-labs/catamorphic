@@ -596,7 +596,7 @@ describe("a session's checkpoints (ADR 0344)", () => {
     });
     base = await main.resolveRef("HEAD");
     await main.dispose();
-    await manager.setSessionBase({ ...args, commit: base });
+    await manager.setSessionBase({ ...args, commit: base, history: "whole" });
   });
 
   afterEach(async () => {
@@ -645,7 +645,11 @@ describe("a session's checkpoints (ADR 0344)", () => {
         tenantId: TENANT,
         projectId: PROJECT,
       });
-      await manager.setSessionBase({ ...args, commit: documented });
+      await manager.setSessionBase({
+        ...args,
+        commit: documented,
+        history: "whole",
+      });
 
       const initialized = await manager.sessionWork({
         ...args,
@@ -818,6 +822,7 @@ describe("a session's checkpoints (ADR 0344)", () => {
       commit: base,
       message: "Stand on a base",
       author: AUTHOR,
+      history: "whole",
     });
     const work = await manager.sessionWork({ ...legacy, base });
     expect(work).toMatchObject({ head: base, branch: "work/1b2c3d4e" });

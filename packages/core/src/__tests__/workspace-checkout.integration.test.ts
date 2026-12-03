@@ -281,6 +281,7 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
         workspaces: new SessionWorkspaces({
           projectManager,
           origin: async () => null,
+          history: async () => "whole",
         }),
         ...(gatewayUrl
           ? {

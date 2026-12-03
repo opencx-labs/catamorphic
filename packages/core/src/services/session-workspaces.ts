@@ -1,5 +1,6 @@
 import type { Json } from "@catamorphic/db";
 import {
+  type BaseHistory,
   fetchIntoMirror,
   type GitCredentials,
   mirrorChangedFiles,
@@ -175,6 +176,14 @@ export class SessionWorkspaces {
         credentials?: GitCredentials;
       } | null>;
       /**
+       * How much of a base's past the project's copies are given: none
+       * for a project that follows a repository (ADR 0371), all otherwise.
+       */
+      history: (input: {
+        tenantId: string;
+        projectId: string;
+      }) => Promise<BaseHistory>;
+      /**
        * Credentials from a session's own Git-capable binding for the
        * remote, preferred over the host's code-host credentials.
        */
@@ -186,6 +195,14 @@ export class SessionWorkspaces {
       }) => Promise<GitCredentials | undefined>;
     },
   ) {}
+
+  /** How much of a base's past this project's copies are given. */
+  history(input: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<BaseHistory> {
+    return this.deps.history(input);
+  }
 
   mirrorPath(input: { tenantId: string; projectId: string }): string {
     const path = this.deps.projectManager.mirrorPath(input);
@@ -260,9 +277,10 @@ export class SessionWorkspaces {
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
           pin: input.pin,
-          // One commit where the code host keeps the history (ADR 0371);
-          // a person's own folder is given the branch whole.
-          history: await this.deps.projectManager.baseHistory({
+          // One commit for a project that follows the repository (ADR
+          // 0371); a repository Work created, and a person's own folder,
+          // are given the branch whole.
+          history: await this.history({
             tenantId: input.identity.tenantId,
             projectId: input.projectId,
           }),

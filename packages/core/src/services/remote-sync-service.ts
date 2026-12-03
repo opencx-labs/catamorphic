@@ -15,6 +15,7 @@ import type { Kysely } from "kysely";
 import { hasProjectPermission, type Identity } from "../identity.js";
 import { AccessDeniedError } from "./artifact-scope.js";
 import type { CodeHostsService } from "./code-hosts-service.js";
+import { followedRepository } from "./followed-repository.js";
 import { remoteOwnership } from "./projects-service.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -127,12 +128,12 @@ export class RemoteSyncService {
         };
         // A person's own folder is synced as a checkout (`sync`), and a
         // repository Work created is the one case with history to merge.
-        const follows =
-          remoteOwnership(row.remote_ownership) !== "owned" &&
-          !(await this.projectManager.localPath({
-            tenantId: identity.tenantId,
-            projectId,
-          }));
+        const follows = await followedRepository({
+          db: this.db,
+          projectManager: this.projectManager,
+          tenantId: identity.tenantId,
+          projectId,
+        });
         if (follows) {
           const followed = await followRemoteBranch({
             remote,

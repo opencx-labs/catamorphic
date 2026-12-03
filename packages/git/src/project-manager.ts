@@ -699,18 +699,6 @@ export class ProjectManager {
   }
 
   /**
-   * How much of a base's past a copy of this project is given (ADR 0371):
-   * none where Work manages every copy and the code host keeps the
-   * history; all of it for a project in a person's own folder.
-   */
-  async baseHistory(args: {
-    tenantId: string;
-    projectId: string;
-  }): Promise<BaseHistory> {
-    return (await this.localPath(args)) ? "whole" : "none";
-  }
-
-  /**
    * Make sure a session's copy holds its base commit: from the project
    * mirror where `pin` names it there, else from the project's own `main`.
    */
@@ -720,6 +708,7 @@ export class ProjectManager {
     repo: ProjectRepo;
     pin?: string;
     commit: string;
+    history: BaseHistory;
   }): Promise<void> {
     const { repo } = args;
     const managed = repo instanceof NativeProjectRepo && repo.managed;
@@ -731,7 +720,7 @@ export class ProjectManager {
         pin: args.pin,
         repoPath: repo.repoPath,
         into: "refs/work/base",
-        history: await this.baseHistory(args),
+        history: args.history,
       });
     } else if (this.remote && managed) {
       // The project's own published commit: `main` as it is, or a commit
@@ -813,6 +802,12 @@ export class ProjectManager {
     /** The mirror ref that keeps the commit; left out for the origin's own. */
     pin?: string;
     commit: string;
+    /**
+     * How much of the base's past the copy is given with it (ADR 0371):
+     * none only for a project that follows a repository on a code host,
+     * which the caller knows and this package does not.
+     */
+    history: BaseHistory;
   }): Promise<void> {
     const repo = await this.openSession({
       tenantId: args.tenantId,
@@ -849,6 +844,7 @@ export class ProjectManager {
     sessionId: string;
     pin?: string;
     commit: string;
+    history: BaseHistory;
     message: string;
     author: { name: string; email: string };
   }): Promise<void> {
@@ -901,6 +897,7 @@ export class ProjectManager {
     from: string;
     to: string;
     update: "reset" | "rebase";
+    history: BaseHistory;
     author: { name: string; email: string };
   }): Promise<BaseMoveOutcome> {
     const mirrorPath = this.mirrorPath(args);
@@ -963,7 +960,7 @@ export class ProjectManager {
           from: args.from,
           to: args.to,
           update: args.update,
-          history: await this.baseHistory(args),
+          history: args.history,
         });
         if (outcome.status === "moved") {
           const tip = outcome.head;

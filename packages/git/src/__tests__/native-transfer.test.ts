@@ -349,6 +349,7 @@ describe.each([
         sessionId: SESSION,
         pin,
         commit,
+        history: "none",
       });
       return commit;
     }
@@ -495,6 +496,7 @@ describe.each([
           sessionId: "0a1b2c3d-4e5f-6789-abcd-ef0123456790",
           pin: "refs/sessions/again",
           commit: theirs ?? "",
+          history: "none",
         }),
       ).rejects.toThrow(/is not in the project's history/);
     });
@@ -1210,6 +1212,7 @@ describe("Git in a repository Work manages runs with Work's environment, not the
         tenantId: TENANT,
         projectId: PROJECT,
       }),
+      history: "none",
     });
     const copy = await manager.openSession({
       tenantId: TENANT,
@@ -1415,7 +1418,12 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
           history: "none",
         });
         await timed("deliver", () =>
-          manager.setSessionBase({ ...args, pin, commit: base }),
+          manager.setSessionBase({
+            ...args,
+            pin,
+            commit: base,
+            history: "none",
+          }),
         );
         const copy = await manager.openSession(args);
         expect((await timed("list", () => copy.listFiles())).length).toBe(
@@ -1449,6 +1457,7 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
             to,
             update: "rebase",
             author: AUTHOR,
+            history: "none",
           }),
         );
         expect(moved.status).toBe("moved");

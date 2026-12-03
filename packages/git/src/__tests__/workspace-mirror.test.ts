@@ -99,7 +99,12 @@ describe("workspace refs (ADR 0178)", () => {
     expect(fetched.commit).toBe(head);
 
     const args = { tenantId: TENANT, projectId: PROJECT, sessionId: "s1" };
-    await manager.setSessionBase({ ...args, pin, commit: head });
+    await manager.setSessionBase({
+      ...args,
+      pin,
+      commit: head,
+      history: "whole",
+    });
     const copy = await manager.openSession(args);
     const checkpoint = await copy.resolveRef("HEAD");
     expect(checkpoint).not.toBe(head);
@@ -147,7 +152,12 @@ describe("workspace refs (ADR 0178)", () => {
     expect(
       await mirrorChangedFiles({ mirrorPath, from: head, to: next }),
     ).toEqual({ files: ["app.ts", "new.ts"], total: 2 });
-    await manager.setSessionBase({ ...args, pin, commit: next });
+    await manager.setSessionBase({
+      ...args,
+      pin,
+      commit: next,
+      history: "whole",
+    });
     const reset = await manager.openSession(args);
     expect(await reset.readFile("app.ts")).toBe("three\n");
     await reset.dispose();
@@ -182,7 +192,12 @@ describe("workspace refs (ADR 0178)", () => {
       pin,
       history: "whole",
     });
-    await manager.setSessionBase({ ...args, pin, commit: first });
+    await manager.setSessionBase({
+      ...args,
+      pin,
+      commit: first,
+      history: "whole",
+    });
     const copy = await manager.openSession(args);
     await copy.writeFile("notes.md", "review notes\n");
     await copy.dispose();
@@ -209,6 +224,7 @@ describe("workspace refs (ADR 0178)", () => {
       to: second,
       update: "rebase",
       author: { name: "Work", email: "system@work.software" },
+      history: "whole",
     });
     // No commit of the agent's: its HEAD is the new base, its file kept.
     expect(rebased).toEqual({ status: "moved", head: second });
@@ -243,6 +259,7 @@ describe("workspace refs (ADR 0178)", () => {
       to: third,
       update: "rebase",
       author: { name: "Work", email: "system@work.software" },
+      history: "whole",
     });
     // The agent's uncommitted edit conflicts: nothing moved, nothing lost.
     expect(conflict).toEqual({
