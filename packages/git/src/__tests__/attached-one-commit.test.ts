@@ -12,6 +12,7 @@ import { NativeProjectRepo } from "../native-project-repo.js";
 import { pushOwnBranch } from "../network.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import type { ObjectStore } from "../object-store.js";
+import { OriginDraftRepo } from "../origin-draft.js";
 import {
   GitObjectCache,
   isPublishedCommit,
@@ -855,5 +856,59 @@ describe.each<Kind>(["filesystem", "object-store"])(
         await onMain.dispose();
       }
     }, 180_000);
+
+    it("reads the program by walking to its folder, and no other", async () => {
+      await attach(fixture);
+      const tip = await fixture.host.main();
+      /** The objects a read asked the origin for. */
+      const reads = async (
+        read: (program: OriginDraftRepo) => Promise<Record<string, string>>,
+      ) => {
+        const asked: string[] = [];
+        const counting: RemoteBackend = {
+          initRemote: (...args) => fixture.backend.initRemote(...args),
+          deleteRemote: (...args) => fixture.backend.deleteRemote(...args),
+          exists: (...args) => fixture.backend.exists(...args),
+          withOrigin: (tenantId, projectId, fn) =>
+            fixture.backend.withOrigin(tenantId, projectId, (repo) =>
+              fn(
+                new Proxy(repo, {
+                  get(target, key, receiver) {
+                    if (key !== "readObject")
+                      return Reflect.get(target, key, receiver);
+                    return (sha: string, options?: { maxBytes?: number }) => {
+                      asked.push(sha);
+                      return target.readObject(sha, options);
+                    };
+                  },
+                }),
+              ),
+            ),
+        };
+        const files = await read(
+          new OriginDraftRepo({
+            tenantId: TENANT,
+            projectId: PROJECT,
+            externalUserId: null,
+            remote: counting,
+            cache: new GitObjectCache(),
+          }),
+        );
+        return { files, asked: asked.length };
+      };
+      const filter = (file: string) => file.startsWith(".work/");
+      const narrow = await reads((program) =>
+        program.readAllFilesAtRef(tip, { prefix: ".work/", filter }),
+      );
+      expect(narrow.files).toEqual({ ".work/project.json": "{}\n" });
+      // The commit, the root folder, the program's folder, and its file.
+      expect(narrow.asked).toBe(4);
+      // The same answer without the prefix opens every folder to find it.
+      const wide = await reads((program) =>
+        program.readAllFilesAtRef(tip, { filter }),
+      );
+      expect(wide.files).toEqual(narrow.files);
+      expect(wide.asked).toBeGreaterThan(20);
+    }, 120_000);
   },
 );

@@ -465,7 +465,7 @@ export class OriginDraftRepo {
       if (!sha) return {};
       const files = await objects.files(
         (await objects.commit(sha)).tree,
-        prefix,
+        prefix ?? options?.prefix,
       );
       return readFileSnapshot({
         paths: [...files.keys()].sort(),

@@ -260,6 +260,12 @@ export class SessionWorkspaces {
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
           pin: input.pin,
+          // One commit where the code host keeps the history (ADR 0371);
+          // a person's own folder is given the branch whole.
+          history: await this.deps.projectManager.baseHistory({
+            tenantId: input.identity.tenantId,
+            projectId: input.projectId,
+          }),
         });
         return { ref: input.ref, commit };
       },

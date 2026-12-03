@@ -12,6 +12,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DeploymentService } from "../services/deployment-service.js";
 import { ProjectsService } from "../services/projects-service.js";
 import { RemoteSyncService } from "../services/remote-sync-service.js";
 import { fakeCodeHost, gitHttpServer } from "./code-host-fixture.js";
@@ -32,6 +33,7 @@ describe("published sync of an attached project (ADR 0170)", () => {
   let codeHost: string;
   let server: Awaited<ReturnType<typeof gitHttpServer>>;
   let sync: RemoteSyncService;
+  let manager: ProjectManager;
   let projects: ProjectsService;
   /** What the sync told following enablements about (ADR 0330). */
   const published: Array<{ projectId: string; commitSha: string }> = [];
@@ -52,7 +54,7 @@ describe("published sync of an attached project (ADR 0170)", () => {
   beforeAll(async () => {
     await migrateToLatest({ db });
     temp = await fs.mkdtemp(path.join(os.tmpdir(), "published-sync-"));
-    const manager = new ProjectManager(
+    manager = new ProjectManager(
       new FsBackend(path.join(temp, "dev")),
       new FsRemoteBackend(path.join(temp, "origin")),
     );
@@ -70,6 +72,11 @@ describe("published sync of an attached project (ADR 0170)", () => {
     await fs.mkdir(hosted);
     codeHost = path.join(hosted, "company.git");
     await nativeGit(temp, ["clone", "-q", "--bare", origin, codeHost]);
+    // A code host serves a commit of the repository asked for by its id:
+    // how following learns that a main it did not record is the code
+    // host's own (ADR 0371).
+    for (const key of ["allowReachableSHA1InWant", "allowFilter"])
+      await nativeGit(codeHost, ["config", `uploadpack.${key}`, "true"]);
     server = await gitHttpServer(hosted);
     await db
       .insertInto("projects")
@@ -120,6 +127,31 @@ describe("published sync of an attached project (ADR 0170)", () => {
     );
     expect(published).toHaveLength(1);
     published.length = 0;
+    // What arrived is the commit the code host's branch stands on, and
+    // not the commits before it (ADR 0371): the code host keeps those.
+    expect(await nativeGit(origin, ["rev-list", "--count", "main"])).toBe(
+      "1\n",
+    );
+    expect((await nativeGit(codeHost, ["rev-parse", "main"])).trim()).toBe(
+      pulled.status === "pulled" ? pulled.remoteSha : "",
+    );
+  }, 60_000);
+
+  it("refuses a deploy onto the main it follows, on every surface", async () => {
+    const deployment = new DeploymentService(
+      manager,
+      undefined,
+      async () => `${server.url}/company.git`,
+    );
+    await expect(
+      deployment.deploy(identity.tenantId, projectId, "member-1", {
+        message: "Straight onto main",
+        files: { "direct.md": "direct\n" },
+      }),
+    ).rejects.toThrow(/published from .*Open a pull request/);
+    expect((await sync.syncPublished({ identity, projectId })).status).toBe(
+      "up-to-date",
+    );
   }, 60_000);
 
   it("records since when main diverged, and clears it once they converge", async () => {

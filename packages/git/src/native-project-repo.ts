@@ -311,7 +311,12 @@ export class NativeProjectRepo implements ProjectRepo {
   async readAllFiles(
     options: FileReadOptions = {},
   ): Promise<Record<string, string>> {
-    return this.readSnapshot(await this.listFiles(), options);
+    return this.readSnapshot(
+      await this.listFiles(
+        options.prefix ? { prefix: options.prefix } : undefined,
+      ),
+      options,
+    );
   }
 
   private readSnapshot(
@@ -778,7 +783,11 @@ export class NativeProjectRepo implements ProjectRepo {
     ref: string,
     options?: FileReadOptions,
   ): Promise<Record<string, string>> {
-    return this.readTextSnapshotAtRef(ref, { prefix: "" }, options);
+    return this.readTextSnapshotAtRef(
+      ref,
+      { prefix: options?.prefix ?? "" },
+      options,
+    );
   }
   async readFilesAtRef(
     ref: string,

@@ -1253,8 +1253,20 @@ export class CatamorphicCore {
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
     });
-    this.deployment = new DeploymentService(this.projectManager, (input) =>
-      this.published(input),
+    this.deployment = new DeploymentService(
+      this.projectManager,
+      (input) => this.published(input),
+      async ({ tenantId, projectId }) => {
+        const project = await this.db
+          .selectFrom("projects")
+          .where("id", "=", projectId)
+          .where("tenant_id", "=", tenantId)
+          .select(["remote_url", "remote_ownership"])
+          .executeTakeFirst();
+        return project?.remote_url && project.remote_ownership !== "owned"
+          ? project.remote_url
+          : null;
+      },
     );
     this.deploymentArtifacts = new DeploymentArtifactsService(this.db);
     this.deploymentRuntime = this.sandboxProvider

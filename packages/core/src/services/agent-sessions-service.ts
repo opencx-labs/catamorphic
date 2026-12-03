@@ -9233,6 +9233,10 @@ export class AgentSessionsService {
           from: fromCommit ?? to.commit,
           to: to.commit,
           update,
+          history: await this.projectManager.baseHistory({
+            tenantId: identity.tenantId,
+            projectId,
+          }),
         })
       : await this.projectManager.moveSessionBase({
           tenantId: identity.tenantId,
