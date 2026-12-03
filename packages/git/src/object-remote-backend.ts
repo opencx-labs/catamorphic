@@ -507,14 +507,24 @@ export class ObjectOriginRepo implements OriginRepo {
         );
         for (const sha of [...bases])
           if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
+        const boundary = await this.recordBoundary({
+          repoPath: input.repoPath,
+          commit: input.commit,
+          bases,
+        }).catch((error: unknown) => {
+          throw new Error(
+            `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
+          );
+        });
+        // A commit that ends the arriving history and that this origin
+        // already holds with its parents is a base too: it is left out of
+        // what is stored, and a pack built on it says so, so whoever
+        // installs the pack gathers that commit's own history first. Sent
+        // again, it would sit in the pack without its parents and without
+        // a mark.
+        bases.push(...boundary.held);
         const range = { repoPath: input.repoPath, commit: input.commit, bases };
-        const shallow = await this.recordBoundary(range).catch(
-          (error: unknown) => {
-            throw new Error(
-              `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
-            );
-          },
-        );
+        const shallow = boundary.recorded;
         const objects: string[] = [];
         try {
           for await (const line of newObjects(range)) {
@@ -595,17 +605,18 @@ export class ObjectOriginRepo implements OriginRepo {
    * the repository they come from, before any of their objects. A commit
    * this origin already holds keeps the history it was stored with: it is
    * never cut afterwards (another chat's commits may stand on it). Returns
-   * the arriving commits that are boundary commits here.
+   * the arriving commits that are boundary commits here (`recorded`), and
+   * those this origin holds with their parents (`held`).
    */
   private async recordBoundary(input: {
     repoPath: string;
     commit: string;
     bases: readonly string[];
-  }): Promise<string[]> {
+  }): Promise<{ recorded: string[]; held: string[] }> {
     const ends = await readBoundary(
       boundaryFileBeside(await objectsDirectory(input.repoPath)),
     );
-    if (ends.size === 0) return [];
+    if (ends.size === 0) return { recorded: [], held: [] };
     const arriving: string[] = [];
     for await (const line of nativeGitLines({
       cwd: input.repoPath,
@@ -613,9 +624,11 @@ export class ObjectOriginRepo implements OriginRepo {
     }))
       if (ends.has(line.trim())) arriving.push(line.trim());
     const recorded: string[] = [];
+    const held: string[] = [];
     for (const commit of arriving) {
       if (await this.isBoundary(commit)) recorded.push(commit);
-      else if (!(await this.hasObject(commit))) {
+      else if (await this.hasObject(commit)) held.push(commit);
+      else {
         await this.store.put(
           this.cache.boundaryKey(commit),
           new TextEncoder().encode(commit),
@@ -623,7 +636,7 @@ export class ObjectOriginRepo implements OriginRepo {
         recorded.push(commit);
       }
     }
-    return recorded;
+    return { recorded, held };
   }
 
   /**

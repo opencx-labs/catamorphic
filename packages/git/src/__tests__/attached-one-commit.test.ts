@@ -1078,5 +1078,143 @@ describe.each<Kind>(["filesystem", "object-store"])(
         })),
       ).toEqual({ base: false, main: false, history: commits + 1 });
     }, 180_000);
+
+    it.runIf(kind === "object-store")(
+      "opens on another replica a chat that started on a commit another chat made, when that commit's change is the size of a pack",
+      async () => {
+        await attach(fixture);
+        const base = await fixture.host.main();
+        const { manager } = fixture;
+        const packs = () =>
+          fixture.puts().filter((key) => key.includes("/packs/")).length;
+        // The first chat: two commits of its own, each saved while small
+        // enough to be stored as single objects. Together they change
+        // more than a single save may hold.
+        const author = {
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: SESSION,
+        };
+        const started = await start({
+          on: manager,
+          sessionId: SESSION,
+          ref: "main",
+        });
+        await manager.setSessionBase({
+          ...author,
+          pin: started.pin,
+          commit: base,
+          history: "none",
+        });
+        const singly = packs();
+        let head = base;
+        for (const part of ["one", "two"]) {
+          const copy = await manager.openSession(author);
+          for (let index = 0; index < 300; index++)
+            await copy.writeFile(
+              `${part}/${index % 10}/file-${index}.md`,
+              `${part} ${index}\n`,
+            );
+          await git(copy.repoPath, ["add", "-A"]);
+          head = await git(copy.repoPath, [
+            ...person,
+            "commit-tree",
+            await git(copy.repoPath, ["write-tree"]),
+            "-p",
+            head,
+            "-m",
+            part,
+          ]);
+          await copy.dispose();
+          await manager.checkpointSession({
+            ...author,
+            message: "Save the workspace",
+            author: AUTHOR,
+            base,
+            work: { head, branch: "work/first" },
+          });
+        }
+        expect(packs()).toBe(singly);
+        const pushing = await manager.openSession(author);
+        await pushOwnBranch({
+          repoPath: pushing.repoPath,
+          url: fixture.host.url,
+          ownership: "attached",
+          commit: head,
+          remoteBranch: "work/first",
+        });
+        await pushing.dispose();
+
+        // A second chat reviews that pull request: it starts on the head,
+        // one commit as far as its copy goes. What the head changes
+        // against main is more than six hundred files.
+        const reviewer = {
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: OTHER_SESSION,
+        };
+        const review = await start({
+          on: manager,
+          sessionId: OTHER_SESSION,
+          ref: "work/first",
+        });
+        expect(review.commit).toBe(head);
+        await manager.setSessionBase({
+          ...reviewer,
+          pin: review.pin,
+          commit: head,
+          history: "none",
+        });
+        const reviewing = await manager.openSession(reviewer);
+        await reviewing.writeFile("review.md", "looks right\n");
+        await reviewing.dispose();
+        const saved = await manager.checkpointSession({
+          ...reviewer,
+          message: "Save the review",
+          author: AUTHOR,
+          base: head,
+        });
+        // The head kept the history it was stored with, and was not
+        // stored a second time without it.
+        expect(
+          await origin(fixture.backend, (repo) => repo.isBoundary(head)),
+        ).toBe(false);
+        expect(packs()).toBe(singly);
+
+        // Another replica, with nothing on disk, opens both chats.
+        const other = fixture.replica();
+        const restored = await other.manager.openSession({
+          ...reviewer,
+          refresh: true,
+        });
+        try {
+          expect(await restored.resolveRef("HEAD")).toBe(saved);
+          expect(await restored.readFile("review.md")).toBe("looks right\n");
+          expect(await restored.readFile("two/7/file-7.md")).toBe("two 7\n");
+          await git(restored.repoPath, ["fsck", "--connectivity-only"]);
+        } finally {
+          await restored.dispose();
+        }
+        const first = await other.manager.openSession({
+          ...author,
+          refresh: true,
+        });
+        try {
+          // The first chat's own commits still reach its base there.
+          expect(
+            await git(first.repoPath, [
+              "rev-list",
+              "--count",
+              head,
+              "--not",
+              base,
+            ]),
+          ).toBe("2");
+        } finally {
+          await first.dispose();
+        }
+      },
+      180_000,
+    );
   },
 );
