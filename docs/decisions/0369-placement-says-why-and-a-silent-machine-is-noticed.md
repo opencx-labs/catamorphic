@@ -58,7 +58,8 @@ knows could run it and does not take it now: offline, stopped, resuming,
 being reset, or not yet as above. Beyond that it depends on the host:
 
 - **A host that makes machines for waiting work** (a machines hook) may
-  make one sized for the wait, so the work waits. The one exception is the
+  make one sized for the wait, so the work waits, when the work is of a
+  kind a made machine takes (agent work; see below for workflow runs). The one exception is the
   machine made for this chat's own key: it is the host's answer for that
   chat, and no other comes for it. A project's pool, a spare, or a person's
   own machine beside a shared pool are not that: more may be made.
@@ -151,9 +152,13 @@ too large for every enrolled machine is refused at once, as is work a
 never-enrolled machine would have fitted. A queued run and a run being
 recovered from a lost machine fail the same way where they used to wait.
 
-What is unchanged, since someone will ask: workflow-kind work on a server
-whose workers take only agents still waits. The control plane takes it, so
-the answer is `absent` or `full`, never `incompatible`. Hosts with their own install script
+A hook counts only for work a made machine takes. A machine the host makes
+is a worker, and a worker takes agent work only, so for a workflow run a
+server with a hook is one that makes none: when no control plane that
+enrolled could run it, the answer is `incompatible`, and its automation is
+suspended with `environment_incompatible` until one that can run it joins
+(ADRs 0368, 0370). The rule reads the workloads the worker registry gives a
+worker, so it follows if workers ever take workflow runs. Hosts with their own install script
 should call the hello route, or their unconnected machines always read as
 "no route". Migration 111 adds `placement_waits.unfit`, three columns on
 `work_machines`, and `work_machine_unconnected`.

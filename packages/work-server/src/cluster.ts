@@ -38,7 +38,7 @@ import {
   type ScheduledPlacement,
   servesOneOwner,
 } from "./workers/placement.js";
-import { isWorkerNode } from "./workers/worker-registry.js";
+import { isWorkerNode, WORKER_WORKLOADS } from "./workers/worker-registry.js";
 
 /** A lease renewal that takes longer than this is abandoned and retried. */
 const RENEWAL_TIMEOUT_MS = 10_000;
@@ -99,7 +99,8 @@ export async function registerWorkMachine(args: {
   /**
    * The host makes machines for waiting work (a machines hook, ADR 0349):
    * shared machines that are online and cannot run some work do not prove
-   * that none will, so such work waits for one that can (ADR 0369).
+   * that none will, so such work waits for one that can (ADR 0369). Only
+   * for work a made machine takes: a worker's kinds, not a workflow run.
    */
   machinesOnDemand?: boolean;
 }) {
@@ -387,7 +388,16 @@ export async function registerWorkMachine(args: {
             takesWorkload(node.descriptor, requirements) &&
             unfitReasons(node.descriptor, requirements).length === 0,
         );
-        const mayCome = returning || (args.machinesOnDemand ? !keyed : revoked);
+        // A machine the host makes is a worker, and a worker takes only
+        // some kinds of work. For any other (a workflow run, which stays
+        // on the control plane) the host makes none, whatever its hook.
+        const made =
+          Boolean(args.machinesOnDemand) &&
+          (!requirements ||
+            WORKER_WORKLOADS.some(
+              (workload) => workload === requirements.workload,
+            ));
+        const mayCome = returning || (made ? !keyed : revoked);
         return mayCome
           ? { kind: "absent", unfit }
           : { kind: "incompatible", unfit };

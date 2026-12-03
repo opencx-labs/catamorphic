@@ -280,7 +280,11 @@ machines is the one made for the chat's own key; a project's pool, a spare
 or a person's machine may be joined by one the plan sizes for the wait, so
 that work waits, and its wait and its failure say why the machines online
 do not fit. With no machines hook, no other comes when none of the enrolled
-machines could run it by its last offer, online or not. Keep an Environment's
+machines could run it by its last offer, online or not. A hook makes workers,
+and workers take agent work only, so a workflow run is judged as on a server
+with no hook: when no control plane could run it, its automation is paused
+with `environment_incompatible` and resumes once a control plane that can
+run it joins. Keep an Environment's
 `requirements.resources` within what its machine type offers a workspace.
 `storageMb` is reserved on a machine that reports its disk, which every
 stock backend does from its first measurement; work that reserves storage

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { EnvironmentBindingUnavailableError } from "@catamorphic/core";
 import { MACHINE_CAPABILITIES } from "@catamorphic/sandbox";
 import { WORKFLOW_PACKAGE_VERSION } from "@catamorphic/workflow";
 import { expect, it } from "vitest";
@@ -17,9 +18,11 @@ import { createTestDatabase, testServerOptions } from "./test-support.js";
  * servers sharing one database: an automation is suspended when placement
  * answers that its Environment can never be placed, and only then. Work
  * that merely has to wait (the machine that fits is full, or the host may
- * make one) starts no suspension.
+ * make one that takes it) starts no suspension. A host's machines hook makes
+ * workers, and workers take agent work only: for a workflow run a server
+ * with a hook is one that makes no machines.
  *
- * Two kinds of control plane take workflow runs here. `plain` lacks a
+ * Two kinds of control plane take work here. `plain` lacks a
  * capability the automation's Environment requires; `able` offers it.
  */
 
@@ -87,7 +90,10 @@ async function deployment(
           WORK_OPERATOR_SECRET: OPERATOR_SECRET,
           WORK_VAULT_KEY: Buffer.alloc(32, 5).toString("base64"),
           WORK_MACHINE_NAME: name,
-          WORK_CONTROL_PLANE_WORKLOADS: "workflow",
+          // These control planes take both kinds of work, so each kind is
+          // judged against the same machine.
+          WORK_CONTROL_PLANE_WORKLOADS: "agent,workflow",
+          WORK_TRUST_CONTROL_PLANE_AGENTS: "1",
           ...(able ? { WORK_PERSONAL_CREDENTIALS: "accept" } : {}),
           PATH: process.env.PATH,
         },
@@ -125,7 +131,7 @@ async function deployment(
             environments: {
               default: { workloads: ["workflow"] },
               special: {
-                workloads: ["workflow"],
+                workloads: ["agent", "workflow"],
                 requirements: { capabilities: [NEEDED] },
               },
             },
@@ -280,23 +286,52 @@ it.skipIf(!process.env.DATABASE_URL)(
 );
 
 it.skipIf(!process.env.DATABASE_URL)(
-  "does not suspend an automation while the host may make a machine for its waiting run",
+  "on a server that makes machines, agent work no machine online can run only has to wait: one may be made for it",
   () =>
     deployment({ machines: true }, async (at) => {
-      // The same lone machine that cannot run it, on a server with a
-      // machines hook: another may come, so the work waits.
-      const waiting = await runNow(at);
+      // The same Environment and the same lone machine that lacks the
+      // capability. A machine the hook makes is a worker, which takes
+      // agent work: the answer is "not yet", with the machine judged.
+      const admitted = at.plain.catamorphic.core.executionEnvironments.admit({
+        identity: { tenantId: SERVER_TENANT_ID, externalUserId: SETUP_AGENT },
+        projectId: at.projectId,
+        environment: "special",
+        requirements: { workload: "agent" },
+      });
+      await expect(admitted).rejects.toBeInstanceOf(
+        EnvironmentBindingUnavailableError,
+      );
+      await expect(admitted).rejects.toThrow(
+        /is online and open to this work yet: 'plain', the only machine online and open to this work, cannot run it: Capability 'credentials\.personal' is not available$/,
+      );
+    }),
+  240_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "on a server that makes machines, a workflow run no control plane can run still suspends its automation, which resumes when one that can joins",
+  () =>
+    deployment({ machines: true }, async (at) => {
+      // No machine the hook makes takes a workflow run, so for this work
+      // the server makes none: the lone control plane that cannot run it
+      // is a true never.
+      const refused = await runNow(at);
+      expect(refused.statusCode, JSON.stringify(refused.json())).toBe(409);
+      expect(refused.json()).toMatchObject({
+        reason: "environment_incompatible",
+        error: expect.stringContaining("environment_incompatible"),
+      });
+      expect(await automation(at)).toMatchObject({
+        status: "suspended",
+        suspensionReason: "environment_incompatible",
+      });
+
+      await at.able();
+      const started = await runNow(at);
+      expect(started.statusCode, JSON.stringify(started.json())).toBe(201);
       expect(await automation(at)).toMatchObject({
         status: "active",
         suspensionReason: null,
-      });
-      // The run is told no machine fits yet, and which one was judged:
-      // that is a wait, not a suspension reason.
-      expect(waiting.statusCode).toBe(409);
-      expect(waiting.json()).toEqual({
-        error: expect.stringMatching(
-          /is online and open to this work yet: 'plain', the only machine online and open to this work, cannot run it: Capability 'credentials\.personal' is not available$/,
-        ),
       });
     }),
   240_000,

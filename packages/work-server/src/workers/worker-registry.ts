@@ -904,8 +904,7 @@ export class WorkWorkerRegistry {
       description: `Run on worker ${args.name}`,
       trust: "managed",
       isolation: args.offer.isolation,
-      // Workflow runs carry project secrets; they stay on the control plane.
-      workloads: ["agent"],
+      workloads: [...WORKER_WORKLOADS],
       agentTopologies: ["controller"],
       capabilities: [
         "network.egress",
@@ -1824,6 +1823,14 @@ function sameHash(expected: string, actual: string): boolean {
   const b = Buffer.from(actual, "hex");
   return a.length === b.length && timingSafeEqual(a, b);
 }
+
+/**
+ * The kinds of work a worker takes. Workflow runs carry project secrets;
+ * they stay on the control plane. Placement reads this too (ADR 0369): a
+ * machine the host makes is a worker, so it can come only for these.
+ */
+export const WORKER_WORKLOADS: readonly EnvironmentBinding["workloads"][number][] =
+  ["agent"];
 
 export function isWorkerNode(nodeId: string): boolean {
   return nodeId.startsWith(WORKER_NODE_PREFIX);
