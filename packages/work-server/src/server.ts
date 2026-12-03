@@ -25,6 +25,7 @@ import {
   withStorableParameters,
 } from "@catamorphic/db";
 import {
+  catamorphicPlugin,
   createApp,
   identityFromBearer,
   instrumentHttpServer,
@@ -590,6 +591,29 @@ async function createWorkServerInner(
     roomFreed: () => roomFreed(),
   });
   disposers.push(() => machine.stop());
+  // A process on a shared database is a full replica from its first second,
+  // whatever it was started for (ADR 0370): one line says what it will do,
+  // so one started for a setup task is seen for what it is.
+  if (disposable) {
+    const { count } = await ownDb
+      .selectFrom("worker_nodes")
+      .select((eb) => eb.fn.countAll<string>().as("count"))
+      .where("tenant_id", "=", SERVER_TENANT_ID)
+      .where("authority_id", "=", hostId)
+      .where("id", "!=", nodeId)
+      .where("id", "not like", `${WORKER_NODE_PREFIX}%`)
+      .where("enabled", "=", true)
+      .where("lease_expires_at", ">", sql<Date>`now()`)
+      .executeTakeFirstOrThrow();
+    log(
+      replicaNotice({
+        nodeId,
+        others: Number(count),
+        backend: resolvedExecution.backend,
+        plansMachines: Boolean(hooks.machines),
+      }),
+    );
+  }
   let maintaining: Promise<void> | undefined;
   const workerTimer = setInterval(() => {
     maintaining ??= workers
@@ -1495,6 +1519,27 @@ async function createWorkServerInner(
     db: ownDb,
     vault: credentialVault,
   });
+  // Project setup is the project API itself (ADR 0370): the plugin members
+  // reach, mounted again for the setup identity. It serves only the routes
+  // that opt in, each behind the operator credential, so no setup step
+  // ever needs a second server process.
+  operatorApp.register(catamorphicPlugin, {
+    core,
+    callers: "setup",
+    identity: (request) => {
+      const authorization = request.headers.authorization;
+      return verifyWorkOperatorSecret(
+        Array.isArray(authorization) ? authorization[0] : authorization,
+        operatorSecret,
+      )
+        ? rootIdentity
+        : null;
+    },
+    // Webhook URLs name where senders reach the server, never this
+    // loopback listener.
+    publicApiBase: `${publicBase}/api`,
+    prefix: "/api",
+  });
   operatorApp.post("/_work/operator/projects", async (request, reply) => {
     const authorization = Array.isArray(request.headers.authorization)
       ? request.headers.authorization[0]
@@ -1661,6 +1706,22 @@ async function stopMemberWork(args: {
       );
     }
   }
+}
+
+/**
+ * What a process on a shared database does from its first second (ADR
+ * 0370), in one line an operator reads at boot.
+ */
+export function replicaNotice(args: {
+  nodeId: string;
+  /** Other server processes holding a live lease on this database. */
+  others: number;
+  backend: string;
+  plansMachines: boolean;
+}): string {
+  return `Replica ${args.nodeId} joins ${args.others} other live server process(es) on this database as a full member: it runs queued automations and chat turns in its own sandboxes (${args.backend}), fires schedules, delivers events${
+    args.plansMachines ? ", starts, stops and replaces machines" : ""
+  } and moves the work of server processes that stopped. Never start one for a setup task: call the running server's operator listener instead.`;
 }
 
 function loadOrCreateHostId(file: string): string {

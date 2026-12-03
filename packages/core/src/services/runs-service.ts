@@ -1441,6 +1441,84 @@ export class RunsService {
     return this.triggerEnabled(args, dispatchFacts(dispatch));
   }
 
+  /**
+   * Start a run of an enabled automation now, as the automation itself
+   * (ADR 0370). The run belongs to the enablement exactly as a scheduled or
+   * event firing of it would: its owner's identity (the project principal
+   * for a project automation), unattended, at the commit and Environment it
+   * was consented to, whoever asked. Allowed to a member for their own
+   * automation and, for the project's, to whoever manages project
+   * automations (`automations:write`); either must also be allowed to run
+   * its workflow. A workflow bound to a host-only kind still starts only by
+   * the host's dispatch (ADR 0327).
+   */
+  async runEnablement(args: {
+    identity: Identity;
+    projectId: string;
+    enablementId: string;
+    /** When given, the enablement must be of this workflow. */
+    workflowName?: string;
+    input?: Json;
+    correlationKey?: string;
+    onConflict?: EnrollmentConflictPolicy;
+    /** One request's identity: it starts at most one run (ADR 0325). */
+    deliveryKey?: string;
+  }): Promise<{ run: Run; enablement: WorkflowEnablement }> {
+    return withSpan(
+      {
+        tracer,
+        name: "workflow_enablement.run",
+        attributes: {
+          "catamorphic.tenant.id": args.identity.tenantId,
+          "user.id": args.identity.externalUserId,
+          "catamorphic.project.id": args.projectId,
+          "catamorphic.workflow_enablement.id": args.enablementId,
+        },
+      },
+      async (span) => {
+        const service = this.deps.workflowEnablements?.();
+        if (!service)
+          throw new Error("Workflow enablements are not configured");
+        const enablement = await service.get({
+          identity: args.identity,
+          enablementId: args.enablementId,
+        });
+        if (enablement.projectId !== args.projectId)
+          throw new WorkflowEnablementNotFoundError();
+        if (
+          args.workflowName !== undefined &&
+          args.workflowName !== enablement.workflowName
+        )
+          throw new Error(
+            "Workflow enablement does not match the requested workflow",
+          );
+        span.setAttribute("catamorphic.workflow.name", enablement.workflowName);
+        // A member's own automation runs with their connections, so only
+        // they start it by hand; the project's takes managing its
+        // automations.
+        const allowed =
+          enablement.owner.type === "member"
+            ? enablement.owner.externalUserId === args.identity.externalUserId
+            : service.mayManageProjectAutomations({
+                identity: args.identity,
+                projectId: enablement.projectId,
+              });
+        if (!allowed) throw new AccessDeniedError();
+        await this.assertTriggerAccess({
+          identity: args.identity,
+          projectId: enablement.projectId,
+          workflowName: enablement.workflowName,
+          commitSha: enablement.commitSha,
+        });
+        const run = await this.triggerEnabled(
+          { ...args, workflowName: enablement.workflowName },
+          {},
+        );
+        return { run, enablement };
+      },
+    );
+  }
+
   private async triggerEnabled(
     args: TriggerProductionRunInput & {
       enablementId: string;

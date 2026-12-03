@@ -31,6 +31,12 @@ import {
   validatorCompiler,
 } from "fastify-type-provider-zod";
 import {
+  type MountCallers,
+  notServedToSetup,
+  PersonRequiredError,
+  personRequired,
+} from "./callers.js";
+import {
   attachIdentity,
   HttpIdentityError,
   type IdentityResolver,
@@ -75,6 +81,17 @@ declare module "fastify" {
   interface FastifyContextConfig {
     /** OAuth scope required for a member to call this route. */
     tokenScope?: TokenScope;
+    /**
+     * Anonymous, or authenticated by the route itself (a webhook's token,
+     * a gateway grant, a public publication): no identity is required.
+     */
+    public?: boolean;
+    /**
+     * Served to the host's setup identity too (ADR 0370): a step that sets
+     * a project up, or shows that one worked. A route without it answers
+     * 404 on a mount whose callers are `setup`.
+     */
+    setup?: boolean;
   }
 }
 
@@ -123,6 +140,13 @@ export interface CatamorphicPluginOptions {
   projectMcp?: ProjectMcpHost;
   /** What the MCP endpoints need from a host with replicas or OAuth. */
   mcp?: McpHost;
+  /**
+   * Who calls this mount (ADR 0370); `people` unless set. A host mounts the
+   * plugin a second time with `setup` for its own setup authority (a
+   * server's operator credential): only routes that opt in are served
+   * there. See {@link MountCallers}.
+   */
+  callers?: MountCallers;
 }
 
 /**
@@ -187,6 +211,7 @@ export interface RouteContext {
   publicApiBase?: string;
   projectMcp?: ProjectMcpHost;
   mcp?: McpHost;
+  callers: MountCallers;
 }
 
 /**
@@ -242,11 +267,13 @@ export const catamorphicPlugin: FastifyPluginAsync<
 > = async (app, opts) => {
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
+  const callers = opts.callers ?? "people";
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof HttpIdentityError) {
       return reply.status(400).send({ error: err.message });
     }
+    if (err instanceof PersonRequiredError) return personRequired(reply, err);
     if (
       err instanceof SessionArtifactNotFoundError ||
       err instanceof SessionArtifactConflictError ||
@@ -318,9 +345,10 @@ export const catamorphicPlugin: FastifyPluginAsync<
     // route mints its own document-scoped identity. A missing/invalid
     // session is still resolved (a signed-in member reading a public link
     // is fine) but never required.
-    const isPublic =
-      (request.routeOptions.config as { public?: boolean } | undefined)
-        ?.public === true;
+    // The setup mount has no anonymous surface: every call there carries
+    // its credential (ADR 0370).
+    const config = request.routeOptions.config;
+    const isPublic = callers === "people" && config.public === true;
     let identity: Awaited<ReturnType<typeof opts.identity>> = null;
     try {
       identity = await opts.identity(request);
@@ -331,6 +359,10 @@ export const catamorphicPlugin: FastifyPluginAsync<
       if (isPublic) return;
       return reply.status(401).send({ error: "Unauthorized" });
     }
+    // The setup identity reaches only what opts in, so a route added later
+    // is closed to it until someone decides otherwise.
+    if (callers === "setup" && config.setup !== true)
+      return notServedToSetup(reply);
     // A client reads only what its person let it read (ADR 0347): no
     // route is a way around a grant without `work:read`.
     if (!isPublic && !hasTokenScope(identity, "work:read"))
@@ -351,8 +383,15 @@ export const catamorphicPlugin: FastifyPluginAsync<
     );
   });
 
+  // A path this API does not have answers there like any route it does
+  // not serve: the hook above has already refused a call without the
+  // credential.
+  if (callers === "setup")
+    app.setNotFoundHandler((_request, reply) => notServedToSetup(reply));
+
   const ctx: RouteContext = {
     core: opts.core,
+    callers,
     ...(opts.projectMcp ? { projectMcp: opts.projectMcp } : {}),
     ...(opts.mcp ? { mcp: opts.mcp } : {}),
     ...(opts.publicApiBase

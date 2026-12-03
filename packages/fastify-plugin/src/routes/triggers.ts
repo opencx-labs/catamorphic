@@ -64,6 +64,7 @@ export function registerTriggerRoutes(app: FastifyInstance, ctx: RouteContext) {
   typed.route({
     method: "GET",
     url: "/trigger-kinds",
+    config: { setup: true },
     schema: {
       response: { 200: TriggerKindInfoSchema.array(), 503: ErrorSchema },
     },
