@@ -355,13 +355,14 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
     let started: SandboxHandle["preparedDeployment"];
     try {
       // Its labels first (ADR 0373): a process that dies while making it
-      // leaves a directory that still says whose it is.
+      // leaves a directory that still says whose it is. Written whole or
+      // not at all, so a crash mid-write never leaves an empty record.
       fs.mkdirSync(path.join(this.root, id), { recursive: true });
-      fs.writeFileSync(
-        path.join(this.root, id, LABELS_FILE),
-        JSON.stringify(opts.labels ?? {}),
-        { mode: 0o600 },
-      );
+      const labels = path.join(this.root, id, LABELS_FILE);
+      fs.writeFileSync(`${labels}.tmp`, JSON.stringify(opts.labels ?? {}), {
+        mode: 0o600,
+      });
+      fs.renameSync(`${labels}.tmp`, labels);
       for (const dir of ["workspace", "home", "tmp"]) {
         fs.mkdirSync(path.join(this.root, id, dir), { recursive: true });
       }
