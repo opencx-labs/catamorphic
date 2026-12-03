@@ -288,12 +288,63 @@ describeIf("the model gateway's store (ADR 0180)", () => {
     });
   });
 
-  it("accepts a grant the previous release issued under its lease, through a hand-back (a rolling deploy)", async () => {
+  /**
+   * The previous release's check of a model grant, as it is written there
+   * (`dbModelGatewayStore.liveGrant` before ADR 0367): fenced by the lease
+   * the grant was issued under, and live only while that lease is.
+   */
+  const previousReleaseLiveGrant = (token: string) =>
+    db
+      .selectFrom("connection_capability_grants as grant")
+      .innerJoin(
+        "execution_allocations as allocation",
+        "allocation.id",
+        "grant.allocation_id",
+      )
+      .innerJoin("connections as connection", (join) =>
+        join
+          .onRef("connection.id", "=", "grant.connection_id")
+          .onRef("connection.tenant_id", "=", "grant.tenant_id"),
+      )
+      .innerJoin(
+        "agent_sessions as session",
+        "session.id",
+        "grant.agent_session_id",
+      )
+      .innerJoin("agent_turns as turn", (join) =>
+        join
+          .onRef("turn.id", "=", "grant.model_turn_id")
+          .onRef("turn.session_id", "=", "grant.agent_session_id")
+          .onRef("turn.active_attempt_id", "=", "grant.model_attempt_id")
+          .onRef("turn.lease_token", "=", "grant.model_lease_token"),
+      )
+      .innerJoin("agent_turn_attempts as attempt", (join) =>
+        join
+          .onRef("attempt.id", "=", "grant.model_attempt_id")
+          .onRef("attempt.turn_id", "=", "turn.id")
+          .onRef("attempt.session_id", "=", "session.id"),
+      )
+      .whereRef("session.allocation_id", "=", "allocation.id")
+      .where("session.status", "=", "active")
+      .where("turn.status", "in", ["preparing", "running", "waiting"])
+      .where("turn.cancellation_requested_at", "is", null)
+      .where("turn.lease_expires_at", ">", sql<Date>`clock_timestamp()`)
+      .where("attempt.status", "in", ["preparing", "running"])
+      .where((eb) => eb("grant.capabilities", "@>", eb.val(["model"])))
+      .where("grant.token_hash", "=", hashBearer(token))
+      .where("grant.revoked_at", "is", null)
+      .where("grant.expires_at", ">", new Date())
+      .where("allocation.status", "=", "active")
+      .select(["grant.id as id", "attempt.id as attemptId"])
+      .executeTakeFirst();
+
+  it("serves both releases during a rolling deploy: each one's grants on the other, while the lease they were issued under holds", async () => {
     const store = dbModelGatewayStore(db);
     const queue = new TurnQueue(db, new SessionLog(db));
     const fixture = await grant();
-    // As a process of the previous release writes it: with the lease token.
-    const token = crypto.randomUUID();
+    // A process of the previous release issues a grant as it always did:
+    // with the lease token, which the migrated schema still takes.
+    const old = crypto.randomUUID();
     await db
       .insertInto("connection_capability_grants")
       .values({
@@ -303,7 +354,7 @@ describeIf("the model gateway's store (ADR 0180)", () => {
         agent_session_id: fixture.sessionId,
         alias: "anthropic",
         connection_id: connectionId,
-        token_hash: hashBearer(token),
+        token_hash: hashBearer(old),
         capabilities: JSON.stringify(["model"]),
         model_turn_id: fixture.turnId,
         model_attempt_id: fixture.attemptId,
@@ -312,24 +363,39 @@ describeIf("the model gateway's store (ADR 0180)", () => {
         channel: "sandbox",
       })
       .execute();
-    expect(await store.liveGrant({ token })).toMatchObject({
-      attemptId: fixture.attemptId,
-    });
+    // A process of this release issues one for the same attempt.
+    const fresh = await grants.issue(issueArgs(fixture));
+    // Whichever process a model call lands on, either grant is served.
+    for (const token of [old, fresh.token]) {
+      expect(
+        await previousReleaseLiveGrant(token),
+        "old process",
+      ).toMatchObject({ attemptId: fixture.attemptId });
+      expect(await store.liveGrant({ token }), "new process").toMatchObject({
+        attemptId: fixture.attemptId,
+      });
+    }
+    // The turn changes hands. This release serves both grants on; the
+    // previous one refuses both, as it refused its own after a hand-back.
     await queue.handBack({
       turnId: fixture.turnId,
       leaseToken: fixture.leaseToken,
     });
     await queue.claim({ workerId: "replica-2", sessionId: fixture.sessionId });
-    expect(await store.liveGrant({ token })).toMatchObject({
+    for (const token of [old, fresh.token]) {
+      expect(await store.liveGrant({ token }), "new process").toMatchObject({
+        attemptId: fixture.attemptId,
+      });
+      expect(
+        await previousReleaseLiveGrant(token),
+        "old process",
+      ).toBeUndefined();
+    }
+    // Until its new holder renews: that grant is under the new lease.
+    const renewed = await grants.issue(issueArgs(fixture));
+    expect(await previousReleaseLiveGrant(renewed.token)).toMatchObject({
       attemptId: fixture.attemptId,
     });
-    // And this release's own grants carry none.
-    const own = await db
-      .selectFrom("connection_capability_grants")
-      .select("model_lease_token")
-      .where("token_hash", "=", hashBearer(fixture.token))
-      .executeTakeFirstOrThrow();
-    expect(own.model_lease_token).toBeNull();
   });
 
   it("refuses a superseded attempt's grant at once, whoever holds the turn (ADR 0367)", async () => {

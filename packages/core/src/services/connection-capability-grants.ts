@@ -96,43 +96,43 @@ export class ConnectionCapabilityGrantsService {
         throw new Error("Connection grant cannot be issued");
       }
       const modelTurn = args.modelTurn;
-      if (modelTurn) {
-        if (!args.agentSessionId)
-          throw new Error("Connection model grant needs its live turn attempt");
-        const turn = await trx
-          .selectFrom("agent_turns")
-          .select("id")
-          .where("id", "=", modelTurn.turnId)
-          .where("session_id", "=", args.agentSessionId)
-          .where("active_attempt_id", "=", modelTurn.attemptId)
-          .where("cancellation_requested_at", "is", null)
-          .where("status", "in", ["preparing", "running", "waiting"])
-          .where((eb) =>
-            eb.exists(
-              eb
-                .selectFrom("agent_sessions")
-                .select("id")
-                .whereRef("id", "=", "agent_turns.session_id")
-                .where("allocation_id", "=", allocation.id)
-                .where("status", "=", "active"),
-            ),
-          )
-          .where((eb) =>
-            eb.exists(
-              eb
-                .selectFrom("agent_turn_attempts")
-                .select("id")
-                .where("id", "=", modelTurn.attemptId)
-                .whereRef("turn_id", "=", "agent_turns.id")
-                .whereRef("session_id", "=", "agent_turns.session_id")
-                .where("status", "in", ["preparing", "running"]),
-            ),
-          )
-          .forShare()
-          .executeTakeFirst();
-        if (!turn)
-          throw new Error("Connection model grant needs its live turn attempt");
-      }
+      if (modelTurn && !args.agentSessionId)
+        throw new Error("Connection model grant needs its live turn attempt");
+      const turn = modelTurn
+        ? await trx
+            .selectFrom("agent_turns")
+            .select(["id", "lease_token"])
+            .where("id", "=", modelTurn.turnId)
+            .where("session_id", "=", args.agentSessionId ?? "")
+            .where("active_attempt_id", "=", modelTurn.attemptId)
+            .where("cancellation_requested_at", "is", null)
+            .where("status", "in", ["preparing", "running", "waiting"])
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom("agent_sessions")
+                  .select("id")
+                  .whereRef("id", "=", "agent_turns.session_id")
+                  .where("allocation_id", "=", allocation.id)
+                  .where("status", "=", "active"),
+              ),
+            )
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom("agent_turn_attempts")
+                  .select("id")
+                  .where("id", "=", modelTurn.attemptId)
+                  .whereRef("turn_id", "=", "agent_turns.id")
+                  .whereRef("session_id", "=", "agent_turns.session_id")
+                  .where("status", "in", ["preparing", "running"]),
+              ),
+            )
+            .forShare()
+            .executeTakeFirst()
+        : undefined;
+      if (modelTurn && !turn)
+        throw new Error("Connection model grant needs its live turn attempt");
       if (args.agentSessionId && !args.keepPrevious) {
         await trx
           .updateTable("connection_capability_grants")
@@ -158,6 +158,12 @@ export class ConnectionCapabilityGrantsService {
           channel,
           model_turn_id: args.modelTurn?.turnId ?? null,
           model_attempt_id: args.modelTurn?.attemptId ?? null,
+          // Written only for processes of the previous release, which
+          // still fence a grant by the lease it was issued under: during
+          // a rolling deploy a model call for this grant that lands on
+          // one of them is served while this lease holds. Nothing of this
+          // release reads it (ADR 0367). Removed with the column.
+          model_lease_token: turn?.lease_token ?? null,
         })
         .returning(["id", "publication_revision"])
         .executeTakeFirstOrThrow();

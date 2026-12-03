@@ -1373,10 +1373,11 @@ data volume across updates.
    volume or identity carried over, though with an empty data directory the
    tool calls of agents at work wait for its first read of each project
    (see [shared state and recovery](#shared-state-and-recovery)). While
-   replicas of two releases run side by side, a model call that reaches a
-   replica of the older release fails when its turn was started or renewed
-   by the newer one (ADR 0367): replace the old replicas promptly rather
-   than leaving a roll half done.
+   replicas of two releases run side by side, a model call is served by
+   whichever replica it reaches. The one exception is a turn that changed
+   hands during the roll: a replica of the older release refuses its model
+   calls until the turn's new holder has renewed its grants (ADR 0367). So
+   replace the old replicas promptly rather than leaving a roll half done.
 4. For a worker or a single server, disable the machine through the operator
    API before replacing its process. Disabling fences claims and lease
    renewal; it is not a graceful drain of running work. Never use it as

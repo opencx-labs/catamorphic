@@ -41,10 +41,13 @@ expires an hour after the last holder renewed it. A reattach issues nothing
 before it reads the runner: it renews in the background.
 
 The `model_lease_token` column stays for this release and is dropped in a
-later one: a process of the previous release reads and writes it. During a
-rolling deploy a grant issued by an old process works on both; one issued by
-a new process carries no token and is refused by an old process (401, which
-fails that turn's attempt). Finish the roll promptly.
+later one: a process of the previous release reads and writes it, and this
+release writes into it the lease a grant was issued under, for that process
+alone. During a rolling deploy either release's grant is then served by
+either, while the lease it was issued under holds. Once a turn has changed
+hands, an old process refuses its grants (401, which fails that turn's
+attempt) until the new holder renews them, as it always refused its own
+after a hand-back: finish the roll promptly.
 
 **An attempt runs the agent it started as.** The attempt keeps its committed
 agent files (`agent_turn_attempts.agent_source`) and reads from that copy, on

@@ -8043,6 +8043,9 @@ export class AgentSessionsService {
         ownPolicies,
         callerLayers ? { ...callerLayers } : undefined,
       ) ?? {};
+    // Handed back meanwhile: issuing this attempt's connection grants ends
+    // the ones before them, which by now may be its next holder's.
+    input.signal.throwIfAborted();
     const mcpServers: Record<string, AgentMcpServerConfig> = {
       ...(agent.harness.placement === "host"
         ? agent.harness.mcpServers?.(context)
