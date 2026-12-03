@@ -3,8 +3,13 @@ import { ACTIVE_TURN_STATUSES } from "@catamorphic/agent-protocol";
 import type { DB } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import {
+  ALLOCATION_CREATE_LABEL,
+  ALLOCATION_LABEL,
+  allocationCreateLabel,
   type CreateSandboxOpts,
   SANDBOX_CAPABILITIES,
+  type SandboxesByLabel,
+  type SandboxLabel,
   type SandboxProvider,
   type SandboxResources,
   type SandboxVolume,
@@ -259,57 +264,85 @@ export function allocationSandboxProvider(args: {
         status: "started" as const,
       };
     }
-    const claimed = await db
-      .updateTable("execution_allocations")
-      .set({ sandbox_creation_started: true })
-      .where("id", "=", allocation.id)
-      .where("status", "=", "active")
-      .where("sandbox_creation_started", "=", false)
-      .returning("id")
-      .executeTakeFirst();
-    if (!claimed)
+    // One attempt at a time (ADR 0373). A create that started and never
+    // recorded a sandbox keeps the claim; once its creator let go, its
+    // machine is asked about that attempt, and the next one may start.
+    const attempt =
+      (await claimCreation({ db, allocationId: allocation.id })) ??
+      ((await resolveLostCreate({
+        db,
+        allocationId: allocation.id,
+        provider,
+      })) === "resolved"
+        ? await claimCreation({ db, allocationId: allocation.id })
+        : undefined);
+    if (attempt === undefined)
       throw new Error(
         "Workspace creation is already in progress or needs operator recovery",
       );
     // Keep the reservation on an uncertain create. Lease expiry does not prove
     // that the provider failed to allocate a machine.
-    // The Environment's image, containers and egress were fixed when the
-    // Allocation was admitted; no caller can widen them (ADR 0176). Its
-    // exclusive volumes are held for this sandbox on the node (ADR 0208),
-    // taken over from released workspaces there that run nothing (a chat
-    // readmitted right after it idled).
-    const sandbox = allocation.policy.sandbox;
-    await retireVolumeHolders({ db, allocation, provider });
-    // Its caches are read when it is made (ADR 0334): the generation its
-    // machine holds now, read only, or a fill's own writable one.
-    const caches = await cacheMounts({ db, allocation });
-    requireCacheCapability({ provider, volumes: caches.volumes });
-    const volumes = [
-      ...(await holdVolumes({ db, allocation })),
-      ...caches.volumes,
-    ];
-    const handle = await provider.createSandbox({
-      ...opts,
-      ...(sandbox?.image ? { image: sandbox.image } : {}),
-      ...(sandbox?.containers ? { containers: true } : {}),
-      ...(sandbox?.egress ? { egress: sandbox.egress } : {}),
-      ...(volumes.length > 0 ? { volumes } : {}),
-      ...separateCommandsOf({ allocation, provider }),
-      resources,
-      labels: {
-        ...opts.labels,
-        allocationId: allocation.id,
-        workerNodeId: allocation.workerNodeId ?? "",
-      },
-    });
-    await db
-      .updateTable("execution_allocations")
-      .set({ sandbox_provider_id: handle.providerId })
-      .where("id", "=", allocation.id)
-      .execute();
-    await caches.settle(handle);
-    await requireActive(handle.providerId);
-    return handle;
+    const hold = holdCreation({ db, allocationId: allocation.id, attempt });
+    try {
+      // The Environment's image, containers and egress were fixed when the
+      // Allocation was admitted; no caller can widen them (ADR 0176). Its
+      // exclusive volumes are held for this sandbox on the node (ADR 0208),
+      // taken over from released workspaces there that run nothing (a chat
+      // readmitted right after it idled).
+      const sandbox = allocation.policy.sandbox;
+      await retireVolumeHolders({ db, allocation, provider });
+      // Its caches are read when it is made (ADR 0334): the generation its
+      // machine holds now, read only, or a fill's own writable one.
+      const caches = await cacheMounts({ db, allocation });
+      requireCacheCapability({ provider, volumes: caches.volumes });
+      const volumes = [
+        ...(await holdVolumes({ db, allocation })),
+        ...caches.volumes,
+      ];
+      const handle = await provider.createSandbox({
+        ...opts,
+        ...(sandbox?.image ? { image: sandbox.image } : {}),
+        ...(sandbox?.containers ? { containers: true } : {}),
+        ...(sandbox?.egress ? { egress: sandbox.egress } : {}),
+        ...(volumes.length > 0 ? { volumes } : {}),
+        ...separateCommandsOf({ allocation, provider }),
+        resources,
+        // Only an Allocation's own sandbox carries its id (ADR 0373): its
+        // machine is asked by these labels when a create's answer is lost.
+        labels: {
+          ...opts.labels,
+          [ALLOCATION_LABEL]: allocation.id,
+          [ALLOCATION_CREATE_LABEL]: allocationCreateLabel({
+            allocationId: allocation.id,
+            attempt,
+          }),
+          workerNodeId: allocation.workerNodeId ?? "",
+        },
+      });
+      // Recorded unless this attempt was given up meanwhile, whose sandbox
+      // the one who gave it up destroys. A released Allocation's is still
+      // recorded, so its cleanup destroys it.
+      const recorded = await db
+        .updateTable("execution_allocations")
+        .set({
+          sandbox_provider_id: handle.providerId,
+          sandbox_creation_until: null,
+        })
+        .where("id", "=", allocation.id)
+        .where("sandbox_creation_started", "=", true)
+        .where("sandbox_creation_attempt", "=", attempt)
+        .returning("id")
+        .executeTakeFirst();
+      if (!recorded)
+        throw new Error(
+          "This workspace's sandbox was given up while it was made; the next attempt makes another",
+        );
+      await caches.settle(handle);
+      await requireActive(handle.providerId);
+      return handle;
+    } finally {
+      await hold.release();
+    }
   };
   const guard = async <T>(id: string, action: () => Promise<T>): Promise<T> => {
     await requireActive(id);
@@ -857,9 +890,12 @@ function retirableAllocations(args: { db: Kysely<DB>; workerNodeId: string }) {
 
 /**
  * Destroy one released Allocation's workspace under a claim and release its
- * capacity; its volume holds end with it (migration 051's trigger). False
- * when another host holds the claim, or its sandbox's creation started and
- * was never recorded.
+ * capacity; its volume holds end with it (migration 051's trigger). A
+ * sandbox whose creation started and was never recorded is asked about
+ * (ADR 0373): its machine names the sandboxes the Allocation made, which
+ * are recorded and destroyed, or says none can land any more. False when
+ * another host holds the claim, a create for it still runs there, or its
+ * machine cannot be asked.
  */
 async function retireAllocation(args: {
   db: Kysely<DB>;
@@ -871,22 +907,53 @@ async function retireAllocation(args: {
   provider: SandboxProvider;
 }): Promise<boolean> {
   const { allocation } = args;
-  if (allocation.sandbox_creation_started && !allocation.sandbox_provider_id)
-    return false;
+  const uncertain =
+    allocation.sandbox_creation_started && !allocation.sandbox_provider_id;
+  // A machine that cannot be asked keeps the room: it may hold a sandbox
+  // nobody knows the id of.
+  if (uncertain && !args.provider.sandboxesByLabel) return false;
   const claim = await claimAllocationMaintenance({
     db: args.db,
     allocationId: allocation.id,
     status: "released",
   });
   if (!claim) return false;
-  await withAllocationMaintenance({
+  return withAllocationMaintenance({
     db: args.db,
     claim,
     work: async (held) => {
       // Destroying is idempotent: a sandbox already gone counts.
       await held();
-      if (allocation.sandbox_provider_id)
-        await args.provider.destroySandbox(allocation.sandbox_provider_id);
+      const sandboxIds = allocation.sandbox_provider_id
+        ? [allocation.sandbox_provider_id]
+        : [];
+      if (uncertain) {
+        // Asked by the Allocation's own label: every attempt's, and
+        // closed there for any create still on its way.
+        const answer = await askMachine({
+          allocationId: allocation.id,
+          provider: args.provider,
+          label: { key: ALLOCATION_LABEL, value: allocation.id },
+        });
+        if (answer.kind === "creating") return false;
+        if (answer.kind === "sandboxes") {
+          // Recorded first: a destroy that fails leaves the next pass the
+          // ordinary path.
+          const [first] = answer.sandboxIds;
+          if (first)
+            await args.db
+              .updateTable("execution_allocations")
+              .set({ sandbox_provider_id: first })
+              .where("id", "=", allocation.id)
+              .where("sandbox_provider_id", "is", null)
+              .where("maintenance_claim", "=", claim.token)
+              .execute();
+          sandboxIds.push(...answer.sandboxIds);
+          await held();
+        }
+      }
+      for (const sandboxId of sandboxIds)
+        await args.provider.destroySandbox(sandboxId);
       await args.db
         .deleteFrom("deployment_runtimes")
         .where("binding_id", "=", allocation.id)
@@ -898,9 +965,154 @@ async function retireAllocation(args: {
         .where("status", "=", "released")
         .where("maintenance_claim", "=", claim.token)
         .execute();
+      return true;
     },
   });
-  return true;
+}
+
+/** How long a creator's hold on its create lasts without being renewed. */
+const CREATION_HOLD_SECONDS = 120;
+const CREATION_RENEW_MS = 30_000;
+
+/**
+ * Claim the next create attempt of an active Allocation's sandbox (ADR
+ * 0373): its number, or undefined while creation started and was never
+ * recorded.
+ */
+async function claimCreation(args: {
+  db: Kysely<DB>;
+  allocationId: string;
+}): Promise<number | undefined> {
+  const claimed = await args.db
+    .updateTable("execution_allocations")
+    .set({
+      sandbox_creation_started: true,
+      sandbox_creation_attempt: sql`sandbox_creation_attempt + 1`,
+      sandbox_creation_until: sql`now() + make_interval(secs => ${CREATION_HOLD_SECONDS})`,
+    })
+    .where("id", "=", args.allocationId)
+    .where("status", "=", "active")
+    .where("sandbox_creation_started", "=", false)
+    .returning("sandbox_creation_attempt")
+    .executeTakeFirst();
+  return claimed?.sandbox_creation_attempt;
+}
+
+/**
+ * The creator's hold on its attempt (ADR 0373), renewed while it makes the
+ * sandbox and cleared when it is done, either way: until then nobody asks
+ * the machine about it, so a create still waiting in the queue for a live
+ * creator is never closed.
+ */
+function holdCreation(args: {
+  db: Kysely<DB>;
+  allocationId: string;
+  attempt: number;
+}): { release: () => Promise<void> } {
+  const held = (until: RawBuilder<Date> | null) =>
+    args.db
+      .updateTable("execution_allocations")
+      .set({ sandbox_creation_until: until })
+      .where("id", "=", args.allocationId)
+      .where("sandbox_creation_attempt", "=", args.attempt)
+      .where("sandbox_creation_until", "is not", null)
+      .execute();
+  const timer = setInterval(() => {
+    void held(
+      sql<Date>`now() + make_interval(secs => ${CREATION_HOLD_SECONDS})`,
+    ).catch(() => {});
+  }, CREATION_RENEW_MS);
+  timer.unref();
+  return {
+    release: async () => {
+      clearInterval(timer);
+      await held(null).catch(() => {});
+    },
+  };
+}
+
+/**
+ * Settle an active Allocation's create that started, recorded no sandbox,
+ * and whose creator let go (ADR 0373): its creator's hold lapsed or was
+ * cleared, as when the create threw or its host stopped. Its machine is
+ * asked about that attempt alone. A sandbox it made is destroyed, never
+ * adopted (a create that threw may have left it half made), and the
+ * Allocation may create again. `pending` while the creator still holds it,
+ * a create for it still runs on the machine, or the machine cannot be
+ * asked; `resolved` once nothing about it is uncertain.
+ */
+export async function resolveLostCreate(args: {
+  db: Kysely<DB>;
+  allocationId: string;
+  /** The Allocation's machine's own provider, whose destroy is real. */
+  provider: SandboxProvider;
+}): Promise<"resolved" | "pending"> {
+  const row = await args.db
+    .selectFrom("execution_allocations")
+    .select([
+      "sandbox_creation_attempt as attempt",
+      sql<boolean>`sandbox_creation_until IS NULL OR sandbox_creation_until < now()`.as(
+        "lapsed",
+      ),
+    ])
+    .where("id", "=", args.allocationId)
+    .where("status", "=", "active")
+    .where("sandbox_creation_started", "=", true)
+    .where("sandbox_provider_id", "is", null)
+    .executeTakeFirst();
+  if (!row) return "resolved";
+  if (!row.lapsed || !args.provider.sandboxesByLabel) return "pending";
+  const answer = await askMachine({
+    allocationId: args.allocationId,
+    provider: args.provider,
+    label: {
+      key: ALLOCATION_CREATE_LABEL,
+      value: allocationCreateLabel({
+        allocationId: args.allocationId,
+        attempt: row.attempt,
+      }),
+    },
+  });
+  if (answer.kind === "creating") return "pending";
+  if (answer.kind === "sandboxes")
+    for (const sandboxId of answer.sandboxIds)
+      await args.provider.destroySandbox(sandboxId);
+  await args.db
+    .updateTable("execution_allocations")
+    .set({ sandbox_creation_started: false, sandbox_creation_until: null })
+    .where("id", "=", args.allocationId)
+    .where("status", "=", "active")
+    .where("sandbox_creation_started", "=", true)
+    .where("sandbox_provider_id", "is", null)
+    .where("sandbox_creation_attempt", "=", row.attempt)
+    .execute();
+  return "resolved";
+}
+
+/** Ask an Allocation's machine what it holds under one label (ADR 0373). */
+function askMachine(args: {
+  allocationId: string;
+  provider: SandboxProvider;
+  label: SandboxLabel;
+}): Promise<SandboxesByLabel> {
+  return withSpan(
+    {
+      tracer: getTracer("@catamorphic/core"),
+      name: "allocation.uncertain_create",
+      attributes: {
+        "catamorphic.allocation.id": args.allocationId,
+        "catamorphic.sandbox.label": args.label.key,
+      },
+    },
+    async (span) => {
+      const lookup = args.provider.sandboxesByLabel?.bind(args.provider);
+      if (!lookup)
+        throw new Error("This machine cannot say which sandboxes it holds");
+      const answer = await lookup(args.label);
+      span.setAttribute("catamorphic.sandbox.label.answer", answer.kind);
+      return answer;
+    },
+  );
 }
 
 /**

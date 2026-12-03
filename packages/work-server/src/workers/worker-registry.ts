@@ -1264,6 +1264,9 @@ export class WorkWorkerRegistry {
           nodeId: node.id,
           offer: node.remote,
           label: "The worker",
+          // What it offered: one that says which sandboxes carry a label
+          // is asked about a create whose answer was lost (ADR 0373).
+          capabilities: node.descriptor.capabilities,
         }),
         ...(this.deps.roomFreed ? { roomFreed: this.deps.roomFreed } : {}),
       }).catch((error) =>
