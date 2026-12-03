@@ -906,12 +906,14 @@ export const privateMetadata = defineWorkflow(({ defineBoundary }) => ({
         })
       ).suspensionReason,
     ).toBe("permission_revoked");
+    // The workflow's own notification never went out: the only notice is
+    // Work's, that it suspended the automation (ADR 0368).
     const events = await db
       .selectFrom("user_notification_events")
-      .select("id")
+      .select("kind")
       .where("external_user_id", "=", member.externalUserId)
       .execute();
-    expect(events).toEqual([]);
+    expect(events).toEqual([{ kind: "automation_suspended" }]);
   });
 
   it("rejects later host effects when the same run's enablement is disabled", async () => {

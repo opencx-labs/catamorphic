@@ -260,14 +260,19 @@ export class ObjectOriginCache {
   }
 
   /**
-   * Bring every pack the store keeps that this machine lacks. Returns
-   * whether any arrived. A store without packs is never given a cache.
+   * Bring every pack the store keeps that this machine lacks. A store
+   * without packs is never given a cache.
+   *
+   * It says nothing of who brought them: a caller that waited here behind
+   * another's refill installed nothing itself, and one that came just after
+   * found nothing missing, yet both now hold what they came for. So a
+   * caller reads the cache again after this, whatever it did.
    */
-  async refreshPacks(): Promise<boolean> {
+  async refreshPacks(): Promise<void> {
     const pending = await this.missingPacks(new Set());
-    if (pending.length === 0) return false;
+    if (pending.length === 0) return;
     const directory = await this.ensure();
-    return withCacheLock(directory, () =>
+    await withCacheLock(directory, () =>
       this.installMissing({ directory, installing: new Set() }),
     );
   }
@@ -393,7 +398,7 @@ export class ObjectOriginCache {
   private async installMissing(input: {
     directory: string;
     installing: Set<string>;
-  }): Promise<boolean> {
+  }): Promise<void> {
     const { directory, installing } = input;
     const pending = await this.missingPacks(installing);
     for (const id of pending) {
@@ -444,7 +449,6 @@ export class ObjectOriginCache {
         tip: manifest.tip,
       });
     }
-    return pending.length > 0;
   }
 
   private async markInstalled(input: {
@@ -483,7 +487,7 @@ export class ObjectOriginCache {
       const objects = path.join(scratch, "objects");
       const fetched: string[] = [];
       const seen = new Set<string>([commit]);
-      let refreshed: Promise<boolean> | undefined;
+      let refreshed: Promise<void> | undefined;
       let frontier = [commit];
       while (frontier.length > 0) {
         const found = await mapLimit(

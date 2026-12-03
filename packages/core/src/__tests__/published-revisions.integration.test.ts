@@ -9,6 +9,7 @@ import type { Identity } from "../identity.js";
 import { AccessDeniedError } from "../services/artifact-scope.js";
 import type { ExecutionEnvironmentsService } from "../services/execution-environments-service.js";
 import { EnvironmentBindingUnavailableError } from "../services/execution-environments-service.js";
+import { ProjectEventsService } from "../services/project-events-service.js";
 import {
   DEPLOY_WORKFLOW_REMOVED,
   PROJECT_DEPLOY_EVENT,
@@ -22,6 +23,7 @@ import {
 } from "../services/runs-service.js";
 import { WaitedEventsService } from "../services/waited-events.js";
 import {
+  REVALIDATION_ACTOR,
   WorkflowEnablementSuspendedError,
   WorkflowEnablementsService,
 } from "../services/workflow-enablements-service.js";
@@ -59,6 +61,11 @@ let bindingsError: Error | null = null;
 /** The commits whose bindings were read, in order. */
 const bindingReads: string[] = [];
 const notifications: Array<{ kind: string; to: string; title: string }> = [];
+/**
+ * Workflows whose automation may not run for now: its check answers a
+ * typed denial, which suspends it until the check passes (ADR 0368).
+ */
+const deniedWorkflows = new Set<string>();
 /** Deploy runs Work started, in order, with the event each was started by. */
 const deploys: Array<{
   runId: string;
@@ -404,8 +411,13 @@ beforeAll(async () => {
       };
     },
     ensureTriggerDefinitions: async () => undefined,
-    assertWorkflowAccess: async () => undefined,
+    assertWorkflowAccess: async ({ workflowName }) => {
+      if (deniedWorkflows.has(workflowName)) throw new AccessDeniedError();
+    },
     onConsented: (input) => revisions.retryAfterConsent(input),
+    events: new ProjectEventsService(db),
+    notifications: { publish: async () => undefined },
+    automationManagers: async () => [owner.externalUserId],
   });
   revisions = revisionsService();
 });
@@ -936,15 +948,18 @@ describe("a revision's deploy is an event workflows bind (ADRs 0331, 0355)", () 
         .updateTable("workflow_enablements")
         .set({
           status: "suspended",
-          suspension_reason: "connection_unavailable",
+          suspension_reason: "workflow_denied",
         })
         .where("id", "=", migrate)
         .execute();
+    // Its check still answers the denial that suspended it.
     await suspend();
+    deniedWorkflows.add("migrate");
     await addCommit(sha("ab"));
     migrates(sha("ab"));
     await publish(sha("ab"));
     await revisions.advance();
+    deniedWorkflows.delete("migrate");
     expect((await statuses()).slice(-1)).toEqual(["a:failed"]);
     const blocked = await latest();
     expect(blocked?.error).toContain(
@@ -1072,18 +1087,20 @@ describe("a revision's deploy is an event workflows bind (ADRs 0331, 0355)", () 
     const canceledBefore = canceled.length;
     await db
       .updateTable("workflow_enablements")
-      .set({ status: "suspended", suspension_reason: "connection_unavailable" })
+      .set({ status: "suspended", suspension_reason: "workflow_denied" })
       .where("id", "=", seed)
       .execute();
+    deniedWorkflows.add("seedData");
     notifications.length = 0;
     await addCommit(sha("ad"));
     both(sha("ad"));
     await publish(sha("ad"));
     await revisions.advance();
+    deniedWorkflows.delete("seedData");
     expect(await latest()).toMatchObject({
       status: "failed",
       error:
-        "The deploy workflow seedData could not start: Workflow enablement is unavailable: connection_unavailable",
+        "The deploy workflow seedData could not start: Workflow enablement is unavailable: workflow_denied",
       deployRuns: [
         { workflowName: "migrate", runId: null },
         { workflowName: "seedData", runId: null },
@@ -1507,6 +1524,56 @@ describe("a deploy listener whose authority the revision changes (ADRs 0331, 035
     await settleRun(deploys.at(-1)?.runId ?? "", "completed");
     await revisions.advance();
     expect((await latest())?.status).toBe("applied");
+  });
+});
+
+describe("a publish checks suspended automations again (ADR 0368)", () => {
+  it("resumes one whose check now passes, without waiting for a firing, and leaves one still denied", async () => {
+    const fixed = (await enable("fixedByThePublish")).id;
+    const denied = (await enable("deniedAfterThePublish")).id;
+    await db
+      .updateTable("workflow_enablements")
+      .set({
+        status: "suspended",
+        suspension_reason: "environment_not_found",
+      })
+      .where("id", "in", [fixed, denied])
+      .execute();
+    deniedWorkflows.add("deniedAfterThePublish");
+    try {
+      await addCommit(sha("7e"));
+      await publish(sha("7e"));
+      await revisions.advance();
+    } finally {
+      deniedWorkflows.delete("deniedAfterThePublish");
+    }
+    expect((await statuses()).slice(-1)).toEqual(["7:applied"]);
+    expect(
+      await enablements.get({ identity: owner, enablementId: fixed }),
+    ).toMatchObject({ status: "active", suspensionReason: null });
+    expect(
+      await enablements.get({ identity: owner, enablementId: denied }),
+    ).toMatchObject({
+      status: "suspended",
+      suspensionReason: "workflow_denied",
+    });
+    expect(
+      (
+        await db
+          .selectFrom("workflow_enablement_events")
+          .select(["event_type", "reason", "actor_external_user_id"])
+          .where("enablement_id", "=", fixed)
+          .orderBy("id", "desc")
+          .limit(1)
+          .execute()
+      )[0],
+    ).toEqual({
+      event_type: "resumed",
+      reason: "environment_not_found",
+      actor_external_user_id: REVALIDATION_ACTOR,
+    });
+    await enablements.disable({ identity: owner, enablementId: fixed });
+    await enablements.disable({ identity: owner, enablementId: denied });
   });
 });
 

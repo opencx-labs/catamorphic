@@ -1,5 +1,11 @@
 import type { ConnectionPrincipalKind } from "./connection-types.js";
 
+/**
+ * `suspended` is Work's: the last check of the automation answered a typed
+ * denial, every later check asks again, and one that passes makes it
+ * `active` (ADR 0368). `disabled` is a person's: nothing checks it and
+ * only a person turns it back on.
+ */
 export type WorkflowEnablementStatus = "active" | "suspended" | "disabled";
 
 /**
@@ -101,10 +107,19 @@ export interface WorkflowEnablementPreview {
   connectionLabels: Record<string, string>;
 }
 
+/**
+ * Why Work suspended an automation (ADR 0368): the typed answer of the
+ * check that failed. A failure that is none of these suspends nothing.
+ */
 export type WorkflowEnablementSuspensionReason =
   | "member_removed"
   | "workflow_denied"
+  /** Its owner's roles do not grant the Environment. */
   | "environment_denied"
+  /** The published project does not declare the Environment. */
+  | "environment_not_found"
+  /** The Environment cannot run the workflow, for the reasons it gave. */
+  | "environment_incompatible"
   | "environment_policy_invalid"
   | "connection_unavailable"
   | "connection_permission_denied"

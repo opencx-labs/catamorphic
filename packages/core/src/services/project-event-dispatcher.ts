@@ -55,7 +55,10 @@ export class ProjectEventDispatcher {
             // to deliver, at that revision (a deploy, ADR 0355).
             .where("event.at_commit", "is", null)
             .where("activation.status", "=", "active")
-            .where("enablement.status", "=", "active")
+            // An event reaches a suspended enablement too: delivering it
+            // checks the enablement again, and it starts a run only if
+            // that passes (ADR 0368). Never a disabled one.
+            .where("enablement.status", "!=", "disabled")
             .where(({ or, eb }) =>
               or([
                 eb("enablement.expires_at", "is", null),

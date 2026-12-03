@@ -48,6 +48,19 @@ export class ObjectTooLargeError extends Error {
   }
 }
 
+/**
+ * The origin holds no such object. Only this says "absent": any other
+ * failure of a read (the store, the network, Git) is thrown as itself, so
+ * a caller that treats absence as an answer never takes a failed read for
+ * one.
+ */
+export class ObjectNotFoundError extends Error {
+  constructor(readonly oid: string) {
+    super(`Object not found: ${oid}`);
+    this.name = "ObjectNotFoundError";
+  }
+}
+
 /** How long an idle reader keeps its Git process. */
 const IDLE_MS = 5_000;
 

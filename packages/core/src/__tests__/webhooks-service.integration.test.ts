@@ -661,4 +661,42 @@ describe("WebhooksService", () => {
       receive({ name: "ping", token: urlToken(rotated.path), body: "hello" }),
     ).resolves.toMatchObject({ duplicate: false });
   });
+
+  it("keeps listening while its automation is suspended, and stops once a person disables it (ADR 0368)", async () => {
+    await bind({
+      workflowName: "onPaused",
+      config: { name: "paused" },
+      enabled: true,
+    });
+    const set = (status: "suspended" | "disabled") =>
+      db
+        .updateTable("workflow_enablements")
+        .set({
+          status,
+          suspension_reason:
+            status === "suspended" ? "environment_not_found" : null,
+        })
+        .where("project_id", "=", projectId)
+        .where("workflow_name", "=", "onPaused")
+        .execute();
+    const endpoint = async () =>
+      (await webhooks.list({ identity: builder, projectId })).find(
+        (item) => item.name === "paused",
+      );
+    // Suspended: the request is still taken, and delivering it checks the
+    // automation again.
+    await set("suspended");
+    const suspended = await endpoint();
+    expect(suspended).toMatchObject({ listening: true });
+    const token = urlToken(suspended?.path ?? "");
+    await expect(
+      receive({ name: "paused", token, body: "{}" }),
+    ).resolves.toMatchObject({ duplicate: false });
+    // Disabled: nothing listens.
+    await set("disabled");
+    expect((await endpoint())?.listening ?? false).toBe(false);
+    await expect(
+      receive({ name: "paused", token, body: "{}" }),
+    ).rejects.toBeInstanceOf(WebhookNotFoundError);
+  });
 });

@@ -18,6 +18,7 @@ import {
   InvalidRefNameError,
   isValidRefName,
   NoDraftError,
+  ObjectNotFoundError,
   OriginDraftRepo,
   PROGRAM_READER_ID,
   PreconditionFailedError,
@@ -693,6 +694,71 @@ for (const [label, makeOrigin] of [
             .tree,
       );
       await expect(reader.resolveRef(tree)).rejects.toThrow("Unknown ref");
+    });
+
+    it("throws a read that fails instead of answering that a commit is not there", async () => {
+      const main = await (await draft()).resolveRef("main");
+      // The origin as a replica sees it while a read of it fails: once for
+      // the commit `main` names, then as it is.
+      let failures = 1;
+      const flaky = new Proxy(origin, {
+        get(backend, key) {
+          if (key !== "withOrigin") {
+            const value = Reflect.get(backend, key, backend);
+            return typeof value === "function" ? value.bind(backend) : value;
+          }
+          const withOrigin: RemoteBackend["withOrigin"] = (
+            tenantId,
+            projectId,
+            fn,
+          ) =>
+            backend.withOrigin(tenantId, projectId, (repo) =>
+              fn(
+                new Proxy(repo, {
+                  get(inner, name) {
+                    if (name === "readObject") {
+                      const readObject: typeof inner.readObject = async (
+                        sha,
+                        options,
+                      ) => {
+                        if (sha === main && failures-- > 0)
+                          throw new Error("The store did not answer");
+                        return inner.readObject(sha, options);
+                      };
+                      return readObject;
+                    }
+                    const value = Reflect.get(inner, name, inner);
+                    return typeof value === "function"
+                      ? value.bind(inner)
+                      : value;
+                  },
+                }),
+              ),
+            );
+          return withOrigin;
+        },
+      });
+      const published = () =>
+        new ProjectManager(
+          new FsBackend(path.join(dir, "replica")),
+          flaky,
+        ).openPublished({ tenantId: TENANT, projectId: PROJECT });
+      // Before: the failed read made the commit unreachable, so the program
+      // at it read as empty and its manifest as absent.
+      await expect(
+        (await published()).readFilesAtRef(main, { prefix: "docs/a.md" }),
+      ).rejects.toThrow("The store did not answer");
+      expect(
+        await (await published()).readFilesAtRef(main, { prefix: "docs/a.md" }),
+      ).toEqual({ "docs/a.md": "a" });
+      // A commit the origin does not hold is still an answer, not an error.
+      const absent = "0".repeat(40);
+      await expect(
+        origin.withOrigin(TENANT, PROJECT, (repo) => repo.readObject(absent)),
+      ).rejects.toBeInstanceOf(ObjectNotFoundError);
+      expect(
+        await (await published()).readFilesAtRef(absent, { prefix: "docs/" }),
+      ).toEqual({});
     });
 
     it("accepts a publish base only from the published history", async () => {

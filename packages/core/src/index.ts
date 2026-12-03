@@ -577,6 +577,7 @@ export {
   startProjectEventMonitorWorker,
 } from "./services/project-event-monitors-service.js";
 export {
+  PROJECT_EVENT_SOURCE,
   type ProjectEvent,
   ProjectEventsService,
 } from "./services/project-events-service.js";
@@ -627,7 +628,6 @@ export {
   DEPLOY_WORKFLOW_REMOVED,
   type DeployListener,
   PROJECT_DEPLOY_EVENT,
-  PROJECT_EVENT_SOURCE,
   type ProjectDeploy,
   type PublishedRevision,
   PublishedRevisionNotRetryableError,
@@ -1091,6 +1091,9 @@ export type {
   WorkflowEnablementTrigger,
 } from "./services/workflow-enablement-types.js";
 export {
+  AUTOMATION_RESUMED_EVENT,
+  AUTOMATION_SUSPENDED_EVENT,
+  REVALIDATION_ACTOR,
   WorkflowEnablementConflictError,
   WorkflowEnablementConsentRequiredError,
   WorkflowEnablementFollowUnavailableError,
