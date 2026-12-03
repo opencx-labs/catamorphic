@@ -5,7 +5,10 @@ import {
   setSpanCorrelation,
   withSpan,
 } from "@catamorphic/otel";
-import type { AgentTurnUsage } from "@catamorphic/sandbox";
+import {
+  type AgentTurnUsage,
+  GATEWAY_STOPPING_HEADER,
+} from "@catamorphic/sandbox";
 import { type Attributes, type Span, SpanKind } from "@opentelemetry/api";
 import { type Kysely, sql } from "kysely";
 import type { Identity } from "../identity.js";
@@ -30,6 +33,7 @@ import {
   ConnectionUnavailableError,
   hashBearer,
 } from "./connections-service.js";
+import { UNHELD_SECONDS } from "./sessions/turn-queue.js";
 import { touchProgress } from "./sessions/turn-stalls.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -575,8 +579,7 @@ export function dbModelGatewayStore(db: Kysely<DB>): ModelGatewayStore {
           join
             .onRef("turn.id", "=", "grant.model_turn_id")
             .onRef("turn.session_id", "=", "grant.agent_session_id")
-            .onRef("turn.active_attempt_id", "=", "grant.model_attempt_id")
-            .onRef("turn.lease_token", "=", "grant.model_lease_token"),
+            .onRef("turn.active_attempt_id", "=", "grant.model_attempt_id"),
         )
         .innerJoin("agent_turn_attempts as attempt", (join) =>
           join
@@ -588,7 +591,15 @@ export function dbModelGatewayStore(db: Kysely<DB>): ModelGatewayStore {
         .where("session.status", "=", "active")
         .where("turn.status", "in", ["preparing", "running", "waiting"])
         .where("turn.cancellation_requested_at", "is", null)
-        .where("turn.lease_expires_at", ">", sql<Date>`clock_timestamp()`)
+        // Fenced by the attempt, never by who holds the turn (ADR 0367): a
+        // hand-back, a stop and a boot change the holder and leave the
+        // attempt's runner calling its model. A turn nobody came back to
+        // loses it.
+        .where(
+          "turn.lease_expires_at",
+          ">",
+          sql<Date>`clock_timestamp() - make_interval(secs => ${UNHELD_SECONDS})`,
+        )
         .where("attempt.status", "in", ["preparing", "running"])
         .where((eb) =>
           eb("grant.capabilities", "@>", eb.val([MODEL_CAPABILITY])),
@@ -801,6 +812,10 @@ export type ModelGatewayAdmitResult =
  */
 export class ModelGatewayService {
   private readonly fetch: typeof fetch;
+  /** Calls this process has taken and not finished answering. */
+  private open = 0;
+  private stopping = false;
+  private readonly idle = new Set<() => void>();
 
   constructor(
     private readonly deps: {
@@ -827,6 +842,8 @@ export class ModelGatewayService {
   async admit(
     request: Pick<ModelGatewayRequest, "alias" | "path" | "headers">,
   ): Promise<ModelGatewayAdmitResult> {
+    if (this.stopping)
+      return { refused: stoppingResponse(requestApi(request)) };
     try {
       await this.authorize(request);
       return { admitted: true };
@@ -837,8 +854,19 @@ export class ModelGatewayService {
 
   async handle(request: ModelGatewayRequest): Promise<ModelGatewayResponse> {
     const api = requestApi(request);
+    if (this.stopping) return stoppingResponse(api);
+    this.open += 1;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      this.open -= 1;
+      if (this.open > 0) return;
+      for (const resolve of this.idle) resolve();
+      this.idle.clear();
+    };
     try {
-      return await withSpan(
+      const response = await withSpan(
         {
           tracer,
           name: "gateway.model",
@@ -849,9 +877,37 @@ export class ModelGatewayService {
         },
         (span) => this.handleUninstrumented(request, span),
       );
+      if (response.body instanceof Uint8Array) {
+        close();
+        return response;
+      }
+      // Open until its answer ends, however it ends.
+      return { ...response, body: untilEnd(response.body, close) };
     } catch (error) {
+      close();
       return refusalResponse(api, error);
     }
+  }
+
+  /**
+   * This process is stopping (ADR 0367): it takes no more calls, answering
+   * each with {@link GATEWAY_STOPPING_HEADER} so the caller's own endpoint
+   * sends it again to the process that serves next, and the calls it has
+   * taken finish. Resolves once none is open, or after `timeoutMs`; those
+   * still streaming then end with the process.
+   */
+  async stop(input: { timeoutMs: number }): Promise<void> {
+    this.stopping = true;
+    if (this.open === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settle: () => void = () => {};
+    await new Promise<void>((resolve) => {
+      settle = resolve;
+      this.idle.add(resolve);
+      timer = setTimeout(resolve, input.timeoutMs);
+    });
+    this.idle.delete(settle);
+    clearTimeout(timer);
   }
 
   /**
@@ -1544,6 +1600,53 @@ async function* relay(args: {
       });
     }
   }
+}
+
+/**
+ * `source`, telling `onEnd` when it ends, fails, or its reader leaves it,
+ * even one that leaves before its first read.
+ */
+function untilEnd(
+  source: AsyncIterable<Uint8Array>,
+  onEnd: () => void,
+): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator]() {
+      const inner = source[Symbol.asyncIterator]();
+      return {
+        async next() {
+          try {
+            const step = await inner.next();
+            if (step.done) onEnd();
+            return step;
+          } catch (error) {
+            onEnd();
+            throw error;
+          }
+        },
+        async return() {
+          onEnd();
+          await inner.return?.();
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
+function stoppingResponse(api: ModelApi): ModelGatewayResponse {
+  const response = refusalResponse(
+    api,
+    new ModelGatewayError(503, "api_error", "Work is restarting; try again"),
+  );
+  return {
+    ...response,
+    headers: {
+      ...response.headers,
+      [GATEWAY_STOPPING_HEADER]: "1",
+      "retry-after": "1",
+    },
+  };
 }
 
 /** The API family a request speaks, for the shape of its refusals. */

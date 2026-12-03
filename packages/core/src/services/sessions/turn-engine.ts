@@ -231,7 +231,6 @@ export interface TurnEngineHost {
     session: SessionRow;
     turn: Turn;
     attempt: Attempt;
-    leaseToken: string;
     signal: AbortSignal;
   }): Promise<PreparedAttempt>;
   /** Find a sandbox runner again through the session's Allocation. */
@@ -240,7 +239,6 @@ export interface TurnEngineHost {
     session: SessionRow;
     turn: Turn;
     attempt: Attempt;
-    leaseToken: string;
     location: Extract<RunnerLocation, { kind: "sandbox_process" }>;
   }): Promise<RunnerChannel | undefined>;
   hostTool(input: {
@@ -351,8 +349,16 @@ interface LocalTurn {
   waiter?: Promise<void>;
   /** The runner of the attempt running now, if any. */
   channel?: RunnerChannel;
-  /** This process is stopping: hand reattachable work back instead. */
+  /** Handed back: its runner is the next holder's, never stopped here. */
   handingBack: boolean;
+  /**
+   * This process is stopping and the turn's runner outlives it (ADR 0367):
+   * the turn is served until no call of its agent is in flight, or until
+   * this time, and then handed back.
+   */
+  leaveBy?: number;
+  /** Host calls being answered now: a hand-back waits for them. */
+  answering: Set<Promise<void>>;
   /** Its attempt ended and it finalizes: it settles here, never handed back. */
   finalizing: boolean;
   /**
@@ -467,6 +473,11 @@ const RESULT_RESEND_MS = 2_000;
 const RUNNER_EXIT_GRACE_MS = 15_000;
 /** What a stopping process keeps of its stop's time to settle its turns. */
 const STOP_SETTLE_MS = 1_000;
+/**
+ * What a stopping process keeps of its stop's time for the turns it hands
+ * back to reach a moment with no call in flight (ADR 0367).
+ */
+const STOP_LEAVE_MS = 3_000;
 /** What a tool call answers when an earlier holder may have run it. */
 const TAKEN_OVER_TOOL =
   "The machine running this turn stopped while this tool ran. It may or may not have completed: check its effects before trying again.";
@@ -543,36 +554,52 @@ export class TurnEngine {
   }
 
   /**
-   * Stop claiming. Turns `handBack` names (one whose runner survives this
-   * process, a sandbox on a worker or a member's machine, or every turn
-   * when the host starts again, ADR 0246) are handed back at once for the
-   * next holder; the rest are interrupted and settle here, within
-   * `timeoutMs`. A turn that finalizes always settles here.
+   * Stop claiming, and leave every turn held here to its next holder or
+   * settled (ADRs 0246, 0357, 0367), within `timeoutMs`:
+   *
+   * - A turn `handBack` names (its runner survives this process: a sandbox
+   *   on a worker or a member's machine; or every turn when the host starts
+   *   again) keeps being served while the others settle and `serveUntil`
+   *   is pending, so its agent's tool calls are answered for as long as
+   *   this process can. Then it is handed back at its first moment with
+   *   no call in flight, or when time is up. One still preparing ran
+   *   nothing and is handed back at once to be prepared again, as is one
+   *   whose runner is in this process and goes with it.
+   * - The rest are asked to stop and settle here.
+   * - Whatever is still held when time is up is handed back, never left
+   *   for its lease to lapse: the next holder takes it at once.
    */
   async stop(input: {
     timeoutMs: number;
-    /** Its runner's location, or none while its attempt prepares. */
-    handBack: (location: RunnerLocation | undefined) => boolean;
+    handBack: (turn: {
+      sessionId: string;
+      /** Its runner's location, or none while its attempt prepares. */
+      location: RunnerLocation | undefined;
+    }) => boolean;
+    /** Reattachable turns are served at least until this settles. */
+    serveUntil?: Promise<unknown>;
   }): Promise<void> {
     this.stopping = true;
-    this.stopDeadline = Date.now() + input.timeoutMs;
+    const deadline = Date.now() + input.timeoutMs;
+    this.stopDeadline = deadline;
     const pending: Promise<void>[] = [];
+    const leaving: LocalTurn[] = [];
+    const settling = new Set<LocalTurn>();
     for (const local of this.local.values()) {
-      // Handed back by an earlier stop and still leaving: it is the next
-      // holder's, never interrupted here.
-      if (local.handingBack) continue;
-      if (!local.finalizing && input.handBack(local.channel?.location)) {
-        local.handingBack = true;
-        local.abort.abort();
-        pending.push(
-          this.deps.queue
-            .handBack({
-              turnId: local.claim.turn.id,
-              leaseToken: local.claim.leaseToken,
-            })
-            .catch(() => {}),
-        );
+      // Left by an earlier stop: it is the next holder's, never
+      // interrupted here.
+      if (local.handingBack || local.leaveBy !== undefined) continue;
+      const location = local.channel?.location;
+      if (
+        !local.finalizing &&
+        input.handBack({ sessionId: local.claim.turn.sessionId, location })
+      ) {
+        // Only a runner that outlives this process is worth serving on:
+        // one in this process goes with it, and one not started ran nothing.
+        if (location?.kind === "sandbox_process") leaving.push(local);
+        else pending.push(this.handBack(local));
       } else {
+        settling.add(local);
         // Nobody asked these turns to stop: Work is stopping (ADR 0357).
         pending.push(
           this.requestInterrupt(local.claim.turn.id, "host_stopped").catch(
@@ -583,10 +610,61 @@ export class TurnEngine {
       }
     }
     await Promise.allSettled(pending);
-    const deadline = Date.now() + input.timeoutMs;
+    let served = input.serveUntil === undefined;
+    void input.serveUntil?.then(
+      () => {
+        served = true;
+      },
+      () => {
+        served = true;
+      },
+    );
+    const held = (turns: Iterable<LocalTurn>) =>
+      [...turns].some((local) => this.local.get(local.claim.turn.id) === local);
+    const leaveAt = deadline - STOP_LEAVE_MS;
+    while ((held(settling) || !served) && Date.now() < leaveAt)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    for (const local of leaving) {
+      local.leaveBy = deadline - STOP_SETTLE_MS;
+      // Its agent's waits end now, told to wait again: they would outlast
+      // this process, and whoever holds the turn next could not answer them.
+      local.waits.abort();
+      local.waits = new AbortController();
+      local.wake();
+    }
     while (this.local.size > 0 && Date.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 100));
+    await Promise.allSettled(
+      [...this.local.values()].map((local) => this.handBack(local)),
+    );
     this.leases.stop();
+  }
+
+  /** Give a turn held here to its next holder, now. */
+  private async handBack(local: LocalTurn): Promise<void> {
+    if (local.handingBack) return;
+    local.handingBack = true;
+    local.abort.abort();
+    await this.deps.queue
+      .handBack({
+        turnId: local.claim.turn.id,
+        leaseToken: local.claim.leaseToken,
+      })
+      .catch(() => {});
+  }
+
+  /**
+   * A turn this stopping process leaves (ADR 0367) is handed back once no
+   * call of its agent is in flight here and every answer sent was
+   * acknowledged, so nothing its next holder finds was left half done; or
+   * when its time is up. Whether it was.
+   */
+  private async leftQuiet(local: LocalTurn): Promise<boolean> {
+    if (local.leaveBy === undefined) return false;
+    const quiet = local.answering.size === 0 && local.results.size === 0;
+    if (!quiet && Date.now() < local.leaveBy) return false;
+    await this.handBack(local);
+    return true;
   }
 
   private async requestInterrupt(
@@ -640,6 +718,7 @@ export class TurnEngine {
       wake: () => wake(),
       waits: new AbortController(),
       handingBack: false,
+      answering: new Set(),
       finalizing: false,
       results: new Map(),
       resultsSentAt: 0,
@@ -818,6 +897,12 @@ export class TurnEngine {
         return;
       }
       if (turn.status === "preparing") {
+        // Between attempts as this process stops (ADR 0367): nothing of
+        // the next one ran, so its next holder prepares it.
+        if (local.leaveBy !== undefined) {
+          await this.handBack(local);
+          return;
+        }
         const outcome = await this.prepareAndLaunch(local, {
           identity,
           session,
@@ -1226,7 +1311,6 @@ export class TurnEngine {
       session: ctx.session,
       turn,
       attempt,
-      leaseToken: local.claim.leaseToken,
       signal: local.abort.signal,
     });
     if (local.abort.signal.aborted) return { kind: "settled" };
@@ -1916,7 +2000,6 @@ export class TurnEngine {
               session: ctx.session,
               turn: ctx.turn,
               attempt: ctx.attempt,
-              leaseToken: local.claim.leaseToken,
               location: runner.location,
             });
       if (!channel) {
@@ -2084,6 +2167,7 @@ export class TurnEngine {
     const streaming = new Set<string>();
     for (;;) {
       if (local.abort.signal.aborted) return { kind: "aborted", channel };
+      if (await this.leftQuiet(local)) return { kind: "aborted", channel };
       await this.resendResults(local, attempt.id, channel);
       if (restart) {
         const restarted = await this.restartAttempt(local, {
@@ -2157,17 +2241,21 @@ export class TurnEngine {
             channel,
             outcome.appended.map((callId) => ({ callId, result: null })),
           );
-        if (outcome.calls.length > 0)
-          void this.answerCalls(
+        if (outcome.calls.length > 0) {
+          const answering = this.answerCalls(
             local,
             ctx,
             channel,
             outcome.calls,
             outcome.completion ? ENDED_TOOL : undefined,
             calledAt,
-          ).catch((error) =>
-            console.warn("[catamorphic] A host call failed", error),
-          );
+          )
+            .catch((error) =>
+              console.warn("[catamorphic] A host call failed", error),
+            )
+            .finally(() => local.answering.delete(answering));
+          local.answering.add(answering);
+        }
         if (outcome.refusedSteers.length > 0) {
           runner = {
             ...runner,
@@ -3252,12 +3340,15 @@ export class TurnEngine {
      */
     calledAt: ReadonlyMap<string, number> = new Map(),
   ): Promise<void> {
-    // One read may bring several calls: each is answered in turn, and a
-    // wait in any of them ends by what the agent's client allows from when
-    // that call was made. Calls made together share the limit, so a wait in
-    // an earlier one has ended by the time a later one is due.
+    // One read may bring several calls, and after a takeover every call
+    // its agent made while nobody held the turn. Tool calls are answered at
+    // once, each on its own (ADR 0367): one behind another would add their
+    // times together against a limit the agent's client counts from each
+    // call. A wait in any of them ends by what that client allows from when
+    // the call was made. Native state is one thread's history, answered in
+    // the order it was asked.
     const readAt = Date.now();
-    for (const [callId, call] of calls) {
+    const answer = async ([callId, call]: [string, HostCall]) => {
       if (local.abort.signal.aborted) return;
       const threadId = await this.threadForCall(ctx.attempt, call);
       let result: JsonValue | undefined;
@@ -3343,7 +3434,15 @@ export class TurnEngine {
           ? [{ callId, result: result ?? null }]
           : [{ callId, error }],
       );
-    }
+    };
+    const inOrder = async () => {
+      for (const entry of calls)
+        if (entry[1].kind !== "tool") await answer(entry);
+    };
+    await Promise.all([
+      inOrder(),
+      ...calls.filter(([, call]) => call.kind === "tool").map(answer),
+    ]);
   }
 
   /**
@@ -3578,6 +3677,9 @@ export class TurnEngine {
         .catch(() => {});
       for (;;) {
         if (local.abort.signal.aborted) return false;
+        // This process is stopping and the runner outlives it (ADR 0367):
+        // whoever holds the turn next answers it until it exits.
+        if (await this.leftQuiet(local)) return false;
         // A runner in this process dies with it: while it stops, the turn
         // settles in time instead.
         const deadline =
@@ -3761,7 +3863,6 @@ export class TurnEngine {
         session: ctx.session,
         turn: ctx.turn,
         attempt: ctx.attempt,
-        leaseToken: local.claim.leaseToken,
         location,
       });
     } catch (error) {

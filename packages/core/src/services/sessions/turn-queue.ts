@@ -11,6 +11,13 @@ import { turnFromRow } from "./session-rows.js";
 
 export const LEASE_SECONDS = 60;
 
+/**
+ * How long a turn nobody holds keeps what its attempt was given (ADR
+ * 0367): its model grant outlives a hand-back, a stop and a boot, and ends
+ * for a runner that no holder came back to.
+ */
+export const UNHELD_SECONDS = 5 * 60;
+
 /** A turn this process claimed: fresh from the queue or recovered after a lapsed lease. */
 export interface ClaimedTurn {
   turn: Turn;

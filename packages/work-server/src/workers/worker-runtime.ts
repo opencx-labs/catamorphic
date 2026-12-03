@@ -79,6 +79,13 @@ export interface WorkWorkerOptions {
 const SIGN_IN_SCAN_MS = 5_000;
 /** How long a worker the control plane cannot drive waits to ask again. */
 const UPGRADE_RETRY_MS = 5 * 60_000;
+/**
+ * The longest a worker waits before it asks the control plane again (ADR
+ * 0367). Its turns cannot be held until it is connected, and their agents'
+ * tool calls wait meanwhile against their clients' limit: a control plane
+ * that restarted is found within seconds of serving again.
+ */
+const RECONNECT_MAX_MS = 5_000;
 
 /**
  * How long each call may take. A poll waits up to 20 seconds on the control
@@ -651,7 +658,7 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
         );
       }
       await pause(backoffMs);
-      backoffMs = Math.min(backoffMs * 2, 30_000);
+      backoffMs = Math.min(backoffMs * 2, RECONNECT_MAX_MS);
     }
   })();
 

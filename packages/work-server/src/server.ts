@@ -159,6 +159,12 @@ import { registerWorkerRoutes } from "./workers/worker-routes.js";
 export const SERVER_TENANT_ID = "00000000-0000-4000-8000-0000000005e1";
 
 const SETUP_AGENT_USER = "work-setup-agent";
+/**
+ * How long a stopping server lets the model calls it took finish (ADR
+ * 0367), inside the time its turns have to stop: one still streaming then
+ * ends with the process.
+ */
+const MODEL_CALLS_FINISH_MS = 10_000;
 
 /**
  * Extension points for a custom Work server (ADR 0160). Hooks add behavior;
@@ -271,11 +277,16 @@ export async function createWorkServer(
   options: WorkServerOptions,
 ): Promise<WorkServer> {
   const disposers: Array<() => Promise<unknown>> = [];
+  // What stops while everything else still serves (ADR 0367), whatever
+  // order the rest was built in: this process's turns are handed back or
+  // settled, and the model calls it took finish, before the listener stops
+  // answering workers and sandboxes and before any database closes.
+  const leaving: Array<() => Promise<unknown>> = [];
   let closing: Promise<void> | undefined;
   const close = () =>
     (closing ??= (async () => {
       const errors: unknown[] = [];
-      for (const dispose of disposers.reverse()) {
+      for (const dispose of [...leaving, ...disposers.reverse()]) {
         try {
           await dispose();
         } catch (error) {
@@ -286,7 +297,7 @@ export async function createWorkServer(
         throw new AggregateError(errors, "Server cleanup failed");
     })());
   try {
-    return await createWorkServerInner(options, disposers, close);
+    return await createWorkServerInner(options, disposers, close, leaving);
   } catch (error) {
     await close().catch(() => {});
     throw error;
@@ -297,6 +308,7 @@ async function createWorkServerInner(
   options: WorkServerOptions,
   disposers: Array<() => Promise<unknown>>,
   close: () => Promise<void>,
+  leaving: Array<() => Promise<unknown>>,
 ): Promise<WorkServer> {
   const { config, hooks = {} } = options;
   const log = options.log ?? (() => {});
@@ -1126,15 +1138,28 @@ async function createWorkServerInner(
           ? core.memberships.identityFor(args)
           : null,
     });
-    // Stopping: this process's turns finish or stop before its machine and
-    // their sandboxes go away (ADR 0190).
-    disposers.push(async () => {
+    // Stopping: this process's turns finish, stop or are handed back
+    // before its machine and their sandboxes go away (ADR 0190), and first
+    // of all (ADR 0367): while the listener still answers the workers their
+    // runners are on and the sandboxes' model calls.
+    leaving.push(async () => {
       await agentWorker.stop();
       // A lost machine's turns may already belong to another replica: stop
       // them at once rather than letting them finish.
+      if (machine.isLost()) {
+        await agentSessions.stopLocalTurns({ timeoutMs: 0 });
+        return;
+      }
+      // No more model calls are taken: a sandbox's endpoint sends its next
+      // one again to the process that serves next. Those taken finish
+      // while this process still answers its turns' tool calls.
+      const finished = core.modelGateway?.stop({
+        timeoutMs: MODEL_CALLS_FINISH_MS,
+      });
       await agentSessions.stopLocalTurns(
-        machine.isLost() ? { timeoutMs: 0 } : {},
+        finished ? { serveUntil: finished } : {},
       );
+      await finished;
     });
   }
   if (directories.length > 0) {
