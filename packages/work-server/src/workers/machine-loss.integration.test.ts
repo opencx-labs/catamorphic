@@ -7,7 +7,7 @@ import {
   takeReplicaClaim,
 } from "@catamorphic/core";
 import { sql } from "kysely";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type {
   DesiredMachine,
   MachinePlanFacts,
@@ -25,6 +25,7 @@ import {
   testExecutionSettings,
   testServerOptions,
 } from "../test-support.js";
+import { MachineStore } from "./machine-store.js";
 import { SignInStore } from "./sign-in-store.js";
 import { startWorkWorker } from "./worker-runtime.js";
 
@@ -240,21 +241,15 @@ async function fleet(run: (fleet: Fleet) => Promise<void>): Promise<void> {
           log: (line) => log.push(line),
         });
         workers.push(worker);
+        // Until the listing says it serves. A connecting worker's lease is
+        // written before its machine leaves `starting`, in separate
+        // statements, so a live lease does not yet mean a serving machine.
         await expect
-          .poll(
-            async () =>
-              (
-                await db
-                  .selectFrom("worker_nodes")
-                  .select("id")
-                  .where("id", "=", `worker.${name}`)
-                  .where("enabled", "=", true)
-                  .where("lease_expires_at", ">", sql<Date>`now()`)
-                  .executeTakeFirst()
-              )?.id,
-            { timeout: 30_000, interval: 100 },
-          )
-          .toBe(`worker.${name}`);
+          .poll(async () => listed(await operator("GET", "/workers"), name), {
+            timeout: 30_000,
+            interval: 100,
+          })
+          .toMatchObject({ connected: true });
         return {
           dataDir,
           log,
@@ -470,7 +465,11 @@ const creates = (platform: readonly PlatformEvent[]) =>
 
 /** One worker's row in the operator's listing. */
 async function workerRow(fleet: Fleet, name: string) {
-  const listing = await fleet.operator("GET", "/workers");
+  return listed(await fleet.operator("GET", "/workers"), name);
+}
+
+/** One worker's row in the operator's listing. */
+function listed(listing: Record<string, unknown>, name: string) {
   const rows = Array.isArray(listing.workers) ? listing.workers : [];
   return rows.find(
     (
@@ -488,6 +487,66 @@ async function workerRow(fleet: Fleet, name: string) {
 
 /** A chat's workspace Allocations, newest last, as the database has them. */
 type AllocationRow = Awaited<ReturnType<Fleet["allocations"]>>[number];
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a connecting worker holds a live lease before its machine is listed as serving, and a started worker is one that serves",
+  () =>
+    fleet(async (fleet) => {
+      const name = "desk-ada";
+      await fleet.plan(() => [
+        { name, for: [{ user: fleet.userId }], labels: { class: "desk" } },
+      ]);
+      const [create] = creates(fleet.platform);
+      if (!create?.code) throw new Error("No worker enrollment");
+      // Hold the machine at `starting` after its worker's lease is written.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const setPhase = MachineStore.prototype.setPhase;
+      const moved = vi
+        .spyOn(MachineStore.prototype, "setPhase")
+        .mockImplementation(async function (this: MachineStore, args) {
+          if (args.phase === "running" && args.from?.includes("starting"))
+            await held;
+          return setPhase.call(this, args);
+        });
+      try {
+        const started = fleet.worker({ name, code: create.code });
+        await expect
+          .poll(
+            async () =>
+              (
+                await fleet.db
+                  .selectFrom("worker_nodes")
+                  .select("id")
+                  .where("id", "=", `worker.${name}`)
+                  .where("enabled", "=", true)
+                  .where("lease_expires_at", ">", sql<Date>`now()`)
+                  .executeTakeFirst()
+              )?.id,
+            { timeout: 30_000, interval: 100 },
+          )
+          .toBe(`worker.${name}`);
+        // The lease is live and the machine has not left `starting`: what
+        // a single read of the listing after the lease could see.
+        expect(await workerRow(fleet, name)).toMatchObject({
+          state: "starting",
+          connected: false,
+        });
+        release();
+        await started;
+        expect(await workerRow(fleet, name)).toMatchObject({
+          state: "serving",
+          connected: true,
+        });
+      } finally {
+        release();
+        moved.mockRestore();
+      }
+    }),
+  120_000,
+);
 
 it.skipIf(!process.env.DATABASE_URL)(
   "stops with a quiet chat's workspace saved and kept, and the next turn wakes it on the same machine and sandbox without checkout or setup",
