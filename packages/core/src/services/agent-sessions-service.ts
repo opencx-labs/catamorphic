@@ -7959,6 +7959,10 @@ export class AgentSessionsService {
         if (changed) break;
       }
     } else await prepareWorkspace();
+    // Handed back meanwhile (a stopping holder, a lost lease): what follows
+    // issues the attempt's connection grants, ending the ones before, and
+    // the next holder prepares the same attempt and issues its own.
+    input.signal.throwIfAborted();
 
     const workingDirectory = workspace.workingDirectory;
     this.workingDirectories.set(turn.id, workingDirectory);
