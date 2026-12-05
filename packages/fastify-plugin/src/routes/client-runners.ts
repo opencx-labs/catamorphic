@@ -46,22 +46,12 @@ export function registerClientRunnerRoutes(
           isolation: z.enum(["none", "process", "sandbox"]).optional(),
           /** The runner's provider runs background processes (ADR 0174). */
           processes: z.boolean().optional(),
-          /** What its sandboxes can be given (ADRs 0176, 0208, 0332, 0334, 0360). */
-          capabilities: z
-            .array(
-              z.enum([
-                "images",
-                "images.build",
-                "containers",
-                "network.policy",
-                "network.setup",
-                "volumes",
-                "caches",
-                "caches.archive",
-                "commands.separate",
-              ]),
-            )
-            .optional(),
+          /**
+           * What its sandboxes can be given (ADRs 0176, 0208, 0332, 0334,
+           * 0360). One this server does not know is dropped, never refused
+           * (ADR 0373), so a runner newer than its server still connects.
+           */
+          capabilities: z.array(z.string().min(1).max(200)).max(100).optional(),
           /**
            * The runner's X25519 public key, raw and base64: its operations
            * are sealed to it (ADR 0207). A runner without one receives

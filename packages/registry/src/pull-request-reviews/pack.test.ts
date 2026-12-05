@@ -713,11 +713,9 @@ describe("the pull-request-reviews pack", () => {
       "session.turn-changed",
       "session.result-recorded",
     ]);
-    // The cache fills from main on a schedule, needing only caches:write.
-    expect(bindings("fillReviewCache")).toEqual(["schedule"]);
-    expect(workflows.fillReviewCache?.graph.permissions).toEqual([
-      "caches:write",
-    ]);
+    // No workflow fills the cache: a review machine's copy is made as its
+    // first review is prepared (ADR 0372).
+    expect(workflows.fillReviewCache).toBeUndefined();
     // Only the poster holds a connection; the chat's comes from its
     // Environment.
     for (const workflow of parsed.workflows)

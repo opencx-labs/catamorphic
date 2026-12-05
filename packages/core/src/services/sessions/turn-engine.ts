@@ -1473,9 +1473,9 @@ export class TurnEngine {
     };
     // Starting the runner and its harness is a phase of the attempt (ADR
     // 0354): the runner's hello ends it.
-    await new AttemptPhases({ db, attemptId: attempt.id }).start(
-      "harness.start",
-    );
+    await new AttemptPhases({ db, attemptId: attempt.id }).start({
+      phase: "harness.start",
+    });
     const channel = await prepared.launch();
     local.channel = channel;
     local.mask = new SecretMask(prepared.secretValues ?? {});

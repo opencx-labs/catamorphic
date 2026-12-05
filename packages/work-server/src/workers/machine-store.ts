@@ -410,8 +410,7 @@ export class MachineStore {
    * admission revision changes, so a second key admitted against the spare
    * at the same moment is refused when its own Allocation is made and is
    * placed again elsewhere. Nothing is reset: the key could already place
-   * work there. Work with no key (a cache fill, a preparation) leaves a
-   * spare as it is.
+   * work there. Work with no key (a preparation) leaves a spare as it is.
    */
   async claimSpare(args: {
     transaction: Transaction<DB>;
@@ -455,7 +454,7 @@ export class MachineStore {
 
   /**
    * Whether a machine takes a project's own trusted work that has no chat
-   * key (a cache fill, a preparation), as placement decides it (ADR 0360),
+   * key (a preparation), as placement decides it (ADR 0360),
    * online or not: one for anyone, for that project, or for one of its chat
    * keys. A node that is no worker is a server's own, open to anyone.
    */
@@ -473,7 +472,7 @@ export class MachineStore {
         access: nodeAccess(storedPlacement(row).for),
         owner: undefined,
         projectId: args.projectId,
-        fill: true,
+        prepare: true,
       }) !== undefined
     );
   }
@@ -1117,9 +1116,6 @@ export class MachineStore {
         "placement_waits.waiting_since",
         "placement_waits.worker_node_id",
         "work_accounts.disabled_at",
-        sql<boolean>`EXISTS (SELECT 1 FROM environment_cache_fills WHERE id = placement_waits.root_workload_id)`.as(
-          "fill",
-        ),
       ])
       .where("placement_waits.tenant_id", "=", this.deps.tenantId)
       .where("placement_waits.last_tried_at", ">", waitFresh())
@@ -1134,11 +1130,7 @@ export class MachineStore {
       if (row.owner !== null && row.disabled_at !== null) continue;
       work.push({
         id: row.root_workload_id,
-        kind: row.fill
-          ? "fill"
-          : row.workload_kind === "agent"
-            ? "chat"
-            : "run",
+        kind: row.workload_kind === "agent" ? "chat" : "run",
         project: row.project_id,
         user: row.owner,
         key: row.chat_key,
@@ -1402,8 +1394,7 @@ function waitFresh() {
 }
 
 /**
- * Chats and runs reuse placement demand, and a cache fill that waits for a
- * machine with room for its size (ADR 0336); waiting journals alone are no
+ * Chats and runs reuse placement demand; waiting journals alone are no
  * demand, and neither is a job that needs no placement (a pause timeout, a
  * host call's follower): any replica runs it without a machine.
  */
@@ -1428,15 +1419,9 @@ function queuedPlacementWait(db: Kysely<DB>) {
     .where("job.status", "=", "pending")
     .where("job.kind", "not in", [...PLACEMENT_FREE_JOB_KINDS])
     .where("job.available_at", "<=", sql<Date>`now()`);
-  const fills = db
-    .selectFrom("environment_cache_fills")
-    .select("id")
-    .where("id", "=", sql<string>`placement_waits.root_workload_id`)
-    .where("status", "=", "queued");
   // Work for a stopped workspace (ADR 0361) is demand while it is tried:
   // a turn, or a person at a terminal or preview asking again.
   return sql<boolean>`(placement_waits.worker_node_id IS NOT NULL OR
     (placement_waits.workload_kind = 'agent' AND EXISTS (${turns})) OR
-    (placement_waits.workload_kind = 'workflow' AND EXISTS (${jobs})) OR
-    EXISTS (${fills}))`;
+    (placement_waits.workload_kind = 'workflow' AND EXISTS (${jobs})))`;
 }

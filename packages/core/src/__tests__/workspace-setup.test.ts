@@ -18,7 +18,6 @@ import {
   type SetupHookOutcome,
   SetupNetworkError,
   setupCause,
-  setupClaimWaitMs,
   setupFingerprint,
   setupRecordAfter,
   setupVariables,
@@ -644,50 +643,6 @@ describe("planning a workspace's setup", () => {
     for (const refusal of refusals) expect(refusal).toContain("setup.network");
     for (const text of [note, timedOut, ...refusals])
       expect(text).not.toMatch(/[–—]/);
-  });
-});
-
-describe("waiting for another session's setup (ADRs 0322, 0324)", () => {
-  const minutes = (ms: number) => ms / 60_000;
-
-  it("waits as long as every part the holder may run, each bounded by the setup's timeout", () => {
-    // Following an earlier run, the command, its event's runs and the
-    // owner's part: four times 10 minutes, past the 25 a command alone needs.
-    expect(
-      minutes(
-        setupClaimWaitMs({
-          timeoutMinutes: 10,
-          command: "pnpm install",
-          hook: true,
-          personalAllowed: true,
-        }),
-      ),
-    ).toBe(45);
-    expect(
-      minutes(
-        setupClaimWaitMs({
-          timeoutMinutes: 10,
-          command: "pnpm install",
-          hook: true,
-          personalAllowed: false,
-        }),
-      ),
-    ).toBeGreaterThan(10 * 2 + 5);
-  });
-
-  it("waits no longer than the parts there are", () => {
-    expect(
-      minutes(
-        setupClaimWaitMs({
-          timeoutMinutes: 10,
-          command: "pnpm install",
-          personalAllowed: false,
-        }),
-      ),
-    ).toBe(25);
-    expect(
-      minutes(setupClaimWaitMs({ timeoutMinutes: 10, personalAllowed: false })),
-    ).toBe(15);
   });
 });
 

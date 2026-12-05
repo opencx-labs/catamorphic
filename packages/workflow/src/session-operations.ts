@@ -198,7 +198,9 @@ export interface SessionAttemptPhase {
   /**
    * `machine.wait` (the chat waited for a machine), `workspace.wait`
    * (another chat's turn was changing the workspace they share; a turn
-   * that finds it prepared records none), `sandbox.create` (its image
+   * that finds it prepared records none), `cache.fill` (one of its
+   * Environment's caches was made on the machine for it, or it waited for
+   * other work making it; ADR 0372), `sandbox.create` (its image
    * pulled or built too), `sandbox.start`, `workspace.checkout` (the base
    * commit), `workspace.restore` (the chat's saved work),
    * `setup.environment`, `setup.dispatch` (until the runs of the
@@ -210,6 +212,14 @@ export interface SessionAttemptPhase {
   /** ISO timestamps; `endedAt` is null while the phase runs. */
   startedAt: string;
   endedAt: string | null;
+  /** A `cache.fill`'s cache. */
+  cache?: string;
+  /**
+   * What came of a `cache.fill`, once it ended: `restored` from the host's
+   * store, `filled`, `joined` (other work made it), or, with no cache
+   * mounted, `failed` or `no-room`.
+   */
+  outcome?: "restored" | "filled" | "joined" | "failed" | "no-room";
 }
 /**
  * Where a chat's workspace starts (ADR 0178): a branch, tag, commit, or

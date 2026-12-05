@@ -675,6 +675,11 @@ export interface paths {
                                     email: string;
                                 };
                                 timestamp: number;
+                                /**
+                                 * @description The list ends at this commit because the commits before it were not copied from the project's code host, which keeps them (ADR 0371)
+                                 * @enum {boolean}
+                                 */
+                                historyEnds?: true;
                             }[];
                             total: number;
                         };
@@ -1473,15 +1478,14 @@ export interface paths {
                                     id: string;
                                     environment: string;
                                     cache: string;
-                                    machine: string | null;
+                                    machine: string;
                                     /** @enum {string} */
-                                    status: "queued" | "running" | "succeeded" | "failed" | "evicted";
+                                    status: "running" | "succeeded" | "failed" | "evicted";
                                     /** @enum {string} */
-                                    reason: "requested" | "first-use" | "prepare";
+                                    reason: "chat" | "run" | "prepare";
                                     restored: boolean;
                                     commit: string | null;
                                     generation: number | null;
-                                    attempts: number;
                                     sizeBytes: number | null;
                                     error: string | null;
                                     createdAt: string;
@@ -8597,6 +8601,9 @@ export interface paths {
                                     phase: string;
                                     startedAt: string;
                                     endedAt: string | null;
+                                    cache?: string;
+                                    /** @enum {string} */
+                                    outcome?: "restored" | "filled" | "joined" | "failed" | "no-room";
                                 }[];
                             }[];
                         };
@@ -11914,7 +11921,7 @@ export interface paths {
                         /** @enum {string} */
                         isolation?: "none" | "process" | "sandbox";
                         processes?: boolean;
-                        capabilities?: ("images" | "images.build" | "containers" | "network.policy" | "network.setup" | "volumes" | "caches" | "caches.archive" | "commands.separate")[];
+                        capabilities?: string[];
                         publicKey?: string;
                     };
                 };

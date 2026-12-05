@@ -66,7 +66,7 @@ export type ScheduledPlacement = WorkerPlacement & {
   admissionRevision: string | null;
   /**
    * A spare no chat key has taken yet (ADR 0360): it takes its project's
-   * chats that have a key, and its cache fills.
+   * chats that have a key, and its machine preparations.
    */
   spare?: boolean;
   /** The Environments it is prepared for; such a machine is preferred. */

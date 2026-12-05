@@ -21,7 +21,6 @@ import {
 } from "@catamorphic/sandbox";
 import {
   hasProjectLockfile,
-  isProjectSourcePath,
   MANAGED_BRANCH_PREFIX,
   PROJECT_WORKFLOWS_PACKAGE_PATH,
   publishedRef,
@@ -53,6 +52,7 @@ import {
   assertScopeAllowsWorkflow,
   resolveScope,
 } from "./artifact-scope.js";
+import type { CacheFillsService } from "./cache-fills.js";
 import type { ConnectionAdmissionService } from "./connection-admission.js";
 import type { ResolvedConnectionBinding } from "./connection-types.js";
 import {
@@ -107,6 +107,7 @@ import {
   WorkflowEnablementSuspendedError,
   type WorkflowEnablementsService,
 } from "./workflow-enablements-service.js";
+import { PROGRAM_READ_OPTIONS } from "./workflow-source-files.js";
 import { WorkflowNotFoundError } from "./workflows-service.js";
 
 type RunRow = Selectable<DB["workflow_runs"]>;
@@ -917,6 +918,11 @@ interface RunsServiceDeps {
   executionJobs: ExecutionJobsService;
   executionEnvironments: ExecutionEnvironmentsService;
   executionAllocations: ExecutionAllocationsService;
+  /**
+   * Makes the copies of its Environment's caches a run's sandbox mounts,
+   * before that sandbox is made (ADR 0372).
+   */
+  cacheFills?: Pick<CacheFillsService, "prepareCaches">;
   connectionAdmission?: ConnectionAdmissionService;
   executionWorker: ExecutionWorkerService;
   runtimeEvents: RuntimeEventsService;
@@ -2624,6 +2630,7 @@ export class RunsService {
         const selected = await this.runtimeForAllocation({
           identity: args.identity,
           allocationId: args.allocationId,
+          ...(args.signal ? { signal: args.signal } : {}),
         });
         const provider = selected.provider;
         const deploymentRuntime = selected.runtime;
@@ -2763,6 +2770,8 @@ export class RunsService {
   private async runtimeForAllocation(args: {
     identity: Identity;
     allocationId: string;
+    /** The run's: a cache fill made for its sandbox stops with it. */
+    signal?: AbortSignal;
   }): Promise<{
     provider: SandboxProvider;
     runtime: DeploymentRuntimeService;
@@ -2789,6 +2798,18 @@ export class RunsService {
             allocation,
             provider: baseProvider,
             workerLeaseToken: binding?.workerLeaseToken,
+            // A run's sandbox mounts its caches' copies, made first (ADR
+            // 0372): a run is the only work some machines ever take.
+            ...(this.deps.cacheFills
+              ? {
+                  prepareCaches: () =>
+                    this.deps.cacheFills?.prepareCaches({
+                      allocation,
+                      reason: "run",
+                      ...(args.signal ? { signal: args.signal } : {}),
+                    }) ?? Promise.resolve([]),
+                }
+              : {}),
           })
         : baseProvider;
     if (!provider?.deploymentRuntime) {
@@ -3652,7 +3673,7 @@ export class RunsService {
         return await prepareSource({
           projectId: args.projectId,
           workflowName: args.workflowName,
-          files: await repo.readAllFiles({ filter: isWorkflowSourceFile }),
+          files: await repo.readAllFiles(PROGRAM_READ_OPTIONS),
           commitSha: await repo.resolveRef("HEAD").catch(() => null),
         });
       }
@@ -3675,7 +3696,7 @@ export class RunsService {
         this.rememberPreparedSource(
           key,
           repo
-            .readAllFilesAtRef(commitSha, { filter: isWorkflowSourceFile })
+            .readAllFilesAtRef(commitSha, PROGRAM_READ_OPTIONS)
             .then((files) =>
               prepareSource({
                 projectId: args.projectId,
@@ -3940,9 +3961,6 @@ const PREPARED_SOURCE_CACHE_MAX = 32;
 
 /** The source every viewer of a published app runs. */
 const PUBLISHED_REF = publishedRef();
-
-/** Files a run's workflows are parsed from; app data is host state, not source. */
-const isWorkflowSourceFile = isProjectSourcePath;
 
 /** Whether a run is an app on its `dev` channel calling in (ADR 0148). */
 function callsPreviewApp(identity: Identity): boolean {

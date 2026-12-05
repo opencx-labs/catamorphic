@@ -168,6 +168,7 @@ describe("a revision given to checkout and reset", () => {
       url: work,
       ref: "main",
       pin,
+      history: "whole",
     });
     expect(commit).toBe(second);
     const copy = path.join(directory, "copy");
@@ -183,6 +184,7 @@ describe("a revision given to checkout and reset", () => {
         from: first,
         to: second,
         update: "reset",
+        history: "whole",
       }),
     ).toEqual({ status: "moved", head: second });
     expect(await fs.readFile(path.join(copy, "file.txt"), "utf8")).toBe(

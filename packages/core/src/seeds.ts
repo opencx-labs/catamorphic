@@ -620,18 +620,19 @@ provide it take the work:
 - \`caches\`: directories every sandbox of the Environment mounts read only,
   setup's included, that only a trusted fill writes (ADR 0334): \`{ "pnpm":
   { "path": "~/.cache/work/pnpm-store", "fill": { "command": "pnpm fetch
-  --store-dir ~/.cache/work/pnpm-store" } } }\`. A fill runs that command at
-  the published \`main\` in a sandbox of its own on the setup's network, and
-  the new cache is published only when it succeeds. A workflow declaring
-  \`caches:write\` asks for one with
-  \`host["catamorphic.environments"].fillCache({ environment, cache,
-  idempotencyKey })\`, on a schedule; it never names the command, and fills
-  only from a revision of main that went live. Each machine keeps its own copy; one without a copy
-  mounts none and fills one, or restores it where the host shares caches
-  through a store. \`machine\` fills one machine, and \`prepareMachine({
-  environment, machine })\` readies one before a chat needs it: its image,
-  then each cache. Install from it offline and fall back to the
-  network: \`pnpm install --frozen-lockfile --offline --store-dir
+  --store-dir ~/.cache/work/pnpm-store" } } }\`. Each machine keeps its own
+  copy, made while the machine is prepared for the first chat or run that
+  needs it: restored where the host shares caches through a store, else
+  filled by that command at the revision of \`main\` that went live, in a
+  sandbox of its own whose network widens to the setup's for the command
+  alone. The chat's own code never writes it. A copy is made again when the
+  cache's declaration changed or it is a day old; one a few merges behind
+  is used as it is. A copy that cannot be made is skipped, and the chat
+  installs from the network and is told. A workflow declaring
+  \`caches:write\` readies a machine before a chat needs it with
+  \`host["catamorphic.environments"].prepareMachine({ environment, machine
+  })\`: its image, then each cache. Install from it offline and fall back
+  to the network: \`pnpm install --frozen-lockfile --offline --store-dir
   ~/.cache/work/pnpm-store || pnpm install --frozen-lockfile\`.
 - \`commands\`: \`{ "separate": true, "connections": ["github"] }\` runs the
   agent's commands (its shell, setup, \`exec\`, terminals, background

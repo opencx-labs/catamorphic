@@ -266,6 +266,22 @@ export function instrumentSandboxProvider(
         () => restoreVolume(args),
       );
 
+  const sandboxesByLabel = provider.sandboxesByLabel?.bind(provider);
+  if (sandboxesByLabel)
+    instrumented.sandboxesByLabel = (args) =>
+      withSpan(
+        {
+          tracer,
+          name: "sandbox.by_label",
+          attributes: { ...base, "catamorphic.sandbox.label": args.key },
+        },
+        async (span) => {
+          const answer = await sandboxesByLabel(args);
+          span.setAttribute("catamorphic.sandbox.label.answer", answer.kind);
+          return answer;
+        },
+      );
+
   if (hasHydrateWorkspace(provider)) {
     instrumented.hydrateWorkspace = (
       sandboxId: string,

@@ -318,7 +318,11 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     await createProject(projectId);
     const session = { tenantId: TENANT, projectId, sessionId };
     const base = await manager.mainCommit({ tenantId: TENANT, projectId });
-    await manager.setSessionBase({ ...session, commit: base });
+    await manager.setSessionBase({
+      ...session,
+      commit: base,
+      history: "whole",
+    });
     const copy = await manager.openSession(session);
     const copyPath = copy.repoPath;
     await copy.dispose();
@@ -520,7 +524,11 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     const session = { tenantId: TENANT, projectId, sessionId };
     await createProject(projectId);
     const base = await manager.mainCommit(session);
-    await manager.setSessionBase({ ...session, commit: base });
+    await manager.setSessionBase({
+      ...session,
+      commit: base,
+      history: "whole",
+    });
     const sandbox = await provider.createSandbox({});
     const initial = await seed({ session, sandboxId: sandbox.id, base });
     const root = await checkout(sandbox.id);
@@ -585,7 +593,11 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     await createProject(projectId);
     const session = { tenantId: TENANT, projectId, sessionId };
     const base = await manager.mainCommit({ tenantId: TENANT, projectId });
-    await manager.setSessionBase({ ...session, commit: base });
+    await manager.setSessionBase({
+      ...session,
+      commit: base,
+      history: "whole",
+    });
     // A sandbox from before chats stood on a branch: one commit of its own
     // making, related to nothing the copy holds.
     const sandbox = await provider.createSandbox({});
@@ -791,6 +803,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         projectId,
         sessionId,
         commit: base,
+        history: "whole",
       });
       const copy = await manager.openSession({
         tenantId: TENANT,
@@ -1119,6 +1132,7 @@ describe.each([
           projectId,
           sessionId: id,
           commit: base,
+          history: "whole",
         });
       // The other chat saves a file of its own.
       const theirs = await manager.openSession({

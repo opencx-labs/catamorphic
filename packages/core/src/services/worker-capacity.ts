@@ -104,7 +104,10 @@ export interface WorkerUsage {
   workspaces: number;
   cpuMillis: number;
   memoryMb: number;
-  /** `storageMb` reserved by its Allocations (ADR 0336). */
+  /**
+   * `storageMb` reserved by its Allocations (ADR 0336), and held by the
+   * cache fills running there (ADR 0372).
+   */
   storageMb: number;
 }
 
@@ -128,11 +131,29 @@ export async function workerUsage(args: {
       sql<string>`coalesce(sum(reserved_storage_mb), 0)`.as("storage"),
     ])
     .executeTakeFirstOrThrow();
+  // The disk cache fills hold while they run (ADR 0372), each while the
+  // work it fills for still holds its capacity: a fill a dead process left
+  // holds nothing past its work, and settling the row frees it.
+  const filling = await args.db
+    .selectFrom("environment_cache_fills as fill")
+    .innerJoin(
+      "execution_allocations as allocation",
+      "allocation.id",
+      "fill.allocation_id",
+    )
+    .where("fill.worker_node_id", "=", args.nodeId)
+    .where("fill.status", "=", "running")
+    .where("allocation.capacity_released_at", "is", null)
+    .$if(args.excluding !== undefined, (query) =>
+      query.where("allocation.id", "!=", args.excluding ?? ""),
+    )
+    .select(sql<string>`coalesce(sum(fill.reserved_mb), 0)`.as("storage"))
+    .executeTakeFirstOrThrow();
   return {
     workspaces: Number(usage.workspaces),
     cpuMillis: Number(usage.cpu),
     memoryMb: Number(usage.memory),
-    storageMb: Number(usage.storage),
+    storageMb: Number(usage.storage) + Number(filling.storage),
   };
 }
 

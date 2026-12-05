@@ -14,6 +14,7 @@ import {
   DraftPathError,
   type GitObjectCache,
   type IgnoreRules,
+  isPublishedCommit,
   isTreeMode,
   mergeTrees,
   OriginObjects,
@@ -237,6 +238,35 @@ export class OriginDraftRepo {
     return { draft, main };
   }
 
+  /**
+   * Where a draft and `main` meet, and how far each has moved since. When
+   * their recorded histories share no commit, `main` has followed its code
+   * host to a later snapshot (ADR 0371), and they met at the `main` the
+   * draft last stood on: the one it started from, or the last one merged
+   * into it. That commit's tree is the base their changes merge over; the
+   * commits between the two snapshots were never needed for that.
+   */
+  private async meet(
+    objects: OriginObjects,
+    draft: string,
+    main: string,
+  ): Promise<{ base: string | null; ahead: number; behind: number }> {
+    const found = await objects.compare(draft, main);
+    if (found.base !== null) return found;
+    let cursor = draft;
+    for (let ahead = 0; ahead < 10_000; ahead++) {
+      if (await objects.origin.wasMain(cursor))
+        return { base: cursor, ahead, behind: found.behind };
+      const commit = await objects.commit(cursor);
+      const [previous, merged] = commit.parents;
+      if (merged && (await objects.origin.wasMain(merged)))
+        return { base: merged, ahead: ahead + 1, behind: found.behind };
+      if (!previous) break;
+      cursor = previous;
+    }
+    return found;
+  }
+
   /** This member's draft ref; a read-only view has none to change. */
   private draftRefOrThrow(): string {
     if (!this.ref) throw new NoDraftError();
@@ -245,8 +275,11 @@ export class OriginDraftRepo {
 
   /**
    * Whether a commit id may be read here: reachable from `main`, from this
-   * member's draft, or from a published branch this member may name. Ids
-   * of other members' drafts or of sessions are not capabilities.
+   * member's draft, or from a published branch this member may name, or a
+   * commit `main` once stood on (ADR 0371). Ids of other members' drafts
+   * or of sessions are not capabilities, and neither is a commit that is
+   * merely where some history ends (the head of a pull request a chat
+   * started from).
    */
   private async mayReadCommit(
     objects: OriginObjects,
@@ -258,9 +291,16 @@ export class OriginDraftRepo {
     // A commit a ref names is readable without reading it. Were the walk
     // asked, a tip the origin could not produce would answer "not
     // reachable" and the program at `main` would read as empty; this way
-    // the read of the commit itself fails, as itself.
+    // the read of the commit itself fails, as itself. A `main` that
+    // follows a code host is a snapshot that reaches no earlier one: a
+    // commit it stood on is known by its record.
     let reachable =
-      own.includes(sha) || (await objects.isReachable({ sha, tips: own }));
+      own.includes(sha) ||
+      (await objects.origin.wasMain(sha)) ||
+      (await objects.isReachable({
+        sha,
+        tips: [...own, ...(await objects.origin.mainHistories())],
+      }));
     if (!reachable) {
       const branches = (await objects.origin.listRefs(BRANCHES))
         .filter((entry) => !isPrivateRef(entry.ref) && entry.ref !== MAIN)
@@ -434,7 +474,7 @@ export class OriginDraftRepo {
       if (!sha) return {};
       const files = await objects.files(
         (await objects.commit(sha)).tree,
-        prefix,
+        prefix ?? options?.prefix,
       );
       return readFileSnapshot({
         paths: [...files.keys()].sort(),
@@ -628,7 +668,7 @@ export class OriginDraftRepo {
       };
       if (!draft) return clean;
       const { base, ahead, behind } = main
-        ? await objects.compare(draft, main)
+        ? await this.meet(objects, draft, main)
         : { base: null, ahead: 0, behind: 0 };
       const changes = await objects.diffTrees(
         base ? (await objects.commit(base)).tree : null,
@@ -650,7 +690,7 @@ export class OriginDraftRepo {
     return this.withObjects(async (objects) => {
       const { draft, main } = await this.tips(objects);
       if (!draft) return [];
-      const base = main ? (await objects.compare(draft, main)).base : null;
+      const base = main ? (await this.meet(objects, draft, main)).base : null;
       return describeChanges({
         objects,
         before: base ? (await objects.commit(base)).tree : null,
@@ -713,7 +753,7 @@ export class OriginDraftRepo {
           if (!draft) return nothing();
           const draftTree = (await objects.commit(draft)).tree;
           if (!main) return { kind: "publish", draft, main, tree: draftTree };
-          const { base } = await objects.compare(draft, main);
+          const { base } = await this.meet(objects, draft, main);
           const mainTree = (await objects.commit(main)).tree;
           let tree = draftTree;
           if (base !== main) {
@@ -819,7 +859,7 @@ export class OriginDraftRepo {
           });
           const { draft, main } = await this.tips(objects);
           if (!draft || !main) return upToDate(draft ?? main);
-          const { base } = await objects.compare(draft, main);
+          const { base } = await this.meet(objects, draft, main);
           const baseTree = base ? (await objects.commit(base)).tree : null;
           const draftTree = (await objects.commit(draft)).tree;
           const changed =
@@ -923,8 +963,11 @@ export async function publishFilesToOrigin(input: {
           // A base is a commit of the published program, never an id that
           // would let the caller read anything else.
           if (
-            !SHA_RE.test(input.base) ||
-            !(await objects.isReachable({ sha: input.base, tips: [main] }))
+            !(await isPublishedCommit({
+              origin: objects.origin,
+              commit: input.base,
+              cache: input.cache,
+            }))
           )
             throw new InvalidBaseError(input.base);
           const baseTree = (await objects.commit(input.base)).tree;

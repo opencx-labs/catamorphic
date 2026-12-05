@@ -8719,6 +8719,11 @@
                           },
                           "timestamp": {
                             "type": "number"
+                          },
+                          "historyEnds": {
+                            "description": "The list ends at this commit because the commits before it were not copied from the project's code host, which keeps them (ADR 0371)",
+                            "type": "boolean",
+                            "enum": [true]
                           }
                         },
                         "required": ["sha", "message", "author", "timestamp"],
@@ -9940,13 +9945,11 @@
                                   "type": "string"
                                 },
                                 "machine": {
-                                  "nullable": true,
                                   "type": "string"
                                 },
                                 "status": {
                                   "type": "string",
                                   "enum": [
-                                    "queued",
                                     "running",
                                     "succeeded",
                                     "failed",
@@ -9955,7 +9958,7 @@
                                 },
                                 "reason": {
                                   "type": "string",
-                                  "enum": ["requested", "first-use", "prepare"]
+                                  "enum": ["chat", "run", "prepare"]
                                 },
                                 "restored": {
                                   "type": "boolean"
@@ -9966,9 +9969,6 @@
                                 },
                                 "generation": {
                                   "nullable": true,
-                                  "type": "number"
-                                },
-                                "attempts": {
                                   "type": "number"
                                 },
                                 "sizeBytes": {
@@ -10001,7 +10001,6 @@
                                 "restored",
                                 "commit",
                                 "generation",
-                                "attempts",
                                 "sizeBytes",
                                 "error",
                                 "createdAt",
@@ -27231,6 +27230,19 @@
                                 "endedAt": {
                                   "nullable": true,
                                   "type": "string"
+                                },
+                                "cache": {
+                                  "type": "string"
+                                },
+                                "outcome": {
+                                  "type": "string",
+                                  "enum": [
+                                    "restored",
+                                    "filled",
+                                    "joined",
+                                    "failed",
+                                    "no-room"
+                                  ]
                                 }
                               },
                               "required": ["phase", "startedAt", "endedAt"],
@@ -35401,20 +35413,12 @@
                     "type": "boolean"
                   },
                   "capabilities": {
+                    "maxItems": 100,
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "enum": [
-                        "images",
-                        "images.build",
-                        "containers",
-                        "network.policy",
-                        "network.setup",
-                        "volumes",
-                        "caches",
-                        "caches.archive",
-                        "commands.separate"
-                      ]
+                      "minLength": 1,
+                      "maxLength": 200
                     }
                   },
                   "publicKey": {

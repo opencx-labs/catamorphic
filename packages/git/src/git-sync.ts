@@ -145,7 +145,10 @@ export async function fetchRemote(opts: FetchOpts): Promise<{
           sha: remoteSha,
         });
 
-        if (!alreadyUpToDate)
+        // A copy that borrows reads a new commit the moment its origin
+        // holds it, and not yet where that commit's history ends: it is
+        // told every time (ADR 0371), which costs a file's comparison.
+        if (!alreadyUpToDate || opts.borrow)
           await origin.send({
             repoPath: opts.dev.repoPath,
             commit: remoteSha,

@@ -20,10 +20,13 @@ import {
 import { PROJECT_MANIFEST_PATH } from "@catamorphic/workflow/project-layout";
 import { sql } from "kysely";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { Identity } from "../identity.js";
+import { type Identity, projectPrincipalIdentity } from "../identity.js";
 import { CacheFillsService } from "../services/cache-fills.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
-import { ExecutionEnvironmentsService } from "../services/execution-environments-service.js";
+import {
+  admissionPolicy,
+  ExecutionEnvironmentsService,
+} from "../services/execution-environments-service.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
 import {
@@ -99,6 +102,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     /** Who grants the checkout; the service itself when left out. */
     granting?: CheckoutGateway["checkouts"],
   ) => Promise<{ fills: CacheFillsService; commit: string }>;
+  let environments: ExecutionEnvironmentsService;
 
   /**
    * The remote executor: it takes each operation from the queue, opens it,
@@ -322,14 +326,43 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     return done.commitSha;
   };
 
-  const request = (fills: CacheFillsService) =>
-    fills.request({
+  /**
+   * Prepare a chat's workspace on the machine as a chat's preparation does
+   * (ADR 0372): its cache's copy is made under its Allocation, which is
+   * given back afterwards.
+   */
+  const prepare = async (fills: CacheFillsService) => {
+    const admission = await environments.admit({
+      identity: projectPrincipalIdentity({
+        tenantId: identity.tenantId,
+        projectId,
+        environment: "review",
+      }),
+      projectId,
+      owner: null,
+      environment: "review",
+      requirements: { workload: "agent", topology: "controller" },
+    });
+    const allocations = new ExecutionAllocationsService(db);
+    const allocation = await allocations.create({
       identity,
       projectId,
-      environment: "review",
-      cache: "deps",
-      idempotencyKey: crypto.randomUUID(),
+      environmentName: "review",
+      workloadKind: "agent",
+      rootWorkloadId: crypto.randomUUID(),
+      workerNodeId: admission.runtime.workerNodeId,
+      policy: admissionPolicy({ admission, connections: [] }),
     });
+    try {
+      return await fills.prepareCaches({ allocation, reason: "chat" });
+    } finally {
+      await allocations.release({
+        identity,
+        allocationId: allocation.id,
+        reason: "retired",
+      });
+    }
+  };
 
   beforeAll(async () => {
     await migrateToLatest({ db, schema });
@@ -385,6 +418,9 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
       projectManager,
     );
     checkouts = new WorkspaceCheckoutsService(db, { projectManager });
+    environments = new ExecutionEnvironmentsService(projectEnvironments, {
+      get: () => ({ kind: "placed", binding }),
+    });
     gateway = await startCheckoutGateway(() => checkouts);
     fillsWith = async (gatewayUrl, granting) => ({
       commit: await projectManager.mainCommit({
@@ -395,11 +431,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
         db,
         projectManager,
         projectEnvironments,
-        executionEnvironments: new ExecutionEnvironmentsService(
-          projectEnvironments,
-          { get: () => ({ kind: "placed", binding }) },
-        ),
-        executionAllocations: new ExecutionAllocationsService(db),
+        executionEnvironments: environments,
         retentionDays: 30,
         ...(gatewayUrl
           ? {
@@ -415,7 +447,6 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
 
   beforeEach(async () => {
     await db.deleteFrom("environment_cache_fills").execute();
-    await db.deleteFrom("environment_cache_requests").execute();
     await db.deleteFrom("workspace_checkouts").execute();
     executor.taken.length = 0;
     executor.outputs.length = 0;
@@ -442,7 +473,6 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
   it("fetches the live revision with a grant that has ended before its network widens, and uploads none of it", async () => {
     const published = await publish();
     const { fills } = await fillsWith(gateway.url);
-    await request(fills);
     // The fill is held where its machine is asked to widen the sandbox.
     let reached = () => {};
     const atWiden = new Promise<void>((resolve) => {
@@ -457,7 +487,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
       await gate;
     };
     const served = gateway.served["upload-pack"];
-    await fills.dispatch();
+    const preparing = prepare(fills);
     await atWiden;
 
     // The base is there, fetched from the gateway: nothing was uploaded,
@@ -510,7 +540,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     expect(refused).toContain("This checkout has ended");
 
     open();
-    await fills.drain();
+    await preparing;
     expect(await fillRow()).toMatchObject({
       status: "succeeded",
       commit_sha: published,
@@ -549,9 +579,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
         throw new Error("The database is unavailable");
       },
     });
-    await request(fills);
-    await fills.dispatch();
-    await fills.drain();
+    await prepare(fills);
     expect(await fillRow()).toMatchObject({
       status: "failed",
       error: expect.stringContaining("could not be ended"),
@@ -568,9 +596,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
   it("checks out as the Environment says at that revision", async () => {
     const published = await publish({ command: SPARSE });
     const { fills } = await fillsWith(gateway.url);
-    await request(fills);
-    await fills.dispatch();
-    await fills.drain();
+    await prepare(fills);
     expect(await fillRow()).toMatchObject({
       status: "succeeded",
       commit_sha: published,
@@ -595,9 +621,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
       executor.taken.length = 0;
       executor.outputs.length = 0;
       const { fills } = await fillsWith(gatewayUrl);
-      await request(fills);
-      await fills.dispatch();
-      await fills.drain();
+      await prepare(fills);
       expect(await fillRow()).toMatchObject({
         status: "succeeded",
         commit_sha: published,
@@ -626,9 +650,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     await publish({ command: SPARSE });
     // No gateway is served: the fill is refused in a chat's words.
     const none = await fillsWith(undefined);
-    await request(none.fills);
-    await none.fills.dispatch();
-    await none.fills.drain();
+    await prepare(none.fills);
     expect(await fillRow()).toMatchObject({
       status: "failed",
       error: CHECKOUT_NEEDS_GATEWAY,
@@ -637,9 +659,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     await db.deleteFrom("environment_cache_fills").execute();
     executor.taken.length = 0;
     const unreachable = await fillsWith("http://127.0.0.1:1/gateway");
-    await request(unreachable.fills);
-    await unreachable.fills.dispatch();
-    await unreachable.fills.drain();
+    await prepare(unreachable.fills);
     expect(await fillRow()).toMatchObject({
       status: "failed",
       error: expect.stringContaining("check out the workspace's base"),
