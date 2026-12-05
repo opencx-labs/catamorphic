@@ -1,5 +1,12 @@
 /** Bulk snapshots are bounded; oversized projects fail instead of exhausting the host. */
 export interface FileReadOptions {
+  /**
+   * A directory, with its trailing slash, to read under (`.work/`). A
+   * reader that walks trees walks only the way there: a read of the
+   * program in a large repository opens the program's folders, not every
+   * folder of the repository (ADR 0371).
+   */
+  prefix?: string;
   filter?: (path: string) => boolean;
   excludeNestedRepositories?: boolean;
   maxFileBytes?: number;
@@ -18,7 +25,12 @@ export async function readFileSnapshot({
   read: (path: string, maxBytes: number) => Promise<string | null>;
   options?: FileReadOptions;
 }): Promise<Record<string, string>> {
-  const selected = paths.filter((path) => options.filter?.(path) ?? true);
+  const { prefix } = options;
+  const selected = paths.filter(
+    (path) =>
+      (prefix === undefined || path.startsWith(prefix)) &&
+      (options.filter?.(path) ?? true),
+  );
   const files: Record<string, string> = {};
   const maxFileBytes = options.maxFileBytes ?? MAX_SNAPSHOT_FILE_BYTES;
   const maxTotalBytes = options.maxTotalBytes ?? MAX_SNAPSHOT_BYTES;

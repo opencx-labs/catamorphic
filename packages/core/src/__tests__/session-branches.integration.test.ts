@@ -305,6 +305,7 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
             ? { url: row.remote_url, branch: row.default_branch ?? "main" }
             : null;
         },
+        history: async () => "whole",
       }),
       pullRequests,
     });

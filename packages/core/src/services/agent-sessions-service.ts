@@ -167,11 +167,13 @@ import {
   holdsReshape,
   pendingForReshape,
   replaceAllocationSandbox,
+  resolveLostCreate,
   withAllocationMaintenance,
   withAllocationSandboxPolicy,
 } from "./allocation-sandbox-provider.js";
 import type { AppPoliciesService } from "./app-policies-service.js";
 import { AccessDeniedError, resolveScope } from "./artifact-scope.js";
+import type { CacheFillsService, CachePreparation } from "./cache-fills.js";
 import { cacheNote } from "./cache-mounts.js";
 import { projectChatIdentity } from "./chat-delivery.js";
 import {
@@ -230,6 +232,7 @@ import {
   type PlacementReason,
   placementOwner,
 } from "./execution-environments-service.js";
+import { baseHistoryOf } from "./followed-repository.js";
 import { type SessionUsage, sessionUsageTotals } from "./model-usage.js";
 import {
   deliverPersonalEnvironment,
@@ -479,7 +482,6 @@ import {
   type SetupRecord,
   type SetupSandbox,
   sessionDirectory,
-  setupClaimWaitMs,
   setupFingerprint,
   type WorkspaceSetupOutcome,
   workspaceSetupFailedNote,
@@ -1405,6 +1407,11 @@ interface AgentSessionsDeps {
   nativeAgentCheckout?: NativeAgentCheckout;
   executionEnvironments: ExecutionEnvironmentsService;
   executionAllocations: ExecutionAllocationsService;
+  /**
+   * Makes the copies of its Environment's caches a new workspace mounts,
+   * before its sandbox is made (ADR 0372).
+   */
+  cacheFills?: Pick<CacheFillsService, "prepareCaches">;
   connectionAdmission?: ConnectionAdmissionService;
   connectionGrants?: ConnectionCapabilityGrantsService;
   connectionMcpUrl?: (args: {
@@ -1679,6 +1686,9 @@ export class AgentSessionsService {
   private readonly workerNode?: { id: string; token: string };
   readonly authorityLeaseMs: number;
   private readonly workspaceClaimSeconds: number;
+  private readonly cacheFills:
+    | Pick<CacheFillsService, "prepareCaches">
+    | undefined;
   private readonly reshapeWaitMs: number;
   private readonly wakeups?: WorkWakeups;
   private readonly requestListeners?: RequestListeners;
@@ -2232,6 +2242,7 @@ export class AgentSessionsService {
     this.workerNode = deps.workerNode;
     this.authorityLeaseMs = deps.authorityLeaseMs ?? 90_000;
     this.workspaceClaimSeconds = deps.workspaceClaimSeconds ?? 120;
+    this.cacheFills = deps.cacheFills;
     this.reshapeWaitMs = (deps.reshapeWaitMinutes ?? 10) * 60_000;
     this.mailboxes = new SessionMailboxesService(db, deps.hostId);
     this.wakeups = deps.wakeups;
@@ -7474,7 +7485,7 @@ export class AgentSessionsService {
         session,
         agent,
         runtime,
-        { populate: !setupNetwork.widens, phases },
+        { populate: !setupNetwork.widens, phases, signal },
       );
       session = await this.db
         .selectFrom("agent_sessions")
@@ -7520,6 +7531,7 @@ export class AgentSessionsService {
           hookBound,
           moved,
           phases,
+          signal,
         });
         if (prepared.note) notes.push(prepared.note);
         // The turn's sandbox is another one from here on.
@@ -7739,6 +7751,7 @@ export class AgentSessionsService {
           const caches = await cacheNote({
             db: this.db,
             allocation: runtime.allocation,
+            ...(workspace.caches ? { prepared: workspace.caches } : {}),
           });
           if (caches) notes.push(caches);
         }
@@ -7932,16 +7945,14 @@ export class AgentSessionsService {
           db: this.db,
           name: `workspace-setup:${gate.allocationId}`,
           ttlSeconds: this.workspaceClaimSeconds,
-          // As long as the parts the holder may run (ADR 0324).
-          waitMs: setupClaimWaitMs({
-            timeoutMinutes:
-              runtime.setup?.timeoutMinutes ?? DEFAULT_SETUP_TIMEOUT_MINUTES,
-            command: runtime.setup?.command,
-            hook: hookBound,
-            personalAllowed: runtime.personalCredentials === true,
-          }),
+          // For as long as a live holder holds it (ADR 0372): it renews
+          // the claim, every part it runs has its own bound (ADR 0324) and
+          // so has each cache it fills, and a holder that died lets the
+          // claim lapse. This turn's own ending ends its wait.
+          waitMs: Number.POSITIVE_INFINITY,
+          signal: input.signal,
           // Another chat's turn changes the workspace they share.
-          onWait: () => phases.start("workspace.wait"),
+          onWait: () => phases.start({ phase: "workspace.wait" }),
           operation: async ({ signal }) => {
             const now = round < 2 ? await wantedNow() : undefined;
             const prepared = now
@@ -8863,6 +8874,12 @@ export class AgentSessionsService {
         sessionId,
         ...(workspace.source === "origin" ? {} : { pin: basePin(sessionId) }),
         commit: workspace.commit,
+        history: await baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          tenantId: identity.tenantId,
+          projectId,
+        }),
       });
 
     const visibility = input.visibility ?? "promoted";
@@ -9066,6 +9083,44 @@ export class AgentSessionsService {
     });
   }
 
+  /**
+   * Make a commit of the project's repository readable in the copy of
+   * `sessionId` (a session that owns its workspace), fetched from the code
+   * host by its id: the base of a pull request a chat on a followed
+   * repository does not hold (ADR 0371). Signed as the project's following
+   * is; where the project has no credentials of its own, with the
+   * session's owner's connection, resolved as that owner. A host that
+   * starts no workspaces at a ref has nothing to fetch it from.
+   */
+  async bringCommit(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+    repoPath: string;
+  }): Promise<void> {
+    if (!this.workspaces) return;
+    const session = await this.db
+      .selectFrom("agent_sessions")
+      .selectAll()
+      .where("id", "=", input.sessionId)
+      .where("project_id", "=", input.projectId)
+      .executeTakeFirst();
+    if (!session) throw new AgentSessionNotFoundError(input.sessionId);
+    const owner = await this.ownerOf(session);
+    await this.workspaces.bring({
+      ...input,
+      ...(owner
+        ? {
+            member: {
+              identity: owner,
+              bindings: await this.sessionBindings(owner, session),
+            },
+          }
+        : {}),
+    });
+  }
+
   /** The connection bindings of the session's current Allocation. */
   private async sessionBindings(
     identity: Identity,
@@ -9142,6 +9197,12 @@ export class AgentSessionsService {
         sessionId: owner.id,
         ...(base.source === "origin" ? {} : { pin: basePin(owner.id) }),
         commit: base.commit,
+        history: await baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          tenantId: identity.tenantId,
+          projectId,
+        }),
         message: "Stand the workspace on a base",
         author: CHECKPOINT_AUTHOR,
       });
@@ -9285,6 +9346,12 @@ export class AgentSessionsService {
     const current = parseWorkspaceBase(session.workspace);
     const fromCommit = current?.commit ?? session.base_commit_sha;
     const update = fromCommit ? move.update : "reset";
+    const history = await baseHistoryOf({
+      db: this.db,
+      projectManager: this.projectManager,
+      tenantId: identity.tenantId,
+      projectId,
+    });
     const outcome = checkout
       ? await moveCheckoutBase({
           repoPath: checkout,
@@ -9296,6 +9363,7 @@ export class AgentSessionsService {
           from: fromCommit ?? to.commit,
           to: to.commit,
           update,
+          history,
         })
       : await this.projectManager.moveSessionBase({
           tenantId: identity.tenantId,
@@ -9305,6 +9373,7 @@ export class AgentSessionsService {
           from: fromCommit ?? to.commit,
           to: to.commit,
           update,
+          history,
           author: CHECKPOINT_AUTHOR,
         });
     if (outcome.status === "moved")
@@ -9333,12 +9402,14 @@ export class AgentSessionsService {
       changed: fromCommit
         ? await workspaces
             .changedFiles({
-              tenantId: identity.tenantId,
+              identity,
               projectId,
+              sessionId: session.id,
               from: fromCommit,
               to: to.commit,
+              bindings,
             })
-            .catch(() => null)
+            .catch((): "unknown" => "unknown")
         : null,
     });
   }
@@ -10449,7 +10520,7 @@ export class AgentSessionsService {
     // its own.
     const phases = input.phases ?? UNTIMED;
     const waiting = {
-      end: await phases.start("setup.dispatch"),
+      end: await phases.start({ phase: "setup.dispatch" }),
       started: false,
     };
     const made: { sandboxId?: string; underWay?: boolean } = {};
@@ -10469,7 +10540,7 @@ export class AgentSessionsService {
         onStarted: async () => {
           await waiting.end();
           waiting.started = true;
-          waiting.end = await phases.start("setup.workflow");
+          waiting.end = await phases.start({ phase: "setup.workflow" });
         },
         onPoll: async () => {
           if (!input.replace || made.sandboxId) return;
@@ -10501,9 +10572,9 @@ export class AgentSessionsService {
             .where("id", "=", session.id)
             .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
             .execute();
-          waiting.end = await phases.start(
-            waiting.started ? "setup.workflow" : "setup.dispatch",
-          );
+          waiting.end = await phases.start({
+            phase: waiting.started ? "setup.workflow" : "setup.dispatch",
+          });
           // The command that asked starts now, not at its next retry.
           await hooks.events.hurry?.({ event });
         },
@@ -10896,6 +10967,7 @@ export class AgentSessionsService {
         sandboxProviderId: input.sandboxProviderId,
         moved: input.moved,
         phases: input.phases,
+        signal: input.signal,
       });
       made.sandboxProviderId = next.sandboxProviderId;
       if (next.note) made.note = next.note;
@@ -11055,6 +11127,8 @@ export class AgentSessionsService {
     /** This preparation moved the workspace's base (ADR 0178). */
     moved: boolean;
     phases: PhaseTimer;
+    /** The turn's: a cache fill made for a new sandbox stops with it. */
+    signal: AbortSignal;
   }): Promise<{
     sandboxProviderId: string;
     fresh: boolean;
@@ -11141,6 +11215,8 @@ export class AgentSessionsService {
     /** This preparation moved the workspace's base (ADR 0178). */
     moved: boolean;
     phases: PhaseTimer;
+    /** The turn's: a cache fill made for the new sandbox stops with it. */
+    signal: AbortSignal;
   }): Promise<{ sandboxProviderId: string; note?: string }> {
     const { identity, projectId, session, runtime, provider } = input;
     if (!session.sandbox_id)
@@ -11178,7 +11254,7 @@ export class AgentSessionsService {
       { ...session, sandbox_id: null },
       input.agent,
       runtime,
-      { populate: false, phases: input.phases },
+      { populate: false, phases: input.phases, signal: input.signal },
     );
     if (!workspace.sandboxProviderId)
       throw new Error("The workspace's new sandbox did not start");
@@ -14851,30 +14927,80 @@ export class AgentSessionsService {
               .where("status", "=", "active")
               .executeTakeFirst()
           : undefined;
+      const identity = {
+        tenantId: allocation.tenant_id,
+        externalUserId: PROJECT_PRINCIPAL_ID,
+        scope: [],
+      };
       // A workflow's or a cache fill's workspace, one being made, or one
       // whose chat is turning on this host now keeps the machine running.
+      // A chat's create that was lost (its creator let go) is settled by
+      // asking its machine (ADR 0373), so a chat that failed and was left
+      // never keeps its machine running for ever.
       if (
         !session ||
         this.drainers.has(session.id) ||
-        (allocation.sandbox_creation_started && !allocation.sandbox_provider_id)
+        (allocation.sandbox_creation_started &&
+          !allocation.sandbox_provider_id &&
+          !(await this.settleLostCreate({
+            identity,
+            allocationId: allocation.id,
+            owner: session.external_user_id,
+          })))
       ) {
         busy++;
         continue;
       }
       const outcome = await this.stopWorkspace({
-        identity: {
-          tenantId: allocation.tenant_id,
-          externalUserId: PROJECT_PRINCIPAL_ID,
-          scope: [],
-        },
+        identity,
         session,
         allocationId: allocation.id,
-        sandboxProviderId: allocation.sandbox_provider_id,
       });
       if (outcome === true) stopped++;
       else busy++;
     }
     return { stopped, busy };
+  }
+
+  /**
+   * Settle a chat's create its creator let go (ADR 0373), asking the
+   * Allocation's machine through its own provider. True once nothing about
+   * it is uncertain: the workspace has no sandbox and can be stopped.
+   */
+  private async settleLostCreate(input: {
+    identity: Identity;
+    allocationId: string;
+    owner: string;
+  }): Promise<boolean> {
+    try {
+      const allocation = await this.executionAllocations.get({
+        identity: input.identity,
+        allocationId: input.allocationId,
+      });
+      if (!allocation || !this.managedWorkspace(allocation)) return false;
+      const runtime = await this.executionEnvironments.getRuntimeBinding({
+        identity: input.identity,
+        bindingId: allocation.bindingId,
+        ...(allocation.workerNodeId
+          ? { workerNodeId: allocation.workerNodeId }
+          : {}),
+        owner: placementOwner(input.owner),
+      });
+      if (!runtime?.sandboxProvider) return false;
+      return (
+        (await resolveLostCreate({
+          db: this.db,
+          allocationId: allocation.id,
+          provider: runtime.sandboxProvider,
+        })) === "resolved"
+      );
+    } catch (error) {
+      console.warn(
+        `[catamorphic] Workspace ${input.allocationId}'s lost create was not settled`,
+        error,
+      );
+      return false;
+    }
   }
 
   /** Stop one quiet workspace under this host's claim (ADR 0361). */
@@ -14887,7 +15013,6 @@ export class AgentSessionsService {
       external_user_id: string;
     };
     allocationId: string;
-    sandboxProviderId: string | null;
   }): Promise<true | WorkspaceHold> {
     const { identity, session } = input;
     // Locks the chat and is refused while any session sharing the
@@ -14923,7 +15048,20 @@ export class AgentSessionsService {
           await held();
           const quiet = await this.db.transaction().execute(free);
           if (quiet !== true) return quiet;
-          const sandboxId = input.sandboxProviderId;
+          // Its sandbox as recorded now, under the claim: one a create
+          // recorded since the machine's workspaces were listed is saved
+          // and stopped, and one still being made keeps it (ADR 0373).
+          const recorded = await this.db
+            .selectFrom("execution_allocations")
+            .select(["sandbox_provider_id", "sandbox_creation_started"])
+            .where("id", "=", allocation.id)
+            .executeTakeFirst();
+          if (
+            recorded?.sandbox_creation_started &&
+            !recorded.sandbox_provider_id
+          )
+            return { kind: "machine" };
+          const sandboxId = recorded?.sandbox_provider_id ?? null;
           if (sandboxId) {
             const provider = await this.workspaceMachine({
               identity,
@@ -17433,15 +17571,10 @@ export class AgentSessionsService {
       populate?: boolean;
       /** Times making or starting the sandbox for the attempt (ADR 0354). */
       phases?: PhaseTimer;
+      /** The turn's: a cache fill made for its new sandbox stops with it. */
+      signal?: AbortSignal;
     } = {},
-  ): Promise<{
-    workingDirectory: string;
-    sandboxProviderId?: string;
-    /** This call made the sandbox. */
-    created?: boolean;
-    /** The checkout a native agent works in. */
-    checkout?: NativeCheckout;
-  }> {
+  ): Promise<EnsuredWorkspace> {
     if (agent.topology === "native") {
       const checkout = await this.resolveNativePath(
         projectId,
@@ -17473,9 +17606,12 @@ export class AgentSessionsService {
         db: this.db,
         name: `workspace-make:${first.id}`,
         ttlSeconds: this.workspaceClaimSeconds,
-        waitMs: WORKSPACE_SYNC_WAIT_MS,
+        // For as long as a live holder makes it, its caches' fills
+        // included (ADR 0372); this preparation's own ending ends the wait.
+        waitMs: Number.POSITIVE_INFINITY,
+        ...(options.signal ? { signal: options.signal } : {}),
         // Another chat's turn is making the workspace they share.
-        onWait: () => phases.start("workspace.wait"),
+        onWait: () => phases.start({ phase: "workspace.wait" }),
         operation: async ({ signal }) =>
           this.useOrMakeSandbox({
             identity,
@@ -17485,7 +17621,9 @@ export class AgentSessionsService {
             runtime: { ...runtime, provider, devSandboxes },
             populate: options.populate ?? true,
             phases,
-            signal,
+            signal: options.signal
+              ? AbortSignal.any([signal, options.signal])
+              : signal,
           }),
       });
     return this.useOrMakeSandbox({
@@ -17496,6 +17634,7 @@ export class AgentSessionsService {
       runtime: { ...runtime, provider, devSandboxes },
       populate: options.populate ?? true,
       phases,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
   }
 
@@ -17807,6 +17946,8 @@ export class AgentSessionsService {
     workingDirectory: string;
     sandboxProviderId?: string;
     created?: boolean;
+    /** What making its caches came to, when it was made (ADR 0372). */
+    caches?: CachePreparation[];
   }> {
     const { identity, projectId, session, owner, runtime } = input;
     const holders = [...new Set([owner.id, session.id])];
@@ -17841,6 +17982,18 @@ export class AgentSessionsService {
         providerId: replaced.providerId,
       });
     }
+    // The copies of its caches first, under its own reservation, each
+    // timed as a phase (ADR 0372): its sandbox mounts what they made.
+    const caches =
+      runtime.allocation && this.cacheFills
+        ? await this.cacheFills.prepareCaches({
+            allocation: runtime.allocation,
+            reason: "chat",
+            phases: input.phases,
+            ...(input.signal ? { signal: input.signal } : {}),
+          })
+        : undefined;
+    input.signal?.throwIfAborted();
     // Its image is pulled or built as the machine makes it.
     const { handle, baseCommitSha } = await input.phases.run(
       "sandbox.create",
@@ -17873,6 +18026,7 @@ export class AgentSessionsService {
       workingDirectory: this.projectDir(runtime.provider),
       sandboxProviderId: handle.providerId,
       created: true,
+      ...(caches ? { caches } : {}),
     };
   }
 
@@ -19053,6 +19207,8 @@ interface EnsuredWorkspace {
   created?: boolean;
   /** The checkout a native agent works in. */
   checkout?: NativeCheckout;
+  /** What making its caches came to, when it was made (ADR 0372). */
+  caches?: CachePreparation[];
 }
 
 /**

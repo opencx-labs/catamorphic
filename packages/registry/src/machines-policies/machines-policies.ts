@@ -101,7 +101,7 @@ export function nameOf(value: string, limit = 40): string {
  * ADR 0361, or a member's sign-in was begun on it, ADR 0363) is taken by
  * that machine alone, when it would take it otherwise (a machine with no
  * name yet takes none of it). A spare takes only its
- * project's chats that have a key, and its fills.
+ * project's chats that have a key.
  */
 export function takes(
   machine: {
@@ -117,7 +117,7 @@ export function takes(
   if (!Object.entries(work.pool).every(([key, value]) => labels[key] === value))
     return false;
   if (machine.for === undefined || machine.for === null) return true;
-  if (machine.spare && work.kind !== "fill" && work.key === null) return false;
+  if (machine.spare && work.key === null) return false;
   return machine.for.some((principal) => {
     if ("user" in principal) return work.user === principal.user;
     if (work.user !== null || principal.project !== work.project) return false;

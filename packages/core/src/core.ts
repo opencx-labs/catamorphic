@@ -97,6 +97,10 @@ import {
 import { ExecutionEnvironmentsService } from "./services/execution-environments-service.js";
 import { ExecutionJobsService } from "./services/execution-jobs-service.js";
 import { ExecutionWorkerService } from "./services/execution-worker-service.js";
+import {
+  baseHistoryOf,
+  followedRepository,
+} from "./services/followed-repository.js";
 import { GitGatewayService } from "./services/git-gateway.js";
 import { HostCallFollowers } from "./services/host-call-waits.js";
 import { executeHostCall } from "./services/host-calls.js";
@@ -914,7 +918,6 @@ export class CatamorphicCore {
       }),
       environmentsCapability({
         // Constructed further down; resolved per call.
-        cacheFills: () => this.cacheFills,
         machinePreparations: () => this.machinePreparations,
         authorize: (context) => this.authorizeWorkflowHostCall(context),
       }),
@@ -1037,7 +1040,6 @@ export class CatamorphicCore {
       projectManager: this.projectManager,
       projectEnvironments: this.projectEnvironments,
       executionEnvironments: this.executionEnvironments,
-      executionAllocations: this.executionAllocations,
       // Constructed further down; resolved per call.
       secrets: () => this.secrets,
       // A fill's sandbox fetches its base where a chat's does (ADR 0366).
@@ -1048,7 +1050,6 @@ export class CatamorphicCore {
           : undefined;
       },
       retentionDays: config.caches?.retentionDays ?? 30,
-      wakeups: this.wakeups,
     });
     this.machinePreparations = new MachinePreparationsService({
       db: this.db,
@@ -1262,13 +1263,26 @@ export class CatamorphicCore {
     this.sessionWorkspaces = new SessionWorkspaces({
       projectManager: this.projectManager,
       origin: (input) => this.remoteSync.origin(input),
+      history: (input) =>
+        baseHistoryOf({
+          db: this.db,
+          projectManager: this.projectManager,
+          ...input,
+        }),
       // Constructed later, with the connection providers; read per call.
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
     });
-    this.deployment = new DeploymentService(this.projectManager, (input) =>
-      this.published(input),
+    this.deployment = new DeploymentService(
+      this.projectManager,
+      (input) => this.published(input),
+      (input) =>
+        followedRepository({
+          db: this.db,
+          projectManager: this.projectManager,
+          ...input,
+        }),
     );
     this.deploymentArtifacts = new DeploymentArtifactsService(this.db);
     this.deploymentRuntime = this.sandboxProvider
@@ -1379,6 +1393,7 @@ export class CatamorphicCore {
       executionJobs,
       executionEnvironments: this.executionEnvironments,
       executionAllocations: this.executionAllocations,
+      cacheFills: this.cacheFills,
       connectionAdmission: this.connectionAdmission,
       executionWorker,
       runtimeEvents,
@@ -1669,6 +1684,7 @@ export class CatamorphicCore {
         nativeAgentCheckout: config.nativeAgentCheckout,
         executionEnvironments: this.executionEnvironments,
         executionAllocations: this.executionAllocations,
+        cacheFills: this.cacheFills,
         connectionAdmission: this.connectionAdmission,
         connectionGrants: this.connectionGrants,
         connectionMcpUrl: config.connectionMcpUrl,
@@ -1775,9 +1791,10 @@ export class CatamorphicCore {
         eventSources: this.projectEventSources,
         wakeups: this.wakeups,
       });
+      const agentSessions = this.agentSessions;
       this.sessionOperations = new SessionOperationsService(
         this.db,
-        this.agentSessions,
+        agentSessions,
         {
           watchers: () => this.watchers,
           chatOwner: (input) =>
@@ -1787,6 +1804,7 @@ export class CatamorphicCore {
               resolveMember: this.resolveMember,
             }),
           projectManager: this.projectManager,
+          bringCommit: (input) => agentSessions.bringCommit(input),
         },
       );
       this.sessionTerminals = new SessionTerminalsService({
@@ -1853,9 +1871,10 @@ export class CatamorphicCore {
         console.warn("[catamorphic] Project cleanups did not run", error);
         return 0;
       });
-    // Environment cache fills start in the background (ADR 0334).
+    // Cache fills are made as work is prepared (ADR 0372); a pass evicts
+    // unused copies and removes what stopped fills left (ADR 0334).
     const filling = await this.cacheFills.dispatch().catch((error: unknown) => {
-      console.warn("[catamorphic] Cache fills did not dispatch", error);
+      console.warn("[catamorphic] Cache fills did not sweep", error);
       return 0;
     });
     // Machines are prepared for their Environments the same way (ADR 0360).

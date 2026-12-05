@@ -14,6 +14,7 @@ import {
   mayUseProject,
   projectPrincipalIdentity,
 } from "../identity.js";
+import { CACHE_FILL_STOPPED } from "./cache-mounts.js";
 import type { ConnectionAdmissionService } from "./connection-admission.js";
 import {
   AuthenticationRequiredError,
@@ -901,7 +902,8 @@ export async function retireNodeWork(args: {
             )
             .execute();
         // Its volumes went with it, cache copies included (ADR 0334): none
-        // is mounted again, and the next workspace there queues a fill.
+        // is mounted again, and the next work prepared there makes them
+        // (ADR 0372).
         const evicted = await trx
           .updateTable("environment_cache_fills")
           .set({ status: "evicted" })
@@ -910,6 +912,28 @@ export async function retireNodeWork(args: {
           .returning("id")
           .execute();
         result.evictedFills = evicted.length;
+        // So are its fills' sandboxes: those still running end stopped,
+        // and nothing of any fill there is left to remove (ADR 0372).
+        await trx
+          .updateTable("environment_cache_fills")
+          .set({
+            status: sql<string>`CASE WHEN status = 'running' THEN 'failed' ELSE status END`,
+            error: sql<string>`CASE WHEN status = 'running' THEN ${CACHE_FILL_STOPPED} ELSE error END`,
+            finished_at: sql<Date>`coalesce(finished_at, now())`,
+            sandbox_id: null,
+            check_sandbox_id: null,
+            sandbox_creation_started: false,
+          })
+          .where("worker_node_id", "=", args.nodeId)
+          .where((eb) =>
+            eb.or([
+              eb("status", "=", "running"),
+              eb("sandbox_id", "is not", null),
+              eb("check_sandbox_id", "is not", null),
+              eb("sandbox_creation_started", "=", true),
+            ]),
+          )
+          .execute();
       });
       span.setAttributes({
         "catamorphic.retire.released": result.released,

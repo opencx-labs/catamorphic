@@ -187,6 +187,9 @@ describe("subagents of a server agent (ADR 0322)", () => {
       }
     | undefined;
   const allocations = new ExecutionAllocationsService(db);
+  let sessionDeps: ConstructorParameters<typeof AgentSessionsService>[1];
+  /** Services a test made of its own, stopped with the rest. */
+  const extraServices: AgentSessionsService[] = [];
 
   const session = (id: string) =>
     db
@@ -519,7 +522,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       },
     };
     const agents = [agent, publisher, sealed, analyst, strict, coordinator];
-    sessions = new AgentSessionsService(db, {
+    sessionDeps = {
       hostId: "shared-subsessions-host",
       // Short, so a claim another replica takes is noticed at once.
       workspaceClaimSeconds: 3,
@@ -542,6 +545,7 @@ describe("subagents of a server agent (ADR 0322)", () => {
       workspaces: new SessionWorkspaces({
         projectManager,
         origin: async () => ({ url: remote }),
+        history: async () => "whole",
       }),
       connectionAdmission: new ModelAdmission(
         undefined as unknown as ConnectionsService,
@@ -554,13 +558,15 @@ describe("subagents of a server agent (ADR 0322)", () => {
         servesHttp: () => false,
       },
       secrets,
-    });
+    };
+    sessions = new AgentSessionsService(db, sessionDeps);
   }, 120_000);
 
   afterAll(async () => {
     await cleanupTestResources(
       [
         () => sessions?.stopLocalTurns(),
+        ...extraServices.map((service) => () => service.stopLocalTurns()),
         () => ownedSandboxes.cleanup(),
         () => db.destroy(),
       ],
@@ -869,6 +875,94 @@ describe("subagents of a server agent (ADR 0322)", () => {
         .map((payload) => payload.detail.change),
     ).toEqual(["ready", "rebuilt"]);
     expect((await session(parent.id)).workspace_generation).toBe(2);
+  }, 120_000);
+
+  it("lets a session wait for its workspace's maker while that maker fills the Environment's caches, which it fills once (ADR 0372)", async () => {
+    const filling = { hold: false, opened: Promise.resolve(), calls: 0 };
+    let open = () => {};
+    const service = new AgentSessionsService(db, {
+      ...sessionDeps,
+      cacheFills: {
+        prepareCaches: async ({ phases }) => {
+          filling.calls += 1;
+          if (!filling.hold) return [];
+          filling.hold = false;
+          const end = await phases?.start({
+            phase: "cache.fill",
+            fields: { cache: "deps" },
+          });
+          await filling.opened;
+          await end?.({ outcome: "filled" });
+          return [{ cache: "deps", outcome: "filled" }];
+        },
+      },
+    });
+    extraServices.push(service);
+    const parent = await service.create(identity, projectId, {
+      workspace: { ref: "pr" },
+    });
+    await service.sendMessage(identity, projectId, parent.id, "Look around");
+    const child = await service.createSubsession(
+      identity,
+      projectId,
+      parent.id,
+      { task: "First look" },
+    );
+    await until("both rest", () => rested(parent.id, child.session.id));
+    await allocations.release({
+      identity,
+      allocationId: (await session(parent.id)).allocation_id ?? "",
+      reason: "idle",
+    });
+    // Both need the workspace made again; whichever makes it fills a cache
+    // and is held there.
+    filling.hold = true;
+    filling.calls = 0;
+    filling.opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const before = (await replies(child.session.id)).length;
+    const sent = service.sendMessage(identity, projectId, parent.id, "Again");
+    await service.notify(identity, projectId, child.session.id, {
+      task: {
+        type: "background_command",
+        id: "lint",
+        title: "Lint",
+        status: "completed",
+      },
+      summary: "Lint finished",
+      idempotencyKey: "lint-finished",
+    });
+    const attempts = () =>
+      db
+        .selectFrom("agent_turn_attempts")
+        .select(["session_id", "status", "phases"])
+        .where("session_id", "in", [parent.id, child.session.id])
+        .execute();
+    // The other session waits for it (or gives up, which fails the test).
+    await until("a session waits for the workspace, or fails", async () =>
+      (await attempts()).some(
+        (row) =>
+          JSON.stringify(row.phases).includes("workspace.wait") ||
+          row.status === "failed",
+      ),
+    );
+    const waited = (await attempts()).filter((row) =>
+      JSON.stringify(row.phases).includes("workspace.wait"),
+    );
+    open();
+    expect(waited).toHaveLength(1);
+    await sent;
+    await until(
+      "the child's later turn ran",
+      async () => (await replies(child.session.id)).length > before,
+    );
+    await until("both rest", () => rested(parent.id, child.session.id));
+    expect((await attempts()).filter((row) => row.status === "failed")).toEqual(
+      [],
+    );
+    // The workspace was made once, and its cache filled once.
+    expect(filling.calls).toBe(1);
   }, 120_000);
 
   it("runs no setup that takes the sandbox's grants while another session's turn runs in it", async () => {

@@ -1,6 +1,6 @@
 # 0012 — S3-compatible object storage as a git origin backend
 
-- **Status:** Accepted (amended by 0356: large histories are stored as packs, read from a cache on each machine)
+- **Status:** Accepted (amended by 0356: large histories are stored as packs, read from a cache on each machine; amended by 0371: marks for where recorded history ends, and records of the commits `main` followed)
 - **Date:** 2026-07-11
 
 ## Context
@@ -29,6 +29,10 @@ New vendor plugin package **`@catamorphic/s3`** (per ADR 0008) implementing
     so `sha1(body) == oid` and blobs are self-describing and verifiable.
   - `refs/heads/<branch>` — the 40-char commit SHA as the object body.
   - `repo.json` — existence marker written by `initRemote`.
+  - `shallow/<sha>`: a commit recorded without its parents, written before
+    the commit's objects; `followed/<sha>` and `history/<sha>`: the commits
+    `main` stood on while it followed a code host (ADR 0371). Looked up by
+    id, never listed with the refs.
 - `updateRef` maps the contract's `expected` CAS onto conditional PUTs:
   `If-Match` with the ETag of the expected body (ETag = MD5 for simple PUTs),
   `If-None-Match: *` for ref creation. A `412` surfaces as the same

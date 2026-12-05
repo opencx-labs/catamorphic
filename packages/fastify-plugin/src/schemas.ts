@@ -732,19 +732,22 @@ export const EnvironmentListQuerySchema = z.object({
   agentId: z.string().min(1).optional(),
 });
 
-/** One fill of an Environment cache on a machine (ADR 0334). */
+/**
+ * One fill of an Environment cache on a machine (ADR 0334), made while the
+ * machine was prepared for a chat, a workflow run, or the Environment
+ * itself (ADR 0372).
+ */
 export const CacheFillSchema = z.object({
   id: z.string(),
   environment: z.string(),
   cache: z.string(),
-  machine: z.string().nullable(),
-  status: z.enum(["queued", "running", "succeeded", "failed", "evicted"]),
-  reason: z.enum(["requested", "first-use", "prepare"]),
+  machine: z.string(),
+  status: z.enum(["running", "succeeded", "failed", "evicted"]),
+  reason: z.enum(["chat", "run", "prepare"]),
   /** Restored from the host's cache store instead of filled (ADR 0360). */
   restored: z.boolean(),
   commit: z.string().nullable(),
   generation: z.number().nullable(),
-  attempts: z.number(),
   sizeBytes: z.number().nullable(),
   error: z.string().nullable(),
   createdAt: z.string(),
@@ -1094,6 +1097,12 @@ export const CommitSchema = z.object({
   message: z.string(),
   author: z.object({ name: z.string(), email: z.string() }),
   timestamp: z.number(),
+  historyEnds: z
+    .literal(true)
+    .optional()
+    .describe(
+      "The list ends at this commit because the commits before it were not copied from the project's code host, which keeps them (ADR 0371)",
+    ),
 });
 
 export const SetRemoteSchema = z.object({
@@ -2251,17 +2260,22 @@ export const TurnAttemptsSchema = z.object({
         .nullable(),
       /**
        * The phases of its preparation, oldest first: `machine.wait`,
-       * `workspace.wait`, `sandbox.create`, `sandbox.start`,
+       * `workspace.wait`, `cache.fill`, `sandbox.create`, `sandbox.start`,
        * `workspace.checkout`, `workspace.restore`, `setup.environment`,
        * `setup.dispatch`, `setup.workflow`, `setup.personal`,
        * `harness.start` and `harness.first-output`, each where it applied.
-       * `endedAt` is null while a phase runs.
+       * `endedAt` is null while a phase runs. A `cache.fill` names its
+       * `cache` and, once it ended, its `outcome` (ADR 0372).
        */
       phases: z.array(
         z.object({
           phase: z.string(),
           startedAt: z.string(),
           endedAt: z.string().nullable(),
+          cache: z.string().optional(),
+          outcome: z
+            .enum(["restored", "filled", "joined", "failed", "no-room"])
+            .optional(),
         }),
       ),
     }),

@@ -1,6 +1,8 @@
 import { createPublicKey, type KeyObject } from "node:crypto";
 import {
   generateExecutorKeyPair,
+  SANDBOX_CAPABILITIES,
+  type SandboxCapability,
   type SandboxProvider,
 } from "@catamorphic/sandbox";
 import {
@@ -45,7 +47,10 @@ const link = {
 /** The profile's runner key (ADR 0207). */
 const KEYS = generateExecutorKeyPair();
 
-function runners(linked: { current: boolean }) {
+function runners(
+  linked: { current: boolean },
+  capabilities: readonly SandboxCapability[] = [],
+) {
   const profiles = {
     forProject: () => ({
       remoteProjects: {
@@ -58,6 +63,7 @@ function runners(linked: { current: boolean }) {
   const provider = {
     workspaceRoot: "/workspace",
     processes: {},
+    capabilities,
   } as unknown as SandboxProvider;
   return new RemoteClientRunners(profiles, provider);
 }
@@ -103,6 +109,17 @@ describe("RemoteClientRunners", () => {
         ? undefined
         : createPublicKey(key).export({ type: "spki", format: "der" });
     expect(publicHalf(privateKey)).toEqual(publicHalf(KEYS.privateKey));
+    await machine.stop();
+  });
+
+  it("never offers to say which sandboxes carry a label, which a server of an earlier release refuses (ADR 0373)", async () => {
+    const machine = runners({ current: true }, [
+      SANDBOX_CAPABILITIES.volumes,
+      SANDBOX_CAPABILITIES.sandboxesByLabel,
+      SANDBOX_CAPABILITIES.preparedDeployments,
+    ]);
+    await machine.connect({ projectId: "local", environment: "laptop" });
+    expect(bodies[0]).toMatchObject({ capabilities: ["volumes"] });
     await machine.stop();
   });
 

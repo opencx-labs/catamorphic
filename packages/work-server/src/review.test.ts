@@ -702,24 +702,14 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
       });
     }
 
-    // The company repository attached as a project; the skill's files,
-    // committed verbatim. The worker runs local processes, which cannot
+    // The company repository's project; the skill's files, committed
+    // verbatim. The worker runs local processes, which cannot
     // build the project image or give each sandbox its own Docker daemon,
     // so the manifest drops just those two lines for this machine, the
     // read-only cache, which only the container backend mounts (ADR 0334),
     // and running commands apart, which only it does (ADR 0332).
     const project = await core.projects.create(setup, { name: "Acme web" });
     projectId = project.id;
-    await core.db
-      .updateTable("projects")
-      .set({
-        remote_url: `${gitBase}/acme/web.git`,
-        remote_branch: "main",
-        default_branch: "main",
-        remote_ownership: "attached",
-      })
-      .where("id", "=", projectId)
-      .execute();
     const forThisMachine = JSON.parse(
       REVIEW_AUTOMATION_FILES[".work/project.json"] ?? "{}",
     );
@@ -762,6 +752,20 @@ describe.skipIf(!databaseUrl)("reviewing pull requests (#118)", () => {
       },
     );
     expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
+    // Linked to the company's repository only now. A project that follows
+    // a repository takes its program from the code host and refuses a
+    // deploy onto its main (ADRs 0170, 0371); this test stands in for the
+    // pack's files having been merged there, and nothing here follows.
+    await core.db
+      .updateTable("projects")
+      .set({
+        remote_url: `${gitBase}/acme/web.git`,
+        remote_branch: "main",
+        default_branch: "main",
+        remote_ownership: "attached",
+      })
+      .where("id", "=", projectId)
+      .execute();
     await secrets.upsert({
       identity: setup,
       projectId,

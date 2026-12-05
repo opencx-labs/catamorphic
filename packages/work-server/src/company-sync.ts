@@ -123,7 +123,7 @@ export async function syncCompanyProjects(input: {
         // starts; the project carries it as remoteDivergedAt.
         if (result.status === "diverged" && !project.remoteDivergedAt)
           console.warn(
-            `Company project ${project.id} no longer receives updates from ${project.remoteUrl}: its main (${result.localSha?.slice(0, 12)}) has diverged from the code host's (${result.remoteSha?.slice(0, 12)}). Share its own changes as a pull request and reconcile the two.`,
+            `Company project ${project.id} no longer receives updates from ${project.remoteUrl}: its main stands on ${result.localSha}, a commit the code host does not have or does not serve by its id (the code host's branch is at ${result.remoteSha?.slice(0, 12)}). Push that commit to the code host as a branch, and open a pull request for it if it holds changes of the server's own; the project follows again at the next pass.`,
           );
       } catch (error) {
         console.warn(`Company project sync failed for ${project.id}:`, error);

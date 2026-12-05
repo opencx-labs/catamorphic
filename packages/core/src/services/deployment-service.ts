@@ -60,6 +60,15 @@ export class DeploymentService {
       projectId: string;
       commitSha: string;
     }) => Promise<void>,
+    /**
+     * The repository a project's `main` follows, when it is attached to
+     * one that existed before Work (ADRs 0170, 0371), else null. Such a
+     * `main` is the code host's branch and nothing publishes onto it here.
+     */
+    private readonly followedRepository?: (input: {
+      tenantId: string;
+      projectId: string;
+    }) => Promise<string | null>,
   ) {}
 
   private async withDraft<T>(
@@ -194,6 +203,19 @@ export class DeploymentService {
         const author = authorFor(externalUserId);
         const message = opts?.message ?? `Deploy ${new Date().toISOString()}`;
         if (draft instanceof OriginDraftRepo) {
+          // A repository that existed before Work publishes through its
+          // own default branch (ADR 0170). This project's `main` follows
+          // that branch as snapshots (ADR 0371): a commit written onto it
+          // here would be on no branch of the code host, and following
+          // would stop until someone reconciled the two.
+          const followed = await this.followedRepository?.({
+            tenantId,
+            projectId,
+          });
+          if (followed)
+            throw new DeploymentBlockedError(
+              `This project's program is published from ${followed}. Open a pull request there, or propose the change.`,
+            );
           const result = opts?.files
             ? await this.projectManager.publishFiles({
                 tenantId,

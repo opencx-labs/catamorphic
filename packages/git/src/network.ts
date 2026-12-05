@@ -287,6 +287,14 @@ function pushWithLease(input: {
   return nativeGit(
     input.repoPath,
     [
+      // A chat stands on one commit of the repository (ADR 0371), which is
+      // seldom where any of the remote's branches stands by now. Git's
+      // push leaves out only what the remote's refs name, so it would send
+      // that whole snapshot; asked first what the two have in common, the
+      // remote says it has the base, and the chat's own commits travel. A
+      // remote that cannot answer is pushed to as before.
+      "-c",
+      "push.negotiate=true",
       "push",
       "--porcelain",
       "--no-follow-tags",

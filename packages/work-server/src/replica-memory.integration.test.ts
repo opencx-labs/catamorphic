@@ -173,6 +173,24 @@ it.skipIf(!process.env.DATABASE_URL)(
           { timeout: 20_000 },
         )
         .toBeTruthy();
+      // A live lease is not yet a machine open to work: after its lease is
+      // written, a connecting worker's machine leaves `starting`, opens to
+      // placement and sends its first disk report, each in its own step
+      // (ADR 0369). Chats in `build` do not wait for a machine, so wait
+      // until the replica that makes the chat sees one there.
+      await expect
+        .poll(
+          async () =>
+            (
+              await b.catamorphic.core.executionEnvironments.discover({
+                identity: await memberOn(b),
+                projectId,
+                requirements: { workload: "agent" },
+              })
+            ).items.find((item) => item.name === "build")?.machineOnline,
+          { timeout: 20_000 },
+        )
+        .toBe(true);
 
       const turnRow = (turnId: string) =>
         db

@@ -10,11 +10,23 @@ import {
   writeLooseObject,
 } from "./git-objects.js";
 import {
+  boundaryFileBeside,
+  FOLLOWED_REF_PREFIX,
+  HISTORY_REF_PREFIX,
+  readBoundary,
+  removeBoundary,
+  withBoundaryFile,
+} from "./history-boundary.js";
+import {
   borrowObjects,
+  forgetBoundary,
   gitErrorText,
+  heldParents,
   initManagedRepository,
   markManagedRepository,
   nativeGit,
+  nativeGitLines,
+  objectsDirectory,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
@@ -274,13 +286,105 @@ export class FsOriginRepo implements OriginRepo {
 
   async log(ref: string, maxCount = 50): Promise<CommitInfo[]> {
     assertResolvableRef(ref);
-    return nativeLog({ repoPath: this.gitdir, ref, maxCount });
+    return nativeLog({
+      repoPath: this.gitdir,
+      ref,
+      maxCount,
+      boundary: await this.boundary(),
+    });
+  }
+
+  /** The repository's own `shallow` file: where Git ends its history. */
+  private boundary(): Promise<ReadonlySet<string>> {
+    return readBoundary(path.join(this.gitdir, "shallow"));
+  }
+
+  async isBoundary(commit: string): Promise<boolean> {
+    return (await this.boundary()).has(commit);
+  }
+
+  async recordMain(input: {
+    commit: string;
+    history?: boolean;
+  }): Promise<void> {
+    assertObjectId(input.commit);
+    for (const prefix of [
+      FOLLOWED_REF_PREFIX,
+      ...(input.history ? [HISTORY_REF_PREFIX] : []),
+    ])
+      await this.updateRef({
+        ref: `${prefix}${input.commit}`,
+        sha: input.commit,
+      });
+  }
+
+  async wasMain(commit: string): Promise<boolean> {
+    if (!isObjectId(commit)) return false;
+    return (
+      (await this.resolveRef(`${FOLLOWED_REF_PREFIX}${commit}`)) === commit
+    );
+  }
+
+  async isAncestor(input: {
+    ancestor: string;
+    descendant: string;
+  }): Promise<boolean> {
+    if (!isObjectId(input.ancestor) || !isObjectId(input.descendant))
+      return false;
+    if (input.ancestor === input.descendant) return true;
+    return nativeGit(this.gitdir, [
+      "merge-base",
+      "--is-ancestor",
+      input.ancestor,
+      input.descendant,
+    ]).then(
+      () => true,
+      // Not an ancestor, or a commit this repository does not hold.
+      () => false,
+    );
+  }
+
+  /**
+   * Read off the repository's files, with no Git started: this is asked
+   * on the way to reading a commit by its id, which every workflow
+   * invocation does. A ref of this kind is named by the commit it holds,
+   * as a file of its own or as a line of `packed-refs`. A repository that
+   * keeps its refs any other way (`extensions.refStorage`) is asked
+   * through Git.
+   */
+  async mainHistories(): Promise<string[]> {
+    const config = await fs
+      .readFile(path.join(this.gitdir, "config"), "utf8")
+      .catch(() => "");
+    const storage = /^\s*refstorage\s*=\s*(\S+)/im.exec(config)?.[1];
+    if (storage && storage.toLowerCase() !== "files")
+      return (await this.listRefs(HISTORY_REF_PREFIX)).map(
+        (entry) => entry.sha,
+      );
+    const loose = await fs
+      .readdir(path.join(this.gitdir, HISTORY_REF_PREFIX))
+      .catch(() => []);
+    const packed = (
+      await fs
+        .readFile(path.join(this.gitdir, "packed-refs"), "utf8")
+        .catch(() => "")
+    )
+      .split("\n")
+      .flatMap((line) => {
+        const [sha, ref] = line.split(" ");
+        return sha && ref?.startsWith(HISTORY_REF_PREFIX) ? [sha] : [];
+      });
+    return [...new Set([...loose, ...packed])].filter(isObjectId);
   }
 
   /**
    * Take `commit` and what it reaches from the repository at `repoPath`.
    * Git negotiates against every ref this origin holds, so only what it
-   * lacks travels, as one pack.
+   * lacks travels, as one pack. Where that repository's history ends at a
+   * boundary, Git ends this one's there too (`--update-shallow`), leaving
+   * alone every commit this origin's refs already reach with its parents.
+   * A commit this origin first stored as a snapshot, which arrives now with
+   * its parents, stops being one ({@link cureBoundaries}).
    */
   async receive(input: { repoPath: string; commit: string }): Promise<void> {
     assertObjectId(input.commit);
@@ -291,33 +395,127 @@ export class FsOriginRepo implements OriginRepo {
         name: "git.origin.receive",
         attributes: { "catamorphic.git.origin": "filesystem" },
       },
-      async () => {
-        await nativeGit(
-          this.gitdir,
-          [
-            // Version 2 serves a commit by its id; nothing is repacked
-            // behind the copies that borrow from this origin.
-            "-c",
-            "protocol.version=2",
-            "-c",
-            "gc.auto=0",
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--end-of-options",
-            input.repoPath,
-            input.commit,
-          ],
-          undefined,
-          { timeoutMs: TRANSFER_TIMEOUT_MS },
-        ).catch((error: unknown) => {
-          throw new Error(
-            `Could not copy ${input.commit.slice(0, 12)} into the project's origin: ${gitErrorText(error)}`,
-          );
-        });
+      async (span) => {
+        const cured = await this.cureBoundaries(input).catch(
+          (error: unknown) => {
+            throw new Error(
+              `Could not copy the history of ${input.commit.slice(0, 12)} into the project's origin: ${gitErrorText(error)}`,
+            );
+          },
+        );
+        if (cured > 0) span.setAttribute("catamorphic.git.cured", cured);
+        // Git rewrites the boundary file as it fetches: it takes its turn
+        // with every other write of the file in this process.
+        await withBoundaryFile(path.join(this.gitdir, "shallow"), () =>
+          this.fetchFrom({ repoPath: input.repoPath, ids: [input.commit] }),
+        );
       },
     );
+  }
+
+  /** Fetch `ids` from the repository at `repoPath`, ending history where it does. */
+  private async fetchFrom(input: {
+    repoPath: string;
+    ids: readonly string[];
+  }): Promise<void> {
+    await nativeGit(
+      this.gitdir,
+      [
+        // Version 2 serves a commit by its id; nothing is repacked
+        // behind the copies that borrow from this origin.
+        "-c",
+        "protocol.version=2",
+        "-c",
+        "gc.auto=0",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--update-shallow",
+        "--end-of-options",
+        input.repoPath,
+        ...input.ids,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    ).catch((error: unknown) => {
+      throw new Error(
+        `Could not copy ${input.ids.map((id) => id.slice(0, 12)).join(", ")} into the project's origin: ${gitErrorText(error)}`,
+      );
+    });
+  }
+
+  /**
+   * Make ordinary the commits this origin recorded as snapshots that the
+   * arriving `commit` reaches and the sending repository holds with their
+   * parents (ADR 0371): a pull request's head a reviewing chat stored
+   * before its author's checkpoint arrived, or a `main` that followed a
+   * chat's commit. Each one's parents are fetched first, as their own
+   * range (Git does not send what lies behind a commit this origin says
+   * it holds), and only then is it taken off the boundary: a stop in
+   * between leaves the mark, and the objects already fetched unreferenced
+   * and harmless. Asked only when both repositories end a history
+   * somewhere; the walk costs the sending copy's own commits. Returns how
+   * many were made ordinary.
+   */
+  private async cureBoundaries(input: {
+    repoPath: string;
+    commit: string;
+  }): Promise<number> {
+    const marked = await this.boundary();
+    if (marked.size === 0) return 0;
+    const ends = await readBoundary(
+      boundaryFileBeside(await objectsDirectory(input.repoPath)),
+    );
+    if (ends.size === 0) return 0;
+    const main = await this.resolveRef("refs/heads/main");
+    const whole = await this.mainHistories();
+    const candidates: string[] = [];
+    // `main` itself may be the commit, taken from a chat by the code host;
+    // what it reaches is left out of the walk below.
+    if (main && marked.has(main)) candidates.push(main);
+    const arriving: string[] = [];
+    for await (const line of nativeGitLines({
+      cwd: input.repoPath,
+      args: [
+        "rev-list",
+        "--ignore-missing",
+        input.commit,
+        "--not",
+        ...(main ? [main] : []),
+        ...whole,
+      ],
+    })) {
+      const commit = line.trim();
+      if (marked.has(commit)) arriving.push(commit);
+    }
+    // Oldest first: a deeper one is whole before one that stands on it.
+    candidates.push(...arriving.reverse());
+    // Asked of each commit's own parents: the sender may list one in its
+    // own `shallow` file because it borrowed that line, and hold the
+    // parents all the same. Such a line is dropped there first, so Git
+    // does not send it back as a boundary.
+    const parents = await heldParents({
+      repoPath: input.repoPath,
+      commits: candidates,
+      bases: [...(main && !marked.has(main) ? [main] : []), ...whole],
+    });
+    if (parents.size === 0) return 0;
+    await forgetBoundary({
+      repoPath: input.repoPath,
+      commits: [...parents.keys()],
+    });
+    let cured = 0;
+    const file = path.join(this.gitdir, "shallow");
+    for (const commit of candidates) {
+      const of = parents.get(commit);
+      if (!of) continue;
+      await withBoundaryFile(file, () =>
+        this.fetchFrom({ repoPath: input.repoPath, ids: of }),
+      );
+      if (await removeBoundary({ file, commits: [commit] })) cured++;
+    }
+    return cured;
   }
 
   /**
@@ -346,6 +544,8 @@ export class FsOriginRepo implements OriginRepo {
           await borrowObjects({
             repoPath: input.repoPath,
             objects: path.join(await fs.realpath(this.gitdir), "objects"),
+            commits: [input.commit],
+            whole: () => this.mainHistories(),
           });
           return;
         }
@@ -358,6 +558,7 @@ export class FsOriginRepo implements OriginRepo {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--update-shallow",
             "--end-of-options",
             this.gitdir,
             input.commit,

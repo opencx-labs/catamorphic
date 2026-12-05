@@ -7,7 +7,7 @@ import {
 } from "./git-object-codec.js";
 import { ObjectNotFoundError, ObjectTooLargeError } from "./git-objects.js";
 import { isPersonalFile } from "./personal-files.js";
-import type { ConflictEntry, OriginRepo } from "./types.js";
+import type { CommitInfo, ConflictEntry, OriginRepo } from "./types.js";
 
 /**
  * Object-level reads and writes against a project's origin, with no working
@@ -96,6 +96,9 @@ export class DraftBinaryResolutionError extends Error {
   }
 }
 
+/** How long a process keeps that a commit ends its origin's history. */
+const BOUNDARY_KEPT_MS = 60_000;
+
 /**
  * Immutable objects read from origins, bounded by bytes and evicted least
  * recently used. One per process is plenty; losing it only costs re-reads.
@@ -106,8 +109,32 @@ export class GitObjectCache {
     { type: GitObjectType; data: Uint8Array }
   >();
   private bytes = 0;
+  /**
+   * Whether a commit is where its origin's recorded history ends, and when
+   * that was read. A mark only ever goes, once the commit's parents are
+   * stored with it (ADR 0371): "not where it ends" keeps for good, and
+   * "where it ends" for a minute, so a process that learned a mark another
+   * one took away reads the commit's history again soon after. Until then
+   * it sees less history, never a parent that is not there.
+   */
+  private readonly ends = new Map<string, { value: boolean; at: number }>();
 
   constructor(private readonly maxBytes = 64 * 1024 * 1024) {}
+
+  boundary(key: string): boolean | undefined {
+    const known = this.ends.get(key);
+    if (!known) return undefined;
+    if (known.value && Date.now() - known.at > BOUNDARY_KEPT_MS) {
+      this.ends.delete(key);
+      return undefined;
+    }
+    return known.value;
+  }
+
+  setBoundary(key: string, value: boolean): void {
+    if (this.ends.size >= 100_000) this.ends.clear();
+    this.ends.set(key, { value, at: Date.now() });
+  }
 
   get(key: string): { type: GitObjectType; data: Uint8Array } | undefined {
     const entry = this.entries.get(key);
@@ -261,6 +288,16 @@ export interface TreeDifference {
 }
 
 /**
+ * A commit as its origin recorded it: one recorded as a snapshot (ADR
+ * 0371) has no parents here, whatever its own text names, because they
+ * were never copied. Every walk of a history ends there by itself.
+ */
+export interface RecordedCommit extends ParsedCommit {
+  /** The parents the commit names were not copied. */
+  historyEnds: boolean;
+}
+
+/**
  * For a caller that treats an object the origin does not hold as an answer:
  * null for exactly that, and every other failure of the read thrown.
  */
@@ -325,10 +362,21 @@ export class OriginObjects {
     );
   }
 
-  async commit(oid: string): Promise<ParsedCommit> {
+  async commit(oid: string): Promise<RecordedCommit> {
     const object = await this.read(oid);
     if (object.type !== "commit") throw new Error(`${oid} is not a commit`);
-    return parseCommit(object.data);
+    const parsed = parseCommit(object.data);
+    // A commit with no parents ends its history without being asked.
+    if (parsed.parents.length === 0) return { ...parsed, historyEnds: false };
+    const key = `${this.origin.gitdir}\0${oid}`;
+    let ends = this.cache.boundary(key);
+    if (ends === undefined) {
+      ends = await this.origin.isBoundary(oid);
+      this.cache.setBoundary(key, ends);
+    }
+    return ends
+      ? { ...parsed, parents: [], historyEnds: true }
+      : { ...parsed, historyEnds: false };
   }
 
   async tree(oid: string): Promise<TreeEntry[]> {
@@ -623,7 +671,8 @@ export class OriginObjects {
    * shared history is left, so the cost follows the divergence, not the
    * project's age. The meeting point is a common ancestor that no other
    * common ancestor descends from (the best merge base), chosen by the
-   * commit graph.
+   * commit graph. Histories that end at a boundary before they meet have
+   * no meeting point here (`base: null`): what they share was not copied.
    */
   async compare(
     left: string,
@@ -690,29 +739,32 @@ export class OriginObjects {
     return { base: best[0] ?? null, ahead, behind };
   }
 
-  /** Commits reachable from `tip`, newest first. */
   /**
    * Whether commit `sha` is one of `tips` or reachable from them. Walks
-   * newest first and stops at commits clearly older than `sha` (a day of
-   * clock skew allowed) or after `limit` commits, so a lookup costs the
+   * newest first and stops at commits made clearly before `sha` (committer
+   * time, which a rebase sets anew; a day of clock skew allowed) or after
+   * `limit` commits, so a lookup costs the
    * history since that commit, not the project's age. Anything it cannot
-   * prove reachable answers false: a commit the origin does not hold, or
-   * one that is no commit. A read that fails is thrown, never taken for
-   * "not reachable": the caller would answer that the commit, and every
-   * file read at it, does not exist.
+   * prove reachable answers false: a commit the origin does not hold, one
+   * that is no commit, or one that lies beyond where the recorded history
+   * ends (not known to be reachable). A read that fails is thrown, never
+   * taken for "not reachable": the caller would answer that the commit,
+   * and every file read at it, does not exist.
    */
   async isReachable(input: {
     sha: string;
     tips: readonly string[];
     limit?: number;
   }): Promise<boolean> {
+    // As recorded: a commit where the recorded history ends has no
+    // parents to walk to (ADR 0371).
     const commitOrAbsent = async (sha: string) => {
       const object = await this.read(sha).catch(absentObject);
-      return object?.type === "commit" ? parseCommit(object.data) : null;
+      return object?.type === "commit" ? this.commit(sha) : null;
     };
     const target = await commitOrAbsent(input.sha);
     if (!target) return false;
-    const floor = target.author.timestamp - 86_400;
+    const floor = target.committedAt - 86_400;
     const limit = input.limit ?? 20_000;
     const seen = new Set<string>();
     const queue: Array<{ sha: string; time: number; parents: string[] }> = [];
@@ -723,7 +775,7 @@ export class OriginObjects {
       if (commit)
         queue.push({
           sha,
-          time: commit.author.timestamp,
+          time: commit.committedAt,
           parents: commit.parents,
         });
     };
@@ -739,25 +791,14 @@ export class OriginObjects {
     return false;
   }
 
-  async log(
-    tip: string,
-    maxCount: number,
-  ): Promise<
-    Array<{
-      sha: string;
-      message: string;
-      author: { name: string; email: string };
-      timestamp: number;
-    }>
-  > {
+  /**
+   * Commits reachable from `tip`, newest first. A commit recorded as a
+   * snapshot is the last of its line and says so (`historyEnds`).
+   */
+  async log(tip: string, maxCount: number): Promise<CommitInfo[]> {
     const seen = new Set<string>();
-    const queue: Array<{ sha: string; commit: ParsedCommit }> = [];
-    const out: Array<{
-      sha: string;
-      message: string;
-      author: { name: string; email: string };
-      timestamp: number;
-    }> = [];
+    const queue: Array<{ sha: string; commit: RecordedCommit }> = [];
+    const out: CommitInfo[] = [];
     const enqueue = async (sha: string) => {
       if (seen.has(sha)) return;
       seen.add(sha);
@@ -778,11 +819,52 @@ export class OriginObjects {
           email: next.commit.author.email,
         },
         timestamp: next.commit.author.timestamp,
+        ...(next.commit.historyEnds ? { historyEnds: true } : {}),
       });
       for (const parent of next.commit.parents) await enqueue(parent);
     }
     return out;
   }
+}
+
+/**
+ * Whether `commit` is, or was, the project's published `main` (ADR 0371):
+ * `main` as it is now, a commit `main` stood on while it followed a code
+ * host, or a commit their recorded histories reach. The origin holds much
+ * else that can be read by id (other chats' checkpoints, members' drafts,
+ * the heads of pull requests chats started from); none of it is published,
+ * and none of it answers true here. Reachability ends where the recorded
+ * history does: a commit beyond it is not known to be published.
+ *
+ * Asked of the Git program wherever the origin has it: on this machine's
+ * disk, or in an object store's cache on this machine, which gathers both
+ * commits first. Exact either way. An origin with neither is walked in
+ * this process ({@link OriginObjects.isReachable}), which gives up after
+ * 20,000 commits and does not look behind a commit made more than a day
+ * before the one it seeks; past either it answers "not published", which
+ * refuses a base or a read and never grants one.
+ */
+export async function isPublishedCommit(input: {
+  origin: OriginRepo;
+  commit: string;
+  cache?: GitObjectCache;
+}): Promise<boolean> {
+  const { origin, commit } = input;
+  if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(commit)) return false;
+  const main = await origin.resolveRef("refs/heads/main");
+  if (main === commit || (await origin.wasMain(commit))) return true;
+  const tips = [...(main ? [main] : []), ...(await origin.mainHistories())];
+  if (tips.length === 0) return false;
+  if (origin.isAncestor) {
+    for (const tip of tips)
+      if (await origin.isAncestor({ ancestor: commit, descendant: tip }))
+        return true;
+    return false;
+  }
+  return new OriginObjects(
+    origin,
+    input.cache ?? new GitObjectCache(),
+  ).isReachable({ sha: commit, tips });
 }
 
 /**

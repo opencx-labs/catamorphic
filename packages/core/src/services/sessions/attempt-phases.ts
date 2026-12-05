@@ -23,6 +23,12 @@ export const ATTEMPT_PHASES = [
   "machine.wait",
   /** Another chat's turn was changing the workspace they share (ADRs 0322, 0358). */
   "workspace.wait",
+  /**
+   * Making one cache's copy on the machine before the sandbox that mounts
+   * it (ADR 0372), or waiting for other work making it: one entry per
+   * cache, naming it and what came of it.
+   */
+  "cache.fill",
   /** Making the workspace's sandbox, pulling or building its image included. */
   "sandbox.create",
   /** Starting a sandbox that was stopped. */
@@ -52,8 +58,31 @@ export const ATTEMPT_PHASES = [
 
 export type AttemptPhaseName = (typeof ATTEMPT_PHASES)[number];
 
+/**
+ * What came of making a cache's copy (ADR 0372): `restored` from the host's
+ * store, `filled` by its command, `joined` other work that made it, or,
+ * with none mounted, `failed` or `no-room` on the machine's disk.
+ */
+export const CACHE_FILL_OUTCOMES = [
+  "restored",
+  "filled",
+  "joined",
+  "failed",
+  "no-room",
+] as const;
+
+export type CacheFillOutcome = (typeof CACHE_FILL_OUTCOMES)[number];
+
+/** What a `cache.fill` phase says besides its times. */
+export interface AttemptPhaseFields {
+  /** The cache it made. */
+  cache?: string;
+  /** What came of it, once it ended. */
+  outcome?: CacheFillOutcome;
+}
+
 /** One phase of an attempt, as it is read. */
-export interface AttemptPhase {
+export interface AttemptPhase extends AttemptPhaseFields {
   phase: AttemptPhaseName;
   /** ISO timestamps; `endedAt` is null while the phase runs. */
   startedAt: string;
@@ -64,8 +93,14 @@ export interface AttemptPhase {
 export interface PhaseTimer {
   /** Run `work` as `phase`: recorded when it starts, ended however it ends. */
   run<T>(phase: AttemptPhaseName, work: () => Promise<T>): Promise<T>;
-  /** Start `phase` now. The function it answers with ends it. */
-  start(phase: AttemptPhaseName): Promise<() => Promise<void>>;
+  /**
+   * Start `phase` now, with `fields`. The function it answers with ends it,
+   * adding the fields it is given.
+   */
+  start(args: {
+    phase: AttemptPhaseName;
+    fields?: AttemptPhaseFields;
+  }): Promise<(fields?: AttemptPhaseFields) => Promise<void>>;
 }
 
 /** What preparation that belongs to no attempt is timed with. */
@@ -79,17 +114,19 @@ const STORED = sql<Json>`phases`;
 
 /**
  * `from` (the stored phases by default) with its phases that still run
- * ended at `at`: those named `phase`, or all of them.
+ * ended at `at`, with `fields` added: those named `phase`, or all of them.
  */
 export function phasesEnded(input: {
   at: string;
   phase?: AttemptPhaseName;
+  fields?: AttemptPhaseFields;
   from?: RawBuilder<Json>;
 }): RawBuilder<Json> {
   const runs = input.phase
     ? sql<boolean>`entry.value->>'endedAt' IS NULL AND entry.value->>'phase' = ${input.phase}`
     : sql<boolean>`entry.value->>'endedAt' IS NULL`;
-  return sql<Json>`(SELECT coalesce(jsonb_agg(CASE WHEN ${runs} THEN entry.value || jsonb_build_object('endedAt', ${input.at}::text) ELSE entry.value END ORDER BY entry.position), '[]'::jsonb) FROM jsonb_array_elements(${input.from ?? STORED}) WITH ORDINALITY AS entry(value, position))`;
+  const ending = { ...input.fields, endedAt: input.at };
+  return sql<Json>`(SELECT coalesce(jsonb_agg(CASE WHEN ${runs} THEN entry.value || ${jsonbText(ending)}::jsonb ELSE entry.value END ORDER BY entry.position), '[]'::jsonb) FROM jsonb_array_elements(${input.from ?? STORED}) WITH ORDINALITY AS entry(value, position))`;
 }
 
 /** `from` (the stored phases by default) with `phase` added, started at `at`. */
@@ -98,9 +135,11 @@ export function phasesStarted(input: {
   at: string;
   /** For a phase that ended before it could be recorded. */
   endedAt?: string;
+  fields?: AttemptPhaseFields;
   from?: RawBuilder<Json>;
 }): RawBuilder<Json> {
   const entry = {
+    ...input.fields,
     phase: input.phase,
     startedAt: input.at,
     ...(input.endedAt ? { endedAt: input.endedAt } : {}),
@@ -110,6 +149,10 @@ export function phasesStarted(input: {
 
 function isPhaseName(value: unknown): value is AttemptPhaseName {
   return ATTEMPT_PHASES.some((phase) => phase === value);
+}
+
+function isCacheFillOutcome(value: unknown): value is CacheFillOutcome {
+  return CACHE_FILL_OUTCOMES.some((outcome) => outcome === value);
 }
 
 /**
@@ -127,12 +170,16 @@ export function attemptPhases(input: {
     const phase = "phase" in entry ? entry.phase : undefined;
     const startedAt = "startedAt" in entry ? entry.startedAt : undefined;
     const endedAt = "endedAt" in entry ? entry.endedAt : undefined;
+    const cache = "cache" in entry ? entry.cache : undefined;
+    const outcome = "outcome" in entry ? entry.outcome : undefined;
     if (!isPhaseName(phase) || typeof startedAt !== "string") return [];
     return [
       {
         phase,
         startedAt,
         endedAt: typeof endedAt === "string" ? endedAt : input.completedAt,
+        ...(typeof cache === "string" ? { cache } : {}),
+        ...(isCacheFillOutcome(outcome) ? { outcome } : {}),
       },
     ];
   });
@@ -195,18 +242,34 @@ export class AttemptPhases implements PhaseTimer {
       .catch(unrecorded);
   }
 
-  async start(phase: AttemptPhaseName): Promise<() => Promise<void>> {
+  async start(args: {
+    phase: AttemptPhaseName;
+    fields?: AttemptPhaseFields;
+  }): Promise<(fields?: AttemptPhaseFields) => Promise<void>> {
+    const { phase, fields } = args;
     const { db, attemptId } = this.deps;
     await db
       .updateTable("agent_turn_attempts")
-      .set({ phases: phasesStarted({ phase, at: new Date().toISOString() }) })
+      .set({
+        phases: phasesStarted({
+          phase,
+          at: new Date().toISOString(),
+          ...(fields ? { fields } : {}),
+        }),
+      })
       .where("id", "=", attemptId)
       .execute()
       .catch(unrecorded);
-    return async () => {
+    return async (ending?: AttemptPhaseFields) => {
       await db
         .updateTable("agent_turn_attempts")
-        .set({ phases: phasesEnded({ phase, at: new Date().toISOString() }) })
+        .set({
+          phases: phasesEnded({
+            phase,
+            at: new Date().toISOString(),
+            ...(ending ? { fields: ending } : {}),
+          }),
+        })
         .where("id", "=", attemptId)
         .execute()
         .catch(unrecorded);
@@ -214,7 +277,7 @@ export class AttemptPhases implements PhaseTimer {
   }
 
   async run<T>(phase: AttemptPhaseName, work: () => Promise<T>): Promise<T> {
-    const end = await this.start(phase);
+    const end = await this.start({ phase });
     try {
       return await work();
     } finally {

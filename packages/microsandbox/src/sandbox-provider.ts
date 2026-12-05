@@ -28,6 +28,9 @@ import {
   refusePreparedDeployment,
   refuseSeparateCommands,
   SANDBOX_CAPABILITIES,
+  type SandboxesByLabel,
+  type SandboxLabel,
+  SandboxLabelLedger,
   shellSandboxProcesses,
   signInHomePath,
   VOLUME_KEY_PATTERN,
@@ -201,6 +204,8 @@ export class MicrosandboxSandboxProvider implements SandboxProvider {
       | "stateDirectory"
     >;
   private readonly connections = new Map<string, Sandbox>();
+  /** Its creates in flight and the labels it answered `none` for (ADR 0373). */
+  private readonly labelled = new SandboxLabelLedger();
   private readonly usage: VolumeUsageLog | undefined;
 
   constructor(config?: MicrosandboxProviderConfig) {
@@ -246,6 +251,7 @@ export class MicrosandboxSandboxProvider implements SandboxProvider {
       ...(this.config.containers ? [SANDBOX_CAPABILITIES.containers] : []),
       ...(this.config.imageBuilder ? [SANDBOX_CAPABILITIES.imageBuild] : []),
       ...(this.usage ? [SANDBOX_CAPABILITIES.volumes] : []),
+      SANDBOX_CAPABILITIES.sandboxesByLabel,
     ];
     this.deploymentRuntime = msbStdioRuntimeProvider({
       connect: (sandboxId) => this.connect(sandboxId),
@@ -255,6 +261,37 @@ export class MicrosandboxSandboxProvider implements SandboxProvider {
   }
 
   async createSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
+    // Begun before anything is made, an image pull included (ADR 0373): a
+    // label answered `none` refuses it, and while it runs its labels answer
+    // `creating`.
+    const end = this.labelled.begin({ labels: opts.labels });
+    try {
+      return await this.makeSandbox(opts);
+    } finally {
+      end();
+    }
+  }
+
+  /**
+   * This machine's sandboxes carrying a label, and whether a create with
+   * it runs here (ADR 0373), from the labels each VM was made with: a VM a
+   * dead process left mid-create still says whose it is.
+   */
+  sandboxesByLabel(label: SandboxLabel): Promise<SandboxesByLabel> {
+    return this.labelled.answer({
+      label,
+      find: async ({ key, value }) =>
+        (await everySandbox())
+          .filter(
+            (handle) =>
+              handle.name.startsWith(`${this.config.namePrefix}-`) &&
+              labelOf({ handle, key }) === value,
+          )
+          .map((handle) => handle.name),
+    });
+  }
+
+  private async makeSandbox(opts: CreateSandboxOpts): Promise<SandboxHandle> {
     assertSandboxResources(opts.resources, this.resourceLimits);
     refuseSeparateCommands({
       separateCommands: opts.separateCommands,
@@ -752,6 +789,23 @@ async function booted(sandbox: Sandbox): Promise<Sandbox> {
 type MountConfigure = Parameters<
   ReturnType<typeof Sandbox.builder>["volume"]
 >[1];
+
+/** One label a sandbox was created with. */
+function labelOf(args: {
+  handle: { config(): Record<string, unknown> };
+  key: string;
+}): string | undefined {
+  try {
+    const labels = args.handle.config().labels;
+    const value =
+      typeof labels === "object" && labels !== null
+        ? Reflect.get(labels, args.key)
+        : undefined;
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** The volumes a sandbox was created with, from its labels. */
 function volumeKeysOf(handle: { config(): Record<string, unknown> }): string[] {

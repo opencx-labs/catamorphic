@@ -592,40 +592,34 @@ export interface EnvironmentCacheArchives {
 }
 
 export interface EnvironmentCacheFills {
-  abandoned_generations: Generated<Json>;
+  /**
+   * The Allocation the fill ran under: the chat's, the run's or the machine preparation's whose sandbox needed the copy
+   */
   allocation_id: string | null;
-  attempts: Generated<number>;
   cache_name: string;
   check_sandbox_id: string | null;
-  claimed_until: Timestamp | null;
   commit_sha: string | null;
   created_at: Generated<Timestamp>;
+  declaration_digest: string | null;
   environment_name: string;
   error: string | null;
+  filled_at: Timestamp | null;
   finished_at: Timestamp | null;
   generation: Int8 | null;
   id: Generated<string>;
   last_used_at: Timestamp | null;
   project_id: string;
-  queued_at: Generated<Timestamp>;
   reason: string;
+  reserved_mb: Generated<number>;
   restored_from: string | null;
-  retry_at: Timestamp | null;
+  sandbox_creation_started: Generated<boolean>;
+  sandbox_id: string | null;
   size_bytes: Int8 | null;
   started_at: Timestamp | null;
   status: Generated<string>;
+  swept_at: Timestamp | null;
   tenant_id: string;
-  worker_node_id: string | null;
-}
-
-export interface EnvironmentCacheRequests {
-  cache_name: string;
-  commit_sha: string | null;
-  created_at: Generated<Timestamp>;
-  environment_name: string;
-  fill_ids: Json;
-  idempotency_key: string;
-  project_id: string;
+  worker_node_id: string;
 }
 
 export interface EnvironmentCacheTransfers {
@@ -659,7 +653,9 @@ export interface ExecutionAllocations {
   reserved_memory_mb: Generated<number>;
   reserved_storage_mb: Generated<number>;
   root_workload_id: string;
+  sandbox_creation_attempt: Generated<number>;
   sandbox_creation_started: Generated<boolean>;
+  sandbox_creation_until: Timestamp | null;
   sandbox_provider_id: string | null;
   setup_outcome: Json | null;
   status: Generated<string>;
@@ -1827,7 +1823,6 @@ export interface DB {
   deployment_runtimes: DeploymentRuntimes;
   environment_cache_archives: EnvironmentCacheArchives;
   environment_cache_fills: EnvironmentCacheFills;
-  environment_cache_requests: EnvironmentCacheRequests;
   environment_cache_transfers: EnvironmentCacheTransfers;
   execution_allocations: ExecutionAllocations;
   execution_jobs: ExecutionJobs;

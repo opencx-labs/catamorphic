@@ -128,8 +128,11 @@ brain become replicas. Never add a replica just for capacity.
    control plane that cannot drive it answers `426` with
    `{ "code": "upgrade_required", "serverProtocol", "minimum" }`, and the
    worker logs which side to update and asks again every few minutes. Run
-   workers of the control plane's release: a worker older than sealed
-   operations (protocol 1) is answered `426`. The worker generates an X25519
+   workers of the control plane's release, and upgrade the control plane
+   before its workers: a worker older than sealed operations (protocol 1) is
+   answered `426`. From this release, a worker or a member's This machine
+   that offers a capability the control plane does not know still connects;
+   the control plane uses only the capabilities it knows (ADR 0373). The worker generates an X25519
    key pair when it enrolls and sends only the public key. It stores its
    credential in `/data/worker-credential` and the private key in
    `/data/worker-key` (both owner-only), and refuses to start if
@@ -394,7 +397,7 @@ machines ready is host code, from three pieces (ADR 0360):
   names only a machine that takes its project's work (for the project, one
   of its chat keys, or anyone): any other is refused as an unknown machine.
 - A plan entry with `spare: true` and `for: [{ project }]` is a spare. It
-  takes only that project's chats that have a key, and its cache fills. Work
+  takes only that project's chats that have a key, and its preparations. Work
   hands it to the first such chat as it places it: `for` narrows to that
   key under the machine's lock, so two keys never share a spare, and
   nothing is reset. Plan it for its key from then on.
@@ -415,20 +418,24 @@ const machines = {
 ```
 
 Size `spares` by how many new chats can start within one preparation (the
-image build plus the fills). A spare is a running machine that does no
+image build plus the caches' fills). A spare is a running machine that does no
 work, and it counts toward `max`. A machine is prepared for an Environment
 only while the caches it holds were not evicted; Work makes a sandbox of the
 image again every 8 hours, so the machine's own cleanup keeps it.
 
 ### A shared cache store
 
-By default each machine fills its own copy of an Environment's caches.
+By default each machine fills its own copy of an Environment's caches, as
+the first work that needs them there is prepared.
 Pass `hooks.cacheStore` to share them (ADR 0360). A store has two
 functions over a stream of bytes, `save({ key, archive })` and
 `restore({ key })`, keyed by project, Environment, cache and the revision
 of `main` a trusted fill ran at. After a fill publishes a cache on a machine,
-Work saves its archive; a machine that lacks the cache restores it before
-it runs the fill command. Work records each archive's digest when it saves
+a later pass saves its archive, off the chat's path; a machine that lacks
+the cache restores the newest archive, and one whose copy is made again
+restores the live revision's, before it runs the fill command, each only
+when that archive was filled from the same declaration of the cache within
+the last day (a restored copy keeps that fill's age). Work records each archive's digest when it saves
 and accepts a restore only when the bytes that arrive are those, then runs
 the size and secret checks a filled cache passes. Otherwise the machine
 fills, as with no store. Only a trusted fill's cache is ever saved.
@@ -506,10 +513,16 @@ fresh one with an empty disk at any time.
 
 1. Provision the same version with its own `WORK_DATA_DIR`. It may be empty
    and need not persist: it holds only session checkouts, sandboxes, and this
-   replica's cache of large histories (`projects/.origins`, ADR 0356), which
-   Postgres refills. Size its disk for the largest attached repository's
-   history plus its chats' files; a history is downloaded again, from
-   Postgres, the first time an empty replica needs it. Delete `projects` as a whole or not at all: chats' copies borrow
+   replica's cache of what its origins hold as packs (`projects/.origins`,
+   ADR 0356), which Postgres refills. An attached repository is stored as
+   one snapshot of each commit the server followed or a chat started from,
+   never its history (ADR 0371), so size the disk for the files of one
+   commit of the largest repository plus its chats' files; a snapshot is
+   downloaded again, from Postgres, the first time an empty replica needs
+   it for a chat; the project's program (`.work/`) is read without it. Postgres holds the same: budget one commit's files per attached
+   repository, plus what changes with each merge to its default branch. A
+   project attached before this version still holds its whole history
+   until the repository is attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow
    from the cache beside them. Never
    share one data directory between two running replicas: a replica removes
    the sandboxes it finds there when it starts.
@@ -820,10 +833,19 @@ outside the workspace and volumes is gone.
 
 Inspect `GET /_work/operator/machines` for budget, usage, and
 `acceptingWork`; `GET /_work/operator/machines/:id/workspaces` identifies
-retained allocations. Missing heartbeat or a cleanup error never frees capacity.
-An ambiguous sandbox creation stays reserved too. Inspect the backend for the
-`allocationId` label, stop and remove any matching sandbox, then use the
-loopback-only `POST /_work/operator/machines/:id/workspaces/:allocationId/confirm-destroyed`
+retained allocations, each with the room a cache fill running for it holds
+(`cacheFillStorageMb`). Missing heartbeat or a cleanup error never frees capacity.
+A sandbox creation whose answer was lost (its control plane stopped mid-create,
+or the create failed) is resolved by asking the machine (ADR 0373): cleanup
+destroys the sandboxes it names by the `allocationId` label and then frees the
+room, waits while a create for it still runs there (an image build), and frees
+the room once the machine says it holds none, after which that machine refuses
+any create for it still on its way. A chat whose create failed creates again the
+same way. Container, microsandbox and local-process machines of this release
+answer; a machine that cannot (an older worker) keeps the room reserved. For
+one of those, inspect the backend for the `allocationId` label, stop and remove
+any matching sandbox, then use the loopback-only
+`POST /_work/operator/machines/:id/workspaces/:allocationId/confirm-destroyed`
 with `{ "confirmedDestroyed": true }` only after verifying physical cleanup.
 The allocation must first be retired by closing/archiving/moving its session or
 terminating its workflow. This is operator recovery, not a way to oversubscribe.
@@ -856,7 +878,7 @@ server whose own sandboxes are containers or microVMs. A server that runs its
 work as local processes (a single stock server's default) keeps only the
 critical floor by default: its chats share one disk with its database and its
 people's files, and holding them back would free nothing. A machine whose
-free space is under its floor takes no new workspace or cache fill: the work
+free space is under its floor takes no new workspace: the work
 waits as it does for CPU or memory, and the refusal says what the machine has
 free and keeps, and that freeing space on it is what helps. The machines plan
 sees each machine's latest report, with `disk.low` set while it is under its
@@ -865,7 +887,12 @@ lets a machine short of disk go once it holds no work, and a machine with room
 takes its place. Workflow runs start down to the lower critical
 floor (by default 1%, at most 1 GiB), so a server whose chats stopped still
 runs the workflows that free or replace machines, and nothing starts into a
-truly full disk. A cache fill reserves its cache's size. A stock server's
+truly full disk. A cache fill holds its cache's size on its machine while
+it runs, and admission counts it against the machine's disk budget, under
+the same lock: it starts only while its reservations fit the budget and
+the machine's latest reported free space less that size stays above the
+floor, as for any workspace, and the work it was made for starts without
+the cache otherwise. A stock server's
 database usually shares the measured filesystem: its growth counts too. An Environment's `storageMb` is reserved like memory, within
 the disk less its floor, and admitted only while free space less it stays
 above the floor; it is enforced only by microsandbox. A report the server
@@ -1074,7 +1101,12 @@ caches (ADR 0208):
   The image's Git must be 2.31 or newer, which reads the token from the
   command's environment. A sandbox that cannot fetch (an older Git, a
   gateway it does not reach) gets its base uploaded instead when the
-  Environment names no command, and the server's log says why. The upload
+  Environment names no command, and the server's log says why ("A sandbox
+  could not fetch its base from the gateway; uploading it instead"). The
+  gateway's address is the server's public address (`WORK_PUBLIC_URL`, else
+  `http://127.0.0.1:` and `PORT`): one sandboxes cannot reach, or one that
+  names a port the server does not listen on, sends every base by upload,
+  and the chats still start. Look for that line after changing either. The upload
   is a pack the server writes to its temp folder and sends in parts of
   4 MiB, reading one part at a time, so it needs disk for the pack and no
   memory to speak of. A cache fill's sandbox gets its revision the same
@@ -1271,44 +1303,50 @@ caches (ADR 0208):
   writes (ADR 0334): `"caches": { "pnpm": { "path":
   "~/.cache/work/pnpm-store", "sizeMb": 16384, "fill": { "command": "pnpm
   fetch --store-dir ~/.cache/work/pnpm-store", "timeoutMinutes": 30 } } }`.
-  A fill runs at the revision of `main` that last went live (`applied`
-  after the deploy gate), with that revision's cache command, path, size and
-  setup network and secrets, in a fresh sandbox of the Environment's image
-  holding that revision alone, with no grant, in an Allocation of its own on
-  that machine, which reserves `sizeMb` of its disk (ADR 0336). The sandbox
-  fetches that revision from the Work server with Git, as a chat's workspace
-  does and with the Environment's own `checkout` command, so a cache is
-  filled against the files the Environment's chats see: a fill command that
-  reads a file outside a sparse cone needs the cone to include it. The
-  sandbox is made on the Environment's network, and reaches the hosts in
-  `setup.network.allow` only while the fill command runs (ADR 0366). A host
-  that serves its sandboxes no gateway uploads the revision in parts
-  instead. A fill that ends, however it ends, gives its room on the machine
-  back. Work
-  publishes the new
-  generation only when the fill exited 0, stayed within `sizeMb` (10 GiB by
-  default) and holds none of its setup secrets' values, both checked once
-  the fill's sandbox is gone from a fresh helper that mounts the generation
-  read only and has no network and no setup (Work's own sandbox), so a
-  sandbox sees the old cache or the new one; a failed or refused fill's
-  generation is emptied, and a helper a stopped replica left is removed on
-  the next pass. The secret check catches a trusted fill command's
-  accidents, not a hostile command. A workflow with `caches:write` asks for one with
-  `host["catamorphic.environments"].fillCache({ environment, cache,
-  commit?, machine?, idempotencyKey })`, on a schedule; it cannot name a
-  command, nor any revision but one that went live (a deploy workflow runs
-  before its own revision does, so it cannot fill from it). It fills
-  `machine` when one is named, else every machine holding a copy or being
-  prepared for the Environment. A machine kept for one chat key takes its
-  project's fills. With a [shared cache store](#a-shared-cache-store), a
-  fill restores what a trusted fill of that revision saved instead of
-  running the command, and a first use restores the newest archive.
-  Copies live on each machine as Docker volumes, one per generation. A
-  machine with no copy, or one that lost it, mounts none (setup installs
-  from the network as before) and Work queues a fill for it; one fill per
-  cache and machine runs at a time, and each mount retires the generations
-  that are neither published nor being filled. A setup that may mount (a
-  sandbox with its own Docker) can lay a writable overlay over a cache, so a
+  A machine's copy is made while the machine is prepared for the first
+  chat or workflow run that needs it, before that work's sandbox, under its
+  Allocation (ADR 0372): restored from a [shared cache
+  store](#a-shared-cache-store) where it holds that cache, else filled by
+  the cache's command at the revision of `main` that last went live
+  (`applied` after the deploy gate), with that revision's cache command,
+  path, size, image and setup network and secrets, in a short-lived sandbox
+  holding that revision alone, with no grant, within the work's resource
+  limits. The work's own code never runs there and never writes a cache.
+  Only a machine that takes the project's own work (for the project, one
+  of its chat keys, or anyone) fills; a machine kept for a member restores
+  from the store at most, and nothing it holds is saved.
+  The sandbox fetches that revision from the Work server with Git, as a
+  chat's workspace does and with the Environment's own `checkout` command,
+  so a cache is filled against the files the Environment's chats see: a
+  fill command that reads a file outside a sparse cone needs the cone to
+  include it. The sandbox is made on the Environment's network, and reaches
+  the hosts in `setup.network.allow` only while the fill command runs (ADR
+  0366); the work's own sandbox is made only after it is gone. A host that
+  serves its sandboxes no gateway uploads the revision in parts instead.
+  Work publishes the new generation only when the fill exited 0, stayed
+  within `sizeMb` (10 GiB by default) and holds none of its setup secrets'
+  values, both checked once the fill's sandbox is gone from a fresh helper
+  that mounts the generation read only and has no network and no setup
+  (Work's own sandbox), so a sandbox sees the old cache or the new one; a
+  failed or refused fill's generation is emptied, and a sandbox or helper a
+  stopped replica left is removed on the next pass. The secret check
+  catches a trusted fill command's accidents, not a hostile command. Other
+  work on the machine that needs the same cache meanwhile waits for it and
+  mounts it. A fill that fails, runs past its `timeoutMinutes`, or finds the
+  machine's free disk less `sizeMb` under its floor (ADR 0336) leaves the
+  work to start without the cache: setup installs from the network, and
+  the attempt (its `cache.fill` phase) and the agent say why. After a
+  failure, chats and runs on that machine try that revision again only
+  after 30 minutes. A copy behind the live revision is used as it is; it is
+  made again when the cache's command, path or size, the image or the
+  checkout changed, or once it is a day old. A machine preparation makes
+  every copy behind the live revision again, and is how an operator or a
+  workflow with `caches:write` asks for a machine's copies now
+  (`host["catamorphic.environments"].prepareMachine({ environment, machine
+  })`); nothing else asks for a fill. Copies live on each machine as Docker
+  volumes, one per generation, and each mount retires the generations that
+  are neither published nor being filled. A setup that may mount (a sandbox
+  with its own Docker) can lay a writable overlay over a cache, so a
   changed lockfile fetches only what is new (the review pack does). Each copy holds `.work-cache.json` (the commit of `main`
   that filled it and when), and a new workspace's agent is told the same.
   A copy no sandbox mounted for `WORK_VOLUME_RETENTION_DAYS` is evicted,

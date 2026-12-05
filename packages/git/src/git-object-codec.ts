@@ -53,6 +53,11 @@ export interface ParsedCommit {
   tree: string;
   parents: string[];
   author: { name: string; email: string; timestamp: number };
+  /**
+   * When the commit was made, from its committer line: a rebase or an
+   * amend sets it anew, where the author's date is kept.
+   */
+  committedAt: number;
   message: string;
 }
 
@@ -74,14 +79,20 @@ export function parseCommit(data: Uint8Array): ParsedCommit {
 
   // `author Name <email> <unix-ts> <tz>`
   const authorMatch = authorLine?.match(/^author (.*) <(.*)> (\d+) [+-]\d{4}$/);
+  const committerMatch = header
+    .split("\n")
+    .find((line) => line.startsWith("committer "))
+    ?.match(/ (\d+) [+-]\d{4}$/);
+  const authored = authorMatch ? Number(authorMatch[3]) : 0;
   return {
     tree: treeLine?.slice(5).trim() ?? "",
     parents,
     author: {
       name: authorMatch?.[1] ?? "",
       email: authorMatch?.[2] ?? "",
-      timestamp: authorMatch ? Number(authorMatch[3]) : 0,
+      timestamp: authored,
     },
+    committedAt: committerMatch ? Number(committerMatch[1]) : authored,
     message,
   };
 }

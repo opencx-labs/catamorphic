@@ -93,11 +93,17 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/42/head",
       pin,
+      history: "whole",
     });
     expect(fetched.commit).toBe(head);
 
     const args = { tenantId: TENANT, projectId: PROJECT, sessionId: "s1" };
-    await manager.setSessionBase({ ...args, pin, commit: head });
+    await manager.setSessionBase({
+      ...args,
+      pin,
+      commit: head,
+      history: "whole",
+    });
     const copy = await manager.openSession(args);
     const checkpoint = await copy.resolveRef("HEAD");
     expect(checkpoint).not.toBe(head);
@@ -139,12 +145,25 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/42/head",
       pin,
+      history: "whole",
     });
     expect(refetched.commit).toBe(next);
     expect(
       await mirrorChangedFiles({ mirrorPath, from: head, to: next }),
     ).toEqual({ files: ["app.ts", "new.ts"], total: 2 });
-    await manager.setSessionBase({ ...args, pin, commit: next });
+    // A commit the mirror does not hold: not known, never "no difference".
+    expect(
+      await mirrorChangedFiles({ mirrorPath, from: "1".repeat(40), to: next }),
+    ).toBeNull();
+    expect(
+      await mirrorChangedFiles({ mirrorPath, from: next, to: next }),
+    ).toEqual({ files: [], total: 0 });
+    await manager.setSessionBase({
+      ...args,
+      pin,
+      commit: next,
+      history: "whole",
+    });
     const reset = await manager.openSession(args);
     expect(await reset.readFile("app.ts")).toBe("three\n");
     await reset.dispose();
@@ -177,8 +196,14 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/7/head",
       pin,
+      history: "whole",
     });
-    await manager.setSessionBase({ ...args, pin, commit: first });
+    await manager.setSessionBase({
+      ...args,
+      pin,
+      commit: first,
+      history: "whole",
+    });
     const copy = await manager.openSession(args);
     await copy.writeFile("notes.md", "review notes\n");
     await copy.dispose();
@@ -196,6 +221,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/7/head",
       pin,
+      history: "whole",
     });
     const rebased = await manager.moveSessionBase({
       ...args,
@@ -204,6 +230,7 @@ describe("workspace refs (ADR 0178)", () => {
       to: second,
       update: "rebase",
       author: { name: "Work", email: "system@work.software" },
+      history: "whole",
     });
     // No commit of the agent's: its HEAD is the new base, its file kept.
     expect(rebased).toEqual({ status: "moved", head: second });
@@ -226,6 +253,7 @@ describe("workspace refs (ADR 0178)", () => {
       url: upstream,
       ref: "refs/pull/7/head",
       pin,
+      history: "whole",
     });
     const before = await manager.openSession(args);
     const headBefore = await before.resolveRef("HEAD");
@@ -237,6 +265,7 @@ describe("workspace refs (ADR 0178)", () => {
       to: third,
       update: "rebase",
       author: { name: "Work", email: "system@work.software" },
+      history: "whole",
     });
     // The agent's uncommitted edit conflicts: nothing moved, nothing lost.
     expect(conflict).toEqual({
