@@ -1681,7 +1681,7 @@ kbd {
   /* One sweep from the chat across its tabs: each stretch starts as the
      one before it finishes (the chat's and its first tab's together),
      the wait capped so a tab joining a long group still draws soon. */
-  animation: tab-group-eyebrow-in 130ms linear
+  animation: tab-group-eyebrow-in 130ms var(--ease-standard)
     calc(clamp(0, var(--tab-group-place, 0) - 1, 3) * 110ms) backwards;
 }
 .tab-group-eyebrow[data-tab-group-active] {
