@@ -730,6 +730,7 @@ const logs=()=>[...document.querySelectorAll('[role="log"]')].map(el=>el.textCon
     serial++;
     const prefix = `E2E result ${serial}: `;
     const prompt = `E2E workspace tool ${JSON.stringify({ name, input, serial })}`;
+    const started = performance.now();
     // The call before has ended: this one is a turn of its own (ADR 0240).
     // The stop button alone does not say so; sent into a turn that still
     // runs, the call is steered into it and never made.
@@ -744,6 +745,15 @@ const logs=()=>[...document.querySelectorAll('[role="log"]')].map(el=>el.textCon
       `(()=>{${helpers};const text=logs();const start=text.lastIndexOf(${JSON.stringify(prefix)});return start<0?false:text.slice(start+${prefix.length}).split('E2E end')[0];})()`,
       { label: `${name} result`, explain: callState },
     );
+    // A call takes about a second; a slow one says so, so a run that ran
+    // out of time shows where it went.
+    const elapsed = Math.round(performance.now() - started);
+    if (elapsed >= 3_000)
+      console.info(
+        `[page-dialogs] call ${serial} (${name}) took`,
+        elapsed,
+        "ms",
+      );
     return JSON.parse(result);
   };
 
@@ -756,6 +766,10 @@ const logs=()=>[...document.querySelectorAll('[role="log"]')].map(el=>el.textCon
     });
   };
 
+  // About eighteen agent turns in a row: 17 to 29 s on macOS CI, but a
+  // slow runner ran out of the default 120 s at the last call, none of
+  // them past its own 15 s. A call that hangs still fails at 15 s with
+  // what it saw; this budget only has to cover a slow machine.
   it("an agent reads the page's dialog and answers as a person would, but a sign-in is the person's", async () => {
     await openChat();
     const { key } = await tool("open_browser", { url: `${origin}/dialogs` });
@@ -915,7 +929,7 @@ const logs=()=>[...document.querySelectorAll('[role="log"]')].map(el=>el.textCon
         url: `${origin}/plain?from=agent`,
       }),
     ).toMatchObject({ ok: true });
-  });
+  }, 240_000);
 
   it("a chat's page closes back to its chip still loaded; removing it from the chat asks the page", async () => {
     const { key } = await tool("open_browser", { url: `${origin}/unload` });
