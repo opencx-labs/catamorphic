@@ -893,9 +893,13 @@ strength the app selects its own text. A project whose accent was white showed
 no selection at all on white pages such as Gmail, though the text was selected
 and copied. A black accent did the same on black pages. A page can be white or
 black whatever the theme, so pages now get the accent's hue with its lightness
-held between 0.5 and 0.65 (OKLCH), which shows on both. The presets' accents
-already lie near that band and look as before. The app's own selection keeps
-the accent as it is, since the app knows its own background.
+held between 0.5 and 0.65 (OKLCH), which shows on both. The accents of Dark,
+Light, Paper, Midnight, Catppuccin Latte and Rosé Pine Dawn already lie in or
+near that band and look as before. The pastel accents of Catppuccin Frappé,
+Macchiato and Mocha, Nord and Rosé Pine (lightness 0.77 to 0.84) darken: their
+selection now shows on white pages, where it was nearly invisible, and is a
+little quieter on black ones. The app's own selection keeps the accent as it
+is, since the app knows its own background.
 
 ### 2026-12-01: A reset password updates its login; a passkey sheet follows Touch ID
 

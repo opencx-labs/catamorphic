@@ -5,8 +5,9 @@ import type { ResolvedTheme } from "./desktop-api.js";
  * kept between 0.5 and 0.65 (OKLCH). A page may be white or black whatever
  * the theme, so an accent that suits the app can vanish on a page: a white
  * accent tints nothing on white (Gmail), a black one nothing on black.
- * Within that band a tint shows on both; the presets' accents already lie
- * near it and keep their color.
+ * Within that band a tint shows on both. Most presets' accents already lie
+ * in or near it and keep their color; the pastel ones (Catppuccin Frappé,
+ * Macchiato and Mocha, Nord, Rosé Pine) darken, which shows on white pages.
  */
 const pageAccent = (color: string, alpha?: number) =>
   `oklch(from ${color} clamp(0.5, l, 0.65) c h${
