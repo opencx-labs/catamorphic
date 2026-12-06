@@ -933,19 +933,12 @@ export class CacheFillsService {
     timeoutMs: number;
   }): Promise<FillResult> {
     const { plan } = args;
-    const { allocation } = plan;
     // The work gave its Allocation back, or its machine lost its lease:
     // the fill's command stops then, not when its next step begins.
     const held = new AbortController();
     const signal = AbortSignal.any([args.signal, held.signal]);
     const checking = setInterval(() => {
-      void requireActiveAllocation({
-        db: this.deps.db,
-        allocation,
-        ...(plan.workerLeaseToken
-          ? { workerLeaseToken: plan.workerLeaseToken }
-          : {}),
-      }).catch((error: unknown) => held.abort(error));
+      void this.requireHeld(plan).catch((error: unknown) => held.abort(error));
     }, this.deps.allocationCheckMs ?? ALLOCATION_CHECK_MS);
     checking.unref?.();
     try {
@@ -953,6 +946,20 @@ export class CacheFillsService {
     } finally {
       clearInterval(checking);
     }
+  }
+
+  /**
+   * Proves the fill's work still holds its Allocation, and its machine its
+   * lease; throws once either is gone.
+   */
+  private requireHeld(plan: FillPlan): Promise<unknown> {
+    return requireActiveAllocation({
+      db: this.deps.db,
+      allocation: plan.allocation,
+      ...(plan.workerLeaseToken
+        ? { workerLeaseToken: plan.workerLeaseToken }
+        : {}),
+    });
   }
 
   /** {@link fill}, its signal including the Allocation's own checks. */
@@ -1039,7 +1046,16 @@ export class CacheFillsService {
             outcome: outcome.restoredFrom !== undefined ? "restored" : "filled",
           };
         } catch (error) {
-          const stopped = signal.aborted;
+          // Its work ended, or its machine lost its lease, whichever check
+          // saw it first: the one while it runs aborts the signal, a step's
+          // own throws. Either way it was stopped, no failure of its own,
+          // and the next work tries again at once (ADR 0372).
+          const stopped =
+            signal.aborted ||
+            (await this.requireHeld(plan).then(
+              () => false,
+              () => true,
+            ));
           const said = error instanceof Error ? error.message : String(error);
           // A fill that found no room says so (ADR 0336).
           const message = stopped
