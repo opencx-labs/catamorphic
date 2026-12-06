@@ -502,6 +502,7 @@ screen, or under reduced motion.
 | Bubble strip fold (the chats' `width` from their own size, capped by `calc-size`, never a `max-width`; the rail's gap and padding; its slide between resting spots) | 250ms | itself: one motion both ways, reversing from where it is (the slide shortened as CSS shortens the reversed transitions, so both land together); folded beside a leaving chat, however it leaves, it runs with that chat's exit |
 | `tab-in` / `tab-out` | 200ms / 180ms | each other (exit snappier) |
 | `.workspace-tab-close` transition (a strip tab's close button showing on hover or keyboard focus: opacity and scale 0.8 to 1, over the label's end; the title's end fades under it through `--tab-title-end`) | 150ms | itself: one transition both ways, so a pointer crossing the strip turns each back from where it is; nothing beside it moves |
+| `tab-group-eyebrow-in` (a chat's tab group line: each tab's stretch draws in from its start by `clip-path` once the tab has arrived, after the stretch before it, waiting at most 330ms) and `.tab-group-eyebrow` / `.tab-group-chevron` transitions (the line's ends gliding as tabs come and go; its colour, and its group's focus, fading on the line and the fold chevrons) | 130ms draw; 200ms glide and fade | the draw: none (a stretch leaves with its tab's `tab-out`); the transitions: themselves, reversing from where they are |
 | `.sidebar-tab-slot` transition (a sidebar tab's place growing in or shrinking out of its strip: a tab of `when.session` sections beside a chat; `@starting-style` for arrival) | 200ms | itself: one transition both ways on one element, so a quick change back reverses from where it is; at no width the place gives back its flex gap |
 | `.sidebar-strip` transition (a sidebar's tab strip opening as a second tab arrives, folding as the count drops to one; never for the sidebar's own opening) | 200ms | itself, reversing the same way; the panel below follows its height |
 | Menu rows changing while it is open (a microphone plugged in or out; `useMenuListMotion` in `components/menu.tsx`: rows glide and arrive by `useListMotion`, the panel's height follows by Web Animations, a changed detail such as "Default" fades in) | 200ms; the detail 160ms | each other, on one curve: the panel grows or shrinks with its rows, reversing from where it is drawn; opening a menu or another submenu moves nothing |
@@ -4380,3 +4381,16 @@ and run the latest (`useLatestHandlers`, or `quiet` around the component),
 and nothing it must call while it renders; what is built for a moment (a
 menu, a signal's mark) is built then. Nothing looks or moves differently.
 Measurements are in [Performance](docs/performance.md).
+
+### 2026-12-02: Each tab group wears its own colour
+
+Every chat's tab group drew the same line: gray behind, the accent in front,
+so two groups side by side ran together and nothing said where one ended.
+Each group now wears a colour of its own (`lib/tab-group-colors.ts`): the
+colour the agent gave the chat's icon, or a hue kept for that chat, never one
+another group in the strip already wears while colours go round. The line
+and the fold chevrons after its last tab wear it, full while the group holds
+the tab in front and quieter behind, never gone. A tab's stretch of the line
+draws in once the tab has arrived, so an unfolded group's line sweeps from
+the chat across its tabs; its ends glide as tabs come and go, and a change of
+colour or focus fades. With reduced motion the line is simply there.
