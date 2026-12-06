@@ -415,6 +415,8 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
   const trustedness = (machine: string) => !untrusted.has(machine);
   const admission = { check: trustedness };
   let fills: CacheFillsService;
+  /** What {@link fills} was made with, for one that differs in a test. */
+  let fillDeps: ConstructorParameters<typeof CacheFillsService>[0];
   let environments: ExecutionEnvironmentsService;
   const allocations = () => new ExecutionAllocationsService(db!);
 
@@ -562,7 +564,7 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
         return { kind: "placed", binding };
       },
     });
-    fills = new CacheFillsService({
+    fillDeps = {
       db,
       projectManager,
       projectEnvironments,
@@ -580,7 +582,8 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
       machineAdmits: ({ machine }) => admission.check(machine),
       claimSeconds: 2,
       allocationCheckMs: 50,
-    });
+    };
+    fills = new CacheFillsService(fillDeps);
   }, 120_000);
 
   beforeEach(async () => {
@@ -1160,7 +1163,7 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
     ]);
   });
 
-  it("stops a fill whose Allocation was released, publishing nothing", async () => {
+  it("stops a fill whose Allocation its next step finds released, publishing nothing, which is no failure of its own", async () => {
     const { lease, fake } = await addMachine("h");
     const allocation = await admitted(lease.id);
     fake.behavior.duringFill = async () => {
@@ -1170,18 +1173,33 @@ describeIf("Environment caches (ADRs 0334, 0372)", () => {
         reason: "retired",
       });
     };
-    const prepared = await fills.prepareCaches({ allocation, reason: "chat" });
-    expect(prepared[0]).toMatchObject({
-      outcome: "failed",
-      error: expect.stringContaining("no longer active"),
+    // No check runs while this fill does, so its next step is what finds
+    // the release. One that ran first ends it the same way (below, "stops
+    // a fill's command once the work gives its Allocation back").
+    const stepsOnly = new CacheFillsService({
+      ...fillDeps,
+      allocationCheckMs: 60 * 60_000,
     });
-    expect((await rowsOf(lease.id))[0]?.status).toBe("failed");
+    const prepared = await stepsOnly.prepareCaches({
+      allocation,
+      reason: "chat",
+    });
+    expect(prepared).toEqual([
+      { cache: "pnpm", outcome: "failed", error: CACHE_FILL_STOPPED },
+    ]);
+    expect((await rowsOf(lease.id))[0]).toMatchObject({
+      status: "failed",
+      error: CACHE_FILL_STOPPED,
+    });
     const fillSandbox = fake.created.find(
       (entry) => entry.opts.labels?.purpose === "cache-fill",
     );
     expect(fake.destroyed).toContain(fillSandbox?.id);
     // Nothing was checked or published.
     expect(fake.created.some((entry) => entry.opts.internal)).toBe(false);
+    // Not counted against the cache: the next work there tries at once.
+    fake.behavior.duringFill = async () => {};
+    expect(outcomes((await workspace(lease.id)).prepared)).toEqual(["filled"]);
   });
 
   it("ends a fill an earlier holder left running, removes its sandbox and retires its generation", async () => {
