@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
-import type {
-  ObjectStore,
-  OriginCompactionReport,
+import {
+  type ObjectStore,
+  type OriginCompactionReport,
+  PreconditionFailedError,
 } from "@catamorphic/server-sdk";
 import Fastify from "fastify";
 import { describe, expect, it } from "vitest";
@@ -39,6 +40,40 @@ function memoryStore(refuse = false): ObjectStore & {
     entries: async () => [],
     delete: async (key) => {
       check();
+      keys.delete(key);
+    },
+    deleteIfOlder: async () => false,
+    deletePrefix: async () => {},
+  };
+}
+
+/**
+ * A records store that honors conditional writes and lets each read wait
+ * a turn, as two boots at once would read the same absent record.
+ */
+function conditionalStore(): ObjectStore {
+  const keys = new Map<string, { data: Uint8Array; etag: string }>();
+  let versions = 0;
+  return {
+    get: async (key) => {
+      // Read now, answered a turn later: both boots read the same state.
+      const read = keys.get(key) ?? null;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return read;
+    },
+    has: async (key) => keys.has(key),
+    put: async (key, data, opts) => {
+      const current = keys.get(key);
+      if (opts?.ifNoneMatch === "*" && current)
+        throw new PreconditionFailedError(key);
+      if (opts?.ifMatch !== undefined && current?.etag !== opts.ifMatch)
+        throw new PreconditionFailedError(key);
+      keys.set(key, { data, etag: `v${++versions}` });
+    },
+    list: async (prefix) =>
+      [...keys.keys()].filter((key) => key.startsWith(prefix)),
+    entries: async () => [],
+    delete: async (key) => {
       keys.delete(key);
     },
     deleteIfOlder: async () => false,
@@ -203,5 +238,25 @@ describe("the store for origins' Git bytes", () => {
     await expect(boot(memoryStore())).rejects.toThrow(
       "not the one this deployment keeps them in",
     );
+  });
+
+  it("lets one of two first boots with different buckets win, and refuses the other", async () => {
+    const postgres = conditionalStore();
+    const boot = (originBytes: ObjectStore) =>
+      originBytesStore({
+        config: {},
+        hooks: { originBytes },
+        objectStore: postgres,
+      });
+    const results = await Promise.allSettled([
+      boot(memoryStore()),
+      boot(memoryStore()),
+    ]);
+    expect(
+      results.filter((result) => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      results.filter((result) => result.status === "rejected"),
+    ).toHaveLength(1);
   });
 });

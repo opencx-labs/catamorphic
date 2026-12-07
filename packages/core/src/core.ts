@@ -1295,6 +1295,17 @@ export class CatamorphicCore {
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
+      openSessions: async ({ sessionIds }) =>
+        new Set(
+          (
+            await this.db
+              .selectFrom("agent_sessions")
+              .select("id")
+              .where("id", "in", [...sessionIds])
+              .where("status", "<>", "closed")
+              .execute()
+          ).map((row) => row.id),
+        ),
     });
     this.deployment = new DeploymentService(
       this.projectManager,

@@ -93,48 +93,65 @@ export async function checkBytesStore(input: {
   records: ObjectStore;
   bytes: ObjectStore | undefined;
 }): Promise<void> {
-  const stored = await input.records.get(BYTES_RECORD);
-  const record = stored
-    ? BytesRecord.parse(JSON.parse(new TextDecoder().decode(stored.data)))
-    : null;
-  const write = (value: z.infer<typeof BytesRecord>) =>
-    input.records.put(
-      BYTES_RECORD,
-      new TextEncoder().encode(JSON.stringify(value)),
-    );
-  if (!input.bytes) {
-    if (record?.store === "own")
-      throw new Error(
-        "This deployment keeps its projects' Git bytes in a store of their own (WORK_ORIGIN_BUCKET or the originBytes hook), and this replica has none: configure it as on the other replicas",
-      );
-    if (!record) await write({ store: "postgres" });
-    return;
+  // The record is written only on what was read (it was absent, or it
+  // still said Postgres): a replica that lost the race to another reads
+  // the winner's record and is checked against it.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stored = await input.records.get(BYTES_RECORD);
+    const record = stored
+      ? BytesRecord.parse(JSON.parse(new TextDecoder().decode(stored.data)))
+      : null;
+    const write = (value: z.infer<typeof BytesRecord>) =>
+      input.records
+        .put(
+          BYTES_RECORD,
+          new TextEncoder().encode(JSON.stringify(value)),
+          stored ? { ifMatch: stored.etag } : { ifNoneMatch: "*" },
+        )
+        .then(
+          () => true,
+          (error: unknown) => {
+            if (error instanceof PreconditionFailedError) return false;
+            throw error;
+          },
+        );
+    if (!input.bytes) {
+      if (record?.store === "own")
+        throw new Error(
+          "This deployment keeps its projects' Git bytes in a store of their own (WORK_ORIGIN_BUCKET or the originBytes hook), and this replica has none: configure it as on the other replicas",
+        );
+      if (record || (await write({ store: "postgres" }))) return;
+      continue;
+    }
+    const marked = await input.bytes.get(BYTES_MARKER);
+    const marker = marked ? new TextDecoder().decode(marked.data).trim() : null;
+    if (record?.store === "own") {
+      if (marker !== record.marker)
+        throw new Error(
+          "This replica's store for Git bytes is not the one this deployment keeps them in: configure the same bucket as on the other replicas",
+        );
+      return;
+    }
+    // The first replica with a store of their own: it is marked, then
+    // recorded as the deployment's.
+    let chosen = marker ?? randomUUID();
+    if (!marker)
+      await input.bytes
+        .put(BYTES_MARKER, new TextEncoder().encode(chosen), {
+          ifNoneMatch: "*",
+        })
+        .catch(async (error: unknown) => {
+          // Another replica marked it first: its mark is the store's.
+          if (!(error instanceof PreconditionFailedError)) throw error;
+          const won = await input.bytes?.get(BYTES_MARKER);
+          if (!won) throw error;
+          chosen = new TextDecoder().decode(won.data).trim();
+        });
+    if (await write({ store: "own", marker: chosen })) return;
   }
-  const marked = await input.bytes.get(BYTES_MARKER);
-  const marker = marked ? new TextDecoder().decode(marked.data).trim() : null;
-  if (record?.store === "own") {
-    if (marker !== record.marker)
-      throw new Error(
-        "This replica's store for Git bytes is not the one this deployment keeps them in: configure the same bucket as on the other replicas",
-      );
-    return;
-  }
-  // The first replica with a store of their own: it is marked, then
-  // recorded as the deployment's.
-  let chosen = marker ?? randomUUID();
-  if (!marker)
-    await input.bytes
-      .put(BYTES_MARKER, new TextEncoder().encode(chosen), {
-        ifNoneMatch: "*",
-      })
-      .catch(async (error: unknown) => {
-        // Another replica marked it first: its mark is the store's.
-        if (!(error instanceof PreconditionFailedError)) throw error;
-        const won = await input.bytes?.get(BYTES_MARKER);
-        if (!won) throw error;
-        chosen = new TextDecoder().decode(won.data).trim();
-      });
-  await write({ store: "own", marker: chosen });
+  throw new Error(
+    "Where this deployment keeps its Git bytes changed while this replica started; start it again",
+  );
 }
 
 const ProjectInput = z.strictObject({ projectId: z.string().uuid() });

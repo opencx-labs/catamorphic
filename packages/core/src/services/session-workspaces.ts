@@ -5,6 +5,7 @@ import {
   fetchIntoMirror,
   type GitCredentials,
   mirrorChangedFiles,
+  nativeGit,
   type ProjectManager,
   unpinMirrorRef,
 } from "@catamorphic/git";
@@ -72,6 +73,9 @@ export function comparedPin(sessionId: string): string {
  * for a comparison (ADR 0374): one ref per commit, all under this prefix.
  */
 export const COMPARED_REFS = "refs/work/compared/";
+
+const SESSION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Where the project's origin keeps a session's pins (ADR 0376). */
 export function originPins(sessionId: string): string {
@@ -250,8 +254,51 @@ export class SessionWorkspaces {
         bindings: readonly ResolvedConnectionBinding[];
         remoteUrl: string;
       }) => Promise<GitCredentials | undefined>;
+      /**
+       * Which of these sessions are not closed. With it, the pins of
+       * closed chats are forgotten from this replica's mirror before it
+       * fetches: their objects may be gone from the origin (ADR 0376).
+       */
+      openSessions?: (input: {
+        sessionIds: readonly string[];
+      }) => Promise<ReadonlySet<string>>;
     },
   ) {}
+
+  /**
+   * Forget the pins of chats that closed from this replica's mirror. A
+   * chat is released on the replica that closed it; another replica's
+   * mirror keeps its pins until this, and a pin whose objects the origin
+   * no longer keeps would break the mirror's next fetch.
+   */
+  private async forgetClosedPins(mirrorPath: string): Promise<void> {
+    const openSessions = this.deps.openSessions;
+    if (!openSessions) return;
+    const refs = await nativeGit(mirrorPath, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/work/base/",
+      "refs/work/move/",
+      "refs/work/previous/",
+      "refs/work/compared/",
+    ]).then(
+      (output) => output.split("\n").filter(Boolean),
+      () => [],
+    );
+    const sessionOf = (ref: string) => {
+      const id = ref.slice(ref.lastIndexOf("/") + 1);
+      return SESSION_ID.test(id) ? id : null;
+    };
+    const sessionIds = [
+      ...new Set(refs.flatMap((ref) => sessionOf(ref) ?? [])),
+    ];
+    if (sessionIds.length === 0) return;
+    const open = await openSessions({ sessionIds });
+    for (const ref of refs) {
+      const id = sessionOf(ref);
+      if (id && !open.has(id)) await unpinMirrorRef({ mirrorPath, pin: ref });
+    }
+  }
 
   /** How much of a base's past this project's copies are given. */
   history(input: {
@@ -329,6 +376,7 @@ export class SessionWorkspaces {
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
         });
+        await this.forgetClosedPins(mirrorPath);
         const { commit } = await fetchIntoMirror({
           mirrorPath,
           url: origin.url,
