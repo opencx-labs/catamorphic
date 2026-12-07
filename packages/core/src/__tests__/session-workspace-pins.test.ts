@@ -226,4 +226,92 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
       SESSION,
     );
   });
+
+  it("keep a pin whole that stands on another chat's pin, after that chat closes", async () => {
+    // The code host: main, a pull request P, and one on top of it, C2.
+    const work = path.join(temp, "stack");
+    await fs.mkdir(work);
+    git(work, ["init", "--quiet", "--initial-branch=main"]);
+    await fs.writeFile(path.join(work, "README.md"), "main\n");
+    git(work, ["add", "-A"]);
+    git(work, ["commit", "--quiet", "-m", "Main"]);
+    const main = git(work, ["rev-parse", "HEAD"]);
+    for (let index = 0; index < 20; index++)
+      await fs.writeFile(path.join(work, `p-${index}.md`), `${index}\n`);
+    git(work, ["add", "-A"]);
+    git(work, ["commit", "--quiet", "-m", "P"]);
+    const p = git(work, ["rev-parse", "HEAD"]);
+    await fs.writeFile(path.join(work, "c2.md"), "on P\n");
+    git(work, ["add", "-A"]);
+    git(work, ["commit", "--quiet", "-m", "C2"]);
+    git(work, ["branch", "c2"]);
+    git(work, ["reset", "--quiet", "--hard", main]);
+    const url = path.join(temp, "stack.git");
+    git(temp, ["clone", "--quiet", "--bare", work, url]);
+    git(url, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(url, ["config", "uploadpack.allowFilter", "true"]);
+
+    const remote = new FsRemoteBackend(path.join(temp, "origins"));
+    const manager = new ProjectManager(
+      new FsBackend(path.join(temp, "projects")),
+      remote,
+    );
+    await remote.initRemote(TENANT, PROJECT);
+    await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+      await origin.receive({ repoPath: work, commit: main });
+      await origin.updateRef({ ref: "refs/heads/main", sha: main });
+      // A chat saved P: the mirror reads it through the origin.
+      await origin.receive({ repoPath: url, commit: p });
+      await origin.updateRef({ ref: "refs/heads/sessions/saved", sha: p });
+    });
+    const workspaces = new SessionWorkspaces({
+      projectManager: manager,
+      origin: async () => ({ url: `file://${url}`, branch: "main" }),
+      history: async () => "whole",
+    });
+    const y = "1b2c3d4e-5f60-7890-abcd-ef0123456789";
+    await workspaces.fetch({
+      identity,
+      projectId: PROJECT,
+      sessionId: y,
+      ref: p,
+      pin: comparedPin(y),
+    });
+    // Z compares against C2: the mirror counts Y's pin as held.
+    await workspaces.fetch({
+      identity,
+      projectId: PROJECT,
+      sessionId: SESSION,
+      ref: "c2",
+      pin: comparedPin(SESSION),
+    });
+    // Y and the chat that saved P close; a compaction days later runs.
+    await workspaces.release({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      sessionId: y,
+    });
+    await remote.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.deleteRef({ ref: "refs/heads/sessions/saved" }),
+    );
+    await remote.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      graceMs: DAY,
+      now: () => Date.now() + 2 * DAY,
+    });
+
+    const mirror = manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT });
+    if (!mirror) throw new Error("No mirror");
+    const missing = git(mirror, [
+      "rev-list",
+      "--objects",
+      "--missing=print",
+      comparedPin(SESSION),
+    ])
+      .split("\n")
+      .filter((line) => line.startsWith("?"));
+    expect(missing).toEqual([]);
+  });
 });

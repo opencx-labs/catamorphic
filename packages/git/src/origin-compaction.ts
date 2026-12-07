@@ -651,9 +651,7 @@ export async function compactRepositoryOrigin(
       names
         .filter((name) => name.endsWith(".mtimes"))
         .map(async (name) => {
-          const stat = await fs
-            .stat(path.join(folder, name))
-            .catch(() => null);
+          const stat = await fs.stat(path.join(folder, name)).catch(() => null);
           return stat !== null && stat.mtimeMs < clock() - graceMs;
         }),
     );

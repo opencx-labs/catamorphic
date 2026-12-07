@@ -391,9 +391,12 @@ export class SessionWorkspaces {
             projectId: input.projectId,
           }),
         });
+        // The origin keeps what the pin reaches, as a ref of the session's:
+        // the mirror reads through the origin whatever it already held.
         await this.deps.projectManager.keepInOrigin({
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
+          from: mirrorPath,
           commit,
           ref: originPin({
             sessionId: input.sessionId,

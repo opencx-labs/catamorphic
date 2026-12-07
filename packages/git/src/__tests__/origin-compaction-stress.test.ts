@@ -471,10 +471,11 @@ describe("compacting an object-store origin, over random histories", () => {
               // A pin of another open chat's commit, kept by its session.
               const chat = w.rng.pick(openChats());
               const pinning = w.rng.pick(openChats());
-              if (chat.tip)
+              if (chat.tip && !chat.review)
                 await on.manager.keepInOrigin({
                   tenantId: TENANT,
                   projectId: PROJECT,
+                  from: w.work,
                   commit: chat.tip,
                   ref: `refs/work/pins/${pinning.id}/compared/${chat.tip}`,
                 });
@@ -690,10 +691,11 @@ describe("compacting an origin on disk, over random histories", () => {
             if (roll < 68 && openChats().length > 0) {
               const chat = w.rng.pick(openChats());
               const pinning = w.rng.pick(openChats());
-              if (chat.tip)
+              if (chat.tip && !chat.review)
                 await manager.keepInOrigin({
                   tenantId: TENANT,
                   projectId: PROJECT,
+                  from: w.work,
                   commit: chat.tip,
                   ref: `refs/work/pins/${pinning.id}/compared/${chat.tip}`,
                 });

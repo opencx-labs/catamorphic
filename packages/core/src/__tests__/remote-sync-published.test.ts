@@ -326,7 +326,10 @@ describe("published sync of an attached project (ADR 0170)", () => {
       history: (input) =>
         baseHistoryOf({ db, projectManager: manager, ...input }),
     });
-    // A pull request: one commit on a branch of the code host's main.
+    // A pull request: one commit on a branch of the code host's main, a
+    // main no earlier chat pinned (a pin keeps its commit in the origin,
+    // ADR 0376, where this chat's repository could read it).
+    await commitTo(codeHost, "unpinned.md");
     const base = (await nativeGit(codeHost, ["rev-parse", "main"])).trim();
     const work = await fs.mkdtemp(path.join(temp, "feature-"));
     await nativeGit(temp, ["clone", "-q", codeHost, work]);

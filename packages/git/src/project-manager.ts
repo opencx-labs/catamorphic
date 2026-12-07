@@ -795,16 +795,19 @@ export class ProjectManager {
   }
 
   /**
-   * Keep `commit` in the project's origin as `ref` when the origin holds it
-   * (ADR 0376): a commit the project mirror pins for a chat may be one it
-   * reads only through the origin (another chat's, say), and a compaction
-   * keeps what every ref reaches. A commit the origin does not hold is the
-   * mirror's own, fetched from the code host, and needs nothing here. A
+   * Keep `commit`, which the repository at `from` on this machine holds (the
+   * project mirror), in the project's origin as `ref` (ADR 0376): what the
+   * origin lacks of it is copied there, and the ref makes everything it
+   * reaches a root of every compaction. A mirror pin reads through the
+   * origin whatever the origin already held when it was fetched (Git
+   * stores no object it can already read, and counts what the mirror's own
+   * refs reach as held), so only a ref in the origin keeps it whole. A
    * person's own folder is never written to.
    */
   async keepInOrigin(args: {
     tenantId: string;
     projectId: string;
+    from: string;
     commit: string;
     ref: string;
   }): Promise<void> {
@@ -812,8 +815,12 @@ export class ProjectManager {
     if (!remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
     await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
-      if (!(await origin.hasObject(args.commit))) return;
       if ((await origin.resolveRef(args.ref)) === args.commit) return;
+      await origin.receive({
+        repoPath: args.from,
+        commit: args.commit,
+        ref: args.ref,
+      });
       await origin.updateRef({ ref: args.ref, sha: args.commit });
     });
   }
