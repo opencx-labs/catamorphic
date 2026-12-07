@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DB } from "@catamorphic/db";
 import type { OriginCompactionReport, ProjectManager } from "@catamorphic/git";
-import type { Kysely } from "kysely";
+import { type Kysely, sql } from "kysely";
 import { originRootsInDatabase } from "./origin-roots.js";
 import { takeReplicaClaim, withReplicaClaim } from "./replica-claims.js";
 
@@ -99,14 +99,31 @@ export class OriginCompactionService {
     ) => void;
   }): Promise<number> {
     if (!this.available) return 0;
+    const limit = input.limit ?? PER_LOOK;
+    // Only projects whose schedule claim is missing or lapsed, in one
+    // query; replicas look in different orders, so they take different
+    // ones. Each is still taken by its claim, which one replica wins.
     const projects = await this.db
       .selectFrom("projects")
-      .select(["id as projectId", "tenant_id as tenantId"])
+      .leftJoin("replica_claims", (join) =>
+        join.onRef(
+          "replica_claims.name",
+          "=",
+          sql<string>`'origin-compaction-due:' || projects.id::text`,
+        ),
+      )
+      .select(["projects.id as projectId", "projects.tenant_id as tenantId"])
+      .where((eb) =>
+        eb.or([
+          eb("replica_claims.name", "is", null),
+          eb("replica_claims.expires_at", "<=", sql<Date>`now()`),
+        ]),
+      )
+      .orderBy(sql`random()`)
+      .limit(limit * 4)
       .execute();
-    const limit = input.limit ?? PER_LOOK;
     let compacted = 0;
-    // Replicas look in different orders, so they take different projects.
-    for (const project of projects.sort(() => Math.random() - 0.5)) {
+    for (const project of projects) {
       if (compacted >= limit) break;
       const due = await takeReplicaClaim({
         db: this.db,
