@@ -60,8 +60,10 @@ first write until its `withOrigin` ends, which covers the ref it moves, and
 each compaction phase runs with no save under way. Git keeps a `shallow`
 line as long as its commit. A seeded stress test interleaves saves,
 reviews, drafts, pins and closes with compactions paused inside their
-deletions, on three replicas and on disk, and checks after each that every
-ref and root reads whole from a replica with nothing on its disk.
+deletions, often to write again the very object about to go, on three
+replicas and on disk, and checks after every compaction and every step
+that stores that every ref and root reads whole from a replica with
+nothing on its disk.
 
 **Roots, from one place.** Every ref of the origin, whatever its name
 (`main`, branches, `refs/sessions/*`, drafts `refs/work/drafts/*`,
