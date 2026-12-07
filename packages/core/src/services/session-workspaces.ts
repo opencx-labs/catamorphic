@@ -67,6 +67,21 @@ export function comparedPin(sessionId: string): string {
   return `refs/work/compared/${sessionId}`;
 }
 
+/**
+ * The ref of the project's origin that keeps a session's mirror pin too
+ * (ADR 0376): `refs/work/pins/<session>/<kind>`. The mirror borrows the
+ * origin's objects, so a pinned commit may stand on objects only the
+ * origin holds; as a ref there, everything it reaches is a root of every
+ * compaction until the session releases it.
+ */
+export function originPin(pin: string): string {
+  const match = /^refs\/work\/(base|move|previous|compared)\/([^/]+)$/.exec(
+    pin,
+  );
+  if (!match) throw new Error(`'${pin}' is not a session's pin`);
+  return `refs/work/pins/${match[2]}/${match[1]}`;
+}
+
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
   const parsed = SessionWorkspaceRequestSchema.safeParse(value);
   if (!parsed.success)
@@ -288,11 +303,12 @@ export class SessionWorkspaces {
               error,
             ),
           );
+        const mirrorPath = this.mirrorPath({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+        });
         const { commit } = await fetchIntoMirror({
-          mirrorPath: this.mirrorPath({
-            tenantId: input.identity.tenantId,
-            projectId: input.projectId,
-          }),
+          mirrorPath,
           url: origin.url,
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
@@ -304,6 +320,13 @@ export class SessionWorkspaces {
             tenantId: input.identity.tenantId,
             projectId: input.projectId,
           }),
+        });
+        await this.deps.projectManager.keepInOrigin({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+          from: mirrorPath,
+          commit,
+          ref: originPin(input.pin),
         });
         return { ref: input.ref, commit };
       },
@@ -451,12 +474,23 @@ export class SessionWorkspaces {
     });
   }
 
-  /** Forget a closed session's pins. */
+  /** Forget a closed session's pins, in the mirror and in the origin. */
   async release(input: {
     tenantId: string;
     projectId: string;
     sessionId: string;
   }): Promise<void> {
+    const pins = [
+      basePin(input.sessionId),
+      movePin(input.sessionId),
+      previousPin(input.sessionId),
+      comparedPin(input.sessionId),
+    ];
+    await this.deps.projectManager.dropFromOrigin({
+      tenantId: input.tenantId,
+      projectId: input.projectId,
+      refs: pins.map(originPin),
+    });
     const mirrorPath = this.deps.projectManager.mirrorPath(input);
     if (!mirrorPath) return;
     await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });
