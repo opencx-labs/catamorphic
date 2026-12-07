@@ -207,9 +207,7 @@ export {
 export {
   type CacheArchiveKey,
   CacheArchivesService,
-  CacheArchiveTooLargeError,
   type CacheStore,
-  CacheTransferRefusedError,
   cacheArchiveLimitBytes,
   type SavedCacheArchive,
 } from "./services/cache-store.js";
@@ -484,6 +482,10 @@ export {
   MachinePreparationsService,
 } from "./services/machine-preparations.js";
 export {
+  executeFileOperation,
+  type TransferFetch,
+} from "./services/machine-transfers.js";
+export {
   type GrantMembershipInput,
   type Membership,
   MembershipsService,
@@ -678,6 +680,7 @@ export {
   OperationWakeups,
   openRemoteOperation,
   REMOTE_OPERATION_MAX_BYTES,
+  REMOTE_PROCESS_CHUNK_BYTES,
   RETIRED_KEY_RETENTION_MS,
   type RemoteExecutorLease,
   RemoteExecutorLeaseLostError,
@@ -1008,6 +1011,15 @@ export {
   type TenantRateLimitOverride,
   type UpsertTenantExecutionPolicyInput,
 } from "./services/tenant-policies-service.js";
+export {
+  type ArchiveEnds,
+  type HeldDownload,
+  type HeldUpload,
+  type TransferDirection,
+  TransferMisdirectedError,
+  TransferRefusedError,
+  TransfersService,
+} from "./services/transfers.js";
 export {
   renderTriggerTypesModule,
   TRIGGER_TYPES_SOURCE_PATH,

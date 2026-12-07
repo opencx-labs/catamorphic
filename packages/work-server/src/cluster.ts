@@ -4,6 +4,7 @@ import {
   cleanupWorkerAllocations,
   diskFits,
   floorFor,
+  type TransfersService,
   WORKER_NODE_LEASE_MS,
   type WorkerCapacity,
   WorkerNodeLeaseHeldError,
@@ -57,6 +58,8 @@ export async function registerWorkMachine(args: {
   disposable: boolean;
   label: string;
   sandboxProvider: SandboxProvider;
+  /** How files reach workers this machine places work on (ADR 0375). */
+  transfers?: TransfersService;
   capacity?: WorkerCapacity;
   defaults?: { cpuMillis?: number; memoryMb?: number };
   isolation?: "process" | "sandbox";
@@ -454,6 +457,7 @@ export async function registerWorkMachine(args: {
                   // Named, so a turn it cuts short says which machine.
                   label: `Worker ${selected.descriptor.label}`,
                   capabilities: selected.descriptor.capabilities,
+                  ...(args.transfers ? { transfers: args.transfers } : {}),
                 }),
               }
             : {}),

@@ -272,8 +272,30 @@ describe("client runner transport (ADR 0187)", () => {
 
   it("never sends any other result larger than the queue carries: the operation fails, naming its kind and size (ADR 0366)", async () => {
     const { provider } = recordingProvider();
+    // A read asking for more than a remote controller ever does: files
+    // never answer in a receipt (ADR 0375), but a process's output could.
     const whole = "A".repeat(REMOTE_OPERATION_MAX_BYTES);
-    provider.downloadFile = async () => whole;
+    const reading = {
+      startProcess: async () => {
+        throw new Error("not used");
+      },
+      signalProcess: async () => {
+        throw new Error("not used");
+      },
+      listProcesses: async () => [],
+      writeProcessInput: async () => {},
+      readProcessOutput: async () => ({
+        processId: "proc-1234567890abcdef",
+        chunk: whole,
+        cursor: 0,
+        nextCursor: whole.length,
+        more: false,
+        outputBytes: whole.length,
+        status: "running" as const,
+        exitCode: null,
+        signal: null,
+      }),
+    };
     const id = "job-1";
     const plane = controlPlane([
       {
@@ -282,16 +304,17 @@ describe("client runner transport (ADR 0187)", () => {
           operationId: id,
           executor: EXECUTOR,
           operation: {
-            kind: "download",
+            kind: "process.read",
             sandboxId: "sandbox-1",
-            path: "/workspace/a-whole-pack",
+            processId: "proc-1234567890abcdef",
+            maxBytes: REMOTE_OPERATION_MAX_BYTES,
           },
           publicKey: KEYS.publicKey,
         }),
       },
     ]);
     const runner = startClientRunner({
-      provider,
+      provider: { ...provider, processes: reading },
       transport: plane.transport,
       keys: RUNNER_KEYS,
       sandboxes: new Set(["sandbox-1"]),
@@ -301,7 +324,7 @@ describe("client runner transport (ADR 0187)", () => {
     const [receipt] = plane.receipts;
     expect(receipt?.response).toBeUndefined();
     const named = RemoteOperationTooLargeError.from(receipt?.error ?? "");
-    expect(named).toMatchObject({ kind: "download", what: "receipt" });
+    expect(named).toMatchObject({ kind: "process.read", what: "receipt" });
     expect(named?.bytes).toBeGreaterThan(REMOTE_OPERATION_MAX_BYTES);
   });
 

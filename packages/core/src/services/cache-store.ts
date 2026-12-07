@@ -1,10 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
 import type { DB } from "@catamorphic/db";
-import { getTracer, withSpan } from "@catamorphic/otel";
 import type { VolumeArchive, VolumeTransfer } from "@catamorphic/sandbox";
 import { type Kysely, sql } from "kysely";
-
-const tracer = getTracer("@catamorphic/core");
+import type { TransfersService } from "./transfers.js";
 
 /**
  * What identifies a cache's content (ADRs 0334, 0360): the project's
@@ -43,27 +40,6 @@ export interface CacheStore {
   }): Promise<AsyncIterable<Uint8Array> | undefined>;
 }
 
-/** A transfer the control plane does not serve: unknown, used up, or late. */
-export class CacheTransferRefusedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CacheTransferRefusedError";
-  }
-}
-
-/**
- * A stream passed the most its transfer may carry: a save larger than its
- * cache may be, or a restore longer than the archive Work recorded.
- */
-export class CacheArchiveTooLargeError extends Error {
-  constructor(readonly limitBytes: number) {
-    super(
-      `The cache archive passed ${limitBytes} bytes, the most this transfer carries`,
-    );
-    this.name = "CacheArchiveTooLargeError";
-  }
-}
-
 const MIB = 1024 * 1024;
 
 /**
@@ -99,30 +75,30 @@ export interface SavedCacheArchive {
   filledAt: Date | null;
 }
 
-function hashOf(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
-
 /**
  * The archives of Environment caches in the host's store (ADR 0360), and
  * the streams that move them. A machine streams a generation's archive to
- * or from a URL of the control plane, which pipes it into or out of the
- * store, counting and hashing every byte that passes. Everything about an
- * archive and a transfer is in Postgres, so any replica serves the stream
- * and the fill's replica reads what passed.
+ * or from a one-time transfer URL of the control plane (ADR 0375), which
+ * pipes it into or out of the store, counting and hashing every byte that
+ * passes. Everything about an archive and a transfer is in Postgres, so
+ * any replica serves the stream and the fill's replica reads what passed.
  */
 export class CacheArchivesService {
   constructor(
     private readonly deps: {
       db: Kysely<DB>;
       store: CacheStore;
-      /**
-       * Where a machine reaches {@link receive} and {@link send} for one
-       * transfer: a URL of the control plane it can call.
-       */
-      transferUrl: (args: { transferId: string }) => string;
+      /** The control plane's transfers: archives reach the store through them. */
+      transfers: TransfersService;
     },
-  ) {}
+  ) {
+    deps.transfers.serveArchives({
+      save: async ({ archiveId, archive }) =>
+        deps.store.save({ key: await this.keyOf(archiveId), archive }),
+      restore: async ({ archiveId }) =>
+        deps.store.restore({ key: await this.keyOf(archiveId) }),
+    });
+  }
 
   /**
    * The archive a fill may restore (ADR 0360). A fill that names a
@@ -226,10 +202,11 @@ export class CacheArchivesService {
       .returning("id")
       .executeTakeFirst();
     if (!archive) return undefined;
-    const transfer = await this.transfer({
+    const transfer = await this.deps.transfers.openArchive({
       archiveId: archive.id,
-      direction: "save",
+      direction: "upload",
       maxBytes: args.maxBytes,
+      minutes: TRANSFER_MINUTES,
     });
     return {
       archiveId: archive.id,
@@ -248,9 +225,9 @@ export class CacheArchivesService {
     transferId: string;
     machine: VolumeArchive;
   }): Promise<boolean> {
-    const passed = await this.passed(args.transferId);
+    const passed = await this.deps.transfers.passed(args.transferId);
     const whole =
-      passed !== undefined &&
+      typeof passed === "object" &&
       passed.digest === args.machine.digest &&
       passed.sizeBytes === args.machine.sizeBytes;
     if (!whole) {
@@ -268,10 +245,7 @@ export class CacheArchivesService {
       .where("id", "=", args.archiveId)
       .where("status", "=", "saving")
       .execute();
-    await this.deps.db
-      .deleteFrom("environment_cache_transfers")
-      .where("id", "=", args.transferId)
-      .execute();
+    await this.deps.transfers.forget(args.transferId);
     return true;
   }
 
@@ -291,10 +265,11 @@ export class CacheArchivesService {
   async open(args: {
     archive: SavedCacheArchive;
   }): Promise<{ transferId: string; from: VolumeTransfer }> {
-    const transfer = await this.transfer({
+    const transfer = await this.deps.transfers.openArchive({
       archiveId: args.archive.id,
-      direction: "restore",
+      direction: "download",
       maxBytes: args.archive.sizeBytes,
+      minutes: TRANSFER_MINUTES,
     });
     return { transferId: transfer.transferId, from: transfer.transfer };
   }
@@ -310,124 +285,23 @@ export class CacheArchivesService {
     transferId: string;
     machine: VolumeArchive | undefined;
   }): Promise<"verified" | "missing" | "mismatch"> {
-    const row = await this.deps.db
-      .deleteFrom("environment_cache_transfers")
-      .where("id", "=", args.transferId)
-      .returning(["digest", "size_bytes", "completed_at", "error"])
-      .executeTakeFirst();
-    if (row?.error === MISSING) return "missing";
+    const passed = await this.deps.transfers.passed(args.transferId);
+    await this.deps.transfers.forget(args.transferId);
+    if (passed === "missing") return "missing";
     const { archive, machine } = args;
-    return row?.completed_at &&
+    return passed &&
       machine &&
-      row.digest === archive.digest &&
-      Number(row.size_bytes) === archive.sizeBytes &&
+      passed.digest === archive.digest &&
+      passed.sizeBytes === archive.sizeBytes &&
       machine.digest === archive.digest &&
       machine.sizeBytes === archive.sizeBytes
       ? "verified"
       : "mismatch";
   }
 
-  /**
-   * A machine streams an archive in (the PUT of a save): piped into the
-   * store as it arrives, counted and hashed on the way. Its token is used
-   * up as the stream begins, and the stream fails once it passed the most
-   * its cache may hold, so the store keeps nothing of it.
-   */
-  async receive(args: {
-    transferId: string;
-    token: string;
-    body: AsyncIterable<Uint8Array>;
-  }): Promise<VolumeArchive> {
-    return withSpan(
-      {
-        tracer,
-        name: "environment.cache.archive_save",
-        attributes: { "catamorphic.cache.transfer.id": args.transferId },
-      },
-      async (span) => {
-        const transfer = await this.claim({ ...args, direction: "save" });
-        const counted = counting(args.body, transfer.maxBytes);
-        try {
-          await this.deps.store.save({
-            key: transfer.key,
-            archive: counted.stream,
-          });
-        } catch (error) {
-          await this.failed({ transferId: args.transferId, error });
-          throw error;
-        }
-        const archive = counted.result();
-        span.setAttribute("catamorphic.cache.archive.bytes", archive.sizeBytes);
-        await this.deps.db
-          .updateTable("environment_cache_transfers")
-          .set({
-            digest: archive.digest,
-            size_bytes: String(archive.sizeBytes),
-            completed_at: sql<Date>`now()`,
-          })
-          .where("id", "=", args.transferId)
-          .execute();
-        return archive;
-      },
-    );
-  }
-
-  /**
-   * A machine streams an archive out (the GET of a restore): piped from the
-   * store, counted and hashed on the way, and recorded once it ended. The
-   * stream fails once it passed the size Work recorded for the archive, so
-   * a store cannot make a machine write more than what was saved. Undefined
-   * when the store has none.
-   */
-  async send(args: {
-    transferId: string;
-    token: string;
-  }): Promise<AsyncIterable<Uint8Array> | undefined> {
-    const transfer = await this.claim({ ...args, direction: "restore" });
-    const archive = await this.deps.store
-      .restore({ key: transfer.key })
-      .catch(async (error: unknown) => {
-        await this.failed({ transferId: args.transferId, error });
-        throw error;
-      });
-    if (!archive) {
-      await this.deps.db
-        .updateTable("environment_cache_transfers")
-        .set({ error: MISSING })
-        .where("id", "=", args.transferId)
-        .execute();
-      return undefined;
-    }
-    const counted = counting(archive, transfer.maxBytes);
-    const { db } = this.deps;
-    const { transferId } = args;
-    const failed = (error: unknown) => this.failed({ transferId, error });
-    return (async function* () {
-      try {
-        yield* counted.stream;
-      } catch (error) {
-        await failed(error);
-        throw error;
-      }
-      const passed = counted.result();
-      await db
-        .updateTable("environment_cache_transfers")
-        .set({
-          digest: passed.digest,
-          size_bytes: String(passed.sizeBytes),
-          completed_at: sql<Date>`now()`,
-        })
-        .where("id", "=", transferId)
-        .execute();
-    })();
-  }
-
   /** Transfers nobody finished in their time go; any pass may call it. */
   async sweep(): Promise<void> {
-    await this.deps.db
-      .deleteFrom("environment_cache_transfers")
-      .where("expires_at", "<", sql<Date>`now() - interval '1 hour'`)
-      .execute();
+    await this.deps.transfers.sweep();
     await this.deps.db
       .deleteFrom("environment_cache_archives")
       .where("status", "=", "saving")
@@ -439,138 +313,18 @@ export class CacheArchivesService {
       .execute();
   }
 
-  private async transfer(args: {
-    archiveId: string;
-    direction: "save" | "restore";
-    maxBytes: number;
-  }): Promise<{ transferId: string; transfer: VolumeTransfer }> {
-    const token = randomBytes(32).toString("base64url");
-    const row = await this.deps.db
-      .insertInto("environment_cache_transfers")
-      .values({
-        archive_id: args.archiveId,
-        direction: args.direction,
-        token_hash: hashOf(token),
-        max_bytes: String(Math.max(0, Math.floor(args.maxBytes))),
-        expires_at: sql<Date>`now() + make_interval(mins => ${TRANSFER_MINUTES})`,
-      })
-      .returning("id")
-      .executeTakeFirstOrThrow();
-    return {
-      transferId: row.id,
-      transfer: {
-        url: this.deps.transferUrl({ transferId: row.id }),
-        headers: { authorization: `Bearer ${token}` },
-      },
-    };
-  }
-
-  /**
-   * The transfer a token opens, once: one statement uses the token up, so
-   * of two streams sent with it only the first reaches the store. A wrong
-   * token, another direction or a late one uses nothing up.
-   */
-  private async claim(args: {
-    transferId: string;
-    token: string;
-    direction: "save" | "restore";
-  }): Promise<{ key: CacheArchiveKey; maxBytes: number }> {
-    const refused = () =>
-      new CacheTransferRefusedError(
-        "This cache transfer is unknown, already used, or past its time",
-      );
-    if (!/^[0-9a-f-]{36}$/i.test(args.transferId)) throw refused();
-    const claimed = await this.deps.db
-      .updateTable("environment_cache_transfers")
-      .set({ claimed_at: sql<Date>`now()` })
-      .where("id", "=", args.transferId)
-      .where("direction", "=", args.direction)
-      // The token is 256 random bits: only its hash is kept or compared.
-      .where("token_hash", "=", hashOf(args.token))
-      .where("claimed_at", "is", null)
-      .where("expires_at", ">", sql<Date>`now()`)
-      .returning(["archive_id", "max_bytes"])
-      .executeTakeFirst();
-    if (!claimed) throw refused();
+  /** The key of the archive a transfer moves. */
+  private async keyOf(archiveId: string): Promise<CacheArchiveKey> {
     const archive = await this.deps.db
       .selectFrom("environment_cache_archives")
       .select(["project_id", "environment_name", "cache_name", "commit_sha"])
-      .where("id", "=", claimed.archive_id)
-      .executeTakeFirst();
-    if (!archive) throw refused();
+      .where("id", "=", archiveId)
+      .executeTakeFirstOrThrow();
     return {
-      key: {
-        project: archive.project_id,
-        environment: archive.environment_name,
-        cache: archive.cache_name,
-        commit: archive.commit_sha,
-      },
-      maxBytes: Number(claimed.max_bytes),
+      project: archive.project_id,
+      environment: archive.environment_name,
+      cache: archive.cache_name,
+      commit: archive.commit_sha,
     };
   }
-
-  private async passed(transferId: string): Promise<VolumeArchive | undefined> {
-    const row = await this.deps.db
-      .selectFrom("environment_cache_transfers")
-      .select(["digest", "size_bytes", "completed_at"])
-      .where("id", "=", transferId)
-      .executeTakeFirst();
-    if (!row?.completed_at || !row.digest || row.size_bytes === null)
-      return undefined;
-    return { digest: row.digest, sizeBytes: Number(row.size_bytes) };
-  }
-
-  private async failed(args: {
-    transferId: string;
-    error: unknown;
-  }): Promise<void> {
-    await this.deps.db
-      .updateTable("environment_cache_transfers")
-      .set({
-        error: (args.error instanceof Error
-          ? args.error.message
-          : String(args.error)
-        ).slice(0, 1_000),
-      })
-      .where("id", "=", args.transferId)
-      .execute()
-      .catch(() => {});
-  }
-}
-
-/** What a restore's transfer says when the store had no archive. */
-const MISSING = "missing";
-
-/**
- * A stream that counts and hashes what passes through it, and fails with
- * {@link CacheArchiveTooLargeError} before handing on a chunk that would
- * take it past `maxBytes`.
- */
-function counting(
-  source: AsyncIterable<Uint8Array>,
-  maxBytes: number,
-): {
-  stream: AsyncIterable<Uint8Array>;
-  result: () => VolumeArchive;
-} {
-  const hash = createHash("sha256");
-  let sizeBytes = 0;
-  let digest: string | undefined;
-  return {
-    stream: (async function* () {
-      for await (const chunk of source) {
-        if (sizeBytes + chunk.byteLength > maxBytes)
-          throw new CacheArchiveTooLargeError(maxBytes);
-        hash.update(chunk);
-        sizeBytes += chunk.byteLength;
-        yield chunk;
-      }
-      digest = hash.digest("hex");
-    })(),
-    result: () => {
-      if (digest === undefined)
-        throw new Error("The archive's stream ended before its last byte");
-      return { digest, sizeBytes };
-    },
-  };
 }

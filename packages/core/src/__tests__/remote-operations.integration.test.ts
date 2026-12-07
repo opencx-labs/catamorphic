@@ -18,6 +18,7 @@ import {
   registerExecutorKey,
   sealRemoteOperation,
 } from "../services/remote-operations.js";
+import { TransfersService } from "../services/transfers.js";
 
 const pglite = new PGlite({ extensions: { pgcrypto } });
 const schema = "catamorphic_remote_operations";
@@ -38,7 +39,12 @@ async function executor() {
   const keys = generateExecutorKeyPair();
   await registerExecutorKey({ db, ...lease, publicKey: keys.publicKey });
   let held = true;
-  const queue = new RemoteOperationQueue(db);
+  const transfers = new TransfersService({
+    db,
+    url: ({ transferId }) =>
+      `https://work.example.test/api/transfers/${transferId}`,
+  });
+  const queue = new RemoteOperationQueue(db, { transfers });
   const provider = queue.provider({
     executor: lease.executor,
     leaseToken: async () => (held ? lease.leaseToken : undefined),
@@ -51,6 +57,7 @@ async function executor() {
     lease,
     keys,
     queue,
+    transfers,
     provider,
     drop: () => {
       held = false;
@@ -557,15 +564,14 @@ describe("remote operation queue (ADR 0187)", () => {
         .select("id")
         .where("executor", "=", remote.lease.executor)
         .execute();
-    // A pack uploaded whole, as a base once was: more than one operation
-    // may hold.
+    // A command whose text alone is more than one operation may hold.
     const whole = "A".repeat(REMOTE_OPERATION_MAX_BYTES);
     const failure = await remote.provider
-      .uploadFiles("sandbox-1", { "seed.pack.b64": whole }, "/workspace")
+      .executeCommand("sandbox-1", `echo ${whole}`)
       .catch((cause: unknown) => cause);
     expect(failure).toBeInstanceOf(RemoteOperationTooLargeError);
-    expect(failure).toMatchObject({ kind: "upload", what: "operation" });
-    expect(String(failure)).toContain("'upload'");
+    expect(failure).toMatchObject({ kind: "execute", what: "operation" });
+    expect(String(failure)).toContain("'execute'");
     expect(String(failure)).toMatch(
       new RegExp(
         `is \\d+ bytes; the queue carries at most ${REMOTE_OPERATION_MAX_BYTES}`,
@@ -573,33 +579,35 @@ describe("remote operation queue (ADR 0187)", () => {
     );
     // Nothing was queued: no executor ever sees it, and no row was written.
     expect(await rows()).toEqual([]);
-    // The largest thing that travels whole today still does: a preview's
-    // 16 MiB body as base64 inside its description.
-    const preview = remote.provider.uploadFiles(
+    // Files of any size travel by transfer URL (ADR 0375): the operation
+    // that sends 16 MiB names its transfer and digest, and nothing more.
+    const files = remote.provider.uploadFiles(
       "sandbox-1",
-      {
-        "preview/requests/1.json": "A".repeat(
-          Math.ceil((16 * 1024 * 1024) / 3) * 4,
-        ),
-      },
+      { "preview/requests/1.json": "A".repeat(16 * 1024 * 1024) },
       "/workspace",
     );
     const job = await remote.poll(crypto.randomUUID());
     expect(job?.operation.kind).toBe("upload");
+    const carried = Buffer.byteLength(JSON.stringify(job?.operation));
+    expect(carried).toBeLessThan(4 * 1024);
+    expect(JSON.stringify(job?.operation)).not.toContain("AAAA");
     await remote.queue.complete({
       ...remote.lease,
       operationId: job?.id ?? "",
       response: null,
     });
-    await expect(preview).resolves.toBeUndefined();
+    await expect(files).resolves.toBeUndefined();
   });
 
   it("refuses a receipt larger than the queue carries, and its controller hears which operation and how large (ADR 0366)", async () => {
     const remote = await executor();
-    const result = remote.provider.downloadFile("sandbox-1", "/workspace/big");
+    const result = remote.provider.executeCommand("sandbox-1", "cat big");
     const job = await remote.poll(crypto.randomUUID());
-    expect(job?.operation.kind).toBe("download");
-    const whole = "A".repeat(REMOTE_OPERATION_MAX_BYTES);
+    expect(job?.operation.kind).toBe("execute");
+    const whole = {
+      exitCode: 0,
+      result: "A".repeat(REMOTE_OPERATION_MAX_BYTES),
+    };
     const refused = await remote.queue
       .complete({
         ...remote.lease,
@@ -608,7 +616,7 @@ describe("remote operation queue (ADR 0187)", () => {
       })
       .catch((cause: unknown) => cause);
     expect(refused).toBeInstanceOf(RemoteOperationTooLargeError);
-    expect(refused).toMatchObject({ kind: "download", what: "receipt" });
+    expect(refused).toMatchObject({ kind: "execute", what: "receipt" });
     // Nothing was recorded: the operation still waits for its receipt.
     expect(
       await db
@@ -627,9 +635,9 @@ describe("remote operation queue (ADR 0187)", () => {
     const failure = await result.catch((cause: unknown) => cause);
     expect(failure).toBeInstanceOf(RemoteOperationTooLargeError);
     expect(failure).toMatchObject({
-      kind: "download",
+      kind: "execute",
       what: "receipt",
-      bytes: REMOTE_OPERATION_MAX_BYTES + 2,
+      bytes: Buffer.byteLength(JSON.stringify(whole)),
     });
   });
 });

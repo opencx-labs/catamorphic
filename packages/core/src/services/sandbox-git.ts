@@ -13,6 +13,7 @@ import {
   CONNECTION_GRANT_READER,
   type SandboxProvider,
   type SandboxSide,
+  writeSandboxFile,
 } from "@catamorphic/sandbox";
 
 /**
@@ -84,37 +85,34 @@ function originScript(originUrl: string | null): string {
   return `(git remote get-url origin >/dev/null 2>&1 && git remote set-url origin ${url} || git remote add origin ${url})`;
 }
 
-/** What every uploaded seed pack's parts are named after, beside the project. */
-const SEED_PACKS = "seed-*.pack.b64";
+/** What every written seed pack is named, beside the project. */
+const SEED_PACKS = "seed-*.pack";
 
 /**
- * Upload a seed pack into the session directory, one part an operation,
- * so no operation grows with the pack (ADR 0353), and answer the name its
- * parts carry. Each part is read from the pack's file and encoded only
- * once the part before it was uploaded (ADR 0366), so this process holds
- * one part however large the pack is. Each upload has a name of its own:
- * parts an interrupted upload left behind are never read into a later
- * pack.
+ * Write a seed pack into the session directory as one file (ADR 0375),
+ * streamed from its file on this machine: to a remote machine on its own
+ * transfer, never through the operations queue. Answers its name; each
+ * write has a name of its own, so a pack an interrupted write left behind
+ * is never read in its place.
  */
-async function uploadSeedPack(input: {
+async function writeSeedPack(input: {
   provider: SandboxProvider;
   sandboxId: string;
   pack: SeedPack;
 }): Promise<string> {
-  const directory = `${input.provider.workspaceRoot}/${SESSION_DIRECTORY}`;
   const name = SEED_PACKS.replace("*", randomUUID());
-  for await (const part of input.pack.parts({ name }))
-    await input.provider.uploadFiles(
-      input.sandboxId,
-      { [part.name]: part.content },
-      directory,
-    );
+  await writeSandboxFile(input.provider, {
+    sandboxId: input.sandboxId,
+    cwd: `${input.provider.workspaceRoot}/${SESSION_DIRECTORY}`,
+    path: name,
+    source: input.pack.file,
+  });
   return name;
 }
 
 /**
- * Shell that installs an uploaded seed pack and removes every seed pack's
- * parts, those an earlier upload left behind included.
+ * Shell that installs a written seed pack and removes every seed pack,
+ * those an earlier write left behind included.
  */
 function installSeedPack(input: { name: string; shallow: string[] }): string {
   return [
@@ -122,7 +120,7 @@ function installSeedPack(input: { name: string; shallow: string[] }): string {
       packFile: `../${SESSION_DIRECTORY}/${input.name}`,
       shallow: input.shallow,
     }),
-    `rm -f ../${SESSION_DIRECTORY}/${SEED_PACKS}.*`,
+    `rm -f ../${SESSION_DIRECTORY}/${SEED_PACKS}`,
   ].join(" && ");
 }
 
@@ -235,7 +233,7 @@ async function restoreSessionWork(input: {
   try {
     // A session that added nothing to its base has nothing to send.
     const uploaded =
-      pack.objects > 0 ? await uploadSeedPack({ ...input, pack }) : undefined;
+      pack.objects > 0 ? await writeSeedPack({ ...input, pack }) : undefined;
     const branch = shellQuote(input.branch);
     await run({
       ...input,
@@ -275,8 +273,8 @@ async function restoreSessionWork(input: {
 
 /**
  * Seed the sandbox repository with the workspace's base commit alone (ADR
- * 0257): all a setup on its own network may see. Uploaded as one shallow
- * pack in parts, so it needs no grant and no gateway: how a host whose
+ * 0257): all a setup on its own network may see. Written as one shallow
+ * pack, so it needs no grant and no gateway: how a host whose
  * sandboxes cannot fetch gets its base (ADR 0353). `repoPath` is any
  * repository on this machine that holds the commit: a session's copy, or
  * one that only borrows the project's origin (a cache fill, ADR 0366). It
@@ -297,7 +295,7 @@ export async function seedSandboxBase(input: {
   });
   try {
     const root = input.provider.workspaceRoot;
-    const uploaded = await uploadSeedPack({ ...input, pack });
+    const uploaded = await writeSeedPack({ ...input, pack });
     // Paths relative to the workspace root, the command's folder: only that
     // is resolved for commands on every provider.
     const project = path.posix.relative(root, input.projectDir);

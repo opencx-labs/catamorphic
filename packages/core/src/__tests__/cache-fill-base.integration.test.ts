@@ -27,6 +27,7 @@ import {
   admissionPolicy,
   ExecutionEnvironmentsService,
 } from "../services/execution-environments-service.js";
+import { executeFileOperation } from "../services/machine-transfers.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
 import {
@@ -37,6 +38,7 @@ import {
   RemoteOperationQueue,
   registerExecutorKey,
 } from "../services/remote-operations.js";
+import { TransfersService } from "../services/transfers.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
 import {
   CHECKOUT_NEEDS_GATEWAY,
@@ -44,6 +46,7 @@ import {
 } from "../services/workspace-base.js";
 import { WorkspaceCheckoutsService } from "../services/workspace-checkouts.js";
 import { startCheckoutGateway } from "./test-checkout-gateway.js";
+import { transferFetch } from "./transfer-fetch.js";
 
 const ownedSandboxes = new TestSandboxes();
 const execFileAsync = promisify(execFile);
@@ -120,7 +123,13 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
       executor: address.executor,
       publicKey: keys.publicKey,
     });
-    const queue = new RemoteOperationQueue(db);
+    // Files move on transfers this process serves (ADR 0375).
+    const transfers = new TransfersService({
+      db,
+      url: ({ transferId }) =>
+        `https://work.example.test/api/transfers/${transferId}`,
+    });
+    const queue = new RemoteOperationQueue(db, { transfers });
     const provider = queue.provider({
       ...address,
       leaseHeld: async (token) => token === lease.token,
@@ -172,13 +181,13 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
           return result;
         }
         case "upload":
-          if (!helpers.has(operation.sandboxId))
-            await local.uploadFiles(
-              operation.sandboxId,
-              operation.files,
-              operation.basePath,
-            );
-          return null;
+        case "file.write":
+          if (helpers.has(operation.sandboxId)) return null;
+          return executeFileOperation({
+            provider: local,
+            operation,
+            fetch: transferFetch(transfers),
+          });
         case "egress.widen":
           await hooks.widen();
           return null;
@@ -262,12 +271,8 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
         if (operation.command.includes("bash -ec")) return ["checkout"];
         return [];
       }
-      if (operation.kind === "upload")
-        return Object.keys(operation.files).some((name) =>
-          name.startsWith("seed-"),
-        )
-          ? ["upload"]
-          : [];
+      if (operation.kind === "file.write")
+        return operation.path.startsWith("seed-") ? ["upload"] : [];
       if (operation.kind === "egress.widen") return ["widen"];
       if (operation.kind === "egress.narrow") return ["narrow"];
       return [];
@@ -637,12 +642,10 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
       const filled = executor.outputs.find((entry) => entry.command === FILL);
       expect(filled?.result).toContain(published);
       expect(filled?.result).toContain("apps: api web");
-      // One part an operation, each far under what the queue carries.
-      for (const { operation, bytes } of executor.taken) {
-        if (operation.kind !== "upload") continue;
-        expect(Object.keys(operation.files)).toHaveLength(1);
+      // The pack travelled on its transfer: every operation is a control
+      // message, far under what the queue carries (ADR 0375).
+      for (const { bytes } of executor.taken)
         expect(bytes).toBeLessThan(REMOTE_OPERATION_MAX_BYTES / 4);
-      }
     }
   });
 

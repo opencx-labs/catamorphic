@@ -519,8 +519,8 @@ export async function rebaseInProgress(repoPath: string): Promise<boolean> {
 }
 
 /**
- * A seed pack as it stands on this machine's disk: built once, read one
- * part at a time, and removed by {@link SeedPack.dispose}. Nothing sized by
+ * A seed pack as it stands on this machine's disk: built once, streamed
+ * from its file, and removed by {@link SeedPack.dispose}. Nothing sized by
  * the repository is ever held in this process's memory.
  */
 export interface SeedPack {
@@ -530,19 +530,10 @@ export interface SeedPack {
   bytes: number;
   /** The commits a receiver must record as shallow. */
   shallow: string[];
-  /**
-   * The pack as the files to upload beside each other: see
-   * {@link seedPackParts}. Each pull reads and encodes one part.
-   */
-  parts(opts: { name: string }): AsyncGenerator<SeedPackPart>;
+  /** The packfile on this machine's disk, until it is disposed. */
+  file: string;
   /** Remove the pack from disk. Safe to call again. */
   dispose(): Promise<void>;
-}
-
-/** One uploaded file of a seed pack: base64, whole groups. */
-export interface SeedPackPart {
-  name: string;
-  content: string;
 }
 
 /**
@@ -632,7 +623,7 @@ export async function buildSeedPack(opts: {
       objects: await packObjectCount(file),
       bytes: (await fs.stat(file)).size,
       shallow: [opts.base],
-      parts: ({ name }) => seedPackParts({ file, name }),
+      file,
       dispose,
     };
   } catch (error) {
@@ -654,64 +645,10 @@ async function packObjectCount(file: string): Promise<number> {
 }
 
 /**
- * The bytes of a seed pack one uploaded part holds: a multiple of three,
- * so every part is whole base64 groups and the parts decode joined, and
- * small enough that a part's operation stays far under what the operations
- * queue carries (4 MiB of text; the queue's own cap is
- * `REMOTE_OPERATION_MAX_BYTES`).
- */
-export const SEED_PART_BYTES = 3 * 1024 * 1024;
-
-/** Digits in a part's number: parts sort by name whatever their count. */
-const SEED_PART_DIGITS = 6;
-
-/**
- * A seed pack file as the files to upload beside each other: base64, in
- * parts named `<name>.000000`, `<name>.000001`, and so on, which
- * {@link seedPackInstallScript} reads back in order. One file per upload
- * keeps every operation small whatever the pack's size. A part is read
- * from the file and encoded only when it is asked for, into one buffer
- * that every part shares, so this process holds one part at a time however
- * large the pack is (ADR 0366). An empty file has no parts.
- */
-export async function* seedPackParts(opts: {
-  file: string;
-  name: string;
-}): AsyncGenerator<SeedPackPart> {
-  const handle = await fs.open(opts.file, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(SEED_PART_BYTES);
-    for (let index = 0; ; index++) {
-      // A read may answer less than was asked: a part is filled, or the
-      // file has ended.
-      let filled = 0;
-      while (filled < SEED_PART_BYTES) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          filled,
-          SEED_PART_BYTES - filled,
-          null,
-        );
-        if (bytesRead === 0) break;
-        filled += bytesRead;
-      }
-      if (filled === 0) return;
-      yield {
-        name: `${opts.name}.${String(index).padStart(SEED_PART_DIGITS, "0")}`,
-        content: buffer.toString("base64", 0, filled),
-      };
-      if (filled < SEED_PART_BYTES) return;
-    }
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * Shell that installs a seed pack uploaded as base64 parts
- * (`<packFile>.000000`, ...; see {@link seedPackParts}) into the repository
- * in the current directory and records `shallow` commits. It leaves refs
- * and the working tree to the caller.
+ * Shell that installs a seed pack written whole at `packFile` (ADR 0375)
+ * into the repository in the current directory, removes the file, and
+ * records `shallow` commits. It leaves refs and the working tree to the
+ * caller.
  */
 export function seedPackInstallScript(opts: {
   packFile: string;
@@ -721,12 +658,10 @@ export function seedPackInstallScript(opts: {
     if (!COMMIT.test(commit)) throw new Error("Invalid shallow commit");
   }
   const gitDir = `"$(git rev-parse --git-dir)"`;
-  const parts = `${shellQuote(opts.packFile)}.${"[0-9]".repeat(SEED_PART_DIGITS)}`;
+  const pack = shellQuote(opts.packFile);
   return [
-    // Parts sort by name, and each is whole base64 groups, so they decode
-    // as one stream.
-    `cat ${parts} | base64 -d | git index-pack --stdin --fix-thin >/dev/null`,
-    `rm -f ${parts}`,
+    `git index-pack --stdin --fix-thin < ${pack} >/dev/null`,
+    `rm -f ${pack}`,
     ...(opts.shallow.length > 0
       ? [
           `touch ${gitDir}/shallow`,

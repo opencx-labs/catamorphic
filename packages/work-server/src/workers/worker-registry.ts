@@ -18,6 +18,7 @@ import {
   registerExecutorKey,
   releaseReplicaClaim,
   retireNodeWork,
+  type TransfersService,
   takeReplicaClaim,
   type WorkerCapacity,
   WorkerNodeLeaseHeldError,
@@ -267,9 +268,13 @@ export class WorkWorkerRegistry {
        */
       lostMinutes?: number;
       log?: (line: string) => void;
+      /** How files reach workers (ADR 0375). */
+      transfers?: TransfersService;
     },
   ) {
-    this.queue = new RemoteOperationQueue(deps.db);
+    this.queue = new RemoteOperationQueue(deps.db, {
+      ...(deps.transfers ? { transfers: deps.transfers } : {}),
+    });
     this.waits = new PlacementWaitsService(deps.db);
     this.machines = new MachineStore({
       db: deps.db,
@@ -1274,6 +1279,7 @@ export class WorkWorkerRegistry {
           // What it offered: one that says which sandboxes carry a label
           // is asked about a create whose answer was lost (ADR 0373).
           capabilities: node.descriptor.capabilities,
+          ...(this.deps.transfers ? { transfers: this.deps.transfers } : {}),
         }),
         ...(this.deps.roomFreed ? { roomFreed: this.deps.roomFreed } : {}),
       }).catch((error) =>
