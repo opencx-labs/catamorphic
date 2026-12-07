@@ -1,7 +1,7 @@
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { publishedRef } from "@catamorphic/workflow/project-layout";
 import { nativeGit } from "./native-git.js";
-import type { ProjectRepo, RemoteBackend } from "./types.js";
+import type { RemoteBackend } from "./types.js";
 
 const tracer = getTracer("@catamorphic/git");
 
@@ -13,8 +13,13 @@ const tracer = getTracer("@catamorphic/git");
  * holds its objects in memory.
  */
 
+/** A repository on this machine's disk: a checkout, or a bare one (ADR 0374). */
+export interface LocalRepository {
+  readonly repoPath: string;
+}
+
 export interface PushOpts {
-  dev: ProjectRepo;
+  dev: LocalRepository;
   remote: Pick<RemoteBackend, "withOrigin">;
   tenantId: string;
   projectId: string;
@@ -32,7 +37,7 @@ export interface PushOpts {
 }
 
 export interface FetchOpts {
-  dev: ProjectRepo;
+  dev: LocalRepository;
   remote: Pick<RemoteBackend, "withOrigin">;
   tenantId: string;
   projectId: string;
@@ -51,7 +56,11 @@ export interface FetchOpts {
  */
 export async function push(opts: PushOpts): Promise<{ sha: string }> {
   const branch = opts.remoteBranch ?? "main";
-  const localSha = opts.localSha ?? (await opts.dev.resolveRef("HEAD"));
+  const localSha =
+    opts.localSha ??
+    (
+      await nativeGit(opts.dev.repoPath, ["rev-parse", "--verify", "HEAD"])
+    ).trim();
 
   return withSpan(
     {

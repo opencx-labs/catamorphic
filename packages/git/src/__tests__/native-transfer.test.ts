@@ -186,19 +186,20 @@ describe("the Git program on this machine", () => {
   });
 
   it("refuses a Git older than the one its commands need, and says which that is", async () => {
-    // 2.32 is the first Git that takes its global configuration's place
-    // from the environment, which a managed repository relies on.
+    // 2.38 is the first Git that merges two commits into a tree without
+    // a working tree, which moving a chat's base on the server relies on
+    // (ADR 0374).
     const saved = process.env.PATH;
     const old = await fs.mkdtemp(path.join(os.tmpdir(), "old-git-"));
     await fs.writeFile(
       path.join(old, "git"),
-      "#!/bin/sh\necho 'git version 2.31.8'\n",
+      "#!/bin/sh\necho 'git version 2.37.9'\n",
       { mode: 0o755 },
     );
     process.env.PATH = old;
     try {
       await expect(assertNativeGit()).rejects.toThrow(
-        "Work needs Git 2.32 or newer, and this machine has Git 2.31.8",
+        "Work needs Git 2.38 or newer, and this machine has Git 2.37.9",
       );
     } finally {
       process.env.PATH = saved;

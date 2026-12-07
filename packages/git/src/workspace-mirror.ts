@@ -2,11 +2,13 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  addBoundary,
   boundaryFileBeside,
   readBoundary,
   withBoundaryFile,
 } from "./history-boundary.js";
 import {
+  borrowObjects,
   gitErrorText,
   initManagedRepository,
   learnBorrowedBoundary,
@@ -387,6 +389,53 @@ export async function copyFromMirror(opts: {
         ),
     );
   });
+}
+
+/**
+ * Let the repository at `repoPath` read a commit pinned in the mirror
+ * without copying it (ADR 0374): it borrows the mirror's objects, keeps the
+ * commit under `into`, and is told where its history ends. With `history:
+ * "none"` the commit is a snapshot there (ADR 0371), as a fetch of depth
+ * one would leave it. For a bare repository made for one operation, which
+ * is gone before the mirror could be emptied. Returns the commit.
+ */
+export async function borrowFromMirror(opts: {
+  mirrorPath: string;
+  pin: string;
+  repoPath: string;
+  into: string;
+  history: BaseHistory;
+}): Promise<string> {
+  assertPinRef(opts.pin);
+  assertPinRef(opts.into);
+  const commit = (
+    await nativeGit(opts.mirrorPath, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      `${opts.pin}^{commit}`,
+    ]).catch(() => "")
+  ).trim();
+  if (!COMMIT.test(commit))
+    throw new Error(`The project mirror holds nothing at ${opts.pin}`);
+  await borrowObjects({
+    repoPath: opts.repoPath,
+    objects: await objectsDirectory(opts.mirrorPath),
+    commits: opts.history === "none" ? [] : [commit],
+  });
+  if (opts.history === "none")
+    await addBoundary({
+      file: boundaryFileBeside(await objectsDirectory(opts.repoPath)),
+      commits: [commit],
+    });
+  await nativeGit(opts.repoPath, [
+    "update-ref",
+    "--end-of-options",
+    opts.into,
+    commit,
+  ]);
+  return commit;
 }
 
 /** How a base move ended (ADR 0178). */

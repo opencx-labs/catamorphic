@@ -178,22 +178,18 @@ export async function writeCheckpoint(input: {
 }
 
 /**
- * Where a session's work stands in its copy at `repoPath`: its latest
- * checkpoint and what that records. Before its first checkpoint the agent's
- * HEAD is the workspace's `base` and its branch the session's own.
+ * Where a session's work stands at its checkpoint `checkpoint`, read in the
+ * repository at `repoPath` (ADR 0374): what the checkpoint records. Before
+ * its first checkpoint the agent's HEAD is the workspace's `base` and its
+ * branch the session's own.
  */
-export async function currentSessionWork(input: {
+export async function checkpointWork(input: {
   repoPath: string;
+  checkpoint: string;
   sessionId: string;
   base: string;
 }): Promise<SessionWork & { checkpoint: string }> {
-  const checkpoint = (
-    await nativeGit(input.repoPath, [
-      "rev-parse",
-      "--verify",
-      "refs/heads/main^{commit}",
-    ])
-  ).trim();
+  const { checkpoint } = input;
   // Older workspaces and rollbacks can point directly at a repository base.
   // Its commit message belongs to the repository, not to this session.
   const recorded =

@@ -1,3 +1,4 @@
+export { type BareFileChange, commitFiles } from "./bare-commit.js";
 export { CheckoutRemoteBackend } from "./checkout-remote-backend.js";
 export { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 export {
@@ -14,7 +15,12 @@ export {
   ObjectNotFoundError,
   ObjectTooLargeError,
 } from "./git-objects.js";
-export { fetchRemote, PushNotFastForwardError, push } from "./git-sync.js";
+export {
+  fetchRemote,
+  type LocalRepository,
+  PushNotFastForwardError,
+  push,
+} from "./git-sync.js";
 export { InMemoryObjectStore } from "./in-memory-object-store.js";
 export { migrateWorkflowToProject } from "./migrate-workflow.js";
 export {
@@ -82,11 +88,13 @@ export {
   isPersonalFile,
 } from "./personal-files.js";
 export {
+  type BareRepository,
   CommitNotPublishedError,
   PROGRAM_READER_ID,
   PROJECT_GITIGNORE,
   ProjectManager,
   type PublishedCommit,
+  type SessionRepository,
 } from "./project-manager.js";
 export { RefMovedError } from "./ref-moved-error.js";
 export {
@@ -95,7 +103,7 @@ export {
   isValidRefName,
 } from "./ref-names.js";
 export {
-  currentSessionWork,
+  checkpointWork,
   isSessionBranchName,
   parseCheckpointMessage,
   readSessionWork,
@@ -130,6 +138,7 @@ export {
 export {
   type BaseHistory,
   type BaseMoveOutcome,
+  borrowFromMirror,
   buildSeedPack,
   copyFromMirror,
   fetchIntoMirror,

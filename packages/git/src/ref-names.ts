@@ -83,10 +83,10 @@ export function assertNotOption(value: string): void {
  *
  * How a value reaches Git, so that none is read as an option. There are two
  * forms, and which one a command takes is a fact about Git, checked by
- * running each command on Git 2.32 (the oldest Work supports) and later:
+ * running each command on Git 2.38 (the oldest Work supports) and later:
  *
  * - `--end-of-options` before the values, for every command that honours
- *   it on Git 2.32: `log`, `rev-parse`, `for-each-ref`, `update-ref`,
+ *   it on Git 2.38: `log`, `rev-parse`, `for-each-ref`, `update-ref`,
  *   `branch`, `diff`, `fetch`, `push`, `ls-remote`, `remote`.
  * - The revision followed by `--`, for `checkout` and `reset`. Before Git
  *   2.43.1 these two read the marker as the revision itself and fail
@@ -95,7 +95,7 @@ export function assertNotOption(value: string): void {
  *   revision to stop it reading as an option, so it is refused here when
  *   it starts with a dash.
  *
- * A new command with the marker is run on Git 2.32 before it is trusted.
+ * A new command with the marker is run on Git 2.38 before it is trusted.
  */
 export function revisionThenPaths(revision: string): [string, "--"] {
   assertNotOption(revision);
