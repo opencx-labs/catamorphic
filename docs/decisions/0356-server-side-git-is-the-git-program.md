@@ -1,6 +1,6 @@
 # 0356 — Server-side Git is the Git program, and histories move as packs
 
-- **Status:** Proposed (amended by 0371: an attached repository arrives one commit at a time, and a borrower is told where the history it reads ends)
+- **Status:** Proposed (amended by 0371: an attached repository arrives one commit at a time, and a borrower is told where the history it reads ends; amended by [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md): no working tree is kept on a server, and Work needs Git 2.38)
 - **Date:** 2026-11-29
 - **Amends:** 0012 (what an object-store origin stores), 0045 (the write path), 0004 (how Artifacts is synced)
 
