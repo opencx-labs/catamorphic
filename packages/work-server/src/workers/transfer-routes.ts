@@ -96,44 +96,82 @@ async function relay(args: {
   };
   const contentType = request.headers["content-type"];
   if (contentType) headers["content-type"] = contentType;
-  // A streamed body is sent while its answer is read (`duplex: "half"`).
+  // The machine hanging up ends the holder's side at once, either way.
+  const hungUp = new AbortController();
+  reply.raw.once("close", () => {
+    if (!reply.raw.writableFinished) hungUp.abort();
+  });
+  // A streamed body is sent while its answer is read (`duplex: "half"`),
+  // to the holder's own address alone: never where a redirect points.
   const init: RequestInit & { duplex?: "half" } = {
     method: request.method,
     headers,
+    redirect: "error",
+    signal: hungUp.signal,
     ...(body ? { body: webStream(body), duplex: "half" } : {}),
   };
+  const refused = (status: number, said: unknown) =>
+    body
+      ? refuseUpload({
+          reply,
+          body,
+          status,
+          error:
+            typeof said === "object" &&
+            said !== null &&
+            "error" in said &&
+            typeof said.error === "string"
+              ? said.error
+              : "The transfer was refused",
+        })
+      : reply.header("connection", "close").status(status).send(said);
   let answer: Response;
   try {
     answer = await fetch(target, init);
   } catch {
     // The holder cannot be reached from here now: the machine asks again.
-    if (body) body.destroy();
-    return reply
-      .header("connection", "close")
-      .status(421)
-      .send({ error: error.message });
+    return refused(421, { error: error.message });
+  }
+  // A refusal the holder gave before it read the body: the machine hears
+  // its status, then its connection closes, never reset under it.
+  if (!answer.ok && body) {
+    const said: unknown = await answer.json().catch(() => ({}));
+    return refused(answer.status, said);
   }
   reply.status(answer.status);
   const type = answer.headers.get("content-type");
   if (type) reply.header("content-type", type);
-  return reply.send(answer.body ? Readable.from(chunksOf(answer.body)) : "");
+  if (!answer.body || answer.status === 204) return reply.send();
+  return reply.send(Readable.from(chunksOf(answer.body)));
 }
 
-/** A request's body as a stream fetch sends, pulled as it is read. */
+/**
+ * A request's body as a stream fetch sends, pulled as it is read. A relay
+ * cut off (the holder refused, or cannot be reached) leaves the body to be
+ * drained, never destroyed under the machine's request.
+ */
 function webStream(body: Readable): ReadableStream<Uint8Array> {
-  const iterator: AsyncIterator<Uint8Array> = body[Symbol.asyncIterator]();
+  const onData = (chunk: Buffer) => controllerOf?.enqueue(chunk);
+  let controllerOf: ReadableStreamDefaultController<Uint8Array> | undefined;
   return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const next = await iterator.next();
-        if (next.done) controller.close();
-        else controller.enqueue(next.value);
-      } catch (error) {
-        controller.error(error);
-      }
+    start(controller) {
+      controllerOf = controller;
+      body.pause();
+      body.on("data", (chunk: Buffer) => {
+        onData(chunk);
+        if ((controller.desiredSize ?? 0) <= 0) body.pause();
+      });
+      // Once cancelled, the body's end and errors are the refusal's.
+      body.once("end", () => controllerOf?.close());
+      body.once("error", (error) => controllerOf?.error(error));
     },
-    async cancel() {
-      await iterator.return?.();
+    pull() {
+      body.resume();
+    },
+    cancel() {
+      controllerOf = undefined;
+      body.removeAllListeners("data");
+      body.pause();
     },
   });
 }
@@ -149,7 +187,8 @@ async function* chunksOf(
       yield next.value;
     }
   } finally {
-    reader.releaseLock();
+    // Ended early (the machine hung up): the holder's stream ends too.
+    await reader.cancel().catch(() => {});
   }
 }
 
@@ -196,11 +235,14 @@ export function registerTransferRoutes(
             .status(415)
             .send({ error: "Send the bytes as application/octet-stream" });
         try {
-          return await transfers.receive({
+          await transfers.receive({
             transferId: request.params.id,
             token: bearerOf(request),
             body,
           });
+          // What passed is the machine's to say, in its receipt: no digest
+          // of the plaintext leaves here (ADR 0375).
+          return reply.status(204).send();
         } catch (error) {
           const relayed = await relay({ request, reply, error, body });
           if (relayed) return relayed;

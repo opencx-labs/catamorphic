@@ -44,12 +44,13 @@ export function inProcessTransferFetch(
         const body = init.body;
         if (!(body instanceof ReadableStream))
           throw new Error("A transfer's PUT streams its body");
-        const passed = await service().receive({
+        await service().receive({
           transferId,
           token,
           body: chunksOf(body),
         });
-        return new Response(JSON.stringify(passed), { status: 200 });
+        // As the route answers: no digest of the plaintext (ADR 0375).
+        return new Response(null, { status: 204 });
       }
       const bytes = await service().send({ transferId, token });
       if (!bytes) return answer(404, "The store has no archive of this cache");
