@@ -1898,6 +1898,8 @@ export class RemoteOperationQueue {
       .deleteFrom("remote_operations")
       .where("expires_at", "<", sql<Date>`now() - interval '10 minutes'`)
       .execute();
+    // And the transfers no operation finished with (ADR 0375).
+    await this.transfers?.sweep();
   }
 
   private sweepSoon(): void {

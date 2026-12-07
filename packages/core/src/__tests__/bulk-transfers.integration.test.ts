@@ -605,6 +605,24 @@ describeIf(
         expect(passed.sizeBytes).toBe(4);
       });
 
+      it("is swept by the queue once nobody finished it in its time", async () => {
+        const held = await transfers.upload({ maxBytes: 16, minutes: 5 });
+        await db
+          .updateTable("transfers")
+          .set({ expires_at: sql<Date>`now() - interval '2 hours'` })
+          .where("id", "=", held.transfer.id)
+          .execute();
+        await queue.sweep();
+        expect(
+          await db
+            .selectFrom("transfers")
+            .select("id")
+            .where("id", "=", held.transfer.id)
+            .execute(),
+        ).toEqual([]);
+        await held.close();
+      });
+
       it("answers a transfer whose replica is gone as refused, not sent elsewhere", async () => {
         // Two replicas, each a worker node whose lease says it lives.
         const nodes = new WorkerNodesService(db);
