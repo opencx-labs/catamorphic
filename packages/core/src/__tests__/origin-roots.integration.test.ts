@@ -13,7 +13,12 @@ import {
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { OriginCompactionService } from "../services/origin-compaction-service.js";
-import { originRootsInDatabase } from "../services/origin-roots.js";
+import {
+  NOT_COMMIT_COLUMNS,
+  ORIGIN_ROOT_COLUMNS,
+  ORIGIN_ROOT_JSON_PATHS,
+  originRootsInDatabase,
+} from "../services/origin-roots.js";
 
 const connectionString = process.env.DATABASE_URL ?? "";
 const describeIf = connectionString ? describe : describe.skip;
@@ -87,7 +92,6 @@ const kinds: {
   },
   {
     column: "agent_items.payload->commit",
-    chat: true,
     record: ({ commit, session }) =>
       sql`INSERT INTO agent_items (id, session_id, position, kind, status, payload)
         VALUES (${crypto.randomUUID()}, ${session}, 1, 'result', 'completed',
@@ -287,19 +291,52 @@ describeIf("the commits a compaction keeps (ADR 0376)", () => {
     await db.destroy();
   });
 
-  it("names every column of the schema that holds a commit", async () => {
+  it("names every column of the schema shaped like a commit, or says what it holds", async () => {
     const columns = await sql<{ table_name: string; column_name: string }>`
       SELECT table_name, column_name FROM information_schema.columns
       WHERE table_schema = ${schema}
-        AND (column_name LIKE '%commit%' OR column_name LIKE 'checkpoint%')
+        AND (column_name LIKE '%commit%'
+          OR column_name LIKE 'checkpoint%'
+          OR column_name ~ '(^|_)sha(1|256)?($|_)'
+          OR (data_type IN ('character', 'character varying')
+            AND character_maximum_length IN (40, 64)))
     `.execute(db);
-    const covered = new Set(
-      kinds.map((kind) => kind.column.split("->")[0] ?? ""),
-    );
     const named = columns.rows.map(
       (row) => `${row.table_name}.${row.column_name}`,
     );
-    expect(named.filter((column) => !covered.has(column))).toEqual([]);
+    const roots = new Set<string>([
+      ...ORIGIN_ROOT_COLUMNS,
+      ...ORIGIN_ROOT_JSON_PATHS.map(
+        (jsonPath) => jsonPath.split("->")[0] ?? "",
+      ),
+    ]);
+    expect(
+      named.filter(
+        (column) => !roots.has(column) && !NOT_COMMIT_COLUMNS[column],
+      ),
+    ).toEqual([]);
+  });
+
+  it("tests every column and JSON path the query reads", () => {
+    expect(new Set(kinds.map((kind) => kind.column))).toEqual(
+      new Set([...ORIGIN_ROOT_COLUMNS, ...ORIGIN_ROOT_JSON_PATHS]),
+    );
+  });
+
+  it("keeps the commits a closed chat's results name, however long ago it closed", async () => {
+    const old = await chat({ closedDaysAgo: 30 });
+    const commit = sha();
+    const result = kinds.find(
+      (kind) => kind.column === "agent_items.payload->commit",
+    );
+    await result?.record({ commit, session: old });
+    expect(await roots()).toContain(commit);
+  });
+
+  it("keeps a commit of a repository that names its objects with SHA-256", async () => {
+    const commit = crypto.randomBytes(32).toString("hex");
+    await deployment(commit);
+    expect(await roots()).toContain(commit);
   });
 
   for (const kind of kinds)

@@ -12762,6 +12762,8 @@ export class AgentSessionsService {
             .executeTakeFirst();
           if (existing) return this.get(identity, projectId, existing.id);
         }
+        // A closed chat is never forked (its base is kept only a week,
+        // ADR 0376): creating the fork refuses a closed parent.
         const history = await readFullSnapshot({ db: this.db, sessionId });
         if (
           input.messageId &&
