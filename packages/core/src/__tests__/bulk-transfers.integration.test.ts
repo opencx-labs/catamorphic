@@ -14,6 +14,7 @@ import {
 } from "@catamorphic/sandbox";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { inProcessTransferFetch as transferFetch } from "../services/in-process-transfer-fetch.js";
 import { executeFileOperation } from "../services/machine-transfers.js";
 import {
   nodeExecutor,
@@ -30,7 +31,6 @@ import {
   TransferRefusedError,
   TransfersService,
 } from "../services/transfers.js";
-import { transferFetch } from "./transfer-fetch.js";
 
 const execFileAsync = promisify(execFile);
 

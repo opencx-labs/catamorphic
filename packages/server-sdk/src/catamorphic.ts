@@ -130,6 +130,12 @@ export interface CatamorphicHostConfig {
   reshapeWaitMinutes?: CatamorphicCoreConfig["reshapeWaitMinutes"];
   /** Environment caches (ADR 0334); see the core option. */
   caches?: CatamorphicCoreConfig["caches"];
+  /**
+   * One-time transfer URLs (ADR 0375): how files, packs and cache archives
+   * stream between this host and remote machines. Serve its `receive` and
+   * `send` at the URL it builds.
+   */
+  transfers?: CatamorphicCoreConfig["transfers"];
   /** Host code run as an Allocation is placed (ADR 0360); see the core option. */
   allocationPlaced?: CatamorphicCoreConfig["allocationPlaced"];
   database: DatabaseConfig;
@@ -389,6 +395,7 @@ export class Catamorphic {
         ? { reshapeWaitMinutes: config.reshapeWaitMinutes }
         : {}),
       ...(config.caches ? { caches: config.caches } : {}),
+      ...(config.transfers ? { transfers: config.transfers } : {}),
       ...(config.allocationPlaced
         ? { allocationPlaced: config.allocationPlaced }
         : {}),

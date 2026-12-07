@@ -270,6 +270,7 @@ export {
   readFileSet,
   readSandboxFile,
   TransferTooLargeError,
+  transferUrlAt,
   writeSandboxFile,
 } from "./sandbox-files.js";
 export {

@@ -109,35 +109,49 @@ type StreamingInit = RequestInit & { duplex?: "half" };
 const UPLOAD_BATCH_BYTES = 4 * 1024 * 1024;
 
 /**
- * How long a transfer another replica holds is asked again for (ADR
- * 0375): a balancer that spreads requests brings it to its holder within
- * a few tries.
+ * How long a transfer's request is made again (ADR 0375): while another
+ * replica holds it (421, a balancer that spreads requests brings it to its
+ * holder within a few tries), and through what a balancer or a restarting
+ * replica answers for a moment (ADR 0187). A request made again after the
+ * first one claimed its transfer is refused, so nothing is done twice.
  */
-const MISDIRECTED_GIVE_UP_MS = 2 * 60_000;
+const RETRY_GIVE_UP_MS = 2 * 60_000;
+
+/** Answers that say nothing of the transfer itself: ask again. */
+const RETRIED_STATUSES = new Set([421, 502, 503, 504]);
 
 /**
- * Make one transfer's request, again while a replica that does not hold
- * it answers 421 (nothing was used up), each time on a connection of its
- * own. Any other answer is the transfer's.
+ * Make one transfer's request, again while it is answered by a replica
+ * that does not hold it or not answered at all, each time on a connection
+ * of its own. Any other answer is the transfer's.
  */
 async function transferRequest(args: {
   fetch: TransferFetch;
   transfer: VolumeTransfer;
   init: () => StreamingInit;
 }): Promise<Response> {
-  const giveUpAt = Date.now() + MISDIRECTED_GIVE_UP_MS;
+  const giveUpAt = Date.now() + RETRY_GIVE_UP_MS;
   for (let attempt = 0; ; attempt++) {
     const init = args.init();
-    const response = await args.fetch(args.transfer.url, {
-      ...init,
-      headers: {
-        ...args.transfer.headers,
-        ...Object.fromEntries(new Headers(init.headers).entries()),
-        connection: "close",
-      },
-    });
-    if (response.status !== 421 || Date.now() >= giveUpAt) return response;
-    await response.body?.cancel().catch(() => {});
+    const response = await args
+      .fetch(args.transfer.url, {
+        ...init,
+        headers: {
+          ...args.transfer.headers,
+          ...Object.fromEntries(new Headers(init.headers).entries()),
+          connection: "close",
+        },
+      })
+      .catch((error: unknown) => {
+        if (Date.now() >= giveUpAt) throw error;
+        return undefined;
+      });
+    if (
+      response &&
+      (!RETRIED_STATUSES.has(response.status) || Date.now() >= giveUpAt)
+    )
+      return response;
+    await response?.body?.cancel().catch(() => {});
     await new Promise((resolve) =>
       setTimeout(resolve, Math.min(1_000, 50 * 2 ** Math.min(attempt, 5))),
     );

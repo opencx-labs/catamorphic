@@ -710,6 +710,8 @@ async function createWorkServerInner(
     memberIdForEmail: ({ email }) =>
       verifiedUserIdForEmail({ auth: workAuth, email }),
     workerNode: machine.lease,
+    // Files, packs and archives stream on one-time URLs (ADR 0375).
+    transfers,
     // A cache copy nobody mounted is evicted when its volume would be
     // pruned (ADR 0334).
     caches: {

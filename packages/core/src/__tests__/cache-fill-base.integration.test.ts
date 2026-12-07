@@ -27,6 +27,7 @@ import {
   admissionPolicy,
   ExecutionEnvironmentsService,
 } from "../services/execution-environments-service.js";
+import { inProcessTransferFetch as transferFetch } from "../services/in-process-transfer-fetch.js";
 import { executeFileOperation } from "../services/machine-transfers.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
@@ -46,7 +47,6 @@ import {
 } from "../services/workspace-base.js";
 import { WorkspaceCheckoutsService } from "../services/workspace-checkouts.js";
 import { startCheckoutGateway } from "./test-checkout-gateway.js";
-import { transferFetch } from "./transfer-fetch.js";
 
 const ownedSandboxes = new TestSandboxes();
 const execFileAsync = promisify(execFile);

@@ -1,19 +1,20 @@
 import { TransferTooLargeError } from "@catamorphic/sandbox";
-import type { TransferFetch } from "../services/machine-transfers.js";
+import type { TransferFetch } from "./machine-transfers.js";
 import {
   TransferMisdirectedError,
   TransferRefusedError,
   type TransfersService,
-} from "../services/transfers.js";
+} from "./transfers.js";
 
 /**
- * A machine's fetch for transfers served in this process (ADR 0375): what
+ * A machine's fetch for transfers served in this process (ADR 0375), for a
+ * host or a test that runs a machine beside its control plane: what
  * the Work server's `/api/transfers/:id` route does, without HTTP. The
  * request body streams into `receive` and `send` streams back, chunk by
  * chunk, so backpressure holds as it does over a socket. `serving` picks
  * which replica's service answers each request.
  */
-export function transferFetch(
+export function inProcessTransferFetch(
   serving: TransfersService | (() => TransfersService),
 ): TransferFetch {
   const service = () => (typeof serving === "function" ? serving() : serving);

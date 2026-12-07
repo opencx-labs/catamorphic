@@ -8,6 +8,7 @@ import {
   MACHINE_CAPABILITIES,
   offeredCapabilities,
   type SandboxProvider,
+  transferUrlAt,
 } from "@catamorphic/sandbox";
 import {
   type ClientRunnerTransport,
@@ -562,8 +563,9 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
     const runner = startClientRunner({
       provider,
       transport,
-      // Files stream on their one-time URLs (ADR 0375).
-      fetch: baseFetch,
+      // Files stream on their one-time URLs (ADR 0375), to the control
+      // plane this worker reaches.
+      fetch: (url, init) => baseFetch(transferUrlAt({ url, base }), init),
       keys: {
         executor: nodeExecutor(nodeId),
         privateKeys,

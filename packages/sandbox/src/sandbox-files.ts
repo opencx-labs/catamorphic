@@ -21,6 +21,16 @@ function shellQuote(value: string): string {
  */
 export const RUNNER_FILE_TRANSFERS = "files.transfer";
 
+/**
+ * A transfer's URL on the control plane a machine already talks to (ADR
+ * 0375): the control plane builds its URLs from its public origin, which a
+ * machine may reach by another address. Only the path is the transfer's.
+ */
+export function transferUrlAt(args: { url: string; base: string }): string {
+  const transfer = new URL(args.url);
+  return `${args.base.replace(/\/+$/, "")}${transfer.pathname}${transfer.search}`;
+}
+
 /** Raw bytes of a file one command reads, or one upload carries. */
 const PART_BYTES = 3 * 1024 * 1024;
 /** Seconds one part's command may take. */

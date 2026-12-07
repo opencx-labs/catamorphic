@@ -475,6 +475,7 @@ export {
   httpUpstreamTarget,
   type LiveHttpGrant,
 } from "./services/http-gateway.js";
+export { inProcessTransferFetch } from "./services/in-process-transfer-fetch.js";
 export {
   MACHINE_PREPARATION_ATTEMPTS,
   MACHINE_PREPARATION_REFRESH_HOURS,
