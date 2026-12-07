@@ -110,6 +110,13 @@ async function relay(args: {
           .status(status)
           .send({ error: message });
   const requester = target.protocol === "https:" ? https : http;
+  // The machine hanging up ends every request to the holder at once,
+  // the check as well as the transfer, whichever is still open.
+  const open = new Set<http.ClientRequest>();
+  reply.raw.once("close", () => {
+    if (reply.raw.writableFinished) return;
+    for (const pending of open) pending.destroy();
+  });
   // An upload's holder is asked first whether it takes it, with no body:
   // a refusal comes back with its status before a byte is sent, never as
   // a connection the holder dropped under a body still on its way.
@@ -126,6 +133,12 @@ async function relay(args: {
           "content-length": "0",
         },
       });
+      open.add(check);
+      // A holder that takes the check and never answers it is given up.
+      check.setTimeout(CHECK_TIMEOUT_MS, () =>
+        check.destroy(new Error("The holder did not answer in time")),
+      );
+      check.once("close", () => open.delete(check));
       check.once("error", () => resolve(undefined));
       check.once("response", (answer) => {
         void textOf(answer)
@@ -150,10 +163,12 @@ async function relay(args: {
     method: request.method,
     headers,
   });
-  // The machine hanging up ends the holder's side at once, either way.
-  reply.raw.once("close", () => {
-    if (!reply.raw.writableFinished) outgoing.destroy();
-  });
+  open.add(outgoing);
+  outgoing.once("close", () => open.delete(outgoing));
+  // Bytes that stop moving either way for this long end the relay.
+  outgoing.setTimeout(RELAY_IDLE_MS, () =>
+    outgoing.destroy(new Error("The relay stalled")),
+  );
   const answered = new Promise<http.IncomingMessage | undefined>((resolve) => {
     outgoing.once("response", resolve);
     outgoing.once("error", () => resolve(undefined));
@@ -184,6 +199,11 @@ async function relay(args: {
   }
   return reply.send(incoming);
 }
+
+/** How long a holder has to answer whether it takes an upload. */
+const CHECK_TIMEOUT_MS = 10_000;
+/** How long a relayed transfer's bytes may stand still, either way. */
+const RELAY_IDLE_MS = 120_000;
 
 /** A small answer's text, a refusal's. */
 async function textOf(incoming: Readable): Promise<string> {
@@ -256,7 +276,19 @@ export function registerTransferRoutes(
             .status(415)
             .send({ error: "Send the bytes as application/octet-stream" });
         if (request.headers[CHECK_HEADER]) {
-          // Would it be taken? Nothing is used up, and no body is read.
+          // Would it be taken? Nothing is used up, and a check carries no
+          // body: one that says it does is refused before anything else,
+          // and its connection closed, so it cannot keep this reading.
+          if (
+            request.headers["transfer-encoding"] !== undefined ||
+            (request.headers["content-length"] ?? "0") !== "0"
+          )
+            return refuseUpload({
+              reply,
+              body,
+              status: 400,
+              error: "A check carries no body",
+            });
           body.resume();
           try {
             await transfers.check({
