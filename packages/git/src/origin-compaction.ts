@@ -29,6 +29,12 @@ export const RETIRED_PACK_DELAY_MS = 2 * TRANSFER_TIMEOUT_MS;
 
 const OBJECT_ID = /^[0-9a-f]{40}$/;
 
+/** How long a mark outlives the commit it marks (ADR 0376). */
+export const MARK_OUTLIVES_MS = 7 * 24 * 60 * 60_000;
+
+/** A mark's body once a compaction found its commit gone, then the time. */
+export const REMOVED_MARK = "removed ";
+
 export interface OriginCompactionInput {
   /**
    * Commits Work recorded outside the origin that it may read from it
@@ -303,6 +309,14 @@ export async function compactObjectOrigin(
     });
   }
 
+  // A cache made before this may come to hold what is about to go: the
+  // epoch moves before anything is removed, so a compaction that stops
+  // part way has moved it, and saves that began before ask the store
+  // again (`ObjectOriginRepo.receive`).
+  const bump = () =>
+    store.put(cache.epochKey(), new TextEncoder().encode(randomUUID()));
+  await bump();
+
   // 4. Older packs off the list: the time first, then the description.
   let packsRetired = 0;
   for (const { id, young } of listed) {
@@ -316,6 +330,8 @@ export async function compactObjectOrigin(
     packsRetired++;
   }
 
+  await bump();
+
   // 5. Single objects and marks older than the grace period.
   const program = await programObjects({ store, basePath, directory });
   let objectsRemoved = 0;
@@ -326,17 +342,42 @@ export async function compactObjectOrigin(
     await bytes.delete(entry.key);
     objectsRemoved++;
   }
+  // A mark outlives its commit by a week: a save that finds the mark and
+  // not the commit stores the commit again, whatever a replica's cache
+  // still holds. The first compaction that finds its commit gone notes
+  // when; a later one removes it.
   let marksRemoved = 0;
   for (const entry of markEntries) {
+    const commit = entry.key.slice(marksPrefix.length);
+    const body = async () => {
+      const stored = await store.get(entry.key);
+      return stored ? new TextDecoder().decode(stored.data).trim() : null;
+    };
+    if (live.has(commit)) {
+      // Stored again since it was noted gone: an ordinary mark once more.
+      if ((await body())?.startsWith(REMOVED_MARK))
+        await store.put(entry.key, new TextEncoder().encode(commit));
+      continue;
+    }
     if (entry.modified.getTime() >= keepAfter) continue;
-    if (live.has(entry.key.slice(marksPrefix.length))) continue;
+    const noted = await body();
+    if (noted === null) continue;
     input.signal?.throwIfAborted();
+    if (!noted.startsWith(REMOVED_MARK)) {
+      await store.put(
+        entry.key,
+        new TextEncoder().encode(`${REMOVED_MARK}${started}`),
+      );
+      continue;
+    }
+    const at = Number(noted.slice(REMOVED_MARK.length));
+    if (Number.isFinite(at) && at > started - MARK_OUTLIVES_MS) continue;
     await store.delete(entry.key);
     marksRemoved++;
   }
 
   // 6. A cache made before this may hold what is gone now.
-  await store.put(cache.epochKey(), new TextEncoder().encode(randomUUID()));
+  await bump();
 
   input.signal?.throwIfAborted();
   const packsRemoved = await removeRetiredPacks({
