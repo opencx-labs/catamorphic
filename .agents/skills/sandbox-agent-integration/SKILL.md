@@ -321,8 +321,9 @@ without exercising the actual CLI.
   deterministic protocol test.
 - Shell polling is `watch_command` (host background work). Session watchers
   (`create_watcher`) cover Project Events and workflow IO. Author temporary
-  watcher source with `ProjectManager.openEphemeral`, never a member's draft (`openDraft`).
-  Dispose checkouts on failure, stop activations on close/archive/expiry, and
+  watcher source with `ProjectManager.openOrigin` and `commitFiles` (a bare
+  repository, no checkout; ADR 0374), never a member's draft (`openDraft`).
+  Dispose that repository on failure, stop activations on close/archive/expiry, and
   abort and join polling before closing the database.
 
 ## Agent context and host capabilities (ADR 0103, 0152)
