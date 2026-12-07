@@ -1,0 +1,113 @@
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readSandboxFile, writeSandboxFile } from "../sandbox-files.js";
+import type { SandboxProvider } from "../types.js";
+
+/*
+ * Files of a sandbox read and written through its commands (ADR 0375),
+ * where a provider streams none itself: on a machine, never through the
+ * operations queue.
+ */
+
+/**
+ * A sandbox whose commands run in a real shell that prints a warning as it
+ * starts, and whose output carries what they print to their error stream
+ * too, as local-process's does. Uploads land as files; `failUpload` makes
+ * the upload of that number fail.
+ */
+function shellSandbox(
+  root: string,
+  options: { failUpload?: number } = {},
+): SandboxProvider {
+  let uploads = 0;
+  const unused = async () => {
+    throw new Error("unused");
+  };
+  return {
+    workspaceRoot: root,
+    createSandbox: unused,
+    startSandbox: unused,
+    stopSandbox: unused,
+    destroySandbox: unused,
+    getSandboxStatus: unused,
+    gitClone: unused,
+    gitCheckout: unused,
+    downloadFile: unused,
+    executeCommand: async (_id, command, opts) => {
+      const run = spawnSync(
+        "sh",
+        ["-c", `echo "profile: a warning as the shell starts" >&2; ${command}`],
+        {
+          cwd: opts?.cwd ?? root,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+        },
+      );
+      return {
+        exitCode: run.status ?? 1,
+        result: `${run.stderr}${run.stdout}`,
+      };
+    },
+    uploadFiles: async (_id, files, basePath) => {
+      uploads += 1;
+      if (uploads === options.failUpload)
+        throw new Error("The machine went away");
+      for (const [name, content] of Object.entries(files))
+        fs.writeFileSync(path.join(basePath, name), content);
+    },
+  };
+}
+
+describe("sandbox files through commands (ADR 0375)", () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-files-"));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("reads a file whole past what a shell prints to its error stream", async () => {
+    const bytes = randomBytes(7 * 1024 * 1024);
+    fs.writeFileSync(path.join(root, "pack"), bytes);
+    const parts: Uint8Array[] = [];
+    for await (const part of readSandboxFile(shellSandbox(root), {
+      sandboxId: "s",
+      cwd: root,
+      path: "pack",
+    }))
+      parts.push(part);
+    expect(Buffer.concat(parts).equals(bytes)).toBe(true);
+  });
+
+  it("writes a file whole, and a write that fails leaves no part behind", async () => {
+    const source = path.join(root, "source");
+    const target = fs.mkdtempSync(path.join(root, "target-"));
+    const bytes = randomBytes(7 * 1024 * 1024);
+    fs.writeFileSync(source, bytes);
+    await writeSandboxFile(shellSandbox(root), {
+      sandboxId: "s",
+      cwd: target,
+      path: "pack",
+      source,
+    });
+    expect(fs.readFileSync(path.join(target, "pack")).equals(bytes)).toBe(true);
+    // Its second part's upload fails: the first part goes with it.
+    await expect(
+      writeSandboxFile(shellSandbox(root, { failUpload: 2 }), {
+        sandboxId: "s",
+        cwd: target,
+        path: "other",
+        source,
+      }),
+    ).rejects.toThrow("The machine went away");
+    expect(
+      fs.readdirSync(target).filter((name) => name.startsWith(".work-write-")),
+    ).toEqual([]);
+    expect(fs.existsSync(path.join(target, "other"))).toBe(false);
+  });
+});

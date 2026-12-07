@@ -31,6 +31,9 @@ export function transferUrlAt(args: { url: string; base: string }): string {
   return `${args.base.replace(/\/+$/, "")}${transfer.pathname}${transfer.search}`;
 }
 
+/** What a part read through commands stands between. */
+const PART_MARK = "<work-part>";
+
 /** Raw bytes of a file one command reads, or one upload carries. */
 const PART_BYTES = 3 * 1024 * 1024;
 /** Seconds one part's command may take. */
@@ -65,14 +68,18 @@ async function* readThroughCommands(
   };
   const file = shellQuote(at.path);
   // Part after part, until one comes back short: whoever reads the file
-  // checks it came whole.
+  // checks it came whole. The part stands between two marks, and no stage
+  // says anything on its error stream: a provider that merges that stream
+  // into the output (local-process), or a shell that prints a warning as it
+  // starts, adds nothing the part is read from.
   for (let offset = 0; ; offset += PART_BYTES) {
     const part = await provider.executeCommand(
       at.sandboxId,
-      `[ -f ${file} ] && tail -c +${offset + 1} ${file} | head -c ${PART_BYTES} | base64 | tr -d '\\n'`,
+      `[ -f ${file} ] && { printf '${PART_MARK}'; tail -c +${offset + 1} ${file} 2>/dev/null | head -c ${PART_BYTES} 2>/dev/null | base64 2>/dev/null | tr -d '\\n' 2>/dev/null; printf '${PART_MARK}'; }`,
       exec,
     );
-    const text = part.result.trim();
+    const marked = part.result.split(PART_MARK);
+    const text = marked.length === 3 ? (marked[1] ?? "") : "!";
     if (
       part.exitCode !== 0 ||
       text.length > Math.ceil(PART_BYTES / 3) * 4 ||
@@ -100,51 +107,65 @@ async function writeThroughUploads(
   const parts = `.work-write-${randomUUID()}`;
   const handle = await fs.open(at.source, "r");
   let count = 0;
-  try {
-    const buffer = Buffer.allocUnsafe(PART_BYTES);
-    for (;;) {
-      let filled = 0;
-      while (filled < PART_BYTES) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          filled,
-          PART_BYTES - filled,
-          null,
-        );
-        if (bytesRead === 0) break;
-        filled += bytesRead;
-      }
-      if (filled === 0) break;
-      await provider.uploadFiles(
+  // A write that fails leaves none of its parts behind.
+  const removeParts = () =>
+    provider
+      .executeCommand(
         at.sandboxId,
-        {
-          [`${parts}.${String(count).padStart(6, "0")}`]: buffer.toString(
-            "base64",
-            0,
+        `rm -f ${parts}.[0-9][0-9][0-9][0-9][0-9][0-9] ${shellQuote(at.path)}.work-tmp`,
+        exec,
+      )
+      .catch(() => undefined);
+  try {
+    try {
+      const buffer = Buffer.allocUnsafe(PART_BYTES);
+      for (;;) {
+        let filled = 0;
+        while (filled < PART_BYTES) {
+          const { bytesRead } = await handle.read(
+            buffer,
             filled,
-          ),
-        },
-        at.cwd,
-        at.side ? { side: at.side } : undefined,
-      );
-      count++;
-      if (filled < PART_BYTES) break;
+            PART_BYTES - filled,
+            null,
+          );
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        if (filled === 0) break;
+        await provider.uploadFiles(
+          at.sandboxId,
+          {
+            [`${parts}.${String(count).padStart(6, "0")}`]: buffer.toString(
+              "base64",
+              0,
+              filled,
+            ),
+          },
+          at.cwd,
+          at.side ? { side: at.side } : undefined,
+        );
+        count++;
+        if (filled < PART_BYTES) break;
+      }
+    } finally {
+      await handle.close();
     }
-  } finally {
-    await handle.close();
-  }
-  const file = shellQuote(at.path);
-  const written = await provider.executeCommand(
-    at.sandboxId,
-    count === 0
-      ? `: > ${file}`
-      : `cat ${parts}.[0-9][0-9][0-9][0-9][0-9][0-9] | base64 -d > ${file}.work-tmp && mv -f ${file}.work-tmp ${file}; status=$?; rm -f ${parts}.[0-9]*; exit $status`,
-    exec,
-  );
-  if (written.exitCode !== 0)
-    throw new Error(
-      `${at.path} could not be written in the sandbox: ${written.result.trim().slice(-500)}`,
+    const file = shellQuote(at.path);
+    const written = await provider.executeCommand(
+      at.sandboxId,
+      count === 0
+        ? `: > ${file}`
+        : `cat ${parts}.[0-9][0-9][0-9][0-9][0-9][0-9] | base64 -d > ${file}.work-tmp && mv -f ${file}.work-tmp ${file}; status=$?; rm -f ${parts}.[0-9]* ${file}.work-tmp; exit $status`,
+      exec,
     );
+    if (written.exitCode !== 0)
+      throw new Error(
+        `${at.path} could not be written in the sandbox: ${written.result.trim().slice(-500)}`,
+      );
+  } catch (error) {
+    await removeParts();
+    throw error;
+  }
 }
 
 /**
