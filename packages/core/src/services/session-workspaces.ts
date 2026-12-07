@@ -69,17 +69,14 @@ export function comparedPin(sessionId: string): string {
 
 /**
  * The ref of the project's origin that keeps a session's mirror pin too
- * (ADR 0376): `refs/work/pins/<session>/<kind>`. The mirror borrows the
- * origin's objects, so a pinned commit may stand on objects only the
- * origin holds; as a ref there, everything it reaches is a root of every
- * compaction until the session releases it.
+ * (ADR 0376): `refs/work/pins/` and the pin's name below `refs/`. The
+ * mirror borrows the origin's objects, so a pinned commit may be one it
+ * reads only there; as a ref there, everything it reaches is a root of
+ * every compaction until the session releases it.
  */
 export function originPin(pin: string): string {
-  const match = /^refs\/work\/(base|move|previous|compared)\/([^/]+)$/.exec(
-    pin,
-  );
-  if (!match) throw new Error(`'${pin}' is not a session's pin`);
-  return `refs/work/pins/${match[2]}/${match[1]}`;
+  if (!pin.startsWith("refs/")) throw new Error(`'${pin}' is not a ref`);
+  return `refs/work/pins/${pin.slice("refs/".length)}`;
 }
 
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
@@ -324,7 +321,6 @@ export class SessionWorkspaces {
         await this.deps.projectManager.keepInOrigin({
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
-          from: mirrorPath,
           commit,
           ref: originPin(input.pin),
         });

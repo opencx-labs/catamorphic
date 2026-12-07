@@ -336,7 +336,15 @@ describeIf("the commits a compaction keeps (ADR 0376)", () => {
   it("keeps a commit of a repository that names its objects with SHA-256", async () => {
     const commit = crypto.randomBytes(32).toString("hex");
     await deployment(commit);
-    expect(await roots()).toContain(commit);
+    try {
+      expect(await roots()).toContain(commit);
+    } finally {
+      // This project's origin is an object store, which holds SHA-1 only
+      // and refuses to compact with such a root.
+      await sql`DELETE FROM deployment_artifacts WHERE commit_sha = ${commit}`.execute(
+        db,
+      );
+    }
   });
 
   for (const kind of kinds)

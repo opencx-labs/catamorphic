@@ -786,17 +786,16 @@ export class ProjectManager {
   }
 
   /**
-   * Keep `commit`, which the repository at `from` on this machine holds,
-   * in the project's origin as `ref` (ADR 0376): a commit the project
-   * mirror pins for a chat, whose objects may be partly the origin's own
-   * (the mirror borrows them), stays readable for as long as the ref is
-   * there, since a compaction keeps what every ref reaches. A person's own
-   * folder is never written to.
+   * Keep `commit` in the project's origin as `ref` when the origin holds it
+   * (ADR 0376): a commit the project mirror pins for a chat may be one it
+   * reads only through the origin (another chat's, say), and a compaction
+   * keeps what every ref reaches. A commit the origin does not hold is the
+   * mirror's own, fetched from the code host, and needs nothing here. A
+   * person's own folder is never written to.
    */
   async keepInOrigin(args: {
     tenantId: string;
     projectId: string;
-    from: string;
     commit: string;
     ref: string;
   }): Promise<void> {
@@ -804,12 +803,8 @@ export class ProjectManager {
     if (!remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
     await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      if (!(await origin.hasObject(args.commit))) return;
       if ((await origin.resolveRef(args.ref)) === args.commit) return;
-      await origin.receive({
-        repoPath: args.from,
-        commit: args.commit,
-        ref: args.ref,
-      });
       await origin.updateRef({ ref: args.ref, sha: args.commit });
     });
   }

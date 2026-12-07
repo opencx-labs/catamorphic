@@ -63,12 +63,13 @@ line as long as its commit.
 (`main`, branches, `refs/sessions/*`, drafts `refs/work/drafts/*`,
 checkpoints and every other `refs/work/*`), and the records of `main`'s
 tips (`followed/`, `history/`, ADR 0371) are roots without being named. A
-new kind of ref is a root by being a ref. The project mirror's pins of a
-chat (`refs/work/{base,move,previous,compared}/<session>` on each replica)
-are refs of the origin too, `refs/work/pins/<session>/<kind>`, taken from
-the mirror when it pins and removed when the chat is released at close: a
-pin may stand on objects only the origin holds (the mirror borrows them),
-such as a commit another chat saved. The database's are one query,
+new kind of ref is a root by being a ref. A pin the project mirror makes
+for a chat (`refs/work/{base,move,previous,compared}/<session>` on each
+replica) is a ref of the origin too, `refs/work/pins/` and the pin's name,
+when the origin holds the pinned commit, and is removed when the chat is
+released at close: the mirror reads such a commit only through the origin
+(another chat saved it, say). A commit the mirror fetched from the code
+host is its own. The database's are one query,
 `originRootsInDatabase` (`packages/core/src/services/origin-roots.ts`),
 over typed lists of columns and JSON paths. A test fails for a column
 shaped like a commit id (`commit`, `checkpoint` or a `sha` in its name, or
