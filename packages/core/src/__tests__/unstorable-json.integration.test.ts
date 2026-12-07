@@ -30,6 +30,7 @@ import {
 } from "../services/remote-operations.js";
 import type { RunsService } from "../services/runs-service.js";
 import { SessionArtifactValidationError } from "../services/session-artifacts-service.js";
+import { TransfersService } from "../services/transfers.js";
 import type { TriggerKindRuntime } from "../services/trigger-kinds.js";
 import { TriggersService } from "../services/triggers-service.js";
 import { testEnvironmentProvider } from "./test-environment.js";
@@ -464,7 +465,13 @@ describe.each(databases)("JSON a service builds, on %s", (name, open) => {
     };
     const keys = generateExecutorKeyPair();
     await registerExecutorKey({ db, ...lease, publicKey: keys.publicKey });
-    const queue = new RemoteOperationQueue(db);
+    const queue = new RemoteOperationQueue(db, {
+      transfers: new TransfersService({
+        db,
+        url: ({ transferId }) =>
+          `https://work.example.test/api/transfers/${transferId}`,
+      }),
+    });
     const provider = queue.provider({
       ...lease,
       leaseHeld: async (token) => token === lease.leaseToken,

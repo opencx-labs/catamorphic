@@ -720,7 +720,7 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       );
       const transfer = {
         id: crypto.randomUUID(),
-        url: `http://127.0.0.1:${portOf(transfers)}/api/cache-archives/one`,
+        url: `http://127.0.0.1:${portOf(transfers)}/api/transfers/one`,
         headers: { authorization: "Bearer transfer-token" },
       };
       try {

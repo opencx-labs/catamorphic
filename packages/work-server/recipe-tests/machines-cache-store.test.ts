@@ -2,16 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CacheArchivesService, type CacheStore } from "@catamorphic/core";
+import {
+  CacheArchivesService,
+  type CacheStore,
+  TransfersService,
+} from "@catamorphic/core";
 import { createDatabase, migrateToLatest } from "@catamorphic/db";
 import Fastify, { type FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { directoryCacheStore } from "../../registry/src/machines-cache-store/machines-cache-store.js";
 import {
-  cacheArchiveUrl,
-  registerCacheArchiveRoutes,
-} from "../src/workers/cache-archive-routes.js";
+  registerTransferRoutes,
+  transferUrl,
+} from "../src/workers/transfer-routes.js";
 
 /*
  * The `machines-cache-store` recipe (ADR 0360): a cache store in a
@@ -197,13 +201,12 @@ describe.skipIf(!db)(
           }),
       };
       app = Fastify();
-      const service = new CacheArchivesService({
+      const transfers = new TransfersService({
         db,
-        store,
-        transferUrl: ({ transferId }) => cacheArchiveUrl({ base, transferId }),
+        url: ({ transferId }) => transferUrl({ base, transferId }),
       });
-      archives = service;
-      registerCacheArchiveRoutes(app, service);
+      archives = new CacheArchivesService({ db, store, transfers });
+      registerTransferRoutes(app, transfers);
       base = await app.listen({ host: "127.0.0.1", port: 0 });
     }, 60_000);
 
@@ -259,7 +262,7 @@ describe.skipIf(!db)(
       });
       if (!offered) throw new Error("not offered");
       expect(offered.to.url).toBe(
-        `${base}/api/cache-archives/${offered.transferId}`,
+        `${base}/api/transfers/${offered.transferId}`,
       );
       const CHUNKS = 48;
       const sent = await put(offered.to, CHUNKS);

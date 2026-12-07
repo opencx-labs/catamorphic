@@ -236,7 +236,7 @@ describe("client runner transport (ADR 0187)", () => {
   it("trims a command's output to what a receipt holds, keeping its end: a command that ran never fails for its size (ADR 0366)", async () => {
     const { provider } = recordingProvider();
     // Colour codes: 5 characters each, 10 bytes as JSON. Under 16 MiB as
-    // the sandbox counted it, over 24 MiB as it travels.
+    // the sandbox counted it, far over the cap as it travels.
     const coloured = "\u001b[31m".repeat(3 * 1024 * 1024);
     const printed = `${coloured}\nlast line: exit status 3`;
     expect(printed.length).toBeLessThan(16 * 1024 * 1024);

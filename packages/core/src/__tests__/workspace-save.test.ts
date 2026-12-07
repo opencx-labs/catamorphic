@@ -142,7 +142,14 @@ function lyingSandbox(input: {
   claims: readonly Claim[];
   history?: { objects: readonly Forged[]; branch?: string };
   answer?: (output: string) => string;
-}): { provider: SandboxProvider; commands: string[]; head: string | null } {
+  /** What the sandbox streams in place of its pack. */
+  send?: (pack: Buffer) => Uint8Array;
+}): {
+  provider: SandboxProvider;
+  commands: string[];
+  head: string | null;
+  reads: string[];
+} {
   const git = (args: string[], stdin: string | Uint8Array) =>
     execFileSync("git", ["-C", input.forge, ...args], {
       input: stdin,
@@ -187,8 +194,9 @@ function lyingSandbox(input: {
   const pack = git(
     ["pack-objects", "--stdout", "-q"],
     `${[...written.flatMap((claim) => (claim.sent ? [claim.oid] : [])), manifest, ...forged].join("\n")}\n`,
-  ).toString("base64");
+  );
   const commands: string[] = [];
+  const reads: string[] = [];
   const unused = () => {
     throw new Error("unused");
   };
@@ -206,12 +214,18 @@ function lyingSandbox(input: {
     async executeCommand(_id, command) {
       commands.push(command);
       if (!command.includes("git write-tree"))
-        return { exitCode: 0, result: "chunk\t\n" };
-      const output = `work-sync\t${EMPTY_TREE}\t${manifest}\t${pack.length}\t${head ?? "-"}\t${input.history?.branch ?? "-"}\nchunk\t${pack}\n`;
+        return { exitCode: 0, result: "" };
+      const output = `work-sync\t${EMPTY_TREE}\t${manifest}\t${pack.length}\t${head ?? "-"}\t${input.history?.branch ?? "-"}\ngit-dir\t.git\n`;
       return { exitCode: 0, result: input.answer?.(output) ?? output };
     },
+    // The pack streams out as the sandbox likes (ADR 0375).
+    readFile: (at) =>
+      (async function* () {
+        reads.push(at.path);
+        yield input.send ? input.send(pack) : pack;
+      })(),
   };
-  return { provider, commands, head };
+  return { provider, commands, head, reads };
 }
 
 describe("saving a workspace and restoring it (ADR 0343)", () => {
@@ -385,9 +399,11 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     expect(
       saved.changes.find((change) => change.path === "old.txt")?.kind,
     ).toBe("deleted");
-    // A snapshot carrying the first chunk, the rest of the pack, the mark:
-    // never one operation per file, and none more for the commits.
+    // The snapshot, the pack in two parts (this provider streams no files,
+    // so it is read through its commands, ADR 0375), the mark: never one
+    // operation per file, and none more for the commits.
     expect(operations).toEqual([
+      "executeCommand",
       "executeCommand",
       "executeCommand",
       "executeCommand",
@@ -757,6 +773,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       claims: readonly Claim[],
       answer?: (output: string) => string,
       history?: { objects: readonly Forged[]; branch?: string },
+      send?: (pack: Buffer) => Uint8Array,
     ) => {
       forges += 1;
       const sandbox = lyingSandbox({
@@ -764,9 +781,11 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         claims,
         ...(answer ? { answer } : {}),
         ...(history ? { history } : {}),
+        ...(send ? { send } : {}),
       });
       return {
         commands: sandbox.commands,
+        reads: sandbox.reads,
         head: sandbox.head,
         done: saveWorkspace({
           provider: sandbox.provider,
@@ -785,13 +804,14 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       claims: readonly Claim[],
       answer?: (output: string) => string,
       history?: { objects: readonly Forged[]; branch?: string },
+      send?: (pack: Buffer) => Uint8Array,
     ) => {
-      const attempt = save(claims, answer, history);
+      const attempt = save(claims, answer, history, send);
       await expect(attempt.done).rejects.toBeInstanceOf(SandboxSyncError);
       expect(
         attempt.commands.filter((command) => command.includes("update-ref")),
       ).toEqual([]);
-      return attempt.commands;
+      return { commands: attempt.commands, reads: attempt.reads };
     };
 
     beforeAll(async () => {
@@ -901,38 +921,39 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       const claims: Claim[] = [
         { path: "never.txt", mode: "100644", content: "never saved\n" },
       ];
-      const chunk = (output: string) => output.split("chunk\t")[1] ?? "";
-      // Fewer characters than the snapshot said.
-      await refused(claims, (output) => output.slice(0, -9));
+      // Fewer bytes than the snapshot said.
+      await refused(claims, undefined, undefined, (pack) =>
+        pack.subarray(0, -9),
+      );
+      // More bytes than the snapshot said.
+      await refused(claims, undefined, undefined, (pack) =>
+        Buffer.concat([pack, Buffer.from("more")]),
+      );
       // The right length, but bytes decoded as text on the way (the bug).
-      await refused(claims, (output) =>
-        output.replace(
-          chunk(output),
-          `${Buffer.from(
-            Buffer.from(chunk(output).trim(), "base64").toString("utf8"),
-          )
-            .toString("base64")
-            .slice(0, chunk(output).trim().length)}\n`,
-        ),
+      await refused(claims, undefined, undefined, (pack) =>
+        Buffer.from(pack.toString("utf8")).subarray(0, pack.length),
       );
-      // Not base64 at all.
-      await refused(claims, (output) =>
-        output.replace(
-          chunk(output),
-          `${"!".repeat(chunk(output).length - 1)}\n`,
-        ),
+      // Not a pack at all.
+      await refused(claims, undefined, undefined, (pack) =>
+        Buffer.alloc(pack.length, "!"),
       );
-      // A length no save may have: refused before another byte is read.
+      // A length no save may have: refused before a byte is read.
       const oversized = await refused(claims, (output) =>
-        output.replace(/\t(\d+)\t-\t-\nchunk/, "\t99999999999\t-\t-\nchunk"),
+        output.replace(
+          /\t(\d+)\t-\t-\ngit-dir/,
+          "\t99999999999\t-\t-\ngit-dir",
+        ),
       );
-      expect(oversized).toHaveLength(1);
+      expect(oversized.commands).toHaveLength(1);
+      expect(oversized.reads).toEqual([]);
       // A manifest the pack does not hold, and an unreadable snapshot line.
       await refused(claims, (output) =>
         output.replace(/\t[0-9a-f]{40}\t(\d+)\t/, `\t${"c".repeat(40)}\t$1\t`),
       );
       await refused(claims, () => "work-sync\tnot-a-tree\t-\t0\t-\t-\n");
       await refused(claims, () => `work-sync\t${EMPTY_TREE}\t-\t0\n`);
+      // A pack with no Git directory to read it from.
+      await refused(claims, (output) => output.replace(/git-dir\t.*\n/, ""));
       await refused(claims, () => "");
       expect(fs.existsSync(path.join(copyPath, "never.txt"))).toBe(false);
     });
@@ -981,7 +1002,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         ],
       ];
       for (const objects of hostile) {
-        const commands = await refused([], undefined, {
+        const { commands } = await refused([], undefined, {
           branch: "feature/x",
           objects: [
             ...objects,
@@ -1240,7 +1261,7 @@ describe.each([
         await expect(
           save({
             answer: () =>
-              `work-sync\t${EMPTY_TREE}\t-\t0\t${foreign}\tfeature/x\nchunk\t\n`,
+              `work-sync\t${EMPTY_TREE}\t-\t0\t${foreign}\tfeature/x\n`,
           }),
           foreign,
         ).rejects.toThrow(/did not arrive with the save/);
@@ -1309,8 +1330,7 @@ describe.each([
       expect(forward.work.head).not.toBe(base);
       // Back on its base, bringing nothing.
       const back = await save({
-        answer: () =>
-          `work-sync\t${EMPTY_TREE}\t-\t0\t${base}\tfeature/x\nchunk\t\n`,
+        answer: () => `work-sync\t${EMPTY_TREE}\t-\t0\t${base}\tfeature/x\n`,
       });
       expect(back.work.head).toBe(base);
     });

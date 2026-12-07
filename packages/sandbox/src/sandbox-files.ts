@@ -14,6 +14,13 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+/**
+ * What a member's runner offers when it moves files on transfer URLs (ADR
+ * 0375): a server refuses a runner that does not, since no file could
+ * reach it.
+ */
+export const RUNNER_FILE_TRANSFERS = "files.transfer";
+
 /** Raw bytes of a file one command reads, or one upload carries. */
 const PART_BYTES = 3 * 1024 * 1024;
 /** Seconds one part's command may take. */
@@ -47,29 +54,25 @@ async function* readThroughCommands(
     ...(at.side ? { side: at.side } : {}),
   };
   const file = shellQuote(at.path);
-  const sized = await provider.executeCommand(
-    at.sandboxId,
-    `wc -c < ${file}`,
-    exec,
-  );
-  const size = Number(sized.result.trim());
-  if (sized.exitCode !== 0 || !Number.isSafeInteger(size) || size < 0)
-    throw new Error(`${at.path} could not be read in the sandbox`);
-  for (let offset = 0; offset < size; offset += PART_BYTES) {
-    const length = Math.min(PART_BYTES, size - offset);
+  // Part after part, until one comes back short: whoever reads the file
+  // checks it came whole.
+  for (let offset = 0; ; offset += PART_BYTES) {
     const part = await provider.executeCommand(
       at.sandboxId,
-      `tail -c +${offset + 1} ${file} | head -c ${length} | base64 | tr -d '\\n'`,
+      `[ -f ${file} ] && tail -c +${offset + 1} ${file} | head -c ${PART_BYTES} | base64 | tr -d '\\n'`,
       exec,
     );
     const text = part.result.trim();
     if (
       part.exitCode !== 0 ||
-      text.length !== Math.ceil(length / 3) * 4 ||
+      text.length > Math.ceil(PART_BYTES / 3) * 4 ||
+      text.length % 4 !== 0 ||
       !/^[A-Za-z0-9+/]*={0,2}$/.test(text)
     )
-      throw new Error(`Part of ${at.path} was cut short in the sandbox`);
-    yield Buffer.from(text, "base64");
+      throw new Error(`Part of ${at.path} could not be read in the sandbox`);
+    const bytes = Buffer.from(text, "base64");
+    if (bytes.byteLength > 0) yield bytes;
+    if (bytes.byteLength < PART_BYTES) return;
   }
 }
 

@@ -3,6 +3,7 @@ import { createApiClient } from "@catamorphic/api-client";
 import { clientExecutor, RemoteOperationResultSchema } from "@catamorphic/core";
 import {
   offeredCapabilities,
+  RUNNER_FILE_TRANSFERS,
   SANDBOX_CAPABILITIES,
   type SandboxProvider,
 } from "@catamorphic/sandbox";
@@ -158,12 +159,14 @@ export class RemoteClientRunners {
                 // Not `sandboxes.byLabel` (ADR 0373): This machine is local
                 // trust, never asked about a lost create, and a server of
                 // an earlier release refuses a capability it does not know.
-                capabilities: offeredCapabilities(
-                  this.provider.capabilities,
-                ).filter(
-                  (capability) =>
-                    capability !== SANDBOX_CAPABILITIES.sandboxesByLabel,
-                ),
+                capabilities: [
+                  ...offeredCapabilities(this.provider.capabilities).filter(
+                    (capability) =>
+                      capability !== SANDBOX_CAPABILITIES.sandboxesByLabel,
+                  ),
+                  // Files reach it on transfer URLs (ADR 0375).
+                  RUNNER_FILE_TRANSFERS,
+                ],
                 publicKey: keys.publicKey,
               },
             });

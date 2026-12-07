@@ -266,6 +266,7 @@ export {
   countedStream,
   fileDigest,
   fileSetStream,
+  RUNNER_FILE_TRANSFERS,
   readFileSet,
   readSandboxFile,
   TransferTooLargeError,

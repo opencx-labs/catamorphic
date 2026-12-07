@@ -282,8 +282,8 @@ function asSyncError(error: unknown): unknown {
  * that those commits do not: the commits the agent's branch gained. The
  * pack waits in the Git directory, as it is, for the save to stream out
  * (ADR 0375). The output's `work-sync` line names the snapshot's tree, the
- * manifest, the pack's length in bytes, HEAD, its branch (`-` for none),
- * and the Git directory the pack is in.
+ * manifest, the pack's length in bytes, HEAD and its branch (`-` for
+ * none); its `git-dir` line, the Git directory the pack is in.
  */
 function snapshotScript(known: readonly string[] | undefined): string {
   return [
@@ -346,12 +346,13 @@ function snapshotScript(known: readonly string[] | undefined): string {
     // `-` stands for a HEAD or a branch there is none of.
     `head=\${head:--}`,
     `branch=\${branch:--}`,
-    'if [ ! -s "$out/oids" ]; then rm -rf "$out"; printf \'work-sync\\t%s\\t-\\t0\\t%s\\t%s\\t-\\n\' "$tree" "$head" "$branch"; exit 0; fi',
+    'if [ ! -s "$out/oids" ]; then rm -rf "$out"; printf \'work-sync\\t%s\\t-\\t0\\t%s\\t%s\\n\' "$tree" "$head" "$branch"; exit 0; fi',
     // Self-contained, so the receiver needs no object of its own.
     'git pack-objects --stdout -q < "$out/oids" > "$out/pack"',
     'rm -f "$out/oids" "$out/changes"',
     "size=$(wc -c < \"$out/pack\" | tr -d ' ')",
-    'printf \'work-sync\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\' "$tree" "$manifest" "$size" "$head" "$branch" "$git_dir"',
+    'printf \'work-sync\\t%s\\t%s\\t%s\\t%s\\t%s\\n\' "$tree" "$manifest" "$size" "$head" "$branch"',
+    "printf 'git-dir\\t%s\\n' \"$git_dir\"",
   ].join("\n");
 }
 
@@ -416,17 +417,14 @@ export async function readSandboxSave(opts: {
       status.result.trim().split("\n").slice(-3).join(" ").slice(-600) ||
         `snapshot exited with ${status.exitCode}`,
     );
-  const [
-    tree = "",
-    manifest = "",
-    length = "",
-    headId = "",
-    branchName = "",
-    ...gitDirParts
-  ] = (taggedLine(status.result, "work-sync") ?? "")
-    .replace(/\r$/, "")
-    .split("\t");
-  const gitDir = gitDirParts.join("\t");
+  const [tree = "", manifest = "", length = "", headId = "", branchName = ""] =
+    (taggedLine(status.result, "work-sync") ?? "")
+      .replace(/\r$/, "")
+      .split("\t");
+  const gitDir = (taggedLine(status.result, "git-dir") ?? "").replace(
+    /\r$/,
+    "",
+  );
   if (tree === "unseeded")
     return { tree: null, changes: [], pack: null, head: null, branch: null };
   if (
@@ -447,8 +445,7 @@ export async function readSandboxSave(opts: {
     (manifest !== "-" &&
       (!objectId.test(manifest) || manifest.length !== tree.length)) ||
     size === 0 ||
-    gitDir.length === 0 ||
-    gitDir === "-"
+    gitDir.length === 0
   )
     throw new SandboxSyncError("the snapshot was unreadable");
   if (size > MAX_PACK_BYTES)
