@@ -629,9 +629,12 @@ live in Postgres unless the deployment names a bucket for the objects
   history records stay in Postgres, which compares and swaps them. Boot
   writes, reads and removes one object there and refuses to start when the
   bucket refuses. An embedding host passes `hooks.originBytes` instead.
-- Every replica must have the same bucket settings. To start using a bucket
-  on a running deployment: stop every replica, set the variables on all of
-  them, start them, then move what Postgres already holds with
+- Every replica must have the same bucket settings: the first boot records
+  where the deployment's Git bytes are, and a replica with another bucket,
+  or with none where the deployment has one, refuses to start. To start
+  using a bucket on a running deployment: stop every replica, set the
+  variables on all of them, start them, then move what Postgres already
+  holds with
   `POST /_work/operator/origins/move-bytes` (body `{}` for every project, or
   `{ "projectId": "…" }` for one). It copies, then removes, and is safe to
   repeat; until it has run, objects Postgres still holds are read from
