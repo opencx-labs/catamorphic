@@ -10,6 +10,13 @@
  *   differs. ETags are opaque — callers only pass
  *   back values previously returned by `get`.
  */
+/** A stored key, how large it is, and when it was last written. */
+export interface StoredEntry {
+  key: string;
+  bytes: number;
+  modified: Date;
+}
+
 export interface ObjectStore {
   /** Read an object, or null when the key does not exist. */
   get(key: string): Promise<{ data: Uint8Array; etag: string } | null>;
@@ -22,6 +29,13 @@ export interface ObjectStore {
   ): Promise<void>;
   /** List full keys under a prefix. */
   list(prefix: string): Promise<string[]>;
+  /**
+   * List the keys under a prefix with their sizes and when each was last
+   * written. A `put` that overwrites a key, with the same bytes or not,
+   * makes it new again: an origin's compaction keeps what was written
+   * within its grace period (ADR 0376).
+   */
+  entries(prefix: string): Promise<StoredEntry[]>;
   /**
    * Delete exactly one key; a missing key is a no-op. With `ifMatch`, fails
    * with {@link PreconditionFailedError} when the key is missing or its ETag

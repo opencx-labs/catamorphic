@@ -65,7 +65,7 @@ const OBJECT_ID = /^[0-9a-f]{40}$/;
  * whose histories it was built on top of. A pack holds what its tip reaches
  * and those commits do not, so it is whole once they are.
  */
-interface PackManifest {
+export interface PackManifest {
   version: 1;
   parts: number;
   bytes: number;
@@ -78,9 +78,15 @@ interface PackManifest {
    * of the origin's marks.
    */
   shallow?: string[];
+  /**
+   * Written by a compaction (ADR 0376): everything the origin's roots
+   * reached then, and no write in flight, so the next compaction may
+   * retire it whatever its age.
+   */
+  compacted?: true;
 }
 
-function parseManifest(data: Uint8Array): PackManifest {
+export function parseManifest(data: Uint8Array): PackManifest {
   const value: unknown = JSON.parse(new TextDecoder().decode(data));
   if (!value || typeof value !== "object")
     throw new Error("A stored pack's description is not readable");
@@ -89,6 +95,7 @@ function parseManifest(data: Uint8Array): PackManifest {
   const bases = "bases" in value ? value.bases : undefined;
   const tip = "tip" in value ? value.tip : undefined;
   const shallow = "shallow" in value ? value.shallow : undefined;
+  const compacted = "compacted" in value && value.compacted === true;
   if (
     typeof parts !== "number" ||
     !Number.isSafeInteger(parts) ||
@@ -114,8 +121,23 @@ function parseManifest(data: Uint8Array): PackManifest {
           ),
         }
       : {}),
+    ...(compacted ? { compacted: true } : {}),
   };
 }
+
+/** When a stored pack's upload began, read off its id; null for none. */
+export function packStartedAt(id: string): number | null {
+  const began = Number.parseInt(PACK_ID.exec(id)?.[1] ?? "", 36);
+  return Number.isFinite(began) ? began : null;
+}
+
+/** A new stored pack's id: its upload's start, then a random part. */
+export function newPackId(now = Date.now()): string {
+  return `${now.toString(36)}-${randomUUID()}`;
+}
+
+/** What a cache generation's `work-epoch` holds when nothing compacted it. */
+const NEVER_COMPACTED = "none";
 
 /** What an object names: the objects a reader must also hold to use it. */
 function referencedObjects(object: {
@@ -192,18 +214,39 @@ async function withCacheLock<T>(
  */
 export class ObjectOriginCache {
   private readonly store: ObjectStore;
+  /** Where single objects and pack parts are (ADR 0376). */
+  readonly bytes: ObjectStore;
   private readonly basePath: string;
   private readonly locate: () => Promise<string>;
 
   constructor(opts: {
     store: ObjectStore;
+    /** Where Git's bytes are kept, when not in `store` (ADR 0376). */
+    bytes?: ObjectStore;
     basePath: string;
     /** The folder on this machine that holds this origin's cache. */
     directory: () => Promise<string>;
   }) {
     this.store = opts.store;
+    this.bytes = opts.bytes ?? opts.store;
     this.basePath = opts.basePath;
     this.locate = opts.directory;
+  }
+
+  /**
+   * The record a compaction rewrites once it has removed what nothing
+   * reaches (ADR 0376): a cache made before it may hold objects the store
+   * no longer does.
+   */
+  epochKey(): string {
+    return `${this.basePath}/epoch`;
+  }
+
+  /** The store's epoch now; {@link NEVER_COMPACTED} before any compaction. */
+  private async storeEpoch(): Promise<string> {
+    const entry = await this.store.get(this.epochKey());
+    const epoch = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    return UUID.test(epoch) ? epoch : NEVER_COMPACTED;
   }
 
   objectKey(sha: string): string {
@@ -225,8 +268,17 @@ export class ObjectOriginCache {
     await addBoundary({ file: path.join(directory, "shallow"), commits });
   }
 
-  private manifestKey(id: string): string {
+  manifestKey(id: string): string {
     return `${this.basePath}/packs/${id}.json`;
+  }
+
+  /** The record that a compaction took a pack off the list, and when. */
+  retiredKey(id: string): string {
+    return `${this.basePath}/retired/${id}`;
+  }
+
+  partsPrefix(id: string): string {
+    return `${this.basePath}/pack-parts/${id}/`;
   }
 
   private partKey(id: string, part: number): string {
@@ -274,19 +326,76 @@ export class ObjectOriginCache {
       // copy that borrowed from the one before finds it gone and is
       // rebuilt, instead of reading from a cache that no longer holds
       // what it lent.
-      const generation = randomUUID();
-      const directory = path.join(folder, `${generation}.git`);
-      await initManagedRepository({ path: directory, bare: true });
-      const staged = path.join(folder, `current-${generation}`);
-      await fs.writeFile(staged, `${generation}\n`);
-      await fs.rename(staged, path.join(folder, "current"));
+      const directory = await this.makeGeneration(folder);
       for (const name of await fs.readdir(folder)) {
-        if (!name.endsWith(".git") || name === `${generation}.git`) continue;
+        if (!name.endsWith(".git") || name === path.basename(directory))
+          continue;
         closeObjectReaders(path.join(folder, name));
         await fs.rm(path.join(folder, name), { recursive: true, force: true });
       }
       return directory;
     });
+  }
+
+  /**
+   * A new, empty generation of the cache, named by `current` from now on.
+   * It records the store's epoch first, before anything is listed: a
+   * generation whose epoch is the store's never installed what a
+   * compaction removed.
+   */
+  private async makeGeneration(folder: string): Promise<string> {
+    const epoch = await this.storeEpoch();
+    const generation = randomUUID();
+    const directory = path.join(folder, `${generation}.git`);
+    await initManagedRepository({ path: directory, bare: true });
+    await fs.writeFile(path.join(directory, "work-epoch"), `${epoch}\n`);
+    const staged = path.join(folder, `current-${generation}`);
+    await fs.writeFile(staged, `${generation}\n`);
+    await fs.rename(staged, path.join(folder, "current"));
+    return directory;
+  }
+
+  /**
+   * Start a new generation when a compaction ran since this one was made
+   * (ADR 0376): it may hold objects the store removed, and a save that
+   * took one of them for stored would leave a history other replicas
+   * cannot read. Asked before a save decides what the origin holds. The
+   * generation before stays for copies still borrowing from it, and goes
+   * once it has been retired for longer than any transfer runs.
+   */
+  async renew(): Promise<void> {
+    const present = await this.exists();
+    if (!present) return;
+    const held = (
+      (await fs
+        .readFile(path.join(present, "work-epoch"), "utf8")
+        .catch(missingFile)) ?? NEVER_COMPACTED
+    ).trim();
+    if (held === (await this.storeEpoch())) return;
+    const folder = await this.locate();
+    await withCacheLock(`${folder}\0create`, async () => {
+      if ((await this.exists()) !== present) return;
+      await fs.writeFile(path.join(present, "work-retired"), `${Date.now()}\n`);
+      await this.makeGeneration(folder);
+    });
+    await this.sweepRetired(folder);
+  }
+
+  /** Remove generations retired for longer than any transfer runs. */
+  private async sweepRetired(folder: string): Promise<void> {
+    const current = await this.exists();
+    for (const name of await fs.readdir(folder).catch(() => [])) {
+      if (!name.endsWith(".git")) continue;
+      const directory = path.join(folder, name);
+      if (directory === current) continue;
+      const retired = await fs
+        .stat(path.join(directory, "work-retired"))
+        .catch(() => null);
+      if (!retired || Date.now() - retired.mtimeMs <= ABANDONED_AFTER_MS)
+        continue;
+      closeObjectReaders(directory);
+      await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   /** An object held here, with its content, or null. Never asks the store. */
@@ -339,7 +448,13 @@ export class ObjectOriginCache {
     // The first time this process works in the cache, what a stopped one
     // left behind goes first.
     const present = await this.exists();
-    if (present) await this.sweepScratch(present);
+    if (present) {
+      await this.sweepScratch(present);
+      if (!swept.has(`${present}\0retired`)) {
+        swept.add(`${present}\0retired`);
+        await this.sweepRetired(path.dirname(present));
+      }
+    }
     if (
       present &&
       (await this.has(commit)) &&
@@ -397,17 +512,19 @@ export class ObjectOriginCache {
     done.add(this.basePath);
     const prefix = `${this.basePath}/pack-parts/`;
     const ids = new Set(
-      (await this.store.list(prefix)).map(
+      (await this.bytes.list(prefix)).map(
         (key) => key.slice(prefix.length).split("/")[0] ?? "",
       ),
     );
     for (const id of ids) {
-      const began = Number.parseInt(PACK_ID.exec(id)?.[1] ?? "", 36);
+      const began = packStartedAt(id);
       // An id that names no time is from no upload this code makes.
-      if (Number.isFinite(began) && Date.now() - began < ABANDONED_AFTER_MS)
-        continue;
+      if (began !== null && Date.now() - began < ABANDONED_AFTER_MS) continue;
       if (await this.store.has(this.manifestKey(id))) continue;
-      await this.store.deletePrefix(`${prefix}${id}/`);
+      // A pack a compaction retired is read until its delay passes; the
+      // compaction removes it then (ADR 0376).
+      if (await this.store.has(this.retiredKey(id))) continue;
+      await this.bytes.deletePrefix(this.partsPrefix(id));
     }
   }
 
@@ -463,11 +580,17 @@ export class ObjectOriginCache {
   }): Promise<void> {
     const { directory, installing } = input;
     const pending = await this.missingPacks(installing);
+    let vanished = false;
     for (const id of pending) {
       installing.add(id);
       const entry = await this.store.get(this.manifestKey(id));
-      // A manifest is written last and never removed while its origin lives.
-      if (!entry) continue;
+      // A manifest is written last, and goes only when a compaction has
+      // listed the pack that holds what this one did (ADR 0376): the
+      // list is read again below, which names that pack.
+      if (!entry) {
+        vanished = true;
+        continue;
+      }
       const manifest = parseManifest(entry.data);
       // A pack is whole once the histories it was built on are: they come
       // first, so nothing here is ever found without what it reaches.
@@ -475,7 +598,7 @@ export class ObjectOriginCache {
         await this.materializeLocked({ directory, commit: base, installing });
       // Where the pack's history ends is known here before the pack is.
       await this.endHistoryAt(directory, manifest.shallow ?? []);
-      const store = this.store;
+      const store = this.bytes;
       const partKey = (part: number) => this.partKey(id, part);
       async function* parts(): AsyncGenerator<Uint8Array> {
         for (let part = 0; part < manifest.parts; part++) {
@@ -513,6 +636,7 @@ export class ObjectOriginCache {
         tip: manifest.tip,
       });
     }
+    if (vanished) await this.installMissing(input);
   }
 
   private async markInstalled(input: {
@@ -648,7 +772,7 @@ export class ObjectOriginCache {
           OBJECT_CONCURRENCY,
           async (oid) => {
             if (await held(oid)) return beyond(oid);
-            const stored = await this.store.get(this.objectKey(oid));
+            const stored = await this.bytes.get(this.objectKey(oid));
             if (!stored) {
               // Not a single object: it is in a pack this machine lacks.
               refreshed ??= this.installMissing({
@@ -730,7 +854,6 @@ export class ObjectOriginCache {
     await this.sweepScratch(directory);
     await this.sweepAbandonedParts().catch(() => {});
     const scratch = await fs.mkdtemp(path.join(directory, "outgoing-"));
-    const id = `${Date.now().toString(36)}-${randomUUID()}`;
     try {
       const pack = await writePack({
         repoPath: input.repoPath,
@@ -738,9 +861,84 @@ export class ObjectOriginCache {
         input: objectLines(input),
         into: scratch,
       });
-      const { size } = await fs.stat(pack.pack);
+      const { id, bytes } = await this.storePack({
+        file: pack.pack,
+        manifest: {
+          bases: [...input.bases],
+          tip: input.commit,
+          ...(input.shallow?.length ? { shallow: [...input.shallow] } : {}),
+        },
+      });
+      await withCacheLock(directory, async () => {
+        const installing = new Set([id]);
+        for (const base of input.bases)
+          await this.materializeLocked({ directory, commit: base, installing });
+        await this.endHistoryAt(directory, input.shallow ?? []);
+        await placePack({ directory, pack });
+        await this.markInstalled({
+          directory,
+          id,
+          pack: path.basename(pack.pack, ".pack"),
+          tip: input.commit,
+        });
+      });
+      return { bytes };
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Store the objects `lines` lists (`<id>` or `<id> <path>`, as `git
+   * rev-list --objects` prints them), which this cache holds, as one pack
+   * a compaction wrote (ADR 0376). Nothing is placed here: what it holds
+   * is here already. Returns its id and size.
+   */
+  async storeCompactedPack(input: {
+    lines: AsyncIterable<Uint8Array>;
+    /** The commits in it where history ends, asked once it is written. */
+    shallow: () => readonly string[];
+    now: number;
+  }): Promise<{ id: string; bytes: number }> {
+    const directory = await this.ensure();
+    const scratch = await fs.mkdtemp(path.join(directory, "outgoing-"));
+    try {
+      const pack = await writePack({
+        repoPath: directory,
+        args: ["--delta-base-offset"],
+        input: input.lines,
+        into: scratch,
+      });
+      const shallow = input.shallow();
+      return await this.storePack({
+        file: pack.pack,
+        id: newPackId(input.now),
+        manifest: {
+          bases: [],
+          ...(shallow.length > 0 ? { shallow: [...shallow] } : {}),
+          compacted: true,
+        },
+      });
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Write the pack file at `file` to the store in parts, then its
+   * description, which lists it: a pack is listed only when whole. Parts
+   * written by a write that failed are removed.
+   */
+  private async storePack(input: {
+    file: string;
+    id?: string;
+    manifest: Omit<PackManifest, "version" | "parts" | "bytes">;
+  }): Promise<{ id: string; bytes: number }> {
+    const id = input.id ?? newPackId();
+    try {
+      const { size } = await fs.stat(input.file);
       const parts = Math.max(1, Math.ceil(size / PACK_PART_BYTES));
-      const handle = await fs.open(pack.pack, "r");
+      const handle = await fs.open(input.file, "r");
       try {
         await mapLimit(
           Array.from({ length: parts }, (_, part) => part),
@@ -761,52 +959,32 @@ export class ObjectOriginCache {
                 throw new Error("The pack ended before its size");
               read += chunk.bytesRead;
             }
-            await this.store.put(this.partKey(id, part), buffer);
+            await this.bytes.put(this.partKey(id, part), buffer);
           },
         );
       } finally {
         await handle.close();
       }
-      // The description is written last: a pack is listed only when whole.
       const manifest: PackManifest = {
         version: 1,
         parts,
         bytes: size,
-        bases: [...input.bases],
-        tip: input.commit,
-        ...(input.shallow?.length ? { shallow: [...input.shallow] } : {}),
+        ...input.manifest,
       };
       await this.store.put(
         this.manifestKey(id),
         new TextEncoder().encode(JSON.stringify(manifest)),
       );
-      await withCacheLock(directory, async () => {
-        const installing = new Set([id]);
-        for (const base of input.bases)
-          await this.materializeLocked({ directory, commit: base, installing });
-        await this.endHistoryAt(directory, input.shallow ?? []);
-        await placePack({ directory, pack });
-        await this.markInstalled({
-          directory,
-          id,
-          pack: path.basename(pack.pack, ".pack"),
-          tip: input.commit,
-        });
-      });
-      return { bytes: size };
+      return { id, bytes: size };
     } catch (error) {
       // Parts no description names are never read; remove what was written.
       await this.store
         .has(this.manifestKey(id))
         .then((listed) =>
-          listed
-            ? undefined
-            : this.store.deletePrefix(`${this.basePath}/pack-parts/${id}/`),
+          listed ? undefined : this.bytes.deletePrefix(this.partsPrefix(id)),
         )
         .catch(() => {});
       throw error;
-    } finally {
-      await fs.rm(scratch, { recursive: true, force: true });
     }
   }
 }

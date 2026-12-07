@@ -128,6 +128,7 @@ function watchedStore(
     get: watched("get", (key) => inner.get(key)),
     has: watched("has", (key) => inner.has(key)),
     list: watched("list", (prefix) => inner.list(prefix)),
+    entries: (prefix) => inner.entries(prefix),
     put: (key, data, opts) => inner.put(key, data, opts),
     delete: (key, opts) => inner.delete(key, opts),
     deletePrefix: (prefix) => inner.deletePrefix(prefix),

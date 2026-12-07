@@ -191,6 +191,7 @@ describe("store conformance probe", () => {
       has: (key) => inner.has(key),
       put: (key, data, opts) => inner.put(key, data, opts),
       list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
       delete: (key) => inner.delete(key),
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     };
@@ -222,6 +223,7 @@ describe("store conformance probe", () => {
         return inner.put(key, data, opts);
       },
       list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
       delete: (key, opts) => inner.delete(key, opts),
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     };

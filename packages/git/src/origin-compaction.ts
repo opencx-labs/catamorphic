@@ -1,0 +1,485 @@
+import { randomUUID } from "node:crypto";
+import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
+import {
+  nativeGit,
+  nativeGitLines,
+  nativeGitStream,
+  TRANSFER_TIMEOUT_MS,
+} from "./native-git.js";
+import {
+  type ObjectOriginCache,
+  type PackManifest,
+  parseManifest,
+} from "./object-origin-cache.js";
+import type { ObjectStore } from "./object-store.js";
+import type { OriginRepo } from "./types.js";
+
+/**
+ * How long anything written to an origin is kept, whether or not something
+ * reaches it (ADR 0376): longer than any save takes between writing its
+ * objects and moving its ref, so a write in flight is never lost.
+ */
+export const COMPACTION_GRACE_MS = 24 * 60 * 60_000;
+
+/**
+ * How long a pack a compaction took off the list is still kept: longer
+ * than any reader that listed it before may take to read it.
+ */
+export const RETIRED_PACK_DELAY_MS = 2 * TRANSFER_TIMEOUT_MS;
+
+const OBJECT_ID = /^[0-9a-f]{40}$/;
+
+export interface OriginCompactionInput {
+  /**
+   * Commits Work recorded outside the origin that it may read from it
+   * later (ADR 0376 lists them). Every ref and every record of `main` is a
+   * root without being named here. One the origin does not hold is left
+   * out. A function is asked after the origin's own roots are read, so a
+   * commit that moves from a ref to a record between the two is seen.
+   */
+  roots: readonly string[] | (() => Promise<readonly string[]>);
+  /** Defaults to {@link COMPACTION_GRACE_MS}. */
+  graceMs?: number;
+  /** Defaults to {@link RETIRED_PACK_DELAY_MS}. */
+  retireAfterMs?: number;
+  /** The clock; `Date.now` when left out. */
+  now?: () => number;
+  /**
+   * Aborted when whoever runs the compaction may no longer be the only
+   * one (its lease lapsed): it stops before its next removal.
+   */
+  signal?: AbortSignal;
+}
+
+export interface OriginCompactionReport {
+  /** Roots the origin holds, refs and records included. */
+  roots: number;
+  /** Roots named that the origin does not hold. */
+  absentRoots: number;
+  /** Objects in the pack written, all that the roots reach. */
+  reachable: number;
+  /** That pack's size; 0 when nothing was reachable. */
+  packBytes: number;
+  /** Packs taken off the list now. */
+  packsRetired: number;
+  /** Packs taken off before, whose parts went now. */
+  packsRemoved: number;
+  objectsRemoved: number;
+  marksRemoved: number;
+  /** What the origin's keys held before and after, in bytes. */
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+const rootsOf = (input: OriginCompactionInput) =>
+  typeof input.roots === "function"
+    ? input.roots()
+    : Promise.resolve(input.roots);
+
+/** Bytes an origin's keys hold, each key counted once. */
+async function storedBytes(input: {
+  store: ObjectStore;
+  bytes: ObjectStore;
+  prefix: string;
+}): Promise<number> {
+  const sizes = new Map<string, number>();
+  for (const entry of await input.store.entries(input.prefix))
+    sizes.set(entry.key, entry.bytes);
+  if (input.bytes !== input.store)
+    for (const entry of await input.bytes.entries(input.prefix))
+      sizes.set(entry.key, entry.bytes);
+  let total = 0;
+  for (const size of sizes.values()) total += size;
+  return total;
+}
+
+/**
+ * Compact one object-store origin (ADR 0376), in an order that leaves it
+ * readable wherever it stops:
+ *
+ * 1. List what is stored: single objects, packs, marks. Anything written
+ *    after this is not looked at.
+ * 2. Gather every root in this machine's cache: every ref, every record of
+ *    `main`, the tip and bases of every pack younger than the grace period
+ *    (a save in flight), and `roots`.
+ * 3. Write one pack of everything they reach, listed like any other.
+ * 4. Take older packs off the list, recording when; their parts outlive
+ *    any reader that listed them, and a later run removes them.
+ * 5. Remove single objects and marks older than the grace period: what a
+ *    root reaches is in the new pack, the rest nothing reaches. The
+ *    program of `main` stays single, for replicas that read it without a
+ *    pack.
+ * 6. Write a new epoch, so caches made before renew before a save.
+ */
+export async function compactObjectOrigin(
+  input: OriginCompactionInput & {
+    origin: OriginRepo;
+    cache: ObjectOriginCache;
+    store: ObjectStore;
+    bytes: ObjectStore;
+    basePath: string;
+  },
+): Promise<OriginCompactionReport> {
+  const { cache, store, bytes, basePath } = input;
+  const clock = input.now ?? Date.now;
+  const started = clock();
+  const keepAfter = started - (input.graceMs ?? COMPACTION_GRACE_MS);
+  const retireAfterMs = input.retireAfterMs ?? RETIRED_PACK_DELAY_MS;
+  const bytesBefore = await storedBytes({
+    store,
+    bytes,
+    prefix: `${basePath}/`,
+  });
+
+  // 1. What is stored now.
+  const objectsPrefix = `${basePath}/objects/`;
+  const marksPrefix = `${basePath}/shallow/`;
+  const objectEntries = await bytes.entries(objectsPrefix);
+  const markEntries = await store.entries(marksPrefix);
+  const packsPrefix = `${basePath}/packs/`;
+  const listed: { id: string; manifest: PackManifest; young: boolean }[] = [];
+  for (const { key, modified } of await store.entries(packsPrefix)) {
+    if (!key.endsWith(".json")) continue;
+    const entry = await store.get(key);
+    // Gone since it was listed: another compaction took it off.
+    if (!entry) continue;
+    const manifest = parseManifest(entry.data);
+    listed.push({
+      id: key.slice(packsPrefix.length, -".json".length),
+      manifest,
+      // Listed within the grace period by a save whose ref may not have
+      // moved yet. One a compaction wrote holds only what was reached.
+      young: !manifest.compacted && modified.getTime() >= keepAfter,
+    });
+  }
+
+  // 2. The roots.
+  const named = new Set<string>();
+  const refsPrefix = `${basePath}/refs/`;
+  for (const key of await store.list(refsPrefix)) {
+    const entry = await store.get(key);
+    const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    if (OBJECT_ID.test(sha)) named.add(sha);
+  }
+  for (const kind of ["followed", "history"]) {
+    const prefix = `${basePath}/${kind}/`;
+    for (const key of await store.list(prefix)) {
+      const sha = key.slice(prefix.length);
+      if (OBJECT_ID.test(sha)) named.add(sha);
+    }
+  }
+  for (const { manifest } of listed.filter((pack) => pack.young))
+    for (const sha of [
+      ...(manifest.tip ? [manifest.tip] : []),
+      ...manifest.bases,
+    ])
+      named.add(sha);
+  for (const sha of await rootsOf(input))
+    if (OBJECT_ID.test(sha)) named.add(sha);
+
+  await cache.refreshPacks();
+  const present: string[] = [];
+  for (const sha of named)
+    if ((await cache.has(sha)) || (await bytes.has(cache.objectKey(sha))))
+      present.push(sha);
+  // Everything they reach, gathered here; a root that cannot be gathered
+  // stops the compaction before anything is removed.
+  for (const sha of present) await cache.materialize(sha);
+  const directory = await cache.directory();
+  const commits: string[] = [];
+  if (present.length > 0)
+    for await (const line of nativeGitLines({
+      cwd: directory,
+      args: ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+      input: `${present.join("\n")}\n`,
+    })) {
+      const [sha, type] = line.split(" ");
+      if (sha && type === "commit") commits.push(sha);
+    }
+  let whole: Promise<string[]> | undefined;
+  for (const commit of commits)
+    await cache.reopenBelow({
+      commit,
+      whole: () => {
+        whole ??= input.origin.mainHistories();
+        return whole;
+      },
+    });
+
+  // 3. One pack of what they reach.
+  const marked = new Set(
+    markEntries.map((entry) => entry.key.slice(marksPrefix.length)),
+  );
+  const live = new Set<string>();
+  let reachable = 0;
+  let written: { id: string; bytes: number } | null = null;
+  if (present.length > 0) {
+    async function* lines(): AsyncGenerator<Uint8Array> {
+      const encoder = new TextEncoder();
+      let pending = "";
+      for await (const line of nativeGitLines({
+        cwd: directory,
+        args: ["rev-list", "--objects", "--stdin"],
+        input: `${present.join("\n")}\n`,
+        timeoutMs: TRANSFER_TIMEOUT_MS,
+      })) {
+        if (!line) continue;
+        reachable++;
+        const id = line.slice(0, 40);
+        if (marked.has(id)) live.add(id);
+        pending += `${line}\n`;
+        if (pending.length > 64 * 1024) {
+          yield encoder.encode(pending);
+          pending = "";
+        }
+      }
+      if (pending) yield encoder.encode(pending);
+    }
+    written = await cache.storeCompactedPack({
+      lines: lines(),
+      shallow: () => [...live],
+      now: started,
+    });
+  }
+
+  // 4. Older packs off the list: the time first, then the description.
+  let packsRetired = 0;
+  for (const { id, young } of listed) {
+    if (id === written?.id || young) continue;
+    input.signal?.throwIfAborted();
+    await store.put(
+      cache.retiredKey(id),
+      new TextEncoder().encode(String(started)),
+    );
+    await store.delete(cache.manifestKey(id));
+    packsRetired++;
+  }
+
+  // 5. Single objects and marks older than the grace period.
+  const program = await programObjects({ store, basePath, directory });
+  let objectsRemoved = 0;
+  for (const entry of objectEntries) {
+    if (entry.modified.getTime() >= keepAfter) continue;
+    if (program.has(entry.key.slice(objectsPrefix.length))) continue;
+    input.signal?.throwIfAborted();
+    await bytes.delete(entry.key);
+    objectsRemoved++;
+  }
+  let marksRemoved = 0;
+  for (const entry of markEntries) {
+    if (entry.modified.getTime() >= keepAfter) continue;
+    if (live.has(entry.key.slice(marksPrefix.length))) continue;
+    input.signal?.throwIfAborted();
+    await store.delete(entry.key);
+    marksRemoved++;
+  }
+
+  // 6. A cache made before this may hold what is gone now.
+  await store.put(cache.epochKey(), new TextEncoder().encode(randomUUID()));
+
+  input.signal?.throwIfAborted();
+  const packsRemoved = await removeRetiredPacks({
+    cache,
+    store,
+    bytes,
+    basePath,
+    before: clock() - retireAfterMs,
+  });
+  return {
+    roots: present.length,
+    absentRoots: named.size - present.length,
+    reachable,
+    packBytes: written?.bytes ?? 0,
+    packsRetired,
+    packsRemoved,
+    objectsRemoved,
+    marksRemoved,
+    bytesBefore,
+    bytesAfter: await storedBytes({ store, bytes, prefix: `${basePath}/` }),
+  };
+}
+
+/**
+ * Remove the parts of packs taken off the list before `before`, then their
+ * records. A pack listed again (a compaction that stopped between its
+ * record and its description) is left for the next one to take off.
+ */
+async function removeRetiredPacks(input: {
+  cache: ObjectOriginCache;
+  store: ObjectStore;
+  bytes: ObjectStore;
+  basePath: string;
+  before: number;
+}): Promise<number> {
+  const prefix = `${input.basePath}/retired/`;
+  let removed = 0;
+  for (const key of await input.store.list(prefix)) {
+    const id = key.slice(prefix.length);
+    const entry = await input.store.get(key);
+    const at = Number(entry ? new TextDecoder().decode(entry.data) : NaN);
+    if (!Number.isFinite(at) || at > input.before) continue;
+    if (await input.store.has(input.cache.manifestKey(id))) continue;
+    await input.bytes.deletePrefix(input.cache.partsPrefix(id));
+    await input.store.delete(key);
+    removed++;
+  }
+  return removed;
+}
+
+async function commitHeld(input: {
+  directory: string;
+  commit: string;
+}): Promise<boolean> {
+  return nativeGit(input.directory, [
+    "cat-file",
+    "-e",
+    `${input.commit}^{commit}`,
+  ]).then(
+    () => true,
+    () => false,
+  );
+}
+
+/**
+ * The objects of `main`'s program, which a save of `main` also stores one
+ * by one so a replica reads roles, workflows and apps with no pack: its
+ * commit, root folder, and the program's folder with what is in it.
+ */
+async function programObjects(input: {
+  store: ObjectStore;
+  basePath: string;
+  directory: string;
+}): Promise<Set<string>> {
+  const entry = await input.store.get(`${input.basePath}/refs/heads/main`);
+  const main = entry ? new TextDecoder().decode(entry.data).trim() : "";
+  const kept = new Set<string>();
+  if (!OBJECT_ID.test(main)) return kept;
+  kept.add(main);
+  // A `main` the cache does not hold (an origin with no objects for it)
+  // has no program to keep.
+  if (!(await commitHeld({ directory: input.directory, commit: main })))
+    return kept;
+  const tree = await nativeGit(input.directory, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${main}^{tree}`,
+  ]).catch(() => "");
+  if (OBJECT_ID.test(tree.trim())) kept.add(tree.trim());
+  else return kept;
+  for await (const line of nativeGitLines({
+    cwd: input.directory,
+    args: [
+      "ls-tree",
+      "-r",
+      "-t",
+      "--end-of-options",
+      main,
+      "--",
+      PROJECT_WORKSPACE_ROOT,
+    ],
+  })) {
+    const oid = line.split("\t")[0]?.split(" ")[2];
+    if (oid && OBJECT_ID.test(oid)) kept.add(oid);
+  }
+  return kept;
+}
+
+/** Where a compaction of a repository on disk names its extra roots. */
+const RETAINED_REF_PREFIX = "refs/work/retained/";
+
+/**
+ * Compact an origin that is a bare repository on this machine (ADR 0376):
+ * Git repacks what its refs reach into one pack and removes what nothing
+ * reached for longer than the grace period. `roots` the repository holds
+ * are refs under {@link RETAINED_REF_PREFIX} while it runs, so the roots
+ * are the same as for an object store: every ref (records of `main`
+ * included) and every commit Work recorded elsewhere. Git keeps an
+ * unreachable object younger than the grace period, as a fetch in flight
+ * writes it, in a pack of its own.
+ */
+export async function compactRepositoryOrigin(
+  input: OriginCompactionInput & { gitdir: string },
+): Promise<OriginCompactionReport> {
+  const { gitdir } = input;
+  const clock = input.now ?? Date.now;
+  const expire = Math.floor(
+    (clock() - (input.graceMs ?? COMPACTION_GRACE_MS)) / 1000,
+  );
+  const size = async () => {
+    const counted = await nativeGit(gitdir, ["count-objects", "-v"]);
+    const field = (key: string) =>
+      Number(new RegExp(`^${key}: (\\d+)$`, "m").exec(counted)?.[1] ?? 0);
+    return (field("size") + field("size-pack") + field("size-garbage")) * 1024;
+  };
+  const bytesBefore = await size();
+  const named = [
+    ...new Set((await rootsOf(input)).filter((sha) => OBJECT_ID.test(sha))),
+  ];
+  const present: string[] = [];
+  if (named.length > 0)
+    for await (const line of nativeGitLines({
+      cwd: gitdir,
+      args: ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+      input: `${named.join("\n")}\n`,
+    })) {
+      const [sha, type] = line.split(" ");
+      if (sha && type && type !== "missing") present.push(sha);
+    }
+  const retained = async () =>
+    (
+      await nativeGit(gitdir, [
+        "for-each-ref",
+        "--format=%(refname)",
+        RETAINED_REF_PREFIX,
+      ])
+    )
+      .split("\n")
+      .filter(Boolean);
+  const updates = async (lines: readonly string[]) => {
+    if (lines.length > 0)
+      await nativeGitStream({
+        cwd: gitdir,
+        args: ["update-ref", "--stdin"],
+        input: `${lines.join("\n")}\n`,
+      });
+  };
+  try {
+    await updates(
+      present.map((sha) => `update ${RETAINED_REF_PREFIX}${sha} ${sha}`),
+    );
+    input.signal?.throwIfAborted();
+    await nativeGit(
+      gitdir,
+      [
+        "-c",
+        "repack.writeBitmaps=false",
+        "-c",
+        "gc.auto=0",
+        "repack",
+        "-q",
+        "-d",
+        "--cruft",
+        `--cruft-expiration=@${expire}`,
+      ],
+      undefined,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    );
+  } finally {
+    // Every one goes, a stopped run's included: they are roots only while
+    // Git repacks.
+    await updates((await retained()).map((ref) => `delete ${ref}`));
+  }
+  return {
+    roots: present.length,
+    absentRoots: named.length - present.length,
+    reachable: 0,
+    packBytes: 0,
+    packsRetired: 0,
+    packsRemoved: 0,
+    objectsRemoved: 0,
+    marksRemoved: 0,
+    bytesBefore,
+    bytesAfter: await size(),
+  };
+}

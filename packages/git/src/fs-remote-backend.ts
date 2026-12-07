@@ -30,6 +30,11 @@ import {
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
+import {
+  compactRepositoryOrigin,
+  type OriginCompactionInput,
+  type OriginCompactionReport,
+} from "./origin-compaction.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import {
   assertNotOption,
@@ -123,6 +128,39 @@ export class FsRemoteBackend implements RemoteBackend {
     await markManagedRepository(barePath);
     const origin = new FsOriginRepo(barePath);
     return fn(origin);
+  }
+
+  /**
+   * Remove what no root reaches (ADR 0376): Git repacks the origin, its
+   * refs and `roots` kept, and drops what nothing reached for longer than
+   * the grace period. Readers of this process reopen it after.
+   */
+  async compact(
+    input: OriginCompactionInput & { tenantId: string; projectId: string },
+  ): Promise<OriginCompactionReport> {
+    const { tenantId, projectId, ...rest } = input;
+    const gitdir = this.resolveBarePath(tenantId, projectId);
+    return withSpan(
+      {
+        tracer,
+        name: "git.origin.compact",
+        attributes: {
+          "catamorphic.git.origin": "filesystem",
+          "catamorphic.project.id": projectId,
+          "catamorphic.tenant.id": tenantId,
+        },
+      },
+      async () => {
+        await markManagedRepository(gitdir);
+        try {
+          return await withBoundaryFile(path.join(gitdir, "shallow"), () =>
+            compactRepositoryOrigin({ ...rest, gitdir }),
+          );
+        } finally {
+          closeObjectReaders(gitdir);
+        }
+      },
+    );
   }
 }
 

@@ -7,7 +7,11 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { type ObjectStore, PreconditionFailedError } from "@catamorphic/git";
+import {
+  type ObjectStore,
+  PreconditionFailedError,
+  type StoredEntry,
+} from "@catamorphic/git";
 
 export interface S3ObjectStoreOpts {
   bucket: string;
@@ -120,7 +124,11 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   async list(prefix: string): Promise<string[]> {
-    const keys: string[] = [];
+    return (await this.entries(prefix)).map((entry) => entry.key);
+  }
+
+  async entries(prefix: string): Promise<StoredEntry[]> {
+    const entries: StoredEntry[] = [];
     let continuationToken: string | undefined;
     do {
       const res = await this.client.send(
@@ -131,13 +139,18 @@ export class S3ObjectStore implements ObjectStore {
         }),
       );
       for (const obj of res.Contents ?? []) {
-        if (obj.Key) keys.push(obj.Key);
+        if (obj.Key)
+          entries.push({
+            key: obj.Key,
+            bytes: obj.Size ?? 0,
+            modified: obj.LastModified ?? new Date(0),
+          });
       }
       continuationToken = res.IsTruncated
         ? res.NextContinuationToken
         : undefined;
     } while (continuationToken);
-    return keys;
+    return entries;
   }
 
   async delete(key: string, opts?: { ifMatch?: string }): Promise<void> {

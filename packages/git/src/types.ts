@@ -1,4 +1,8 @@
 import type { FileReadOptions } from "./file-reads.js";
+import type {
+  OriginCompactionInput,
+  OriginCompactionReport,
+} from "./origin-compaction.js";
 export interface CommitInfo {
   sha: string;
   message: string;
@@ -246,6 +250,17 @@ export interface RemoteBackend {
    * refs no sandbox credential can read. Absent means it can.
    */
   draftSupport?(): Promise<DraftSupport>;
+  /**
+   * Remove from the project's origin what no root reaches (ADR 0376).
+   * Every ref and every record of `main` is a root; `roots` adds the
+   * commits Work recorded elsewhere. What was written within the grace
+   * period is kept whatever reaches it, so a write in flight is never
+   * lost; readers on other replicas finish what they began. Backends
+   * that cannot do this (a person's own folder as an origin) omit it.
+   */
+  compact?(
+    input: OriginCompactionInput & { tenantId: string; projectId: string },
+  ): Promise<OriginCompactionReport>;
 }
 
 export type DraftSupport =
