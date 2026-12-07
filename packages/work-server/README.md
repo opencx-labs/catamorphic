@@ -192,6 +192,13 @@ machine-local sign-in commands. Supply the exact worker image in your host insta
 stay off workers. A workflow launching its own external runner does not need
 this enrollment or image contract.
 
+## Upgrading
+
+Before moving to a new version, read its release notes
+(`desktop-v<version>` on [GitHub Releases](https://github.com/opencx-labs/catamorphic/releases)). A release
+that changes deployment, configuration, storage or the upgrade order of the
+server and its workers says so under **Breaking changes**, with what to do.
+
 ## Compose the use case
 
 A missing native service integration is ordinary application work when the
