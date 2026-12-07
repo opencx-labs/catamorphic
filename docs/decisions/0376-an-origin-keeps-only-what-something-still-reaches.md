@@ -36,47 +36,53 @@ under `refs/work/retained/` only while it runs, and skipped when its refs
 and roots are the last run's, nothing is loose and one pack holds all. A
 person's own folder as an origin is never touched.
 
-**Safety.** Anything written within the grace period is kept whatever
-reaches it, so a save whose ref has not moved yet loses nothing; a write of
-an object already stored rewrites it, which makes it new again. The listing
-comes first, so a write during a run is not looked at. A pack a save may
-still be moving a ref to (listed within the grace period) has its tip and
-bases as roots. A run stopped anywhere leaves every reachable object listed,
-and has moved the epoch if it removed anything; the next one retires the
-stopped run's pack whatever its age. Whether a save's snapshot is already
-stored is asked of the store (its mark, its single object, or a listed pack
-that says its history ends there), never of a replica's cache, which may
-still hold what a compaction removed; the mark that outlives the commit
-makes a removed snapshot stored again. A save brings its replica's cache up
-to the store first (the compaction's pack installed, the files of packs no
-longer listed removed, in place, so the project mirror and a chat's
-repository for one operation keep borrowing from it), and is stored again
-when the epoch moved while it ran. A copy borrows from the cache its commit
-was made readable in. A reader that listed a pack whose description is gone
-lists again. On disk, a save holds its origin (in the process) from its
-receive until the ref it moves, and a compaction phase runs only with no
-save under way: Git fetches nothing for an object the origin already holds,
-so only that ref makes such an object reachable. Git keeps a `shallow`
-line as long as its commit.
+**Safety, by construction.** A compaction deletes only what was nobody's
+for a whole interval: a single object nothing reaches goes only when the
+previous run also found it unreached, written at the same time, and every
+deletion is conditional on the key's write time as it deletes
+(`ObjectStore.deleteIfOlder`: one statement in Postgres, a HEAD then the
+DELETE on S3). A save writes again whatever it needs that no root reaches,
+which makes it new: an object already stored is rewritten, a snapshot is
+stored again with its mark, and a commit without a mark is taken for
+stored only when `main` or a record of `main` reaches it (an ancestry,
+asked of Git). Nothing a save decides depends on a replica's cache. A pack
+a save may still be moving a ref to (listed within the grace period) has
+its tip and bases as roots. The epoch moves before anything is removed, and
+again at the end; a cache brings itself up to the store before a save,
+in place: the compaction's pack installed (the compacting replica keeps
+the one it wrote), then the files of packs no longer listed and of packs
+gathered from single objects before the run began removed. A save that
+finds the epoch moved while it ran is stored again. A copy borrows from the
+cache its commit was made readable in, and a reader that listed a pack
+whose description is gone lists again. On disk, an object written again is
+touched, as Git does; a save holds its origin (in the process) from its
+first write until its `withOrigin` ends, which covers the ref it moves, and
+each compaction phase runs with no save under way. Git keeps a `shallow`
+line as long as its commit. A seeded stress test interleaves saves,
+reviews, drafts, pins and closes with compactions paused inside their
+deletions, on three replicas and on disk, and checks after each that every
+ref and root reads whole from a replica with nothing on its disk.
 
 **Roots, from one place.** Every ref of the origin, whatever its name
 (`main`, branches, `refs/sessions/*`, drafts `refs/work/drafts/*`,
 checkpoints and every other `refs/work/*`), and the records of `main`'s
 tips (`followed/`, `history/`, ADR 0371) are roots without being named. A
-new kind of ref is a root by being a ref. A pin the project mirror makes
-for a chat (`refs/work/{base,move,previous,compared}/<session>` on each
-replica) is a ref of the origin too, `refs/work/pins/<session>/<kind>`
-(one ref per commit compared, `compared/<commit>`), when the origin holds
-the pinned commit; all of a session's go when it is released at close: the mirror reads such a commit only through the origin
-(another chat saved it, say). A commit the mirror fetched from the code
-host is its own. The database's are one query,
+new kind of ref is a root by being a ref. Every pin the project mirror
+makes for a chat (`refs/work/{base,move,previous,compared}/<session>` on
+each replica) is received into the origin, what it lacks of it copied, as
+`refs/work/pins/<session>/<kind>` (one ref per commit compared,
+`compared/<commit>`): Git fetches nothing it can already read through the
+origin and counts what the mirror's own refs reach as held, so a pin may
+read objects only the origin keeps, whoever wrote them. All of a session's
+go when it is released at close, and a replica forgets closed chats' pins
+from its own mirror before it fetches. The database's are one query,
 `originRootsInDatabase` (`packages/core/src/services/origin-roots.ts`),
 over typed lists of columns and JSON paths. A test fails for a column
 shaped like a commit id (`commit`, `checkpoint` or a `sha` in its name, or
 40 or 64 characters wide) that is neither a root nor named as something
 else, and for a listed one with no test of its own. SHA-1 and SHA-256 ids
-are both roots; an object-store origin (SHA-1 only) refuses a SHA-256 root
-rather than leave it out.
+are both roots; an object-store origin (SHA-1 only) leaves a SHA-256 root
+out with a warning.
 
 - kept while their row lives: `deployment_artifacts.commit_sha`,
   `workflow_runs.provenance->commitSha`, result items' `commit` (ADR 0323:
@@ -113,8 +119,9 @@ origin written before the bucket keeps its bytes until
 `POST /_work/operator/origins/move-bytes` (one project or all) copies and
 then removes them; it is idempotent. The first boot records in Postgres
 where the deployment's bytes are (a store of their own, named by a mark
-written into it, or Postgres); a replica configured otherwise refuses to
-start. Postgres moves to a bucket when the replicas restart with one; back
+written into it, or Postgres), written only on what it read, so of two
+first boots with different buckets one wins; a replica configured
+otherwise refuses to start. Postgres moves to a bucket when the replicas restart with one; back
 is not supported. PGlite keeps origins on disk.
 `POST /_work/operator/origins/compact` compacts one project now.
 
@@ -125,8 +132,7 @@ replica's refill installs one pack. `ObjectStore` gains `entries()` (keys
 with size and write time): a breaking change for host stores. A chat
 closed over a week ago loses its unpublished commits. The bytes store's
 fallback read stays until a later change drops it. Cloudflare Artifacts and
-Daytona origins are not compacted. What remains open: an unreachable
-commit older than a day that a save reuses in the moment between a
-compaction reading its roots and removing it is lost, as with Git's own
-`gc`; a commit with its history (no mark) is answered from the cache, kept
-current by the epoch.
+Daytona origins are not compacted. What remains open: on S3 a write
+that lands between a deletion's HEAD and its DELETE, of an object nobody
+reached for a whole interval, is lost; Postgres checks and deletes in one
+statement.
