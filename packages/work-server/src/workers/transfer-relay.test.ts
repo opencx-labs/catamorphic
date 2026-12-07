@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -358,6 +359,54 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(answer.status).toBe(404);
       await answer.text();
       await transfer.close();
+    }, 60_000);
+
+    it("hands on a refusal its holder gave and hung up after, before reading the body", async () => {
+      // A holder that answers at once and drops the connection without
+      // reading what is still being sent, as a busy one may.
+      const abrupt = http.createServer((request, response) => {
+        response.writeHead(404, {
+          "content-type": "application/json",
+          connection: "close",
+        });
+        response.end(JSON.stringify({ error: "Refused by its holder" }), () =>
+          request.socket.destroy(),
+        );
+      });
+      await new Promise<void>((resolve) =>
+        abrupt.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const address = abrupt.address();
+      const abruptBase = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+      try {
+        const elsewhere = new TransfersService({
+          db,
+          secret: SECRET,
+          url: ({ transferId }) =>
+            transferUrl({ base: reachedBase, transferId }),
+          replicaUrl: () => abruptBase,
+        });
+        const transfer = await elsewhere.upload({
+          maxBytes: 64 * 1024 * 1024,
+          minutes: 5,
+        });
+        const answer = await fetch(
+          transferUrl({ base: reachedBase, transferId: transfer.transfer.id }),
+          {
+            method: "PUT",
+            headers: {
+              ...transfer.transfer.headers,
+              "content-type": "application/octet-stream",
+            },
+            body: randomBytes(16 * 1024 * 1024),
+          },
+        );
+        expect(answer.status).toBe(404);
+        expect(await answer.json()).toEqual({ error: "Refused by its holder" });
+        await transfer.close();
+      } finally {
+        await new Promise((resolve) => abrupt.close(resolve));
+      }
     }, 60_000);
 
     it("never follows a redirect from where a holder said it is reached", async () => {
