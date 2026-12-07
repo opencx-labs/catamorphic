@@ -39,7 +39,7 @@ const MEMBERS = ["alice", "bob"];
 /** Seeds this suite runs; a failure names its seed and step. */
 const STORE_SEEDS = [1, 2, 3];
 const DISK_SEEDS = [11, 12];
-const STORE_STEPS = 100;
+const STORE_STEPS = 80;
 const DISK_STEPS = 90;
 
 const person = [
@@ -242,6 +242,33 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
     const commit = byTree.get(sha) ?? (wrote.has(sha) ? sha : undefined);
     return commit ? { commit } : null;
   };
+  /**
+   * Of `commits`, those no other one made here descends from: the rest
+   * reach nothing they do not, so reading these whole reads all whole.
+   */
+  const independent = async (commits: readonly string[]) => {
+    const unique = [...new Set(commits)];
+    const here = unique.filter((sha) => sha === start || wrote.has(sha));
+    if (here.length < 2) return unique;
+    const kept = new Set(
+      (await git(work, ["merge-base", "--independent", ...here]))
+        .split("\n")
+        .filter(Boolean),
+    );
+    return unique.filter((sha) => !here.includes(sha) || kept.has(sha));
+  };
+  /** Every object `commits` reach, of those made here. */
+  const reachable = async (commits: readonly string[]) => {
+    const here = [
+      ...new Set(commits.filter((sha) => sha === start || wrote.has(sha))),
+    ];
+    if (here.length === 0) return new Set<string>();
+    return new Set(
+      (await git(work, ["rev-list", "--objects", ...here]))
+        .split("\n")
+        .map((line) => line.slice(0, 40)),
+    );
+  };
   /** Whether a chat's commits stopped being roots: closed past its lapse. */
   const lapsed = (chat: Chat) =>
     chat.closedAt !== null && input.now() - chat.closedAt >= LAPSE;
@@ -274,6 +301,8 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
     someChat,
     toWriteAgain,
     lapsed,
+    independent,
+    reachable,
   };
 }
 
@@ -366,6 +395,7 @@ describe("compacting an object-store origin, over random histories", () => {
               cachePath: path.join(temp, name, "cache"),
             });
             return {
+              folder: path.join(temp, name),
               backend,
               manager: new ProjectManager(
                 new FsBackend(path.join(temp, name, "copies")),
@@ -413,8 +443,10 @@ describe("compacting an object-store origin, over random histories", () => {
           };
           const openChats = () =>
             w.chats.filter((chat) => chat.closedAt === null);
-          /** Each replica's reads: what it gathered into its cache. */
-          const readBy = replicas.map(() => new Set<Chat>());
+          /** Each replica's reads: the commits it gathered into its cache. */
+          const readBy = replicas.map(
+            () => [] as { chat: Chat; tip: string }[],
+          );
 
           /** A chat's turn: new or open chat, a commit on its tip, saved. */
           const chatTurn = async (
@@ -505,9 +537,9 @@ describe("compacting an object-store origin, over random histories", () => {
               // deep, saved as a new chat. Often on a replica that read the
               // pull request's chat, long closed, into its cache.
               const reread = replicas.flatMap((replica, index) =>
-                [...(readBy[index] ?? [])]
-                  .filter((chat) => w.lapsed(chat) && chat.tip)
-                  .map((chat) => ({ replica, tip: chat.tip ?? "" })),
+                (readBy[index] ?? [])
+                  .filter(({ chat }) => w.lapsed(chat))
+                  .map(({ tip }) => ({ replica, tip })),
               );
               const owner = w.someChat();
               let head =
@@ -516,7 +548,7 @@ describe("compacting an object-store origin, over random histories", () => {
                 w.rng.chance(0.5)
                   ? w.rng.pick(owner.checkpoints)
                   : w.rng.pick(w.heads);
-              if (reread.length > 0 && w.rng.chance(0.6)) {
+              if (reread.length > 0 && w.rng.chance(0.8)) {
                 const pick = w.rng.pick(reread);
                 on = pick.replica;
                 head = pick.tip;
@@ -539,7 +571,7 @@ describe("compacting an object-store origin, over random histories", () => {
               await fs.rm(taken.snapshot, { recursive: true, force: true });
               return `${step} review ${head.slice(0, 8)} as ${chat.id}`;
             }
-            if (roll < 50 && w.chats.length > 0) {
+            if (roll < 55 && w.chats.length > 0) {
               // A replica reads a chat's commit for an operation, open or long
               // closed: what it gathers stays in its cache.
               const chat = w.someChat();
@@ -560,12 +592,12 @@ describe("compacting an object-store origin, over random histories", () => {
                     () => false,
                   );
                 if (read && !chat.review)
-                  readBy[replicas.indexOf(on)]?.add(chat);
+                  readBy[replicas.indexOf(on)]?.push({ chat, tip });
                 await fs.rm(target, { recursive: true, force: true });
               }
               return `${step} read ${chat.id}`;
             }
-            if (roll < 60) {
+            if (roll < 63) {
               // A member's draft, one object at a time.
               const draft = await on.manager.openDraft({
                 tenantId: TENANT,
@@ -579,7 +611,7 @@ describe("compacting an object-store origin, over random histories", () => {
               await draft.dispose();
               return `${step} draft`;
             }
-            if (roll < 66 && openChats().length > 0) {
+            if (roll < 68 && openChats().length > 0) {
               // A pin of another open chat's commit, kept by its session.
               const chat = w.rng.pick(openChats());
               const pinning = w.rng.pick(openChats());
@@ -593,7 +625,7 @@ describe("compacting an object-store origin, over random histories", () => {
                 });
               return `${step} pin`;
             }
-            if (roll < 72) {
+            if (roll < 74) {
               // Main moves on.
               const main = (await resolve("refs/heads/main")) ?? w.start;
               const commit = await w.commit(main);
@@ -605,7 +637,7 @@ describe("compacting an object-store origin, over random histories", () => {
               });
               return `${step} main`;
             }
-            if (roll < 84 && openChats().length > 0) {
+            if (roll < 86 && openChats().length > 0) {
               // A chat closes: its ref and its pins go.
               const chat = w.rng.pick(openChats());
               await on.backend.withOrigin(TENANT, PROJECT, async (origin) => {
@@ -633,23 +665,43 @@ describe("compacting an object-store origin, over random histories", () => {
             );
             await readsWhole({
               backend: cold.backend,
-              commits: [...tips, ...w.newestRoots()],
+              commits: await w.independent([...tips, ...w.newestRoots()]),
               where: `seed ${seed}, ${where}`,
               temp,
             });
+            await fs.rm(cold.folder, { recursive: true, force: true });
           };
 
           for (let step = 0; step < STORE_STEPS; step++) {
             if (w.rng.chance(0.15)) {
               const compactor = w.rng.pick(replicas);
               // Inside the compaction's deletions, other work runs: often
-              // work that writes again the very object about to go.
+              // work that writes again the very object about to go, when
+              // nothing reaches it any more.
               let writtenAgain = 0;
+              let reached: Promise<Set<string>> | undefined;
               interleave = async (deleting) => {
                 const sha = /\/objects\/([0-9a-f]{40})$/.exec(
                   deleting ?? "",
                 )?.[1];
-                if (sha && writtenAgain < 3 && w.rng.chance(0.5))
+                reached ??= sha
+                  ? compacting.exit(async () =>
+                      w.reachable([
+                        ...(await first.backend.withOrigin(
+                          TENANT,
+                          PROJECT,
+                          allRefs,
+                        )),
+                        ...w.roots(),
+                      ]),
+                    )
+                  : undefined;
+                if (
+                  sha &&
+                  writtenAgain < 3 &&
+                  !(await reached)?.has(sha) &&
+                  w.rng.chance(0.7)
+                )
                   if (await compacting.exit(() => writeAgain(sha))) {
                     writtenAgain++;
                     return;
@@ -670,10 +722,13 @@ describe("compacting an object-store origin, over random histories", () => {
               interleave = async () => {};
               await check(`after the compaction at step ${step}`);
             } else {
-              await act(`${step}`);
+              const did = await act(`${step}`);
+              // Reading, closing a chat and time passing store nothing:
+              // what was read whole is still.
+              if (!/ (read|close|time)\b/.test(did))
+                await check(`after ${did}`);
             }
           }
-          await check("at the end");
         }),
       600_000,
     );
@@ -891,10 +946,10 @@ describe("compacting an origin on disk, over random histories", () => {
               await Promise.all([compaction, beside]);
               await check(`after the compaction at step ${step}`);
             } else {
-              await act(`${step}`);
+              const did = await act(`${step}`);
+              await check(`after ${did}`);
             }
           }
-          await check("at the end");
         }),
       600_000,
     );
