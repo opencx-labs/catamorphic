@@ -8,6 +8,7 @@ import {
   MACHINE_CAPABILITIES,
   offeredCapabilities,
   type SandboxProvider,
+  transferUrlAt,
 } from "@catamorphic/sandbox";
 import {
   type ClientRunnerTransport,
@@ -89,13 +90,13 @@ const RECONNECT_MAX_MS = 5_000;
 
 /**
  * How long each call may take. A poll waits up to 20 seconds on the control
- * plane; a receipt may carry up to 64 MiB.
+ * plane; a receipt carries at most 1 MiB (ADR 0375).
  */
 const CALL_TIMEOUT_MS = {
   connect: 60_000,
   poll: 45_000,
   renew: 30_000,
-  complete: 300_000,
+  complete: 60_000,
   rotate: 30_000,
 } as const;
 
@@ -562,6 +563,9 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
     const runner = startClientRunner({
       provider,
       transport,
+      // Files stream on their one-time URLs (ADR 0375), to the control
+      // plane this worker reaches.
+      fetch: (url, init) => baseFetch(transferUrlAt({ url, base }), init),
       keys: {
         executor: nodeExecutor(nodeId),
         privateKeys,

@@ -166,7 +166,7 @@ export class CloudflareSandboxProvider implements SandboxProvider {
     // `wrangler dev`). For bulk uploads use `hydrateWorkspace` with a tar.
     for (const [relative, content] of Object.entries(files)) {
       const absolute = root ? `${root}/${relative}` : `/${relative}`;
-      await this.writeFile(sandboxId, absolute, content);
+      await this.putFile(sandboxId, absolute, content);
     }
   }
 
@@ -249,7 +249,7 @@ export class CloudflareSandboxProvider implements SandboxProvider {
     );
   }
 
-  private async writeFile(
+  private async putFile(
     sandboxId: string,
     absolutePath: string,
     content: string,

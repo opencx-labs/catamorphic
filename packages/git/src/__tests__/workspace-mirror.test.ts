@@ -319,8 +319,7 @@ describe("workspace refs (ADR 0178)", () => {
     const sandbox = path.join(dir, "sandbox");
     await fs.mkdir(sandbox);
     await nativeGit(sandbox, ["init", "-q", "-b", "main"]);
-    for await (const part of pack.parts({ name: "seed.b64" }))
-      await fs.writeFile(path.join(dir, part.name), part.content);
+    await fs.copyFile(pack.file, path.join(dir, "seed.b64"));
     await pack.dispose();
     await execute(
       "bash",

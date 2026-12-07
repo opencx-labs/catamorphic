@@ -13,6 +13,7 @@ import {
   type ModelRequestRewrite,
   projectPrincipalIdentity,
   startEventDispatcher,
+  TransfersService,
   tokenScopesOf,
   WorkerNodesService,
   withTokenScopes,
@@ -134,15 +135,15 @@ import {
 import { registerShareRoutes } from "./shares/share-routes.js";
 import { shareTools } from "./shares/share-tools.js";
 import { WorkSharesService } from "./shares/shares-service.js";
-import {
-  cacheArchiveUrl,
-  registerCacheArchiveRoutes,
-} from "./workers/cache-archive-routes.js";
 import { RUNNING_TIME_FILE, startDiskCare } from "./workers/disk-care.js";
 import { HarnessSignIns } from "./workers/harness-sign-ins.js";
 import { registerMemberMachineRoutes } from "./workers/member-machine-routes.js";
 import { MemberMachines } from "./workers/member-machines.js";
 import { signInCapabilities } from "./workers/sign-ins.js";
+import {
+  registerTransferRoutes,
+  transferUrl,
+} from "./workers/transfer-routes.js";
 import { startVolumePruning } from "./workers/volume-pruning.js";
 import {
   WORKER_NODE_PREFIX,
@@ -584,10 +585,18 @@ async function createWorkServerInner(
   // Something happened to a machine (ADR 0349): delivered once the core
   // is up, to the projects it is for and to the host's own listener.
   let machineEvent: (event: MachineEvent) => Promise<void> = async () => {};
+  // Bytes sized by a repository, a file set or a build stream between this
+  // server and its machines on one-time URLs, never through the operations
+  // queue (ADR 0375).
+  const transfers = new TransfersService({
+    db: ownDb,
+    url: ({ transferId }) => transferUrl({ base: publicBase, transferId }),
+  });
   // Enrolled remote workers (ADR 0164). Each worker owns its node lease
   // (ADR 0192), so any replica serves its calls and runs its agents.
   const workers = new WorkWorkerRegistry({
     db: ownDb,
+    transfers,
     nodes: new WorkerNodesService(ownDb),
     tenantId: SERVER_TENANT_ID,
     authorityId: hostId,
@@ -624,6 +633,7 @@ async function createWorkServerInner(
     ownSignIns: singleServerSignIns,
     disk: () => diskCare.latest(),
     sandboxProvider,
+    transfers,
     placement: { workers: () => workers.placements() },
     roomFreed: () => roomFreed(),
     machinesOnDemand: Boolean(hooks.machines),
@@ -725,6 +735,8 @@ async function createWorkServerInner(
     memberIdForEmail: ({ email }) =>
       verifiedUserIdForEmail({ auth: workAuth, email }),
     workerNode: machine.lease,
+    // Files, packs and archives stream on one-time URLs (ADR 0375).
+    transfers,
     // A cache copy nobody mounted is evicted when its volume would be
     // pruned (ADR 0334).
     caches: {
@@ -736,13 +748,7 @@ async function createWorkServerInner(
       machineAdmits: ({ projectId, machine }) =>
         workers.machines.admitsProjectWork({ nodeId: machine, projectId }),
       // Machines stream archives to and from this server (ADR 0360).
-      ...(hooks.cacheStore
-        ? {
-            store: hooks.cacheStore,
-            transferUrl: ({ transferId }) =>
-              cacheArchiveUrl({ base: publicBase, transferId }),
-          }
-        : {}),
+      ...(hooks.cacheStore ? { store: hooks.cacheStore } : {}),
     },
     // A spare is handed to the first chat key placed on it, under its
     // machine's lock (ADR 0360).
@@ -1418,7 +1424,7 @@ async function createWorkServerInner(
     done(null, payload);
   });
   registerWorkerRoutes(app, workers);
-  if (core.cacheArchives) registerCacheArchiveRoutes(app, core.cacheArchives);
+  registerTransferRoutes(app, transfers);
   // Machines: the operator on the loopback listener, and organization
   // administrators through the API (ADR 0205).
   const machineManagement = {

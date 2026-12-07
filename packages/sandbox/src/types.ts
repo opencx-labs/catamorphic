@@ -37,6 +37,18 @@ export interface SandboxFileOpts {
   side?: SandboxSide;
 }
 
+/**
+ * One file of a sandbox as its commands address it (ADR 0375): `path`,
+ * relative to `cwd` or absolute, resolved the way a command run in `cwd`
+ * resolves it. `cwd` is a sandbox path as {@link ExecOpts.cwd} takes it.
+ */
+export interface SandboxFileAt {
+  sandboxId: string;
+  cwd: string;
+  path: string;
+  side?: SandboxSide;
+}
+
 export type SandboxStatus =
   | "creating"
   | "started"
@@ -540,6 +552,21 @@ export interface SandboxProvider {
   gitCheckout(sandboxId: string, path: string, ref: string): Promise<void>;
 
   /**
+   * Stream one file out of a sandbox (ADR 0375), as it is read: nothing
+   * sized by the file is collected. Optional: `readSandboxFile` reads
+   * through commands where a provider has no stream of its own. The file
+   * must not change while it streams.
+   */
+  readFile?(at: SandboxFileAt): AsyncIterable<Uint8Array>;
+  /**
+   * Write one file of a sandbox, replacing it, from `source`: a file on
+   * this process's disk, read as it is sent (ADR 0375). Optional:
+   * `writeSandboxFile` writes through uploads and commands where a
+   * provider has no stream of its own.
+   */
+  writeFile?(at: SandboxFileAt & { source: string }): Promise<void>;
+
+  /**
    * Widen a running sandbox's egress for one setup (ADR 0257), where the
    * provider lists `network.setup`. `id` names this widening, and `until`
    * (an ISO time) is when the provider itself returns the sandbox to the
@@ -625,10 +652,13 @@ export interface SandboxProvider {
 }
 
 /**
- * Where a machine streams a volume's archive to or from (ADR 0360): one
- * HTTP request the control plane handed it, which it makes itself.
+ * Where a machine streams bytes to or from (ADRs 0360, 0375): a cache's
+ * archive, a file of a sandbox, a set of files. One HTTP request the
+ * control plane handed it, which it makes itself, once.
  */
 export interface VolumeTransfer {
+  /** The transfer's id: what binds it to the one operation it serves. */
+  id: string;
   url: string;
   headers?: Readonly<Record<string, string>>;
 }

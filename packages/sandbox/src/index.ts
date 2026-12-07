@@ -263,6 +263,17 @@ export {
   sandboxingRefusal,
 } from "./sandbox-environment.js";
 export {
+  countedStream,
+  fileDigest,
+  fileSetStream,
+  RUNNER_FILE_TRANSFERS,
+  readFileSet,
+  readSandboxFile,
+  TransferTooLargeError,
+  transferUrlAt,
+  writeSandboxFile,
+} from "./sandbox-files.js";
+export {
   ALLOCATION_CREATE_LABEL,
   ALLOCATION_LABEL,
   allocationCreateLabel,
@@ -338,6 +349,7 @@ export type {
   RuntimeStepEntry,
   RuntimeTerminalResult,
   SandboxDiskProvider,
+  SandboxFileAt,
   SandboxFileOpts,
   SandboxHandle,
   SandboxManager,

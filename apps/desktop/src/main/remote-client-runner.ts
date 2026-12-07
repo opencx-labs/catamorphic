@@ -3,8 +3,10 @@ import { createApiClient } from "@catamorphic/api-client";
 import { clientExecutor, RemoteOperationResultSchema } from "@catamorphic/core";
 import {
   offeredCapabilities,
+  RUNNER_FILE_TRANSFERS,
   SANDBOX_CAPABILITIES,
   type SandboxProvider,
+  transferUrlAt,
 } from "@catamorphic/sandbox";
 import {
   ReceiptRefusedError,
@@ -158,12 +160,14 @@ export class RemoteClientRunners {
                 // Not `sandboxes.byLabel` (ADR 0373): This machine is local
                 // trust, never asked about a lost create, and a server of
                 // an earlier release refuses a capability it does not know.
-                capabilities: offeredCapabilities(
-                  this.provider.capabilities,
-                ).filter(
-                  (capability) =>
-                    capability !== SANDBOX_CAPABILITIES.sandboxesByLabel,
-                ),
+                capabilities: [
+                  ...offeredCapabilities(this.provider.capabilities).filter(
+                    (capability) =>
+                      capability !== SANDBOX_CAPABILITIES.sandboxesByLabel,
+                  ),
+                  // Files reach it on transfer URLs (ADR 0375).
+                  RUNNER_FILE_TRANSFERS,
+                ],
                 publicKey: keys.publicKey,
               },
             });
@@ -186,6 +190,16 @@ export class RemoteClientRunners {
           const lease = registration.data;
           return startClientRunner({
             provider: this.provider,
+            // Files stream on one-time URLs (ADR 0375), to the server this
+            // runner reaches.
+            fetch: (url, init) =>
+              fetch(
+                transferUrlAt({
+                  url,
+                  base: link.serverUrl.replace(/\/api\/?$/, ""),
+                }),
+                init,
+              ),
             keys: {
               executor: clientExecutor(link.connectionId),
               privateKeys: () => [privateKey],

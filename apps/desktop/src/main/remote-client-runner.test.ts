@@ -1,6 +1,7 @@
 import { createPublicKey, type KeyObject } from "node:crypto";
 import {
   generateExecutorKeyPair,
+  RUNNER_FILE_TRANSFERS,
   SANDBOX_CAPABILITIES,
   type SandboxCapability,
   type SandboxProvider,
@@ -119,7 +120,11 @@ describe("RemoteClientRunners", () => {
       SANDBOX_CAPABILITIES.preparedDeployments,
     ]);
     await machine.connect({ projectId: "local", environment: "laptop" });
-    expect(bodies[0]).toMatchObject({ capabilities: ["volumes"] });
+    // And says its files move on transfer URLs (ADR 0375): a server
+    // refuses a runner that does not.
+    expect(bodies[0]).toMatchObject({
+      capabilities: ["volumes", RUNNER_FILE_TRANSFERS],
+    });
     await machine.stop();
   });
 

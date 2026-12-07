@@ -167,16 +167,21 @@ hold only the operation's kind and ciphertext that only the worker's private
 key opens. Even the ciphertext is dropped once the operation has run.
 Results are not sealed; they enter the chat's record anyway.
 
-One operation, or one result, holds at most 24 MiB (ADR 0366). The queue is
-rows in Postgres, so nothing sized by a repository travels in it: a
-workspace's base is fetched with Git, a cache archive streams through its
-own transfer, and what must be uploaded goes in parts of 4 MiB. Anything
-larger is refused where it is asked for, with an error naming the kind of
-operation and its size. A command that ran is never failed for what it
-printed: output past the limit comes back trimmed to its end, with a first
-line saying how much was left out. What still travels whole is a preview's
-request or response (16 MiB at most), a member's personal files (12.5 MiB at
-most), a deployment's workspace files and an app build's source files.
+The queue carries control messages only: one operation, or one result,
+holds at most 1 MiB (ADR 0375). The queue is rows in Postgres, so nothing
+sized by a repository or a file set travels in it: a workspace's base is
+fetched with Git, and a save's pack, a restore's seed pack, uploaded and
+downloaded files and cache archives each stream through a one-time transfer
+at `/api/transfers/<transfer>`, which the worker makes itself. Keep that
+route reachable from every worker. With several replicas, a transfer is
+served by the replica whose operation waits on it; another answers 421 and
+the worker asks again, so the balancer must spread a worker's requests
+rather than pin its connections. Anything larger than a control message is
+refused where it is asked for, with an error naming the kind of operation
+and its size. A command that ran is never failed for what it printed:
+output past the limit comes back trimmed to its end, with a first line
+saying how much was left out. A control plane and its workers must be the
+same release: a worker of an earlier one is answered 426.
 
 A worker replaces its credential and key pair every 30 days on its own. To
 ask for a rotation now, for example after a credential may have leaked, call
@@ -441,7 +446,7 @@ the size and secret checks a filled cache passes. Otherwise the machine
 fills, as with no store. Only a trusted fill's cache is ever saved.
 
 Cache archives pass through the control plane: the machine streams to
-`/api/cache-archives/<transfer>` and the server streams to your store, a
+`/api/transfers/<transfer>` and the server streams to your store, a
 chunk at a time, holding no transaction while bytes move. Size the server's
 network for one archive per save and one per restore, each up to the cache's
 `sizeMb` (16 GiB for the review pack), and keep that route reachable from

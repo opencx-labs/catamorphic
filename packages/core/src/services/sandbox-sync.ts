@@ -12,7 +12,7 @@ import {
   WorkspaceSaveError,
   writeSavedChanges,
 } from "@catamorphic/git";
-import type { SandboxProvider } from "@catamorphic/sandbox";
+import { readSandboxFile, type SandboxProvider } from "@catamorphic/sandbox";
 import {
   PROJECT_APP_DATA_DIR,
   PROJECT_NODE_MODULES_DIR,
@@ -48,13 +48,10 @@ const SYNC_IGNORED_PREFIXES = [
 ];
 
 /**
- * Base64 characters of the pack one remote operation carries (ADR 0343):
- * a multiple of four, so each chunk decodes alone, and a quarter of the
- * 16 MiB of output a provider keeps from one command.
+ * The largest pack one save carries (ADR 0375): it streams out of the
+ * sandbox on its own transfer, never through the operations queue.
  */
-const CHUNK_CHARACTERS = 4 * 1024 * 1024;
-/** The largest pack one save carries: 2 GiB of base64, 1.5 GiB of pack. */
-const MAX_CHUNKS = 512;
+const MAX_PACK_BYTES = 1536 * 1024 * 1024;
 /** The most a save writes into a checkout on this machine, unpacked. */
 const MAX_CHECKOUT_BYTES = 4 * 1024 * 1024 * 1024;
 /** The most a save writes into a draft, which holds it in memory. */
@@ -63,7 +60,7 @@ const MAX_DRAFT_BYTES = 256 * 1024 * 1024;
 const MAX_SAVED_COMMITS = 10_000;
 /** The most those commits may hold, unpacked. */
 const MAX_HISTORY_BYTES = 1024 * 1024 * 1024;
-/** Seconds a snapshot or a chunk may take in the sandbox. */
+/** Seconds a snapshot may take in the sandbox. */
 const SAVE_TIMEOUT_SECONDS = 600;
 
 /**
@@ -73,9 +70,6 @@ const SAVE_TIMEOUT_SECONDS = 600;
  * shell: a save's commands never name a parent folder by `..`.
  */
 const SEEDED_MARKER = `"$(dirname "$(pwd -P)")/${SESSION_DIRECTORY}/${SEEDED_FILE}"`;
-
-/** Where the sandbox keeps the pack between the operations of one save. */
-const PACK_FILE = '"$(git rev-parse --git-dir)/work-sync/pack.b64"';
 
 /**
  * Diff a sandbox project dir against what was last synced (`refs/work/synced`,
@@ -218,7 +212,7 @@ export async function saveSessionWorkspace(opts: {
           // What the branch gained came in the pack and was checked there.
           // A HEAD that brought nothing must be a commit the session
           // already stands on or came from: one that merely exists in the
-          // copy may be anyone's, since the copy borrows its origin.
+          // chat's repository may be anyone's, since it borrows its origin.
           if (save.pack)
             await save.pack.unpackHistory({ repoPath, head, known });
           else await assertHeldCommit({ repoPath, commit: head, known });
@@ -286,11 +280,10 @@ function asSyncError(error: unknown): unknown {
  * blob of every changed file, and a manifest of the changes as a blob of
  * its own. With `known` (ADR 0344) the pack also holds what HEAD reaches
  * that those commits do not: the commits the agent's branch gained. The
- * pack waits in the Git directory as base64, which is all a provider's
- * command output carries safely (remote workers send it as JSON text, and
- * Postgres JSON cannot hold NUL). The output's `work-sync` line names the
- * snapshot's tree, the manifest, the pack's length, HEAD and its branch
- * (`-` for none); its `chunk` line is the pack's first chunk.
+ * pack waits in the Git directory, as it is, for the save to stream out
+ * (ADR 0375). The output's `work-sync` line names the snapshot's tree, the
+ * manifest, the pack's length in bytes, HEAD and its branch (`-` for
+ * none); its `git-dir` line, the Git directory the pack is in.
  */
 function snapshotScript(known: readonly string[] | undefined): string {
   return [
@@ -318,7 +311,7 @@ function snapshotScript(known: readonly string[] | undefined): string {
     ': > "$out/oids"',
     // The commits the branch gained, with their trees and files. A checkout
     // that holds none of the commits named was not seeded from this
-    // session's copy (one from before chats stood on a branch, or a
+    // session's ref (one from before chats stood on a branch, or a
     // repository made anew): its files are saved, its history is not.
     ...(known
       ? [
@@ -356,13 +349,10 @@ function snapshotScript(known: readonly string[] | undefined): string {
     'if [ ! -s "$out/oids" ]; then rm -rf "$out"; printf \'work-sync\\t%s\\t-\\t0\\t%s\\t%s\\n\' "$tree" "$head" "$branch"; exit 0; fi',
     // Self-contained, so the receiver needs no object of its own.
     'git pack-objects --stdout -q < "$out/oids" > "$out/pack"',
-    'base64 < "$out/pack" | tr -d \'\\n\' > "$out/pack.b64"',
-    'rm -f "$out/pack" "$out/oids" "$out/changes"',
-    "size=$(wc -c < \"$out/pack.b64\" | tr -d ' ')",
+    'rm -f "$out/oids" "$out/changes"',
+    "size=$(wc -c < \"$out/pack\" | tr -d ' ')",
     'printf \'work-sync\\t%s\\t%s\\t%s\\t%s\\t%s\\n\' "$tree" "$manifest" "$size" "$head" "$branch"',
-    "printf 'chunk\\t'",
-    `head -c ${CHUNK_CHARACTERS} "$out/pack.b64"`,
-    "printf '\\n'",
+    "printf 'git-dir\\t%s\\n' \"$git_dir\"",
   ].join("\n");
 }
 
@@ -375,18 +365,6 @@ function taggedLine(output: string, tag: string): string | null {
   if (start === 0 && !output.startsWith(marker)) return null;
   const end = output.indexOf("\n", start);
   return output.slice(start + marker.length, end < 0 ? undefined : end);
-}
-
-/** One chunk of the pack: exactly `length` base64 characters, or refused. */
-function decodeChunk(output: string, length: number): Uint8Array {
-  const text = taggedLine(output, "chunk")?.replace(/\r$/, "");
-  if (
-    text === undefined ||
-    text.length !== length ||
-    !/^[A-Za-z0-9+/]*={0,2}$/.test(text)
-  )
-    throw new SandboxSyncError("part of the workspace's files was cut short");
-  return Buffer.from(text, "base64");
 }
 
 /** A sandbox's save as read and checked, not yet written anywhere. */
@@ -443,6 +421,10 @@ export async function readSandboxSave(opts: {
     (taggedLine(status.result, "work-sync") ?? "")
       .replace(/\r$/, "")
       .split("\t");
+  const gitDir = (taggedLine(status.result, "git-dir") ?? "").replace(
+    /\r$/,
+    "",
+  );
   if (tree === "unseeded")
     return { tree: null, changes: [], pack: null, head: null, branch: null };
   if (
@@ -463,35 +445,27 @@ export async function readSandboxSave(opts: {
     (manifest !== "-" &&
       (!objectId.test(manifest) || manifest.length !== tree.length)) ||
     size === 0 ||
-    size % 4 !== 0
+    gitDir.length === 0
   )
     throw new SandboxSyncError("the snapshot was unreadable");
-  if (size > CHUNK_CHARACTERS * MAX_CHUNKS)
+  if (size > MAX_PACK_BYTES)
     throw new SandboxSyncError(
-      `the workspace changed more than ${Math.floor((CHUNK_CHARACTERS * MAX_CHUNKS * 3) / 4 / (1024 * 1024))} MiB at once`,
+      `the workspace changed more than ${Math.floor(MAX_PACK_BYTES / (1024 * 1024))} MiB at once`,
     );
-  const { provider, sandboxProviderId } = opts;
-  async function* chunks(): AsyncGenerator<Uint8Array> {
-    yield decodeChunk(status.result, Math.min(size, CHUNK_CHARACTERS));
-    for (
-      let offset = CHUNK_CHARACTERS;
-      offset < size;
-      offset += CHUNK_CHARACTERS
-    ) {
-      const next = await provider.executeCommand(
-        sandboxProviderId,
-        `printf 'chunk\\t'; tail -c +${offset + 1} ${PACK_FILE} 2>/dev/null | head -c ${CHUNK_CHARACTERS}; printf '\\n'`,
-        exec,
-      );
-      if (next.exitCode !== 0)
-        throw new SandboxSyncError("the workspace's files could not be read");
-      yield decodeChunk(next.result, Math.min(CHUNK_CHARACTERS, size - offset));
-    }
-  }
   try {
-    const pack = await ReceivedPack.receive({
+    // The pack streams out of the sandbox as it is read (ADR 0375): from
+    // a remote machine on its own transfer, never through the operations
+    // queue. Native Git checks its every byte as it indexes.
+    const pack = await receiveSandboxPack({
       objectFormat: tree.length === 64 ? "sha256" : "sha1",
-      chunks: chunks(),
+      chunks: exactly({
+        stream: readSandboxFile(opts.provider, {
+          sandboxId: opts.sandboxProviderId,
+          cwd: opts.projectDir,
+          path: `${gitDir}/work-sync/pack`,
+        }),
+        bytes: size,
+      }),
       ...(opts.history ? { borrow: opts.history.borrow } : {}),
     });
     try {
@@ -509,6 +483,38 @@ export async function readSandboxSave(opts: {
   } catch (error) {
     throw asSyncError(error);
   }
+}
+
+/**
+ * Where a save's pack is received (ADR 0375): indexed in a repository of
+ * its own, borrowing `borrow`'s objects, as it streams in. The one seam a
+ * save's receiving side has, so where a session's work is kept may change
+ * without a save's transfer changing.
+ */
+export function receiveSandboxPack(input: {
+  objectFormat: "sha1" | "sha256";
+  chunks: AsyncIterable<Uint8Array>;
+  borrow?: string;
+}): Promise<ReceivedPack> {
+  return ReceivedPack.receive(input);
+}
+
+/** A stream that must hold exactly `bytes`: the pack the snapshot measured. */
+async function* exactly(args: {
+  stream: AsyncIterable<Uint8Array>;
+  bytes: number;
+}): AsyncGenerator<Uint8Array> {
+  let passed = 0;
+  for await (const chunk of args.stream) {
+    passed += chunk.byteLength;
+    if (passed > args.bytes)
+      throw new SandboxSyncError(
+        "the workspace's files grew while they were saved",
+      );
+    yield chunk;
+  }
+  if (passed !== args.bytes)
+    throw new SandboxSyncError("part of the workspace's files was cut short");
 }
 
 interface PorcelainChange {

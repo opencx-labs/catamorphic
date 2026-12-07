@@ -719,7 +719,8 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
         transfers.listen(0, "127.0.0.1", () => resolve()),
       );
       const transfer = {
-        url: `http://127.0.0.1:${portOf(transfers)}/api/cache-archives/one`,
+        id: crypto.randomUUID(),
+        url: `http://127.0.0.1:${portOf(transfers)}/api/transfers/one`,
         headers: { authorization: "Bearer transfer-token" },
       };
       try {
@@ -914,7 +915,10 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       await new Promise<void>((resolve) =>
         transfers.listen(0, "127.0.0.1", () => resolve()),
       );
-      const from = { url: `http://127.0.0.1:${portOf(transfers)}/archive` };
+      const from = {
+        id: crypto.randomUUID(),
+        url: `http://127.0.0.1:${portOf(transfers)}/archive`,
+      };
       const exists = (container: string, target: string) =>
         docker
           .getArchive({ container, path: target })

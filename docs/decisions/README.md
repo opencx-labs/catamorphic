@@ -379,4 +379,5 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0372](0372-a-cache-copy-is-made-while-the-machine-is-prepared-for-the-work-that-needs-it.md) | A cache copy is made while the machine is prepared for the work that needs it | Proposed (amends 0322, 0324, 0334, 0354, 0360, 0366) |
 | [0373](0373-an-uncertain-create-is-resolved-by-asking-the-machine.md) | An uncertain sandbox create is resolved by asking the machine, which fences the label it answered for | Proposed (amends 0192, 0207, 0348, 0361) |
 | [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md) | The server keeps no working trees; a chat is a ref | Accepted (amends 0178, 0322, 0343, 0344, 0351, 0353, 0356, 0371) |
+| [0375](0375-bulk-bytes-never-travel-the-operations-queue.md) | Bulk bytes never travel the operations queue | Accepted (amends 0187, 0207, 0343, 0360, 0366) |
 | [0376](0376-an-origin-keeps-only-what-something-still-reaches.md) | An origin keeps only what something still reaches, and a networked server keeps Git bytes in object storage | Proposed (amends 0012, 0356, 0371) |

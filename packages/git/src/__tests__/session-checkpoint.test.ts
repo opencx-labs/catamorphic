@@ -527,8 +527,7 @@ describe("the commits a save brings (ADR 0344)", () => {
     const restored = path.join(dir, "restored");
     await fs.mkdir(restored);
     await git(restored, ["init", "-q", "-b", "main"]);
-    for await (const part of pack.parts({ name: "seed.b64" }))
-      await fs.writeFile(path.join(dir, part.name), part.content);
+    await fs.copyFile(pack.file, path.join(dir, "seed.b64"));
     await pack.dispose();
     await execute(
       "bash",

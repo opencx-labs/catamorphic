@@ -19,6 +19,7 @@ import {
   RemoteOperationQueue,
   registerExecutorKey,
 } from "../services/remote-operations.js";
+import { TransfersService } from "../services/transfers.js";
 
 const connectionString = process.env.DATABASE_URL ?? "";
 const describeIf = connectionString ? describe : describe.skip;
@@ -44,6 +45,11 @@ async function executor(
   await registerExecutorKey({ db, ...lease, publicKey: keys.publicKey });
   const controller = new RemoteOperationQueue(db, {
     ...(args.controllerWakeups ? { wakeups: args.controllerWakeups } : {}),
+    transfers: new TransfersService({
+      db,
+      url: ({ transferId }) =>
+        `https://work.example.test/api/transfers/${transferId}`,
+    }),
   });
   const queue = new RemoteOperationQueue(db, {
     ...(args.executorWakeups ? { wakeups: args.executorWakeups } : {}),
@@ -147,14 +153,21 @@ describeIf("operations sealed to their executor (ADR 0207)", () => {
     const opened = jobs.map((job) => ({ id: job.id, ...remote.open(job) }));
     expect(opened).toEqual(
       expect.arrayContaining([
+        // The file itself travels on its transfer (ADR 0375): the
+        // operation names the transfer, sealed, and what its bytes hash to.
         expect.objectContaining({
           kind: "upload",
-          files: { ".env": secret },
           basePath: "/workspace/app",
+          from: expect.objectContaining({ id: expect.any(String) }),
+          content: expect.objectContaining({ digest: expect.any(String) }),
         }),
         expect.objectContaining({ kind: "execute", command }),
       ]),
     );
+    expect(JSON.stringify(opened)).not.toContain("sk_test_51");
+    // Its transfer's row keeps the hash of its token, never the file.
+    const transfers = await db.selectFrom("transfers").selectAll().execute();
+    expect(JSON.stringify(transfers)).not.toContain("sk_test_51");
     for (const job of opened)
       await remote.queue.complete({
         ...remote.lease,

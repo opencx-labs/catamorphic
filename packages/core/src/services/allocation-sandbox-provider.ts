@@ -9,6 +9,7 @@ import {
   type CreateSandboxOpts,
   SANDBOX_CAPABILITIES,
   type SandboxesByLabel,
+  type SandboxFileAt,
   type SandboxLabel,
   type SandboxProvider,
   type SandboxResources,
@@ -368,6 +369,8 @@ export function allocationSandboxProvider(args: {
     ? allocationWidening({ allocation, widenEgress })
     : undefined;
   const narrowing = allocationNarrowing(provider);
+  const readFile = provider.readFile?.bind(provider);
+  const writeFile = provider.writeFile?.bind(provider);
   return {
     workspaceRoot: provider.workspaceRoot,
     resourceLimits: provider.resourceLimits,
@@ -401,6 +404,23 @@ export function allocationSandboxProvider(args: {
       guard(id, () => provider.gitClone(id, url, path, opts)),
     gitCheckout: (id, path, ref) =>
       guard(id, () => provider.gitCheckout(id, path, ref)),
+    // A file's stream proves the Allocation's ownership before its first
+    // byte (ADR 0375).
+    ...(readFile
+      ? {
+          readFile: (at: SandboxFileAt) =>
+            (async function* () {
+              await requireActive(at.sandboxId);
+              yield* readFile(at);
+            })(),
+        }
+      : {}),
+    ...(writeFile
+      ? {
+          writeFile: (at: SandboxFileAt & { source: string }) =>
+            guard(at.sandboxId, () => writeFile(at)),
+        }
+      : {}),
     ...(widening
       ? {
           widenEgress: (input: Parameters<typeof widening>[0]) =>

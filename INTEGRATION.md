@@ -1130,10 +1130,9 @@ host code in the transaction that reserves an Allocation's capacity, under
 its machine's row lock, and an `EnvironmentProvider` is told the
 Environment's name so it can prefer a prepared machine. `caches.machineAdmits`
 says which machines take a project's fills and preparations, so a request
-naming any other is refused as one naming no machine. `caches.store` with
-`caches.transferUrl` gives core a cache store: the host serves
-`core.cacheArchives.receive` (PUT) and `send` (GET) at that URL, as the Work
-server does at `/api/cache-archives/:id`, and archives stream through it.
+naming any other is refused as one naming no machine. `caches.store` gives
+core a cache store; it needs `transfers` (below), through which archives
+stream.
 `sendMessage` on a
 waiting chat throws `AgentTurnUnsettledError` with state `waiting` at once.
 
@@ -1284,11 +1283,21 @@ commit of its published `main`, served from the project's origin, and
 `gatewayUrl` is called with `projectId` alone, since a fill has no session. A
 `gatewayUrl` function must therefore answer without a `sessionId`.
 
-The operations queue carries at most `REMOTE_OPERATION_MAX_BYTES` (24 MiB of
-JSON) in one operation or receipt (ADR 0366). A provider call that would
-queue more is refused with `RemoteOperationTooLargeError`, naming the
-operation's kind and size, and an executor reports a larger result as a
-failed operation in the same words. Send large content in parts.
+The operations queue carries control messages only, at most
+`REMOTE_OPERATION_MAX_BYTES` (1 MiB of JSON) in one operation or receipt
+(ADR 0375). Bulk bytes (a save's pack, a seed pack, uploaded and downloaded
+files, cache archives) move on one-time transfer URLs: give core
+`transfers`, a `TransfersService({ db, url })`, and serve its `receive`
+(PUT) and `send` (GET) at `url({ transferId })`, streaming each request's
+body through, as the Work server does at `/api/transfers/:id` (421 for
+`TransferMisdirectedError`, 404 for `TransferRefusedError`, 413 for
+`TransferTooLargeError`). Pass the same service to remote providers
+(`WorkerNodesService.remoteProvider({ transfers })`). Machines of an
+earlier release cannot take a transfer: upgrade control planes, workers
+and members' runners together. A provider call that would queue more is
+refused with `RemoteOperationTooLargeError`, naming the operation's kind
+and size, and an executor reports a larger result as a failed operation in
+the same words.
 
 Models through the gateway (ADR 0180): a provider whose connection is a model
 key sets `model: { api, baseUrl, headers({ material }) }`

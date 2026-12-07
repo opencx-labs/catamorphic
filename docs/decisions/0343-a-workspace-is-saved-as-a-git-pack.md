@@ -1,6 +1,6 @@
 # 0343 — A workspace is saved as a Git pack, as it is restored
 
-- **Status:** Accepted (amends [0178](0178-session-workspaces-at-a-ref.md) and [0191](0191-member-drafts-are-refs-in-the-project-origin.md); amended by [0344](0344-every-server-chat-stands-on-a-branch.md): a save also carries the agent's commits and branch, and no workspace is restored from text; amended by [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md): a save is indexed beside a bare repository that reads the chat's ref, never into a copy)
+- **Status:** Accepted (amends [0178](0178-session-workspaces-at-a-ref.md) and [0191](0191-member-drafts-are-refs-in-the-project-origin.md); amended by [0344](0344-every-server-chat-stands-on-a-branch.md): a save also carries the agent's commits and branch, and no workspace is restored from text; amended by [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md): a save is indexed beside a bare repository that reads the chat's ref, never into a copy; amended by [0375](0375-bulk-bytes-never-travel-the-operations-queue.md): the pack streams out of the sandbox on a transfer URL as it is, never as base64 command receipts)
 - **Date:** 2026-11-20
 
 ## Context

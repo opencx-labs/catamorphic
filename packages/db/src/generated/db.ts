@@ -622,21 +622,6 @@ export interface EnvironmentCacheFills {
   worker_node_id: string;
 }
 
-export interface EnvironmentCacheTransfers {
-  archive_id: string;
-  claimed_at: Timestamp | null;
-  completed_at: Timestamp | null;
-  created_at: Generated<Timestamp>;
-  digest: string | null;
-  direction: string;
-  error: string | null;
-  expires_at: Timestamp;
-  id: Generated<string>;
-  max_bytes: Int8;
-  size_bytes: Int8 | null;
-  token_hash: string;
-}
-
 export interface ExecutionAllocations {
   binding_id: string;
   capacity_released_at: Timestamp | null;
@@ -1270,6 +1255,25 @@ export interface Tenants {
   name: string;
 }
 
+export interface Transfers {
+  archive_id: string | null;
+  claimed_at: Timestamp | null;
+  completed_at: Timestamp | null;
+  created_at: Generated<Timestamp>;
+  digest: string | null;
+  direction: string;
+  error: string | null;
+  executor: string | null;
+  expires_at: Timestamp;
+  holder: string | null;
+  id: Generated<string>;
+  lease_token: string | null;
+  max_bytes: Int8;
+  operation_id: string | null;
+  size_bytes: Int8 | null;
+  token_hash: string;
+}
+
 export interface TriggerDefinitions {
   binding_index: Generated<number>;
   can_suspend: boolean;
@@ -1823,7 +1827,6 @@ export interface DB {
   deployment_runtimes: DeploymentRuntimes;
   environment_cache_archives: EnvironmentCacheArchives;
   environment_cache_fills: EnvironmentCacheFills;
-  environment_cache_transfers: EnvironmentCacheTransfers;
   execution_allocations: ExecutionAllocations;
   execution_jobs: ExecutionJobs;
   executor_keys: ExecutorKeys;
@@ -1869,6 +1872,7 @@ export interface DB {
   tenant_app_policies: TenantAppPolicies;
   tenant_execution_policies: TenantExecutionPolicies;
   tenants: Tenants;
+  transfers: Transfers;
   trigger_definition_scans: TriggerDefinitionScans;
   trigger_definitions: TriggerDefinitions;
   user_notification_events: UserNotificationEvents;
