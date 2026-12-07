@@ -1,5 +1,8 @@
 ## Breaking changes
 
+These changes need a coordinated upgrade: the control plane, its workers
+and members' desktops move to this release together.
+
 ### The server needs Git 2.38 and keeps no working tree per chat
 
 What changes: a chat on the server is a ref in its project's origin, and
@@ -20,20 +23,33 @@ version boots. Migration 114 records the base each turn began on.
 
 What changes: saves, restores, uploads and cache archives travel on
 one-time transfer URLs instead of the operations queue (ADR 0375,
-migration 115). A worker of an earlier release is refused with 426.
+migration 115), sealed end to end with a key derived from the server's
+auth secret, so no new setting is needed. A worker of an earlier release
+is refused with 426, and members' desktops connected before the upgrade
+are asked to update when they reconnect. A file asked for whole is capped
+at 24 MiB. Up to 16 replicas are supported.
 
-What to do: upgrade every worker together with the control plane. With
-several replicas, use a balancer that does not pin a machine's
-connections to one replica.
+What to do: upgrade every worker together with the control plane. A
+balancer in front of the replicas must allow request bodies at least as
+large as the largest transfer (packs reach 1.5 GiB), must not buffer
+requests or responses for `/api/transfers`, and must not use session
+affinity.
 
 ### Object stores list their entries, and origins are compacted
 
 What changes: `ObjectStore` gains `entries(prefix)`, each key with its
-size and write time (ADR 0376). Once a day each project's origin drops
-what nothing reaches and was written over a day ago; a chat closed over a
-week ago loses the commits it never published. A server on network
-Postgres may keep Git objects in an S3-compatible bucket
-(`WORK_ORIGIN_BUCKET`).
+size and write time, so a host that supplies its own store no longer
+compiles until it adds it (ADR 0376). Once a day each project's origin
+drops what no ref, open chat, result or other record reaches and that was
+written over a day ago. A chat closed over a week ago loses the commits it
+never published, and a closed chat is not forked (409). Cloudflare
+Artifacts and Daytona origins, and a person's own folder, are not
+compacted. A server on network Postgres may keep Git objects in an
+S3-compatible bucket (`WORK_ORIGIN_BUCKET` and `WORK_ORIGIN_BUCKET_*`, or
+the `originBytes` hook); refs stay in Postgres.
 
-What to do: a host with its own `ObjectStore` adds `entries()`. With
-`WORK_ORIGIN_BUCKET`, set the same bucket settings on every replica.
+What to do: a host with its own `ObjectStore` adds `entries()`. To use a
+bucket, stop every replica, set the same `WORK_ORIGIN_BUCKET*` values on
+all of them, start them, then call `POST /_work/operator/origins/move-bytes`
+with `{}` (safe to repeat). A replica with another bucket, or none, refuses
+to start, and moving back to Postgres is not supported.
