@@ -327,6 +327,31 @@ describe("remote operation queue (ADR 0187)", () => {
     },
   );
 
+  it("tells the machine a downloaded file may grow only when its caller said so (ADR 0375)", async () => {
+    const remote = await executor();
+    for (const growing of [true, undefined]) {
+      const result = remote.provider.downloadFile(
+        "sandbox-1",
+        "/workspace/server.log",
+        { maxBytes: 1024, ...(growing ? { growing } : {}) },
+      );
+      const job = await remote.poll(crypto.randomUUID());
+      expect(job?.operation).toMatchObject({
+        kind: "download",
+        maxBytes: 1024,
+      });
+      expect(
+        job?.operation.kind === "download" ? job.operation.growing : "none",
+      ).toBe(growing);
+      await remote.queue.complete({
+        ...remote.lease,
+        operationId: job?.id ?? "",
+        error: "not served here",
+      });
+      await expect(result).rejects.toThrow("not served here");
+    }
+  });
+
   it("records a failed operation's error", async () => {
     const remote = await executor();
     const result = remote.provider.downloadFile("sandbox-1", "/missing");

@@ -81,9 +81,12 @@ async function* readThroughCommands(
       throw new Error(`${at.path} could not be read in the sandbox`);
     return parts[1] ?? "";
   };
+  // A length is digits and nothing else: a file `wc` could not read
+  // prints none, and is never taken for an empty one.
   const measured = async (): Promise<number> => {
-    const size = Number((await marked(`wc -c < ${file} 2>/dev/null`)).trim());
-    if (!Number.isSafeInteger(size) || size < 0)
+    const text = (await marked(`wc -c < ${file} 2>/dev/null`)).trim();
+    const size = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+    if (!Number.isSafeInteger(size))
       throw new Error(`${at.path} could not be measured in the sandbox`);
     return size;
   };
@@ -104,8 +107,11 @@ async function* readThroughCommands(
       throw new Error(`Part of ${at.path} could not be read in the sandbox`);
     yield Buffer.from(text, "base64");
   }
-  // A file that changed while it was read is not one file: refused.
-  if ((await measured()) !== size)
+  // A file that changed while it was read is not one file: refused. One
+  // read as it grows (a log being written) is read as it was measured,
+  // and refused only when it shrank.
+  const after = await measured();
+  if (at.growing ? after < size : after !== size)
     throw new Error(`${at.path} changed while it was read`);
 }
 

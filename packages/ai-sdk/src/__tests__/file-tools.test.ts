@@ -15,6 +15,7 @@ const MB = 1024 * 1024;
 /** A sandbox holding one file of `size` bytes, answering as a remote one does. */
 function sandbox(size: number) {
   const asked: Array<number | undefined> = [];
+  const growing: Array<boolean | undefined> = [];
   const uploads: Array<Record<string, string>> = [];
   const provider: AiSdkSandboxProvider = {
     executeCommand: async () => ({ exitCode: 0, result: "" }),
@@ -23,6 +24,7 @@ function sandbox(size: number) {
     },
     downloadFile: async (_id, _path, opts) => {
       asked.push(opts?.maxBytes);
+      growing.push(opts?.growing);
       // A remote machine sends no more than asked; never all of it.
       return "x".repeat(Math.min(size, opts?.maxBytes ?? size));
     },
@@ -35,7 +37,7 @@ function sandbox(size: number) {
     shell: {},
     stopWaiting: () => new AbortController().signal,
   }).tools;
-  return { tools, asked, uploads };
+  return { tools, asked, growing, uploads };
 }
 
 async function call(tool: Tool | undefined, input: unknown): Promise<unknown> {
@@ -49,9 +51,11 @@ async function call(tool: Tool | undefined, input: unknown): Promise<unknown> {
 
 describe("file tools read no more than they keep (ADR 0375)", () => {
   it("reads the start of a 400 MB log, not the log", async () => {
-    const { tools, asked } = sandbox(400 * MB);
+    const { tools, asked, growing } = sandbox(400 * MB);
     const output = await call(tools.read, { path: "server.log" });
     expect(asked).toHaveLength(1);
+    // A log a server is writing is read as it was, not refused.
+    expect(growing).toEqual([true]);
     expect(asked[0]).toBeLessThanOrEqual(MB);
     expect(String(output)).toContain("[output truncated]");
   });
@@ -66,8 +70,10 @@ describe("file tools read no more than they keep (ADR 0375)", () => {
   });
 
   it("edits a file it reads whole", async () => {
-    const { tools, uploads } = sandbox(1);
+    const { tools, uploads, growing } = sandbox(1);
     await call(tools.edit, { path: "one.txt", oldText: "x", newText: "y" });
+    // An edit writes the file back whole: it must be one file throughout.
+    expect(growing).toEqual([undefined]);
     expect(uploads).toEqual([{ "one.txt": "y" }]);
   });
 });

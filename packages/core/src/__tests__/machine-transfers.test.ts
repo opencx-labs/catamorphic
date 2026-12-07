@@ -203,4 +203,97 @@ describe("a machine's transfer requests (ADR 0375)", () => {
     expect(asked).toBe(1);
     expect(Date.now() - started).toBeLessThan(5_000);
   });
+
+  it("never blames an attempt for the late failure of the one it replaced", async () => {
+    let reads = 0;
+    let lateFailure = () => {};
+    const failedLate = new Promise<void>((resolve) => {
+      lateFailure = resolve;
+    });
+    let calls = 0;
+    const answer = await executeFileOperation({
+      provider: {
+        ...provider,
+        readFile: () =>
+          (async function* () {
+            reads += 1;
+            if (reads === 1) {
+              // The first attempt's file fails, after its 421 came back.
+              yield Buffer.from("first part");
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              lateFailure();
+              throw new Error("The first attempt's file went away");
+            }
+            yield Buffer.from("the file");
+          })(),
+      },
+      operation: {
+        kind: "file.read",
+        sandboxId: "sandbox-1",
+        cwd: "/workspace",
+        path: "log",
+        to: {
+          id: crypto.randomUUID(),
+          key: Buffer.alloc(32, 2).toString("base64url"),
+          url: "https://work.example.test/api/transfers/one",
+        },
+      },
+      fetch: async (_url, init) => {
+        calls += 1;
+        const body = init?.body;
+        if (!(body instanceof ReadableStream)) throw new Error("No body");
+        const reader = body.getReader();
+        if (calls === 1) {
+          // Sent elsewhere at once; the body is still read meanwhile, and
+          // fails later, as a socket's would.
+          void (async () => {
+            for (;;) if ((await reader.read()).done) break;
+          })().catch(() => {});
+          return new Response("{}", { status: 421 });
+        }
+        for (;;) if ((await reader.read()).done) break;
+        // The second attempt answers once the first one's failure came.
+        await failedLate;
+        return new Response("{}", { status: 200 });
+      },
+    });
+    expect(answer).toMatchObject({ sizeBytes: "the file".length });
+  });
+
+  it("reads a file a download says may grow as it grows, and every other one strictly", async () => {
+    const seen: Array<boolean | undefined> = [];
+    const download = (growing?: boolean) =>
+      executeFileOperation({
+        provider: {
+          ...provider,
+          readFile: (at) =>
+            (async function* () {
+              seen.push(at.growing);
+              yield Buffer.from("a log");
+            })(),
+        },
+        operation: {
+          kind: "download",
+          sandboxId: "sandbox-1",
+          path: "/workspace/server.log",
+          maxBytes: 1024,
+          ...(growing ? { growing } : {}),
+          to: {
+            id: crypto.randomUUID(),
+            key: Buffer.alloc(32, 4).toString("base64url"),
+            url: "https://work.example.test/api/transfers/one",
+          },
+        },
+        fetch: async (_url, init) => {
+          const body = init?.body;
+          if (!(body instanceof ReadableStream)) throw new Error("No body");
+          const reader = body.getReader();
+          for (;;) if ((await reader.read()).done) break;
+          return new Response("{}", { status: 200 });
+        },
+      });
+    await download(true);
+    await download();
+    expect(seen).toEqual([true, undefined]);
+  });
 });

@@ -196,6 +196,8 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
     side: sideSchema.optional(),
     /** The machine sends at most this many bytes of the file's start. */
     maxBytes: z.number().int().positive(),
+    /** The file may grow while it is read (a log). */
+    growing: z.boolean().optional(),
     to: transferSchema,
   }),
   // One file's bytes as they are (ADR 0375): a save's pack out, a
@@ -1080,6 +1082,7 @@ function forwardingSandboxProvider(args: {
             path,
             ...(options?.side ? { side: options.side } : {}),
             maxBytes,
+            ...(options?.growing ? { growing: true } : {}),
             to: held.transfer,
           }),
           consume: async (stream) => {

@@ -41,6 +41,12 @@ export interface SandboxFileOpts {
    * files whole may return more, so a caller keeps only what it needs.
    */
   maxBytes?: number;
+  /**
+   * `downloadFile`: the file may be appended to while it is read (a log);
+   * it is read as it was when the read began. Without it, a file that
+   * changes while a remote machine reads it is refused.
+   */
+  growing?: boolean;
 }
 
 /**
@@ -53,6 +59,12 @@ export interface SandboxFileAt {
   cwd: string;
   path: string;
   side?: SandboxSide;
+  /**
+   * The file may be appended to while it is read (a log a server writes):
+   * it is read as long as it was when the read began, and only a file
+   * that shrank is refused. Otherwise any change refuses the read.
+   */
+  growing?: boolean;
 }
 
 export type SandboxStatus =
