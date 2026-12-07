@@ -129,28 +129,30 @@ type StreamingInit = RequestInit & { duplex?: "half" };
 const UPLOAD_BATCH_BYTES = 4 * 1024 * 1024;
 
 /**
- * How long a transfer's request is made again (ADR 0375): while another
- * replica holds it (421, a balancer that spreads requests brings it to its
- * holder within a few tries), and through what a balancer or a restarting
- * replica answers for a moment (ADR 0187). A request made again after the
- * first one claimed its transfer is refused, so nothing is done twice.
+ * How a transfer's request is made again (ADR 0375). A replica that does
+ * not hold the transfer answers 421 having used nothing up: a balancer
+ * that spreads requests brings it to its holder within a few tries, so it
+ * is asked again a number of times, quickly, each on a connection of its
+ * own. A balancer or a restarting replica that answers nothing, or 502 to
+ * 504, is ridden out for a while (ADR 0187). A request made again after
+ * the first one claimed its transfer is refused, so nothing is done twice.
  */
-const RETRY_GIVE_UP_MS = 2 * 60_000;
-
-/** Answers that say nothing of the transfer itself: ask again. */
-const RETRIED_STATUSES = new Set([421, 502, 503, 504]);
+export const MISDIRECTED_ATTEMPTS = 40;
+const TRANSIENT_GIVE_UP_MS = 2 * 60_000;
+const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
 /**
  * Make one transfer's request, again while it is answered by a replica
- * that does not hold it or not answered at all, each time on a connection
- * of its own. Any other answer is the transfer's.
+ * that does not hold it or not answered at all. Any other answer is the
+ * transfer's.
  */
 async function transferRequest(args: {
   fetch: TransferFetch;
   transfer: VolumeTransfer;
   init: () => StreamingInit;
 }): Promise<Response> {
-  const giveUpAt = Date.now() + RETRY_GIVE_UP_MS;
+  const giveUpAt = Date.now() + TRANSIENT_GIVE_UP_MS;
+  let misdirected = 0;
   for (let attempt = 0; ; attempt++) {
     const init = args.init();
     const response = await args
@@ -166,14 +168,22 @@ async function transferRequest(args: {
         if (Date.now() >= giveUpAt) throw error;
         return undefined;
       });
-    if (
+    if (response?.status === 421) {
+      misdirected += 1;
+      if (misdirected >= MISDIRECTED_ATTEMPTS) return response;
+    } else if (
       response &&
-      (!RETRIED_STATUSES.has(response.status) || Date.now() >= giveUpAt)
+      (!TRANSIENT_STATUSES.has(response.status) || Date.now() >= giveUpAt)
     )
       return response;
     await response?.body?.cancel().catch(() => {});
     await new Promise((resolve) =>
-      setTimeout(resolve, Math.min(1_000, 50 * 2 ** Math.min(attempt, 5))),
+      setTimeout(
+        resolve,
+        response?.status === 421
+          ? Math.min(200, 20 * misdirected)
+          : Math.min(1_000, 50 * 2 ** Math.min(attempt, 5)),
+      ),
     );
   }
 }
