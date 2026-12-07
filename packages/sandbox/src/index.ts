@@ -319,6 +319,12 @@ export type {
   SupervisorProcessHandle,
 } from "./stdio-deployment-runtime.js";
 export { StdioDeploymentRuntimeProvider } from "./stdio-deployment-runtime.js";
+export {
+  openTransfer,
+  sealTransfer,
+  TransferSealError,
+  transferKey,
+} from "./transfer-sealing.js";
 export type {
   AgentErrorKind,
   AgentQuestion,

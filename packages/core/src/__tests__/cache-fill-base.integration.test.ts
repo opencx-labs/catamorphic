@@ -126,6 +126,7 @@ describeIf("a cache fill's base arrives by Git (ADR 0366)", () => {
     // Files move on transfers this process serves (ADR 0375).
     const transfers = new TransfersService({
       db,
+      secret: "transfers-test-secret-of-thirty-two-bytes",
       url: ({ transferId }) =>
         `https://work.example.test/api/transfers/${transferId}`,
     });

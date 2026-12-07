@@ -197,11 +197,14 @@ export class SessionPreviewsService {
               ? "This chat's workspace has neither Bun nor Node to make preview requests with."
               : `The preview request failed: ${answer.message}`,
       );
+    // No more of the response is read than a preview may carry, as base64,
+    // and one character past it to know it was more (ADR 0375).
     const body = answer.bodyFile
       ? Buffer.from(
           await workspace.provider.downloadFile(
             workspace.sandboxId,
             `${workspace.sessionDirectory}/preview/responses/${id}.b64`,
+            { maxBytes: Math.ceil(PREVIEW_RESPONSE_MAX_BYTES / 3) * 4 + 4 },
           ),
           "base64",
         )

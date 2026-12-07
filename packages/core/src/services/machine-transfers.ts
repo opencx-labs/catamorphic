@@ -5,9 +5,11 @@ import { pipeline } from "node:stream/promises";
 import { makeScratch } from "@catamorphic/git";
 import {
   countedStream,
+  openTransfer,
   readFileSet,
   readSandboxFile,
   type SandboxProvider,
+  sealTransfer,
   type VolumeArchive,
   type VolumeTransfer,
   writeSandboxFile,
@@ -51,21 +53,24 @@ export async function executeFileOperation(args: {
         },
       });
       return null;
-    case "download": {
-      const text = await provider.downloadFile(
-        operation.sandboxId,
-        operation.path,
-        operation.side ? { side: operation.side } : undefined,
-      );
+    case "download":
+      // Streamed from the sandbox and no further than asked (ADR 0375):
+      // a part of a large file is never read whole here either.
       return sent({
         fetch: args.fetch,
         to: operation.to,
         body: () =>
-          (async function* () {
-            yield Buffer.from(text, "utf8");
-          })(),
+          leading(
+            readSandboxFile(provider, {
+              sandboxId: operation.sandboxId,
+              cwd: path.posix.dirname(operation.path),
+              path: path.posix.basename(operation.path),
+              ...(operation.side ? { side: operation.side } : {}),
+              ...(operation.growing ? { growing: true } : {}),
+            }),
+            operation.maxBytes,
+          ),
       });
-    }
     case "file.read":
       return sent({
         fetch: args.fetch,
@@ -96,6 +101,22 @@ export async function executeFileOperation(args: {
   }
 }
 
+/** At most the first `maxBytes` of a stream; the rest is never read. */
+async function* leading(
+  stream: AsyncIterable<Uint8Array>,
+  maxBytes: number,
+): AsyncGenerator<Uint8Array> {
+  let left = maxBytes;
+  for await (const chunk of stream) {
+    if (chunk.byteLength >= left) {
+      yield chunk.subarray(0, left);
+      return;
+    }
+    left -= chunk.byteLength;
+    yield chunk;
+  }
+}
+
 /** How a machine makes a transfer's request. */
 export type TransferFetch = (
   input: string,
@@ -109,28 +130,35 @@ type StreamingInit = RequestInit & { duplex?: "half" };
 const UPLOAD_BATCH_BYTES = 4 * 1024 * 1024;
 
 /**
- * How long a transfer's request is made again (ADR 0375): while another
- * replica holds it (421, a balancer that spreads requests brings it to its
- * holder within a few tries), and through what a balancer or a restarting
- * replica answers for a moment (ADR 0187). A request made again after the
- * first one claimed its transfer is refused, so nothing is done twice.
+ * How a transfer's request is made again (ADR 0375). A replica that does
+ * not hold the transfer answers 421 having used nothing up: a balancer
+ * that spreads requests brings it to its holder within a few tries, so it
+ * is asked again a number of times, quickly, each on a connection of its
+ * own. A balancer or a restarting replica that answers nothing, or 502 to
+ * 504, is ridden out for a while (ADR 0187). A request made again after
+ * the first one claimed its transfer is refused, so nothing is done twice.
  */
-const RETRY_GIVE_UP_MS = 2 * 60_000;
-
-/** Answers that say nothing of the transfer itself: ask again. */
-const RETRIED_STATUSES = new Set([421, 502, 503, 504]);
+export const MISDIRECTED_ATTEMPTS = 120;
+const TRANSIENT_GIVE_UP_MS = 2 * 60_000;
+const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
 /**
  * Make one transfer's request, again while it is answered by a replica
- * that does not hold it or not answered at all, each time on a connection
- * of its own. Any other answer is the transfer's.
+ * that does not hold it or not answered at all. Any other answer is the
+ * transfer's.
  */
 async function transferRequest(args: {
   fetch: TransferFetch;
   transfer: VolumeTransfer;
   init: () => StreamingInit;
+  /**
+   * What made the body itself fail, if it did (a file gone, a part that
+   * could not be read): asking again would only fail the same way.
+   */
+  bodyFailed?: () => unknown;
 }): Promise<Response> {
-  const giveUpAt = Date.now() + RETRY_GIVE_UP_MS;
+  const giveUpAt = Date.now() + TRANSIENT_GIVE_UP_MS;
+  let misdirected = 0;
   for (let attempt = 0; ; attempt++) {
     const init = args.init();
     const response = await args
@@ -143,17 +171,27 @@ async function transferRequest(args: {
         },
       })
       .catch((error: unknown) => {
+        const failed = args.bodyFailed?.();
+        if (failed !== undefined) throw failed;
         if (Date.now() >= giveUpAt) throw error;
         return undefined;
       });
-    if (
+    if (response?.status === 421) {
+      misdirected += 1;
+      if (misdirected >= MISDIRECTED_ATTEMPTS) return response;
+    } else if (
       response &&
-      (!RETRIED_STATUSES.has(response.status) || Date.now() >= giveUpAt)
+      (!TRANSIENT_STATUSES.has(response.status) || Date.now() >= giveUpAt)
     )
       return response;
     await response?.body?.cancel().catch(() => {});
     await new Promise((resolve) =>
-      setTimeout(resolve, Math.min(1_000, 50 * 2 ** Math.min(attempt, 5))),
+      setTimeout(
+        resolve,
+        response?.status === 421
+          ? Math.min(200, 20 * misdirected)
+          : Math.min(1_000, 50 * 2 ** Math.min(attempt, 5)),
+      ),
     );
   }
 }
@@ -187,19 +225,52 @@ async function sent(args: {
   body: () => AsyncIterable<Uint8Array>;
 }): Promise<VolumeArchive> {
   let counted: ReturnType<typeof countedStream> | undefined;
+  // Each attempt's body fails on its own: an abandoned attempt that fails
+  // late is never blamed on the one after it.
+  let attempt: { error?: unknown } = {};
   const response = await transferRequest({
     fetch: args.fetch,
     transfer: args.to,
+    bodyFailed: () => attempt.error,
     init: () => {
-      counted = countedStream(args.body(), Number.POSITIVE_INFINITY);
+      const current: { error?: unknown } = {};
+      attempt = current;
+      // Read again for each attempt, and sealed under a salt of its own
+      // each time (ADR 0375): bytes that changed meanwhile never share a
+      // keystream with those sent before.
+      counted = countedStream(
+        (async function* () {
+          try {
+            yield* args.body();
+          } catch (error) {
+            current.error = error;
+            throw error;
+          }
+        })(),
+        Number.POSITIVE_INFINITY,
+      );
       return {
         method: "PUT",
         headers: { "content-type": "application/octet-stream" },
-        body: readable(counted.stream),
+        // Sealed with the transfer's own key (ADR 0375).
+        body: readable(
+          sealTransfer({
+            key: args.to.key,
+            transferId: args.to.id,
+            direction: "upload",
+            plaintext: counted.stream,
+          }),
+        ),
         duplex: "half",
       };
     },
   });
+  // A body that failed says why, whatever the control plane answered to
+  // what it cut short.
+  if (attempt.error !== undefined) {
+    await response.body?.cancel().catch(() => {});
+    throw attempt.error;
+  }
   if (!response.ok) throw await refusal(response, "a file it was sent");
   await response.body?.cancel().catch(() => {});
   if (!counted) throw new Error("The file was never sent");
@@ -227,7 +298,12 @@ async function received(args: {
   try {
     const file = path.join(folder, "content");
     const counted = countedStream(
-      chunksOf(response.body),
+      openTransfer({
+        key: args.from.key,
+        transferId: args.from.id,
+        direction: "download",
+        sealed: chunksOf(response.body),
+      }),
       args.content.sizeBytes,
     );
     await pipeline(counted.stream, createWriteStream(file));

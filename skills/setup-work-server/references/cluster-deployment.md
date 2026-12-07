@@ -173,10 +173,23 @@ sized by a repository or a file set travels in it: a workspace's base is
 fetched with Git, and a save's pack, a restore's seed pack, uploaded and
 downloaded files and cache archives each stream through a one-time transfer
 at `/api/transfers/<transfer>`, which the worker makes itself. Keep that
-route reachable from every worker. With several replicas, a transfer is
-served by the replica whose operation waits on it; another answers 421 and
-the worker asks again, so the balancer must spread a worker's requests
-rather than pin its connections. Anything larger than a control message is
+route reachable from every worker. Its body is sealed with a key only the
+operation carries, so a plain-HTTP link (a LAN or `.local` address) shows
+nothing and can change nothing. With several replicas, a transfer is served
+by the replica whose operation waits on it, and a worker's request that
+reaches another replica is relayed to it, still sealed, so a worker may
+know one replica's address alone. Each replica gives the others its
+address: `WORK_REPLICA_URL` (for example `http://10.0.3.7:4700`), which you
+set whenever there is more than one replica; a single replica needs none.
+Unset, it is guessed from where the replica listens, and logged at
+startup. Replicas must reach each other there, as they reach their
+shared Postgres. Only a holder no replica can reach is answered 421, using
+nothing up, and the worker asks again, up to 120 times, on a new connection
+each time; up to 16 replicas are supported. The balancer must not buffer a
+transfer's body: a buffered upload
+travels whole before the 421 that sends it back. A transfer whose replica
+is gone is refused at once, and the operation that needed it fails; the
+next save or restore starts clean. Anything larger than a control message is
 refused where it is asked for, with an error naming the kind of operation
 and its size. A command that ran is never failed for what it printed:
 output past the limit comes back trimmed to its end, with a first line
@@ -544,7 +557,13 @@ fresh one with an empty disk at any time.
    server checks the certificate against the host in `DATABASE_URL`, as Node
    does: name the host the certificate was issued for, not its IP address,
    unless the certificate lists that address. All replicas share one public
-   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. Set
+   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. With more
+   than one replica, give each the address the others reach it on,
+   `WORK_REPLICA_URL` (such as its pod's `http://<pod IP>:4700`; never the
+   public URL, which boot refuses), ADR 0375. Without it a replica guesses
+   from where it listens, which on a host with several networks (a VPN,
+   `docker0`, a CNI bridge) may be one the others cannot reach; each
+   replica logs the address it gives at startup. Set
    `WORK_TRUSTED_PROXIES` to the balancer's (and any CDN's) addresses so
    sign-in limits count each person's address, not the balancer's; the
    limits are shared by every replica
@@ -569,7 +588,12 @@ fresh one with an empty disk at any time.
    answers any worker call (ADR 0187). A worker retries a failed call, such as
    a 502 or a replica restarting, without ending its session or interrupting
    its agents. Set the balancer's idle timeout above 30 seconds (a poll waits
-   up to 20) and allow 64 MiB request bodies. A worker owns its lease (ADR
+   up to 20). For `/api/transfers/*` (ADR 0375), allow request bodies as
+   large as the largest transfer (a save's pack reaches 1.5 GiB, a cache
+   archive its cache's size), turn request and response buffering off (nginx
+   buffers by default: `proxy_request_buffering off;` and
+   `proxy_buffering off;`), and use no session affinity, so a worker's
+   retries reach every replica. A worker owns its lease (ADR
    0192): its own calls renew it, and any replica runs its agents. Stopping a
    replica affects only the turns that replica was running: a stopping
    replica hands those on workers to the next replica and lets the others

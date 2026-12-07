@@ -10,13 +10,18 @@ import { createDatabase, migrateToLatest } from "@catamorphic/db";
 import { LocalProcessSandboxProvider } from "@catamorphic/local-process";
 import {
   generateExecutorKeyPair,
+  openTransfer,
   type SandboxProvider,
+  sealTransfer,
+  TransferSealError,
 } from "@catamorphic/sandbox";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { inProcessTransferFetch as transferFetch } from "../services/in-process-transfer-fetch.js";
 import { executeFileOperation } from "../services/machine-transfers.js";
 import {
+  FILE_DOWNLOAD_MAX_BYTES,
+  FileTooLargeError,
   nodeExecutor,
   openRemoteOperation,
   REMOTE_OPERATION_MAX_BYTES,
@@ -31,6 +36,7 @@ import {
   TransferRefusedError,
   TransfersService,
 } from "../services/transfers.js";
+import { WorkerNodesService } from "../services/worker-nodes-service.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -68,8 +74,15 @@ const ROW_BOUND_BYTES = 64 * 1024;
 v8.setFlagsFromString("--expose-gc");
 const collect: () => void = vm.runInNewContext("gc");
 
-/** Live memory: the heap and every Buffer outside it, after a collection. */
-function live(): number {
+/**
+ * Live memory: the heap and every Buffer outside it, after a collection.
+ * V8 frees a collected buffer's memory a moment later, off the main
+ * thread: the second collection, a turn of the event loop on, counts what
+ * is still held, not garbage on its way out.
+ */
+async function live(): Promise<number> {
+  collect();
+  await new Promise((resolve) => setTimeout(resolve, 0));
   collect();
   const usage = process.memoryUsage();
   return usage.heapUsed + usage.arrayBuffers;
@@ -86,7 +99,7 @@ async function measured<T>(work: () => Promise<T>): Promise<{
   largestRowBytes: number;
   rowsSeen: number;
 }> {
-  const base = live();
+  const base = await live();
   let peak = base;
   let largestRowBytes = 0;
   let rowsSeen = 0;
@@ -103,12 +116,15 @@ async function measured<T>(work: () => Promise<T>): Promise<{
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
   })();
-  const memory = setInterval(() => {
-    peak = Math.max(peak, live());
-  }, 20);
+  const memory = (async () => {
+    while (sampling) {
+      peak = Math.max(peak, await live());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  })();
   try {
     const value = await work();
-    peak = Math.max(peak, live());
+    peak = Math.max(peak, await live());
     return {
       value,
       grewBytes: peak - base,
@@ -116,9 +132,8 @@ async function measured<T>(work: () => Promise<T>): Promise<{
       rowsSeen,
     };
   } finally {
-    clearInterval(memory);
     sampling = false;
-    await rows;
+    await Promise.all([rows, memory]);
   }
 }
 
@@ -151,6 +166,7 @@ describeIf(
       });
       transfers = new TransfersService({
         db,
+        secret: "transfers-test-secret-of-thirty-two-bytes",
         url: ({ transferId }) =>
           `https://work.example.test/api/transfers/${transferId}`,
       });
@@ -374,9 +390,10 @@ describeIf(
       expect(seen.largestRowBytes).toBeLessThan(ROW_BOUND_BYTES);
     }, 300_000);
 
-    it("a download brings a file several times the queue's cap back whole", async () => {
+    it("a download brings a file several times the queue's cap back whole, up to what a caller may hold", async () => {
+      // 16 MiB of text, as a preview's largest response is.
       const made = await run(
-        `head -c ${(PAYLOAD_BYTES / 4) * 3} /dev/urandom | base64 > big.txt && sha256sum big.txt`,
+        `head -c ${12 * MIB} /dev/urandom | base64 > big.txt && sha256sum big.txt`,
         "/workspace",
       );
       taken.length = 0;
@@ -387,6 +404,38 @@ describeIf(
       expect(seen.value).toBe(made.result.split(" ")[0]);
       expect(taken.map((operation) => operation.kind)).toEqual(["download"]);
       expect(seen.largestRowBytes).toBeLessThan(ROW_BOUND_BYTES);
+    }, 300_000);
+
+    it("a download of a 400 MB file brings back what was asked for, and the server holds no more", async () => {
+      await run(
+        `head -c ${400 * 1000 * 1000} /dev/zero | tr '\\0' 'x' > huge.log`,
+        "/workspace",
+      );
+      // Its start, as an agent reading a log asks for it.
+      const start = await measured(() =>
+        remote.downloadFile(sandboxId, "/workspace/huge.log", {
+          maxBytes: 400 * 1024,
+        }),
+      );
+      expect(start.grewBytes).toBeLessThan(HEAP_BOUND_BYTES);
+      expect(start.value).toBe("x".repeat(400 * 1024));
+      // A caller that asks for more than any caller may hold gets that most.
+      const asked = await remote.downloadFile(
+        sandboxId,
+        "/workspace/huge.log",
+        { maxBytes: 100 * MIB },
+      );
+      expect(asked.length).toBe(FILE_DOWNLOAD_MAX_BYTES);
+      // All of it: refused once it passed what a caller may hold whole,
+      // having held no more than that.
+      const whole = await measured(() =>
+        remote
+          .downloadFile(sandboxId, "/workspace/huge.log")
+          .catch((error: unknown) => error),
+      );
+      expect(whole.value).toBeInstanceOf(FileTooLargeError);
+      expect(whole.grewBytes).toBeLessThan(3 * FILE_DOWNLOAD_MAX_BYTES);
+      await run("rm -f huge.log", "/workspace");
     }, 300_000);
 
     describe("a transfer's authority", () => {
@@ -430,6 +479,7 @@ describeIf(
           leaseToken,
           jobId: job.id,
           transferId: operation.to.id,
+          key: operation.to.key,
           token,
           downloading,
         };
@@ -437,6 +487,17 @@ describeIf(
       const bytes = async function* (text: string) {
         yield Buffer.from(text);
       };
+      /** `text` as a machine sends it: sealed with the transfer's key. */
+      const sealed = (
+        transfer: { transferId: string; key: string },
+        text: string,
+      ) =>
+        sealTransfer({
+          key: transfer.key,
+          transferId: transfer.transferId,
+          direction: "upload",
+          plaintext: bytes(text),
+        });
 
       it("is used once, by its own token, in its own direction", async () => {
         const one = await taking();
@@ -453,7 +514,7 @@ describeIf(
         const passed = await transfers.receive({
           transferId: one.transferId,
           token: one.token,
-          body: bytes("the file"),
+          body: sealed(one, "the file"),
         });
         expect(passed.sizeBytes).toBe(8);
         // Used up: a second request with the same URL and token is refused.
@@ -533,6 +594,7 @@ describeIf(
         const one = await taking();
         const elsewhere = new TransfersService({
           db,
+          secret: "transfers-test-secret-of-thirty-two-bytes",
           url: ({ transferId }) => `https://other.example.test/${transferId}`,
         });
         await expect(
@@ -546,9 +608,227 @@ describeIf(
         const passed = await transfers.receive({
           transferId: one.transferId,
           token: one.token,
-          body: bytes("held"),
+          body: sealed(one, "held"),
         });
         expect(passed.sizeBytes).toBe(4);
+      });
+
+      it("needs a secret as strong as the keys it derives", () => {
+        expect(
+          () =>
+            new TransfersService({
+              db,
+              secret: "too-short",
+              url: ({ transferId }) => `https://a.example.test/${transferId}`,
+            }),
+        ).toThrow("at least 32 bytes");
+      });
+
+      it("is swept by the queue once nobody finished it in its time", async () => {
+        const held = await transfers.upload({ maxBytes: 16, minutes: 5 });
+        await db
+          .updateTable("transfers")
+          .set({ expires_at: sql<Date>`now() - interval '2 hours'` })
+          .where("id", "=", held.transfer.id)
+          .execute();
+        await queue.sweep();
+        expect(
+          await db
+            .selectFrom("transfers")
+            .select("id")
+            .where("id", "=", held.transfer.id)
+            .execute(),
+        ).toEqual([]);
+        await held.close();
+      });
+
+      it("answers a transfer whose replica is gone as refused, not sent elsewhere", async () => {
+        // Two replicas, each a worker node whose lease says it lives.
+        const nodes = new WorkerNodesService(db);
+        const node = async () =>
+          (
+            await nodes.register({
+              tenantId: crypto.randomUUID(),
+              authorityId: "bulk-transfers",
+              descriptor: {
+                id: `replica-${crypto.randomUUID()}`,
+                label: "Replica",
+                trust: "managed",
+                isolation: "sandbox",
+                workloads: ["agent"],
+                agentTopologies: ["controller"],
+                capabilities: [],
+                resources: {},
+              },
+            })
+          ).id;
+        const [first, second] = [await node(), await node()];
+        const holding = new TransfersService({
+          db,
+          secret: "transfers-test-secret-of-thirty-two-bytes",
+          url: ({ transferId }) => `https://a.example.test/${transferId}`,
+          node: first,
+        });
+        const asked = new TransfersService({
+          db,
+          secret: "transfers-test-secret-of-thirty-two-bytes",
+          url: ({ transferId }) => `https://b.example.test/${transferId}`,
+          node: second,
+        });
+        const held = await holding.upload({ maxBytes: 16, minutes: 5 });
+        const token =
+          held.transfer.headers?.authorization?.replace("Bearer ", "") ?? "";
+        const request = (withToken = token) =>
+          asked.receive({
+            transferId: held.transfer.id,
+            token: withToken,
+            body: bytes("x"),
+          });
+        // A wrong token is refused alike, and learns nothing of its holder.
+        await expect(request("not-its-token")).rejects.toBeInstanceOf(
+          TransferRefusedError,
+        );
+        // While the holder lives, the machine is sent to look for it.
+        await expect(request()).rejects.toBeInstanceOf(
+          TransferMisdirectedError,
+        );
+        const lapsed = (seconds: number) =>
+          db
+            .updateTable("worker_nodes")
+            .set({
+              lease_expires_at: sql<Date>`now() - make_interval(secs => ${seconds})`,
+            })
+            .where("id", "=", first)
+            .execute();
+        // A renewal a few seconds late is not a replica gone.
+        await lapsed(5);
+        await expect(request()).rejects.toBeInstanceOf(
+          TransferMisdirectedError,
+        );
+        // Its lease lapsed a renewal ago: refused at once, so the machine
+        // stops.
+        await lapsed(60);
+        await expect(request()).rejects.toThrow(/held this transfer is gone/);
+        await held.close();
+      });
+
+      it("never carries a body in the clear, and opens only its own transfer's frames", async () => {
+        const secret = "STRIPE_KEY=sk_test_never_in_the_clear";
+        const own = new RemoteOperationQueue(db, { transfers });
+        const executor = nodeExecutor(crypto.randomUUID());
+        const leaseToken = crypto.randomUUID();
+        const keys = generateExecutorKeyPair();
+        await registerExecutorKey({ db, executor, publicKey: keys.publicKey });
+        const uploading = own
+          .provider({
+            executor,
+            leaseToken,
+            leaseHeld: async () => true,
+            label: "The worker",
+            workspaceRoot: "/workspace",
+            processes: false,
+          })
+          .uploadFiles("sandbox-1", { ".env": secret }, "/workspace/app");
+        uploading.catch(() => {});
+        const [job] = await own.poll({
+          executor,
+          leaseToken,
+          pollId: crypto.randomUUID(),
+          waitMs: 5_000,
+          leaseHeld: async () => true,
+        });
+        if (!job) throw new Error("No operation");
+        const operation = openRemoteOperation({
+          operationId: job.id,
+          executor,
+          envelope: job.operation,
+          privateKeys: [keys.privateKey],
+        });
+        if (operation.kind !== "upload") throw new Error("Not an upload");
+        const token =
+          operation.from.headers?.authorization?.replace("Bearer ", "") ?? "";
+        const body = await transfers.send({
+          transferId: operation.from.id,
+          token,
+        });
+        const wire: Uint8Array[] = [];
+        for await (const chunk of body ?? []) wire.push(chunk);
+        const onTheWire = Buffer.concat(wire);
+        // What an observer of a plain-HTTP link sees: not the file.
+        expect(onTheWire.includes(Buffer.from("sk_test_never"))).toBe(false);
+        expect(onTheWire.includes(Buffer.from(".env"))).toBe(false);
+        // The machine, holding the key its sealed operation carried, opens it.
+        const opened: Uint8Array[] = [];
+        for await (const chunk of openTransfer({
+          key: operation.from.key,
+          transferId: operation.from.id,
+          direction: "download",
+          sealed: (async function* () {
+            yield onTheWire;
+          })(),
+        }))
+          opened.push(chunk);
+        expect(Buffer.concat(opened).includes(Buffer.from(secret))).toBe(true);
+        // A frame changed on the way does not open.
+        const tampered = Buffer.from(onTheWire);
+        tampered[10] = (tampered[10] ?? 0) ^ 1;
+        await expect(
+          (async () => {
+            for await (const _ of openTransfer({
+              key: operation.from.key,
+              transferId: operation.from.id,
+              direction: "download",
+              sealed: (async function* () {
+                yield tampered;
+              })(),
+            }));
+          })(),
+        ).rejects.toBeInstanceOf(TransferSealError);
+        // Nor does one cut short.
+        await expect(
+          (async () => {
+            for await (const _ of openTransfer({
+              key: operation.from.key,
+              transferId: operation.from.id,
+              direction: "download",
+              sealed: (async function* () {
+                yield onTheWire.subarray(0, onTheWire.length - 20);
+              })(),
+            }));
+          })(),
+        ).rejects.toBeInstanceOf(TransferSealError);
+        await own.complete({
+          executor,
+          leaseToken,
+          operationId: job.id,
+          response: null,
+        });
+        await uploading;
+        // On the way in, a body sealed for another transfer is refused, and
+        // so is a tampered one: nothing reaches the waiting controller.
+        const one = await taking();
+        const two = await taking();
+        await expect(
+          transfers.receive({
+            transferId: one.transferId,
+            token: one.token,
+            body: sealed(two, "spliced"),
+          }),
+        ).rejects.toBeInstanceOf(TransferSealError);
+        const three = await taking();
+        const frames: Uint8Array[] = [];
+        for await (const frame of sealed(three, "tampered")) frames.push(frame);
+        const changed = Buffer.concat(frames);
+        changed[6] = (changed[6] ?? 0) ^ 1;
+        await expect(
+          transfers.receive({
+            transferId: three.transferId,
+            token: three.token,
+            body: (async function* () {
+              yield changed;
+            })(),
+          }),
+        ).rejects.toBeInstanceOf(TransferSealError);
       });
     });
   },

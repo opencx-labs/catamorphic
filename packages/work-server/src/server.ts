@@ -142,6 +142,7 @@ import { registerMemberMachineRoutes } from "./workers/member-machine-routes.js"
 import { MemberMachines } from "./workers/member-machines.js";
 import { signInCapabilities } from "./workers/sign-ins.js";
 import {
+  listeningUrl,
   registerTransferRoutes,
   transferUrl,
 } from "./workers/transfer-routes.js";
@@ -329,6 +330,17 @@ async function createWorkServerInner(
   const log = options.log ?? (() => {});
   const data = config.dataDir;
   const publicBase = config.publicBases[0] ?? "http://127.0.0.1:4700";
+  // A replica's own address, for the others to relay transfers to (ADR
+  // 0375): never the address every replica shares behind a balancer.
+  if (
+    config.replicaUrl &&
+    config.publicBases.some(
+      (base) => base.replace(/\/+$/, "") === config.replicaUrl,
+    )
+  )
+    throw new Error(
+      "WORK_REPLICA_URL is this replica's own address, which the other replicas reach it on; it cannot be the public URL every replica shares",
+    );
   // Every project is kept with the Git program (ADR 0356): a server
   // without one, or with one too old, says so now instead of failing its
   // first project.
@@ -596,6 +608,16 @@ async function createWorkServerInner(
   const transfers = new TransfersService({
     db: ownDb,
     url: ({ transferId }) => transferUrl({ base: publicBase, transferId }),
+    // Every replica derives each transfer's key from the secret they share,
+    // kept apart from its other uses by its own derivation (ADR 0375).
+    secret: createHash("sha256")
+      .update("work-transfers\0")
+      .update(authSecret)
+      .digest("base64url"),
+    // A transfer this replica holds dies with its node's lease.
+    node: nodeId,
+    // And is relayed here when a machine's request reaches another replica.
+    replicaUrl: () => config.replicaUrl ?? listeningUrl(app.server),
   });
   // Enrolled remote workers (ADR 0164). Each worker owns its node lease
   // (ADR 0192), so any replica serves its calls and runs its agents.
@@ -1440,6 +1462,17 @@ async function createWorkServerInner(
   });
   registerWorkerRoutes(app, workers);
   registerTransferRoutes(app, transfers);
+  // Where the other replicas relay this replica's transfers (ADR 0375),
+  // said once it listens: a guessed address on a machine with several
+  // networks may be one they cannot reach.
+  app.addHook("onListen", async () => {
+    const own = config.replicaUrl ?? listeningUrl(app.server);
+    log(
+      own
+        ? `Other replicas relay this replica's transfers to ${own}${config.replicaUrl ? "" : " (guessed from where it listens: set WORK_REPLICA_URL when there is more than one replica)"}`
+        : "This replica has no address other replicas reach it on; set WORK_REPLICA_URL when there is more than one replica",
+    );
+  });
   // Machines: the operator on the loopback listener, and organization
   // administrators through the API (ADR 0205).
   const machineManagement = {
