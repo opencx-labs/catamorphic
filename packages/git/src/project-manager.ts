@@ -446,7 +446,7 @@ export class ProjectManager {
    * A repository made for the caller that reads one commit of the project's
    * published `main` and holds no files (ADR 0366): bare, in the temp
    * folder, borrowing the origin's objects where they are on this machine,
-   * as a session's copy and the project's mirror do, and removed on
+   * as a chat's repository and the project's mirror do, and removed on
    * disposal. A commit is served or packed from it without a working tree
    * ever being checked out. The commit must be published
    * ({@link isPublishedCommit}): the origin also holds other chats'

@@ -45,8 +45,9 @@ export interface StorageBackend {
   ): Promise<string>;
   deleteProject(tenantId: string, projectId: string): Promise<void>;
   /**
-   * Remove one user's internal working copy (a session's `session-<id>`
-   * copy). A copy that is a user-visible project folder is never removed.
+   * Remove one user's internal working copy (a member's copy on a host
+   * without an origin, or a chat's `session-<id>` copy an earlier version
+   * kept). A copy that is a user-visible project folder is never removed.
    * Missing is a no-op.
    */
   deleteCopy(

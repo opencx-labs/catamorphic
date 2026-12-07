@@ -3034,7 +3034,7 @@ export class AgentSessionsService {
 
   /**
    * Open or update the pull request for a server chat's branch (ADR 0345):
-   * save its sandbox now, so the session's copy holds the agent's latest
+   * save its sandbox now, so the session's ref holds the agent's latest
    * commits; push its HEAD as the chat's own `work/` branch; open the pull
    * request, or return the one already open; and record it on the chat.
    * What is not committed stays in the workspace and is named in the
@@ -8219,8 +8219,8 @@ export class AgentSessionsService {
   /**
    * The workspace's current commit: what a rollback of this turn restores,
    * and what its results are about (ADR 0323). A shared subsession reads
-   * its workspace session's copy (ADR 0322): it keeps none of its own, and
-   * one opened under its own id would be a new clone of the project's main.
+   * its workspace session's ref (ADRs 0322, 0374): it keeps none of its
+   * own.
    */
   private async workspaceHead(input: {
     identity: Identity;
@@ -9278,10 +9278,11 @@ export class AgentSessionsService {
   }
 
   /**
-   * Move the workspace to the base a delivery asked for (ADR 0178), in the
-   * session's copy (sandbox agents) or in the checkout the agent works in
-   * (native agents). Only a checkout the session owns moves: a person's own
-   * folder is never reset or rebased. Returns what the agent is told.
+   * Move the workspace to the base a delivery asked for (ADR 0178), on the
+   * session's ref (sandbox agents, ADR 0374) or in the checkout the agent
+   * works in (native agents). Only a checkout the session owns moves: a
+   * person's own folder is never reset or rebased. Returns what the agent
+   * is told.
    */
   private async applyWorkspaceMove(input: {
     identity: Identity;
@@ -10688,8 +10689,8 @@ export class AgentSessionsService {
     signal: AbortSignal;
   }): Promise<{ note?: string; settled: boolean }> {
     const { identity, projectId, session, provider } = input;
-    // The workspace session's copy holds the base (ADR 0322): a shared
-    // subsession whose turn makes the workspace has none of its own.
+    // The workspace session's ref holds the base (ADRs 0322, 0374): a
+    // shared subsession whose turn makes the workspace has none of its own.
     const copyId = workspaceCopyId(session);
     // Fetched while the sandbox still reaches only the gateway, with a
     // token that ends before its network widens (ADR 0353); uploaded where
@@ -15614,7 +15615,7 @@ export class AgentSessionsService {
    * Save a chat's workspace to its session branch under this host's
    * maintenance claim (ADR 0192): before idle release gives it back, and
    * before its machine stops it (ADR 0361). Saved where the chat's turns
-   * save: its session's copy, with its agent's branch and commits,
+   * save: its session's ref, with its agent's branch and commits,
    * checkpointed as a turn checkpoints it. A save that fails keeps the
    * workspace.
    */
@@ -16313,8 +16314,7 @@ export class AgentSessionsService {
   /**
    * What a closed chat still holds outside its row: its connection grants,
    * its native checkout (ADR 0215), and on hosts that keep session
-   * workspaces, the `sessions/<id>` branch and `session-<id>` copy. Safe
-   * to repeat.
+   * workspaces, the `sessions/<id>` branch (ADR 0374). Safe to repeat.
    */
   private async releaseClosedResources(input: {
     identity: Identity;
@@ -16344,7 +16344,7 @@ export class AgentSessionsService {
       projectId: input.projectId,
       sessionId: session.id,
     });
-    // A chat's copy and its ref go with it; what it pushed stays (ADR 0191).
+    // A chat's ref goes with it; what it pushed stays (ADR 0191).
     if (
       (this.workerNode || parseWorkspaceBase(session.workspace)) &&
       !session.workspace_session_id
@@ -18165,7 +18165,7 @@ export class AgentSessionsService {
 
   /**
    * Ensure the session's sandbox exists. It holds no project file yet: its
-   * checkout is seeded from the session's copy before the turn
+   * checkout is seeded from the session's ref before the turn
    * (prepareSandboxGit), with real history back to the workspace's base
    * (ADR 0344).
    */

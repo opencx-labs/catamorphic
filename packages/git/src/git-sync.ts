@@ -7,7 +7,8 @@ const tracer = getTracer("@catamorphic/git");
 
 /**
  * Server-orchestrated Git transport between a repository on this machine's
- * disk (a checkout, a session's copy) and a project's origin (ADR 0356).
+ * disk (a checkout, a bare repository made for one operation) and a
+ * project's origin (ADRs 0356, 0374).
  * Histories move as packs, built and read by the Git program: only what
  * the receiving side lacks travels, and nothing here walks a history or
  * holds its objects in memory.

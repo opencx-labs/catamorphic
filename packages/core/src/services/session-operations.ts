@@ -493,7 +493,7 @@ export const SESSION_OPERATIONS = {
    */
   session_changed_paths: define("session_changed_paths", {
     title: "List the files that differ between two commits of a chat",
-    description: `Use this to learn which files differ between two commits of a chat's workspace, without running anything in it: whether a lockfile moved between the base a workspace stood on and the one it stands on now. from and to are full commit ids. It returns paths (repository paths, at most ${CHANGED_PATHS_LIMIT}), truncated (true when more differ than paths names) and complete. complete false means the server's copy of the chat's repository does not hold one of the two commits, so nothing was compared and paths is empty: treat it as everything may have changed.`,
+    description: `Use this to learn which files differ between two commits of a chat's workspace, without running anything in it: whether a lockfile moved between the base a workspace stood on and the one it stands on now. from and to are full commit ids. It returns paths (repository paths, at most ${CHANGED_PATHS_LIMIT}), truncated (true when more differ than paths names) and complete. complete false means the chat's repository on the server does not hold one of the two commits, so nothing was compared and paths is empty: treat it as everything may have changed.`,
     input: chat({
       ...target,
       from: commitId.describe("The commit to compare from, by its full id"),

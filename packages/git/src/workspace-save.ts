@@ -225,7 +225,7 @@ export function assertSavedTree(input: {
  * Refuse a commit a save names without bringing it, unless the session's
  * own history already holds it: it must be `known` (the workspace's base,
  * its last saved head) or an ancestor of one. That it exists in the
- * session's copy is not enough: the copy borrows its origin's objects
+ * chat's repository is not enough: it borrows its origin's objects
  * (ADR 0356), where other chats' checkpoints and members' drafts are too.
  */
 export async function assertHeldCommit(input: {
@@ -267,7 +267,7 @@ export class ReceivedPack {
     /**
      * The ids of the objects the pack itself brought, listed before the
      * repository borrowed anything. A save may name only these as new: an
-     * id that merely exists in what is borrowed (the session's copy, and
+     * id that merely exists in what is borrowed (the chat's repository, and
      * through it everything its origin holds) proves nothing about whose
      * it is.
      */
@@ -283,7 +283,7 @@ export class ReceivedPack {
     chunks: AsyncIterable<Uint8Array>;
     /**
      * A repository on this machine whose objects the pack's commits may
-     * build on (the session's copy): read through, never written.
+     * build on (the chat's repository): read through, never written.
      */
     borrow?: string;
   }): Promise<ReceivedPack> {
