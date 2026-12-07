@@ -35,6 +35,12 @@ export type SandboxSide = "agent" | "commands";
 /** Options naming the side of a file operation (ADR 0332). */
 export interface SandboxFileOpts {
   side?: SandboxSide;
+  /**
+   * `downloadFile`: read at most this many bytes from the file's start
+   * (ADR 0375). A remote machine sends no more; a provider that reads
+   * files whole may return more, so a caller keeps only what it needs.
+   */
+  maxBytes?: number;
 }
 
 /**

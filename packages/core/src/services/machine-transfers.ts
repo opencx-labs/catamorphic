@@ -53,21 +53,23 @@ export async function executeFileOperation(args: {
         },
       });
       return null;
-    case "download": {
-      const text = await provider.downloadFile(
-        operation.sandboxId,
-        operation.path,
-        operation.side ? { side: operation.side } : undefined,
-      );
+    case "download":
+      // Streamed from the sandbox and no further than asked (ADR 0375):
+      // a part of a large file is never read whole here either.
       return sent({
         fetch: args.fetch,
         to: operation.to,
         body: () =>
-          (async function* () {
-            yield Buffer.from(text, "utf8");
-          })(),
+          leading(
+            readSandboxFile(provider, {
+              sandboxId: operation.sandboxId,
+              cwd: path.posix.dirname(operation.path),
+              path: path.posix.basename(operation.path),
+              ...(operation.side ? { side: operation.side } : {}),
+            }),
+            operation.maxBytes,
+          ),
       });
-    }
     case "file.read":
       return sent({
         fetch: args.fetch,
@@ -95,6 +97,22 @@ export async function executeFileOperation(args: {
           }),
       });
       return null;
+  }
+}
+
+/** At most the first `maxBytes` of a stream; the rest is never read. */
+async function* leading(
+  stream: AsyncIterable<Uint8Array>,
+  maxBytes: number,
+): AsyncGenerator<Uint8Array> {
+  let left = maxBytes;
+  for await (const chunk of stream) {
+    if (chunk.byteLength >= left) {
+      yield chunk.subarray(0, left);
+      return;
+    }
+    left -= chunk.byteLength;
+    yield chunk;
   }
 }
 

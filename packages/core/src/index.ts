@@ -673,6 +673,8 @@ export {
   ExecutorKeyMissingError,
   ExecutorNotConnectedError,
   executorKey,
+  FILE_DOWNLOAD_MAX_BYTES,
+  FileTooLargeError,
   fitCommandResult,
   forgetExecutorKey,
   isCommandResult,

@@ -20,6 +20,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { inProcessTransferFetch as transferFetch } from "../services/in-process-transfer-fetch.js";
 import { executeFileOperation } from "../services/machine-transfers.js";
 import {
+  FILE_DOWNLOAD_MAX_BYTES,
+  FileTooLargeError,
   nodeExecutor,
   openRemoteOperation,
   REMOTE_OPERATION_MAX_BYTES,
@@ -388,9 +390,10 @@ describeIf(
       expect(seen.largestRowBytes).toBeLessThan(ROW_BOUND_BYTES);
     }, 300_000);
 
-    it("a download brings a file several times the queue's cap back whole", async () => {
+    it("a download brings a file several times the queue's cap back whole, up to what a caller may hold", async () => {
+      // 16 MiB of text, as a preview's largest response is.
       const made = await run(
-        `head -c ${(PAYLOAD_BYTES / 4) * 3} /dev/urandom | base64 > big.txt && sha256sum big.txt`,
+        `head -c ${12 * MIB} /dev/urandom | base64 > big.txt && sha256sum big.txt`,
         "/workspace",
       );
       taken.length = 0;
@@ -401,6 +404,31 @@ describeIf(
       expect(seen.value).toBe(made.result.split(" ")[0]);
       expect(taken.map((operation) => operation.kind)).toEqual(["download"]);
       expect(seen.largestRowBytes).toBeLessThan(ROW_BOUND_BYTES);
+    }, 300_000);
+
+    it("a download of a 400 MB file brings back what was asked for, and the server holds no more", async () => {
+      await run(
+        `head -c ${400 * 1000 * 1000} /dev/zero | tr '\\0' 'x' > huge.log`,
+        "/workspace",
+      );
+      // Its start, as an agent reading a log asks for it.
+      const start = await measured(() =>
+        remote.downloadFile(sandboxId, "/workspace/huge.log", {
+          maxBytes: 400 * 1024,
+        }),
+      );
+      expect(start.grewBytes).toBeLessThan(HEAP_BOUND_BYTES);
+      expect(start.value).toBe("x".repeat(400 * 1024));
+      // All of it: refused once it passed what a caller may hold whole,
+      // having held no more than that.
+      const whole = await measured(() =>
+        remote
+          .downloadFile(sandboxId, "/workspace/huge.log")
+          .catch((error: unknown) => error),
+      );
+      expect(whole.value).toBeInstanceOf(FileTooLargeError);
+      expect(whole.grewBytes).toBeLessThan(3 * FILE_DOWNLOAD_MAX_BYTES);
+      await run("rm -f huge.log", "/workspace");
     }, 300_000);
 
     describe("a transfer's authority", () => {
