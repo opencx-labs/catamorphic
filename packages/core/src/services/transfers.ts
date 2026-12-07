@@ -160,8 +160,9 @@ export class TransfersService {
   /** This process, as the holder of the transfers it waits on. */
   readonly holder: string;
   /**
-   * The transfers this process's operations wait on, by id: working state
-   * of requests this process serves, gone with it (ADR 0193).
+   * Replica memory (a), ADR 0193: the transfers this process's operations
+   * wait on, by id, the in-flight streams of requests it serves, gone with
+   * it. Another replica a machine reaches relays to this one (ADR 0375).
    */
   private readonly held = new Map<string, HeldEnd>();
   private archives: ArchiveEnds | undefined;
@@ -554,11 +555,54 @@ export class TransfersService {
    * nothing up. One another process holds is refused as misdirected,
    * before anything is used up.
    */
-  private async claim(args: {
+  /**
+   * Whether a request with this token would be served here now, using
+   * nothing up (ADR 0375): another replica asks before it relays a body,
+   * so a refusal is heard with its status before a byte of it is sent.
+   * Throws the refusal a claim would.
+   */
+  async check(args: {
     transferId: string;
     token: string;
     direction: TransferDirection;
-  }): Promise<{ maxBytes: number; archiveId: string | null }> {
+  }): Promise<void> {
+    await this.holdsFor(args);
+    const open = await this.deps.db
+      .selectFrom("transfers")
+      .select("id")
+      .where("id", "=", args.transferId)
+      .where("direction", "=", args.direction)
+      .where("token_hash", "=", hashOf(args.token))
+      .where("claimed_at", "is", null)
+      .where("expires_at", ">", sql<Date>`now()`)
+      .where(({ and, eb, exists, or, selectFrom }) =>
+        or([
+          and([
+            eb("transfers.operation_id", "is", null),
+            eb("transfers.holder", "is", null),
+          ]),
+          exists(
+            selectFrom("remote_operations as operation")
+              .select("operation.id")
+              .whereRef("operation.id", "=", "transfers.operation_id")
+              .whereRef("operation.executor", "=", "transfers.executor")
+              .whereRef("operation.lease_token", "=", "transfers.lease_token")
+              .where("operation.status", "=", "running"),
+          ),
+        ]),
+      )
+      .executeTakeFirst();
+    if (!open) throw new TransferRefusedError();
+  }
+
+  /**
+   * The transfer a token names, held here: refused when the token opens
+   * none, misdirected to its holder when another replica holds it.
+   */
+  private async holdsFor(args: {
+    transferId: string;
+    token: string;
+  }): Promise<void> {
     if (!/^[0-9a-f-]{36}$/i.test(args.transferId))
       throw new TransferRefusedError();
     // Its own token first: a wrong one is refused alike whatever the
@@ -579,6 +623,14 @@ export class TransfersService {
         );
       throw new TransferMisdirectedError({ holderUrl: where.holder_url });
     }
+  }
+
+  private async claim(args: {
+    transferId: string;
+    token: string;
+    direction: TransferDirection;
+  }): Promise<{ maxBytes: number; archiveId: string | null }> {
+    await this.holdsFor(args);
     const claimed = await this.deps.db
       .updateTable("transfers")
       .set({ claimed_at: sql<Date>`now()` })
