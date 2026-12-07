@@ -59,11 +59,10 @@ import {
   storedJson,
 } from "@catamorphic/db";
 import {
-  currentSessionWork,
+  checkpointWork,
   moveCheckoutBase,
   nativeGit,
   type ProjectManager,
-  readSessionWork,
 } from "@catamorphic/git";
 import { getTracer, markSpanError, withSpan } from "@catamorphic/otel";
 import type { PluginResolver } from "@catamorphic/plugins";
@@ -3088,14 +3087,20 @@ export class AgentSessionsService {
           });
         }
       }
-      const copy = await this.projectManager.openSession({
+      const copy = await this.projectManager.openSessionRepository({
         tenantId: identity.tenantId,
         projectId,
         sessionId: copyId,
       });
       try {
-        const work = await currentSessionWork({
+        // A chat that never saved has no commit of its own.
+        if (!copy.checkpoint)
+          throw new NothingToProposeError(
+            "This chat's branch has no commit of its own yet, so there is nothing to open a pull request for.",
+          );
+        const work = await checkpointWork({
           repoPath: copy.repoPath,
+          checkpoint: copy.checkpoint,
           sessionId: copyId,
           base: base.commit,
         });
@@ -6660,25 +6665,16 @@ export class AgentSessionsService {
     // a move (ADR 0322).
     const base = await this.workspaceBaseOf(row).catch(() => null);
     if (!base || checkpoint === base.commit) return undefined;
-    try {
-      const copy = await this.projectManager.openSession({
+    // What the checkpoint records, read from the chat's origin (ADR 0374).
+    const work = await this.projectManager
+      .readCheckpoint({
         tenantId: row.tenant_id,
         projectId: row.project_id,
         sessionId: workspaceCopyId(row),
-      });
-      try {
-        const work = await readSessionWork({
-          repoPath: copy.repoPath,
-          commit: checkpoint,
-        });
-        return work ? { checkpoint, head: work.head } : undefined;
-      } finally {
-        await copy.dispose();
-      }
-    } catch {
-      // A checkout Work keeps no copy of (a folder on a person's computer).
-      return undefined;
-    }
+        commit: checkpoint,
+      })
+      .catch(() => null);
+    return work ? { checkpoint, head: work.head } : undefined;
   }
 
   /**
@@ -8238,16 +8234,11 @@ export class AgentSessionsService {
           workingDirectory: input.workspace.workingDirectory,
         })) ?? null
       );
-    const copy = await this.projectManager.openSession({
+    return this.projectManager.sessionCheckpoint({
       tenantId: input.identity.tenantId,
       projectId: input.session.project_id,
       sessionId: workspaceCopyId(input.session),
     });
-    try {
-      return await copy.resolveRef("HEAD");
-    } finally {
-      await copy.dispose();
-    }
   }
 
   /**
@@ -9481,16 +9472,23 @@ export class AgentSessionsService {
       sessionId: copyId,
       checkout: input.checkout,
     });
-    const copy = await this.projectManager.openSession({
+    // The session's ref, read in a bare repository that borrows its
+    // objects (ADR 0374): no working tree of it is kept on this machine.
+    const copy = await this.projectManager.openSessionRepository({
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
       sessionId: copyId,
     });
     try {
+      if (!copy.checkpoint)
+        throw new Error(
+          "This chat's workspace has no checkpoint yet: it gets one when its workspace is given a base.",
+        );
       // The agent's branch, its commits and its uncommitted changes, as
       // the session's checkpoint keeps them (ADR 0344).
-      const work = await currentSessionWork({
+      const work = await checkpointWork({
         repoPath: copy.repoPath,
+        checkpoint: copy.checkpoint,
         sessionId: copyId,
         base: base.commit,
       });
@@ -9498,7 +9496,7 @@ export class AgentSessionsService {
         provider: input.provider,
         sandboxId: input.sandboxProviderId,
         projectDir: this.projectDir(input.provider),
-        sessionCopyPath: copy.repoPath,
+        repoPath: copy.repoPath,
         checkpoint: work.checkpoint,
         head: work.head,
         base: base.commit,
@@ -10713,7 +10711,7 @@ export class AgentSessionsService {
         projectDir: this.projectDir(provider),
         ...(input.runtime.checkout ? { checkout: input.runtime.checkout } : {}),
         holding: () =>
-          this.projectManager.openSession({
+          this.projectManager.openSessionRepository({
             tenantId: identity.tenantId,
             projectId,
             sessionId: copyId,

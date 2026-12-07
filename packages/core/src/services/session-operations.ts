@@ -807,16 +807,17 @@ export class SessionOperationsService {
         audience: ChatAudience | undefined;
       }) => Promise<Identity>;
       /**
-       * Opens the copy of a chat's repository this host keeps, for
+       * Reads a chat's repository from its ref (ADR 0374), for
        * `session_changed_paths`. A host that connects none refuses it.
        */
-      projectManager?: Pick<ProjectManager, "openSession">;
+      projectManager?: Pick<ProjectManager, "openSessionRepository">;
       /**
-       * Makes a commit of the project's repository readable in a chat's
-       * copy, where the project has one and the code host serves it. A
-       * chat on a repository Work follows holds the commit it stands on,
-       * not the commits around it (ADR 0371). `sessionId` is the session
-       * that owns the copy; its connection bindings sign the fetch.
+       * Makes a commit of the project's repository readable in a
+       * repository that reads a chat's ref, where the project has one and
+       * the code host serves it. A chat on a repository Work follows holds
+       * the commit it stands on, not the commits around it (ADR 0371).
+       * `sessionId` is the session that owns the workspace; its connection
+       * bindings sign the fetch.
        */
       bringCommit?: (input: {
         identity: Identity;
@@ -1451,9 +1452,9 @@ export class SessionOperationsService {
 
   /**
    * The paths that differ between two commits of a chat, for whoever may
-   * read it. Read on this host from the copy of the chat's repository, the
-   * one its sandbox is seeded from; a shared subsession's is the copy of
-   * the session whose workspace it works in (ADR 0322).
+   * read it. Read on this host from the chat's ref, which its sandbox is
+   * seeded from (ADR 0374); a shared subsession's is the ref of the
+   * session whose workspace it works in (ADR 0322).
    */
   private async changedPaths(
     input: SessionOperationCall,
@@ -1474,7 +1475,7 @@ export class SessionOperationsService {
     if (!projectManager)
       throw new SessionOperationError(
         "internal",
-        "This server keeps no copy of the chat's repository to compare.",
+        "This server keeps no repository of the chat to compare.",
         { sessionId },
       );
     const session = await this.db
@@ -1485,7 +1486,7 @@ export class SessionOperationsService {
       .executeTakeFirst();
     if (!session) throw new AgentSessionNotFoundError(sessionId);
     input.signal?.throwIfAborted();
-    const copy = await projectManager.openSession({
+    const copy = await projectManager.openSessionRepository({
       tenantId: input.identity.tenantId,
       projectId,
       sessionId: session.workspace_session_id ?? session.id,

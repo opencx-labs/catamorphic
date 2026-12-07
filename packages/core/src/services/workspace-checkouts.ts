@@ -2,6 +2,7 @@ import type { DB } from "@catamorphic/db";
 import {
   advertiseCheckout,
   CommitNotPublishedError,
+  nativeGit,
   openCheckoutSource,
   type ProjectManager,
   serveCheckout,
@@ -21,7 +22,8 @@ const encoder = new TextEncoder();
 
 /*
  * A workspace's base over Git (ADR 0353). Work serves the commit a
- * workspace stands on from its session's copy, which holds it, at
+ * workspace stands on from a repository made for the request that reads
+ * the session's ref, which reaches it (ADR 0374), at
  * `<gateway>/checkout/<id>`, to whoever presents the checkout's token:
  * the sandbox that is being given its base, for as long as that takes.
  * The remote holds that commit and its tree and nothing else, so the
@@ -86,15 +88,16 @@ export class WorkspaceCheckoutsService {
   ) {}
 
   /**
-   * Let one commit be fetched: of a session's copy, or, without a session,
-   * of the project's published `main` (ADR 0366). Which commits a project
+   * Let one commit be fetched: of a session's workspace, or, without a
+   * session, of the project's published `main` (ADR 0366). Which commits a
    * checkout may serve is decided when it is served, from the origin as it
-   * is then: one that `main` does not reach is refused.
+   * is then: one that `main`, or the session's ref, does not reach is
+   * refused.
    */
   async issue(args: {
     tenantId: string;
     projectId: string;
-    /** The session whose copy holds the commit (ADR 0322). */
+    /** The session whose workspace holds the commit (ADR 0322). */
     sessionId?: string;
     commit: string;
     ttlSeconds?: number;
@@ -134,6 +137,36 @@ export class WorkspaceCheckoutsService {
       .execute();
   }
 
+  /**
+   * The repository a session's checkout is served from (ADR 0374): one
+   * made for the request that reads the session's ref, and the commit must
+   * be in what that ref reaches. Whatever its issuer named, a session's
+   * checkout serves its own workspace and nothing else its origin holds.
+   */
+  private async sessionSource(input: {
+    tenantId: string;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+  }): Promise<{ repoPath: string; dispose(): Promise<void> }> {
+    const repo = await this.deps.projectManager.openSessionRepository(input);
+    const held =
+      repo.checkpoint !== null &&
+      /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(input.commit) &&
+      (await nativeGit(repo.repoPath, [
+        "merge-base",
+        "--is-ancestor",
+        input.commit,
+        repo.checkpoint,
+      ]).then(
+        () => true,
+        () => false,
+      ));
+    if (held) return repo;
+    await repo.dispose();
+    throw new CheckoutRefusal(403, NOT_IN_SESSION);
+  }
+
   /** Answer one smart HTTP request, or say why not. */
   async handle(request: CheckoutRequest): Promise<GitGatewayResponse> {
     try {
@@ -170,20 +203,22 @@ export class WorkspaceCheckoutsService {
     input.span.setAttributes({
       "catamorphic.tenant.id": checkout.tenant_id,
       "catamorphic.project.id": checkout.project_id,
-      // A session's copy, or the project's own published main (ADR 0366).
+      // A session's workspace, or the project's own published main (ADR 0366).
       "catamorphic.checkout.source": checkout.session_id
         ? "session"
         : "project",
     });
     if (request.operation === "upload-pack" && !request.body)
       throw new CheckoutRefusal(400, "A request body is required");
-    // A session's copy, or for a project's checkout a repository that
-    // only borrows its origin: nothing is checked out to serve a commit.
+    // A repository that reads the session's ref (ADR 0374), or for a
+    // project's checkout one that only borrows its origin: nothing is
+    // checked out to serve a commit.
     const repo = checkout.session_id
-      ? await this.deps.projectManager.openSession({
+      ? await this.sessionSource({
           tenantId: checkout.tenant_id,
           projectId: checkout.project_id,
           sessionId: checkout.session_id,
+          commit: checkout.commit_sha,
         })
       : await this.deps.projectManager
           .openPublishedCommit({
@@ -240,6 +275,13 @@ export class WorkspaceCheckoutsService {
     };
   }
 }
+
+/**
+ * What a session's checkout of a commit its chat does not stand on is
+ * told: the session's checkout serves its base, which its ref reaches.
+ */
+const NOT_IN_SESSION =
+  "This checkout names a commit that this chat's workspace does not hold, and a chat's checkout serves nothing else.";
 
 function refusal(error: unknown): GitGatewayResponse {
   const status = error instanceof CheckoutRefusal ? error.status : 502;

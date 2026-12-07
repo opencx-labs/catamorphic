@@ -1,7 +1,7 @@
 import type { Json } from "@catamorphic/db";
 import {
   type BaseHistory,
-  copyFromMirror,
+  borrowFromMirror,
   fetchIntoMirror,
   type GitCredentials,
   mirrorChangedFiles,
@@ -394,11 +394,12 @@ export class SessionWorkspaces {
   }
 
   /**
-   * Make a commit of the project's repository readable in a session's
-   * copy, for a comparison with the session's own (the base of a pull
-   * request, say). A chat on a project that follows a repository holds
-   * the commit it stands on and not the commits around it (ADR 0371), so
-   * one it is asked about is fetched from the code host by its id. Only a
+   * Make a commit of the project's repository readable in a repository
+   * that reads a session's ref (ADR 0374), for a comparison with the
+   * session's own (the base of a pull request, say). A chat on a project
+   * that follows a repository holds the commit it stands on and not the
+   * commits around it (ADR 0371), so one it is asked about is fetched
+   * from the code host by its id. Only a
    * commit the code host serves arrives: an id that names something else
    * the origin holds (another chat's checkpoint) is refused there.
    *
@@ -412,7 +413,7 @@ export class SessionWorkspaces {
     projectId: string;
     sessionId: string;
     commit: string;
-    /** The session's copy on this machine. */
+    /** A repository on this machine that reads the session's ref (ADR 0374). */
     repoPath: string;
     /** The session's owner and its connection bindings, when it has any. */
     member?: {
@@ -441,7 +442,7 @@ export class SessionWorkspaces {
       pin,
       ...(member ? { bindings: member.bindings } : {}),
     });
-    await copyFromMirror({
+    await borrowFromMirror({
       mirrorPath: this.mirrorPath(scope),
       pin,
       repoPath: input.repoPath,

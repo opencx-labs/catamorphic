@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import path from "node:path";
 import { type DB, storableText } from "@catamorphic/db";
 import {
-  fetchRemote,
+  type BareRepository,
+  commitFiles,
+  nativeGit,
   type ProjectManager,
-  type ProjectRepo,
   push,
   type RemoteBackend,
 } from "@catamorphic/git";
@@ -28,11 +27,6 @@ import { assertAgentSessionAccess } from "./agent-session-access.js";
 import type { AppBundleStore } from "./app-bundle-store.js";
 import { AccessDeniedError } from "./artifact-scope.js";
 import { requireTenantProject } from "./projects-service.js";
-
-type SnapshotResources = {
-  repo: ProjectRepo;
-  remote: Pick<RemoteBackend, "withOrigin">;
-};
 
 type ArtifactRow = Selectable<DB["session_artifacts"]>;
 export type SessionArtifactKind = "app" | "workflow";
@@ -289,17 +283,12 @@ export class SessionArtifactsService {
       .where("commit_sha", "=", input.commitSha ?? row.commit_sha)
       .executeTakeFirstOrThrow();
     if (row.lifetime === "member") return sourceFiles(revision.source_files);
-    const repo = await this.projectManager.openEphemeral({
+    const repo = await this.projectManager.openOrigin({
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
+      refs: [`refs/heads/${row.remote_branch}`],
     });
     try {
-      await this.fetch(
-        repo,
-        input.identity.tenantId,
-        input.projectId,
-        row.remote_branch,
-      );
       // The artifact's named ref must retain this revision. An arbitrary SHA
       // supplied by a guest is never accepted by a public route.
       const files = await repo.readAllFilesAtRef(
@@ -842,38 +831,66 @@ export class SessionArtifactsService {
     sourcePath: string;
     remoteBranch: string;
     previous?: { sha: string; branch: string };
-    resources?: SnapshotResources;
   }): Promise<{ commitSha: string; paths: string[] }> {
-    if (!input.resources)
-      return this.withSnapshotResources(input, (resources) =>
-        this.snapshot({ ...input, resources }),
-      );
-    const { repo, remote } = input.resources;
-    if (input.previous) {
-      await fetchRemote({
-        dev: repo,
-        remote,
-        tenantId: input.identity.tenantId,
-        projectId: input.projectId,
-        remoteBranch: input.previous.branch,
-      });
-      await repo.moveBranch("main", input.previous.sha);
-      await repo.checkout("main");
+    const remote = this.projectManager.remoteBackend;
+    if (!remote) throw new Error("Artifact storage is unavailable");
+    // Written as objects in a bare repository made for it, which borrows
+    // the origin: nothing is checked out on a server (ADR 0374).
+    const repo = await this.projectManager.openOrigin({
+      tenantId: input.identity.tenantId,
+      projectId: input.projectId,
+      refs: [
+        "refs/heads/main",
+        ...(input.previous ? [`refs/heads/${input.previous.branch}`] : []),
+      ],
+    });
+    try {
+      return await this.snapshotIn({ ...input, repo, remote });
+    } finally {
+      await repo.dispose();
     }
+  }
+
+  private async snapshotIn(input: {
+    identity: Identity;
+    projectId: string;
+    kind: SessionArtifactKind;
+    name: string;
+    files: Record<string, string | null>;
+    sourcePath: string;
+    remoteBranch: string;
+    previous?: { sha: string; branch: string };
+    repo: BareRepository;
+    remote: Pick<RemoteBackend, "withOrigin">;
+  }): Promise<{ commitSha: string; paths: string[] }> {
+    const { repo, remote } = input;
+    const parent = input.previous
+      ? input.previous.sha
+      : await repo.resolveRef("refs/heads/main").catch(() => null);
     const files = { ...input.files };
-    const existingPaths = new Set(await repo.listFiles());
+    const existingPaths = new Set(
+      parent ? await repo.listFilesAtRef(parent) : [],
+    );
     for (const [file, content] of Object.entries(
       workspaceFiles({ name: input.name }),
     )) {
       if (!existingPaths.has(file) && !(file in files)) files[file] = content;
     }
-    for (const [file, content] of Object.entries(files)) {
-      await assertNoSymlink(repo.repoPath, file);
-      if (content === null) {
-        if (existingPaths.has(file)) await repo.deleteFile(file);
-      } else await repo.writeFile(file, content);
-    }
-    const parsed = parseProject(await repo.readAllFiles());
+    if (parent)
+      for (const file of Object.keys(files))
+        await assertNoSymlink({ repoPath: repo.repoPath, commit: parent, file });
+    const commitSha = await commitFiles({
+      repoPath: repo.repoPath,
+      parent,
+      changes: Object.entries(files).flatMap(([file, content]) =>
+        content === null && !existingPaths.has(file)
+          ? []
+          : [{ path: file, content }],
+      ),
+      message: `Update session ${input.kind} ${input.name}`,
+      author,
+    });
+    const parsed = parseProject(await repo.readAllFilesAtRef(commitSha));
     // App helpers also execute by export name. A selected helper must not
     // collide with a workflow elsewhere in the retained project snapshot.
     const ambiguous = parsed.workflows.find(
@@ -914,11 +931,6 @@ export class SessionArtifactsService {
       }
     }
     const paths = Object.keys(files);
-    const commitSha = await repo.commit(
-      `Update session ${input.kind} ${input.name}`,
-      author,
-      { paths },
-    );
     await push({
       dev: repo,
       remote,
@@ -928,45 +940,6 @@ export class SessionArtifactsService {
       localSha: commitSha,
     });
     return { commitSha, paths };
-  }
-
-  /** Keep storage acquisition, parsing and publication outside database transactions. */
-  private async withSnapshotResources<T>(
-    input: { identity: Identity; projectId: string },
-    run: (resources: SnapshotResources) => Promise<T>,
-  ): Promise<T> {
-    const remote = this.projectManager.remoteBackend;
-    if (!remote) throw new Error("Artifact storage is unavailable");
-    const repo = await this.projectManager.openEphemeral({
-      tenantId: input.identity.tenantId,
-      projectId: input.projectId,
-    });
-    try {
-      return await remote.withOrigin(
-        input.identity.tenantId,
-        input.projectId,
-        (origin) =>
-          run({
-            repo,
-            remote: {
-              withOrigin: async (_tenantId, _projectId, use) => use(origin),
-            },
-          }),
-      );
-    } finally {
-      await repo.dispose();
-    }
-  }
-
-  private async fetch(
-    repo: Awaited<ReturnType<ProjectManager["openEphemeral"]>>,
-    tenantId: string,
-    projectId: string,
-    remoteBranch: string,
-  ) {
-    const remote = this.projectManager.remoteBackend;
-    if (!remote) throw new Error("Artifact storage is unavailable");
-    await fetchRemote({ dev: repo, remote, tenantId, projectId, remoteBranch });
   }
 
   private async removeRef(
@@ -1068,22 +1041,29 @@ function validFiles<T extends string | null>(
 }
 
 /** Selected paths must not follow links supplied by committed repository code. */
-async function assertNoSymlink(root: string, file: string): Promise<void> {
-  const segments = file.split("/");
-  for (let index = 1; index <= segments.length; index++) {
-    const entry = await lstat(
-      path.join(root, ...segments.slice(0, index)),
-    ).catch((error: unknown) => {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT")
-        return null;
-      throw error;
-    });
-    if (!entry) return;
-    if (entry.isSymbolicLink())
+async function assertNoSymlink(input: {
+  repoPath: string;
+  commit: string;
+  file: string;
+}): Promise<void> {
+  const segments = input.file.split("/");
+  const prefixes = segments.map((_, index) =>
+    segments.slice(0, index + 1).join("/"),
+  );
+  // Each folder on the way, and the file, as the commit's tree holds them.
+  const listed = await nativeGit(input.repoPath, [
+    "--literal-pathspecs",
+    "ls-tree",
+    "-z",
+    input.commit,
+    "--",
+    ...prefixes,
+  ]);
+  for (const entry of listed.split("\0"))
+    if (entry.startsWith("120000 "))
       throw new SessionArtifactValidationError(
-        `Artifact path follows a symbolic link: ${file}`,
+        `Artifact path follows a symbolic link: ${input.file}`,
       );
-  }
 }
 
 function sourceFiles(value: unknown): Record<string, string> {

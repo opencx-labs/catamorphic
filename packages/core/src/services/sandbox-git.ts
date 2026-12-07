@@ -128,7 +128,8 @@ function installSeedPack(input: { name: string; shallow: string[] }): string {
 
 /**
  * Seed (or re-seed after a base move) the sandbox repository from the
- * session's copy on the control plane (ADR 0344): the agent's HEAD and its
+ * session's checkpoint (ADRs 0344, 0374), read in `repoPath`, a bare
+ * repository on the control plane that borrows the session's objects: the agent's HEAD and its
  * history back to the workspace base, and the working tree as last saved.
  * The base itself is fetched (`fetchBase`, ADR 0353) when the checkout
  * does not hold it yet; what the session added to it arrives as a pack,
@@ -142,7 +143,8 @@ export async function seedSandboxRepository(input: {
   provider: SandboxProvider;
   sandboxId: string;
   projectDir: string;
-  sessionCopyPath: string;
+  /** A repository on this machine that reads the session's objects. */
+  repoPath: string;
   /** The session's checkpoint: its tree is the working tree as saved. */
   checkpoint: string;
   /** The agent's HEAD as saved. */
@@ -208,7 +210,7 @@ async function restoreSessionWork(input: {
   provider: SandboxProvider;
   sandboxId: string;
   projectDir: string;
-  sessionCopyPath: string;
+  repoPath: string;
   checkpoint: string;
   head: string;
   base: string;
@@ -219,14 +221,14 @@ async function restoreSessionWork(input: {
 }): Promise<void> {
   const { holdsBase } = input;
   const tree = (
-    await nativeGit(input.sessionCopyPath, [
+    await nativeGit(input.repoPath, [
       "rev-parse",
       "--verify",
       `${input.checkpoint}^{tree}`,
     ])
   ).trim();
   const pack = await buildSeedPack({
-    repoPath: input.sessionCopyPath,
+    repoPath: input.repoPath,
     head: input.head,
     base: input.base,
     tree,
@@ -278,10 +280,11 @@ async function restoreSessionWork(input: {
  * 0257): all a setup on its own network may see. Uploaded as one shallow
  * pack in parts, so it needs no grant and no gateway: how a host whose
  * sandboxes cannot fetch gets its base (ADR 0353). `repoPath` is any
- * repository on this machine that holds the commit: a session's copy, or
- * one that only borrows the project's origin (a cache fill, ADR 0366). It
- * leaves `refs/work/base` unset, so that seeding still brings the session's
- * saved work once the sandbox is narrow again.
+ * repository on this machine that holds the commit: one that reads a
+ * session's ref (ADR 0374), or one that only borrows the project's origin
+ * (a cache fill, ADR 0366). It leaves `refs/work/base` unset, so that
+ * seeding still brings the session's saved work once the sandbox is narrow
+ * again.
  */
 export async function seedSandboxBase(input: {
   provider: SandboxProvider;
