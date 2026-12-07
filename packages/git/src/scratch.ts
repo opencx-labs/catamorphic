@@ -28,8 +28,10 @@ export async function prepareScratchRoot(input: {
   directory: string;
 }): Promise<void> {
   const directory = path.resolve(input.directory);
-  await fs.mkdir(directory, { recursive: true });
-  for (const name of await fs.readdir(directory))
+  // Nothing is written until an operation needs a folder: a boot that is
+  // refused leaves the data disk as it found it.
+  const left = await fs.readdir(directory).catch((): string[] => []);
+  for (const name of left)
     if (name.startsWith(PREFIX))
       await fs.rm(path.join(directory, name), { recursive: true, force: true });
   root = directory;
