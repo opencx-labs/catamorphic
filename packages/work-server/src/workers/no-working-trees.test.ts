@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Identity } from "@catamorphic/core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { executionSettingsFromEnv } from "../execution-config.js";
 import {
   createWorkServer,
@@ -592,6 +592,77 @@ describe("a chat on a worker is a ref on the control plane (ADR 0374)", () => {
     await settled(sessionId);
     expect(listing()).toEqual(listed);
     await noWorkingTree(scratch, before);
+  }, 300_000);
+
+  it("puts a chat's base back with its checkpoint when it rolls back past a move, and fetches that base next turn", async () => {
+    const warn = vi.spyOn(console, "warn");
+    try {
+      const chat = await sessions().create(identity, projectId, {
+        agentId: `project:${projectId}:reviewer`,
+        workspace: { ref: "refs/pull/43/head" },
+      });
+      const first = (await sessions().get(identity, projectId, chat.id))
+        .workspace?.commit;
+      expect(await say(chat.id, "run git rev-parse HEAD")).toBe(
+        `exit=0\n${first}`,
+      );
+      await settled(chat.id);
+      const moved = await pushPullRequest(
+        { "later.md": "after the turn rolled back to\n" },
+        "Later",
+      );
+      await sessions().requestWorkspace(identity, projectId, chat.id, {
+        ref: "refs/pull/43/head",
+        update: "reset",
+      });
+      expect(await say(chat.id, "run git rev-parse HEAD")).toBe(
+        `exit=0\n${moved}`,
+      );
+      await settled(chat.id);
+      const [turn] = await server.catamorphic.core.db
+        .selectFrom("agent_turns")
+        .select("id")
+        .where("session_id", "=", chat.id)
+        .orderBy("ordinal")
+        .execute();
+      const receipt = await sessions().command(identity, projectId, chat.id, {
+        type: "rollback",
+        commandId: randomUUID(),
+        turnId: turn?.id ?? "",
+      });
+      expect(receipt.status).toBe("accepted");
+      // The base the first turn stood on came back with its checkpoint.
+      expect(
+        (await sessions().get(identity, projectId, chat.id)).workspace,
+      ).toMatchObject({ commit: first });
+      const rolledBackAt = new Date();
+      warn.mockClear();
+      expect(
+        await say(chat.id, "run git rev-parse HEAD && ls later.md 2>&1"),
+      ).toMatch(new RegExp(`^exit=\\d+\\n${first}\\n.*No such file`));
+      await settled(chat.id);
+      // Fetched from the gateway, which serves what the chat's ref
+      // reaches: never refused and uploaded instead.
+      expect(
+        warn.mock.calls.filter((call) =>
+          String(call[0]).includes("uploading it instead"),
+        ),
+      ).toEqual([]);
+      expect(
+        (
+          await server.catamorphic.core.db
+            .selectFrom("workspace_checkouts")
+            .select(["commit_sha", "created_at"])
+            .where("session_id", "=", chat.id)
+            .execute()
+        )
+          .filter((row) => new Date(row.created_at) >= rolledBackAt)
+          .map((row) => row.commit_sha),
+      ).toEqual([first]);
+      await sessions().close(identity, projectId, chat.id);
+    } finally {
+      warn.mockRestore();
+    }
   }, 300_000);
 
   it("forgets a closed chat's ref and leaves nothing of it behind", async () => {

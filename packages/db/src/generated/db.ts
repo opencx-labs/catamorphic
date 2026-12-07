@@ -279,6 +279,7 @@ export interface AgentTurns {
   started_at: Timestamp | null;
   status: Generated<string>;
   updated_at: Generated<Timestamp>;
+  workspace_before: Json | null;
 }
 
 export interface Apps {
