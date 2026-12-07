@@ -167,7 +167,11 @@ export {
 } from "@catamorphic/core";
 export type { DB } from "@catamorphic/db";
 export { createDatabase, migrateToLatest } from "@catamorphic/db";
-export type { ProjectPathResolver } from "@catamorphic/git";
+export type {
+  ObjectStore,
+  OriginCompactionReport,
+  ProjectPathResolver,
+} from "@catamorphic/git";
 export {
   assertNativeGit,
   FsBackend,

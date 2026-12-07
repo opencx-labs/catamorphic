@@ -765,6 +765,7 @@
         "@catamorphic/microsandbox": "workspace:*",
         "@catamorphic/otel": "workspace:*",
         "@catamorphic/registry": "workspace:*",
+        "@catamorphic/s3": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
         "@catamorphic/server-sdk": "workspace:*",
         "@catamorphic/workflow": "workspace:*",

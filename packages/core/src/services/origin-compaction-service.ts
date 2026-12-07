@@ -148,10 +148,12 @@ export class OriginCompactionService {
           input.log?.(
             `Compacting the origin of project ${projectId} failed: ${error instanceof Error ? error.message : String(error)}`,
           ),
-        onCompacted: (report, { projectId }) =>
-          input.log?.(
-            `Compacted the origin of project ${projectId}: ${report.bytesBefore} to ${report.bytesAfter} bytes`,
-          ),
+        onCompacted: (report, { projectId }) => {
+          if (!report.skipped)
+            input.log?.(
+              `Compacted the origin of project ${projectId}: ${report.bytesBefore} to ${report.bytesAfter} bytes`,
+            );
+        },
       })
         .catch((error: unknown) =>
           input.log?.(

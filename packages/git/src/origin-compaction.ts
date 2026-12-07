@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
 import {
   nativeGit,
@@ -52,6 +52,11 @@ export interface OriginCompactionInput {
 }
 
 export interface OriginCompactionReport {
+  /**
+   * Nothing changed since the last compaction: the same roots, its pack
+   * the only one listed, nothing written since. Nothing was rewritten.
+   */
+  skipped: boolean;
   /** Roots the origin holds, refs and records included. */
   roots: number;
   /** Roots named that the origin does not hold. */
@@ -123,7 +128,8 @@ export async function compactObjectOrigin(
   const { cache, store, bytes, basePath } = input;
   const clock = input.now ?? Date.now;
   const started = clock();
-  const keepAfter = started - (input.graceMs ?? COMPACTION_GRACE_MS);
+  const graceMs = input.graceMs ?? COMPACTION_GRACE_MS;
+  const keepAfter = started - graceMs;
   const retireAfterMs = input.retireAfterMs ?? RETIRED_PACK_DELAY_MS;
   const bytesBefore = await storedBytes({
     store,
@@ -176,6 +182,43 @@ export async function compactObjectOrigin(
       named.add(sha);
   for (const sha of await rootsOf(input))
     if (OBJECT_ID.test(sha)) named.add(sha);
+  const rootsDigest = createHash("sha256")
+    .update([...named].sort().join("\n"))
+    .digest("hex");
+
+  // Nothing to do when the last compaction's pack is all that is listed,
+  // its roots are these, and nothing was written since that was not
+  // already old then: rewriting it would only make every replica refill.
+  const last = listed.length === 1 ? listed[0]?.manifest : undefined;
+  if (
+    last?.compacted &&
+    last.rootsDigest === rootsDigest &&
+    last.startedAt !== undefined &&
+    ![...objectEntries, ...markEntries].some(
+      (entry) => entry.modified.getTime() > (last.startedAt ?? 0) - graceMs,
+    )
+  ) {
+    const packsRemoved = await removeRetiredPacks({
+      cache,
+      store,
+      bytes,
+      basePath,
+      before: clock() - retireAfterMs,
+    });
+    return {
+      skipped: true,
+      roots: named.size,
+      absentRoots: 0,
+      reachable: 0,
+      packBytes: 0,
+      packsRetired: 0,
+      packsRemoved,
+      objectsRemoved: 0,
+      marksRemoved: 0,
+      bytesBefore,
+      bytesAfter: await storedBytes({ store, bytes, prefix: `${basePath}/` }),
+    };
+  }
 
   await cache.refreshPacks();
   const present: string[] = [];
@@ -239,6 +282,7 @@ export async function compactObjectOrigin(
       lines: lines(),
       shallow: () => [...live],
       now: started,
+      rootsDigest,
     });
   }
 
@@ -286,6 +330,7 @@ export async function compactObjectOrigin(
     before: clock() - retireAfterMs,
   });
   return {
+    skipped: false,
     roots: present.length,
     absentRoots: named.size - present.length,
     reachable,
@@ -471,6 +516,7 @@ export async function compactRepositoryOrigin(
     await updates((await retained()).map((ref) => `delete ${ref}`));
   }
   return {
+    skipped: false,
     roots: present.length,
     absentRoots: named.length - present.length,
     reachable: 0,

@@ -350,6 +350,36 @@ describe("compacting an object-store origin", () => {
       });
   });
 
+  it("rewrites nothing when nothing changed, and runs again once a chat closes", async () => {
+    const { store, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: { "chat.md": "a chat\n" },
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/c",
+    });
+    skew += 2 * DAY;
+    expect((await compact(backend)).skipped).toBe(false);
+    const epoch = await store.get(`${TENANT}/${PROJECT}/epoch`);
+    skew += 2 * DAY;
+
+    const quiet = await compact(backend);
+
+    expect(quiet.skipped).toBe(true);
+    expect((await store.get(`${TENANT}/${PROJECT}/epoch`))?.etag).toBe(
+      epoch?.etag,
+    );
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
+    expect((await compact(backend)).skipped).toBe(false);
+    expect(await holds(replica({ store }), chat)).toBe(false);
+    await readsWhole(replica({ store }), main);
+  });
+
   it("keeps a save in flight, whose ref moves after the compaction", async () => {
     const { store, backend, repo, main } = await project();
     skew += 2 * DAY;

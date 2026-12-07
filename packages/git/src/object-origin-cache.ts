@@ -84,6 +84,10 @@ export interface PackManifest {
    * retire it whatever its age.
    */
   compacted?: true;
+  /** For a compaction's pack: a digest of the roots it kept, sorted. */
+  rootsDigest?: string;
+  /** For a compaction's pack: when that compaction began. */
+  startedAt?: number;
 }
 
 export function parseManifest(data: Uint8Array): PackManifest {
@@ -96,6 +100,8 @@ export function parseManifest(data: Uint8Array): PackManifest {
   const tip = "tip" in value ? value.tip : undefined;
   const shallow = "shallow" in value ? value.shallow : undefined;
   const compacted = "compacted" in value && value.compacted === true;
+  const rootsDigest = "rootsDigest" in value ? value.rootsDigest : undefined;
+  const startedAt = "startedAt" in value ? value.startedAt : undefined;
   if (
     typeof parts !== "number" ||
     !Number.isSafeInteger(parts) ||
@@ -122,6 +128,10 @@ export function parseManifest(data: Uint8Array): PackManifest {
         }
       : {}),
     ...(compacted ? { compacted: true } : {}),
+    ...(typeof rootsDigest === "string" ? { rootsDigest } : {}),
+    ...(typeof startedAt === "number" && Number.isFinite(startedAt)
+      ? { startedAt }
+      : {}),
   };
 }
 
@@ -899,6 +909,7 @@ export class ObjectOriginCache {
     /** The commits in it where history ends, asked once it is written. */
     shallow: () => readonly string[];
     now: number;
+    rootsDigest: string;
   }): Promise<{ id: string; bytes: number }> {
     const directory = await this.ensure();
     const scratch = await fs.mkdtemp(path.join(directory, "outgoing-"));
@@ -917,6 +928,8 @@ export class ObjectOriginCache {
           bases: [],
           ...(shallow.length > 0 ? { shallow: [...shallow] } : {}),
           compacted: true,
+          rootsDigest: input.rootsDigest,
+          startedAt: input.now,
         },
       });
     } finally {
