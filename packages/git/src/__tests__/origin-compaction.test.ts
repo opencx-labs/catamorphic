@@ -1048,6 +1048,68 @@ describe("compacting an origin on this machine's disk", () => {
     ).toEqual([]);
   });
 
+  it("waits for a save from its receive to its ref, which an old object may depend on", async () => {
+    const { backend, repo, main } = await fsProject();
+    const old = await repo.commit({
+      files: { "old.md": "old\n" },
+      message: "Old",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: old,
+      ref: "refs/sessions/old",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/old" }));
+    skew += 2 * DAY;
+    let compaction: Promise<unknown> = Promise.resolve();
+    await origin(backend, async (o) => {
+      // The origin holds it already: Git fetches nothing and makes
+      // nothing new, so only the ref below makes it reachable.
+      await o.receive({ repoPath: repo.work, commit: old });
+      compaction = compact(backend);
+      // Time to finish, were it not waiting for this save.
+      await Promise.race([
+        compaction,
+        new Promise((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+      await o.updateRef({ ref: "refs/sessions/again", sha: old });
+    });
+    await compaction;
+
+    await readsWhole(backend, old);
+  });
+
+  it("rewrites nothing when nothing changed since it last ran", async () => {
+    const { backend, main } = await fsProject();
+    expect((await compact(backend)).skipped).toBe(false);
+    const packs = path.join(
+      temp,
+      "origins",
+      TENANT,
+      `${PROJECT}.git`,
+      "objects",
+      "pack",
+    );
+    const times = async () =>
+      Promise.all(
+        (await fs.readdir(packs)).map(
+          async (name) =>
+            `${name} ${(await fs.stat(path.join(packs, name))).mtimeMs}`,
+        ),
+      );
+    const before = await times();
+
+    expect((await compact(backend)).skipped).toBe(true);
+    expect(await times()).toEqual(before);
+    // A ref that moved is a change.
+    await origin(backend, (o) =>
+      o.updateRef({ ref: "refs/sessions/new", sha: main }),
+    );
+    expect((await compact(backend)).skipped).toBe(false);
+  });
+
   it("keeps where an arriving history ends, before its ref moves", async () => {
     const { backend, repo, main } = await fsProject();
     await repo.commit({ files: { "a.md": "one\n" }, message: "One", on: main });

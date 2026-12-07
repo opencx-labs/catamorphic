@@ -76,6 +76,70 @@ async function withRefLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Saves and compactions of one origin on this machine, in this process
+ * (ADR 0376). A save holds it shared from its `receive` until its
+ * `withOrigin` ends, which covers the ref it moves after: Git fetches
+ * nothing for an object the origin already holds, so an object nothing
+ * reached until that ref moves is safe only if no compaction runs in
+ * between. A compaction holds it alone, one phase at a time, and waits for
+ * the saves under way; a save waits for a phase under way. Reads take
+ * nothing. A host on one process (the desktop, a server on PGlite) is the
+ * only one that writes its origins on disk.
+ */
+class OriginLock {
+  private shared = 0;
+  private active: Promise<void> | null = null;
+  private turn: Promise<unknown> = Promise.resolve();
+  private drained: Array<() => void> = [];
+
+  async acquireShared(): Promise<() => void> {
+    while (this.active) await this.active;
+    this.shared++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.shared--;
+      if (this.shared === 0) for (const wake of this.drained.splice(0)) wake();
+    };
+  }
+
+  /** Run `work` alone, after the saves under way. */
+  exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.turn.then(async () => {
+      // A save that began while this waited goes first; one that comes
+      // once this runs waits.
+      while (this.shared > 0)
+        await new Promise<void>((resolve) => this.drained.push(resolve));
+      let done = () => {};
+      this.active = new Promise<void>((resolve) => {
+        done = resolve;
+      });
+      try {
+        return await work();
+      } finally {
+        this.active = null;
+        done();
+      }
+    });
+    this.turn = run.catch(() => {});
+    return run;
+  }
+}
+
+const originLocks = new Map<string, OriginLock>();
+
+function originLock(gitdir: string): OriginLock {
+  const key = path.resolve(gitdir);
+  let lock = originLocks.get(key);
+  if (!lock) {
+    lock = new OriginLock();
+    originLocks.set(key, lock);
+  }
+  return lock;
+}
+
 export class FsRemoteBackend implements RemoteBackend {
   constructor(private readonly basePath: string) {}
 
@@ -126,8 +190,19 @@ export class FsRemoteBackend implements RemoteBackend {
     const barePath = this.resolveBarePath(tenantId, projectId);
     // An origin made before Work marked its repositories is marked now.
     await markManagedRepository(barePath);
-    const origin = new FsOriginRepo(barePath);
-    return fn(origin);
+    let held: Promise<() => void> | undefined;
+    const origin = new FsOriginRepo(barePath, {
+      // A save holds the origin from its receive until this ends.
+      writing: async () => {
+        held ??= originLock(barePath).acquireShared();
+        await held;
+      },
+    });
+    try {
+      return await fn(origin);
+    } finally {
+      if (held) (await held)();
+    }
   }
 
   /**
@@ -153,9 +228,16 @@ export class FsRemoteBackend implements RemoteBackend {
       async () => {
         await markManagedRepository(gitdir);
         try {
-          return await withBoundaryFile(path.join(gitdir, "shallow"), () =>
-            compactRepositoryOrigin({ ...rest, gitdir }),
-          );
+          return await compactRepositoryOrigin({
+            ...rest,
+            gitdir,
+            // Each phase runs alone, after the saves under way; Git
+            // rewrites the boundary file as it prunes.
+            phase: (work) =>
+              originLock(gitdir).exclusive(() =>
+                withBoundaryFile(path.join(gitdir, "shallow"), work),
+              ),
+          });
         } finally {
           closeObjectReaders(gitdir);
         }
@@ -171,7 +253,13 @@ export class FsRemoteBackend implements RemoteBackend {
  * maintain a local bare mirror.
  */
 export class FsOriginRepo implements OriginRepo {
-  constructor(readonly gitdir: string) {}
+  constructor(
+    readonly gitdir: string,
+    private readonly hooks?: {
+      /** Called before a save writes into the origin. */
+      writing?: () => Promise<void>;
+    },
+  ) {}
 
   /**
    * The id a ref names now, or null when there is no such ref. Asked of the
@@ -425,6 +513,7 @@ export class FsOriginRepo implements OriginRepo {
    * its parents, stops being one ({@link cureBoundaries}).
    */
   async receive(input: { repoPath: string; commit: string }): Promise<void> {
+    await this.hooks?.writing?.();
     assertObjectId(input.commit);
     assertNotOption(input.repoPath);
     await withSpan(

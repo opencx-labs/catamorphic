@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
 import {
   nativeGit,
@@ -503,8 +505,17 @@ const RETAINED_REF_PREFIX = "refs/work/retained/";
  * go from packs with the repack and loose ones with `git prune`.
  */
 export async function compactRepositoryOrigin(
-  input: OriginCompactionInput & { gitdir: string },
+  input: OriginCompactionInput & {
+    gitdir: string;
+    /**
+     * Run one phase (a repack, a prune) with no save under way. Each phase
+     * reads the refs again as it starts.
+     */
+    phase?: <T>(work: () => Promise<T>) => Promise<T>;
+  },
 ): Promise<OriginCompactionReport> {
+  const phase =
+    input.phase ?? (<T>(work: () => Promise<T>): Promise<T> => work());
   const { gitdir } = input;
   const clock = input.now ?? Date.now;
   const expire = Math.floor(
@@ -530,6 +541,39 @@ export async function compactRepositoryOrigin(
       const [sha, type] = line.split(" ");
       if (sha && type && type !== "missing") present.push(sha);
     }
+  // Nothing to do when the refs and roots are the last run's, nothing
+  // arrived loose, and one pack holds everything: a repack would write the
+  // same pack again.
+  const digest = createHash("sha256")
+    .update(
+      (
+        await nativeGit(gitdir, [
+          "for-each-ref",
+          "--format=%(objectname) %(refname)",
+        ])
+      )
+        .split("\n")
+        .filter((line) => line && !line.includes(` ${RETAINED_REF_PREFIX}`))
+        .sort()
+        .join("\n"),
+    )
+    .update("\0")
+    .update([...present].sort().join("\n"))
+    .digest("hex");
+  const record = path.join(gitdir, "work-compacted");
+  {
+    const counted = await nativeGit(gitdir, ["count-objects", "-v"]);
+    const field = (key: string) =>
+      Number(new RegExp(`^${key}: (\\d+)$`, "m").exec(counted)?.[1] ?? -1);
+    const last = (await fs.readFile(record, "utf8").catch(() => "")).trim();
+    if (field("count") === 0 && field("packs") === 1 && last === digest)
+      return {
+        ...nothingCompacted(),
+        roots: present.length,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+      };
+  }
   const retained = async () =>
     (
       await nativeGit(gitdir, [
@@ -553,21 +597,23 @@ export async function compactRepositoryOrigin(
       present.map((sha) => `update ${RETAINED_REF_PREFIX}${sha} ${sha}`),
     );
     input.signal?.throwIfAborted();
-    await nativeGit(
-      gitdir,
-      [
-        "-c",
-        "repack.writeBitmaps=false",
-        "-c",
-        "gc.auto=0",
-        "repack",
-        "-q",
-        "-d",
-        "--cruft",
-        `--cruft-expiration=@${expire}`,
-      ],
-      undefined,
-      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    await phase(() =>
+      nativeGit(
+        gitdir,
+        [
+          "-c",
+          "repack.writeBitmaps=false",
+          "-c",
+          "gc.auto=0",
+          "repack",
+          "-q",
+          "-d",
+          "--cruft",
+          `--cruft-expiration=@${expire}`,
+        ],
+        undefined,
+        { timeoutMs: TRANSFER_TIMEOUT_MS },
+      ),
     );
     // A small save arrives as loose objects, which a repack leaves where
     // they are: Git's own prune removes those nothing reaches, past the
@@ -575,9 +621,12 @@ export async function compactRepositoryOrigin(
     // commit's history ends (its `shallow` line) only with the commit,
     // so a save in flight keeps both.
     input.signal?.throwIfAborted();
-    await nativeGit(gitdir, ["prune", `--expire=@${expire}`], undefined, {
-      timeoutMs: TRANSFER_TIMEOUT_MS,
-    });
+    await phase(() =>
+      nativeGit(gitdir, ["prune", `--expire=@${expire}`], undefined, {
+        timeoutMs: TRANSFER_TIMEOUT_MS,
+      }),
+    );
+    await fs.writeFile(record, `${digest}\n`);
   } finally {
     // Every one goes, a stopped run's included: they are roots only while
     // Git repacks.
