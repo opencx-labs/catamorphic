@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DB } from "@catamorphic/db";
-import { type ObjectStore, PreconditionFailedError } from "@catamorphic/git";
+import {
+  type ObjectStore,
+  PreconditionFailedError,
+  type StoredEntry,
+} from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { type Kysely, sql } from "kysely";
 
@@ -86,6 +90,25 @@ export class PostgresObjectStore implements ObjectStore {
         .orderBy("key")
         .execute()
     ).map((row) => row.key);
+  }
+
+  async entries(prefix: string): Promise<StoredEntry[]> {
+    return (
+      await this.db
+        .selectFrom("stored_objects")
+        .select([
+          "key",
+          "updated_at",
+          sql<number>`octet_length(data)`.as("bytes"),
+        ])
+        .where(sql<boolean>`starts_with(key, ${prefix})`)
+        .orderBy("key")
+        .execute()
+    ).map((row) => ({
+      key: row.key,
+      bytes: Number(row.bytes),
+      modified: new Date(row.updated_at),
+    }));
   }
 
   async delete(key: string, opts?: { ifMatch?: string }): Promise<void> {

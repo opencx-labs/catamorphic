@@ -52,6 +52,7 @@ import {
   machineEventProjects,
   machineProjectEvent,
   ObjectRemoteBackend,
+  type ObjectStore,
   PostgresObjectStore,
   PROJECT_TRIGGER_KINDS,
   ProjectManager,
@@ -109,6 +110,7 @@ import type {
   PersonFacts,
 } from "./machines/contract.js";
 import { WorkMachines, workMachineWorld } from "./machines/work-machines.js";
+import { originBytesStore, registerOriginSetup } from "./origin-storage.js";
 import { registerConnectionSetup } from "./setup/connections.js";
 import { registerGithubAppSetup } from "./setup/github-app.js";
 import {
@@ -240,6 +242,16 @@ export interface WorkServerHooks {
    * size at a time. With no store, every machine fills its own.
    */
   cacheStore?: CacheStore;
+  /**
+   * Where projects' Git bytes go on a server with network Postgres (ADR
+   * 0376): single objects and the parts of packs, which are most of an
+   * origin's size. Refs, pack descriptions and the records of where
+   * histories end stay in Postgres, which compares and swaps them. It
+   * overrides `config.originBucket`. With neither, Postgres keeps the
+   * bytes too. Bytes written before it was set are read from Postgres
+   * until the operator moves them (`POST /_work/operator/origins/move-bytes`).
+   */
+  originBytes?: ObjectStore;
   /** Mount additional host routes on the public application. */
   routes?: (args: {
     app: FastifyInstance;
@@ -479,6 +491,19 @@ async function createWorkServerInner(
   await migrateToLatest({ db: ownDb });
   const objectStore = config.databaseUrl
     ? new PostgresObjectStore(ownDb)
+    : undefined;
+  const originBytes = await originBytesStore({ config, hooks, objectStore });
+  // Every replica's origins: refs and records in Postgres, Git's bytes in
+  // the bucket when one is set (ADR 0376).
+  const origins = objectStore
+    ? new ObjectRemoteBackend({
+        store: objectStore,
+        ...(originBytes ? { bytes: originBytes } : {}),
+        keyPrefix: "origins/",
+        // Large histories are stored as packs; this replica reads
+        // them here, beside the copies that borrow from them.
+        cachePath: path.join(data, "projects", ".origins"),
+      })
     : undefined;
   // The credential vault key is its own secret (ADR 0162): never derived
   // from the sign-in secret, and supplied by a key service through a hook
@@ -736,17 +761,11 @@ async function createWorkServerInner(
     },
     clientExecution: true,
     database: databaseConfig,
-    storage: objectStore
+    storage: origins
       ? {
           projectManager: new ProjectManager(
             new FsBackend(path.join(data, "projects")),
-            new ObjectRemoteBackend({
-              store: objectStore,
-              keyPrefix: "origins/",
-              // Large histories are stored as packs; this replica reads
-              // them here, beside the copies that borrow from them.
-              cachePath: path.join(data, "projects", ".origins"),
-            }),
+            origins,
           ),
         }
       : {
@@ -880,6 +899,10 @@ async function createWorkServerInner(
   });
   disposers.push(() => worker.stop());
   const core = catamorphic.core;
+  // Each project's origin keeps only what something still reaches (ADR
+  // 0376): every replica looks, and one compacts each origin a day.
+  const stopCompaction = core.originCompaction.start({ log });
+  disposers.push(async () => stopCompaction());
   workerConnected = () => core.wakeups.notify("agent");
   workRetired = () => core.wakeups.notify("agent");
   roomFreed = () => core.wakeups.notify("capacity");
@@ -1526,6 +1549,19 @@ async function createWorkServerInner(
     app: operatorApp,
     operatorSecret,
     ...machineManagement,
+  });
+  registerOriginSetup({
+    app: operatorApp,
+    operatorSecret,
+    compaction: () => core.originCompaction,
+    projects: async ({ projectId }) => {
+      let query = core.db
+        .selectFrom("projects")
+        .select(["id as projectId", "tenant_id as tenantId"]);
+      if (projectId) query = query.where("id", "=", projectId);
+      return query.execute();
+    },
+    origins,
   });
   registerConnectionSetup({
     app: operatorApp,

@@ -519,15 +519,19 @@ fresh one with an empty disk at any time.
    never its history (ADR 0371), so size the disk for the files of one
    commit of the largest repository plus its chats' files; a snapshot is
    downloaded again, from Postgres, the first time an empty replica needs
-   it for a chat; the project's program (`.work/`) is read without it. Postgres holds the same: budget one commit's files per attached
-   repository, plus what changes with each merge to its default branch. A
-   project attached before this version still holds its whole history
-   until the repository is attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow
+   it for a chat; the project's program (`.work/`) is read without it. Postgres (or the
+   [origin bucket](#origin-storage)) holds the same: budget one commit's
+   files per attached repository, plus what changes with each merge to its
+   default branch and what open chats wrote. What no ref, chat or record
+   still reaches is removed once a day (ADR 0376). A project attached
+   before ADR 0371 still holds its whole history until the repository is
+   attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow
    from the cache beside them. Never
    share one data directory between two running replicas: a replica removes
    the sandboxes it finds there when it starts.
 2. Supply the deployment's `DATABASE_URL`, `WORK_SECRET`, `WORK_VAULT_KEY`,
-   `WORK_OPERATOR_SECRET`, `WORK_PUBLIC_URL`, sign-in configuration
+   `WORK_OPERATOR_SECRET`, `WORK_PUBLIC_URL`, the origin bucket's
+   `WORK_ORIGIN_BUCKET*` variables when it has one, sign-in configuration
    (`WORK_AUTH_CONFIG`), and gateway configuration (`WORK_GATEWAY_CONFIG`)
    through the secret mechanism. Boot refuses a Postgres deployment without
    `WORK_OPERATOR_SECRET`, since every replica must answer the same operator
@@ -604,10 +608,41 @@ lost replica's. A disabled single server keeps running, answers 503 on
 again. A disabled worker keeps its sessions: they do not silently move to a
 different machine.
 
+## Origin storage
+
+A project's origin is its refs and its Git objects. On network Postgres both
+live in Postgres unless the deployment names a bucket for the objects
+(ADR 0376):
+
+- `WORK_ORIGIN_BUCKET`, `WORK_ORIGIN_BUCKET_ACCESS_KEY_ID` and
+  `WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY`, with
+  `WORK_ORIGIN_BUCKET_ENDPOINT` for anything but AWS S3
+  (`https://<account>.r2.cloudflarestorage.com` for R2),
+  `WORK_ORIGIN_BUCKET_REGION` (default `auto`) and
+  `WORK_ORIGIN_BUCKET_PATH_STYLE=on` for MinIO. Single objects and pack
+  parts go to the bucket under `origins/`; refs, pack descriptions and
+  history records stay in Postgres, which compares and swaps them. Boot
+  writes, reads and removes one object there and refuses to start when the
+  bucket refuses. An embedding host passes `hooks.originBytes` instead.
+- Every replica must have the same bucket settings. To start using a bucket
+  on a running deployment: stop every replica, set the variables on all of
+  them, start them, then move what Postgres already holds with
+  `POST /_work/operator/origins/move-bytes` (body `{}` for every project, or
+  `{ "projectId": "…" }` for one). It copies, then removes, and is safe to
+  repeat; until it has run, objects Postgres still holds are read from
+  there.
+- Each origin is compacted once a day by one replica: what no ref, open (or
+  recently closed) chat, deployment, run, enablement or other record reaches
+  and that is older than a day is removed, and a replica with an empty disk
+  installs one pack. `POST /_work/operator/origins/compact` with
+  `{ "projectId": "…" }` compacts one now and answers its sizes before and
+  after.
+
 ## Shared state and recovery
 
 Network Postgres holds core state, Better Auth in its own schema, worker leases,
-permission requests, runner jobs, project origin objects, members' program
+permission requests, runner jobs, project origin refs and (without an
+[origin bucket](#origin-storage)) objects, members' program
 drafts (refs in each project's origin, ADR 0191), deployment/app bundles,
 and encrypted vault records. A member's draft is the same on every replica,
 so any replica answers any `program_*` call, and replacing a replica loses

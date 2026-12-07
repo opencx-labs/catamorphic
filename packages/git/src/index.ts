@@ -60,8 +60,14 @@ export {
   type ObjectRemoteBackendOpts,
   probeConditionalWrites,
 } from "./object-remote-backend.js";
-export type { ObjectStore } from "./object-store.js";
+export type { ObjectStore, StoredEntry } from "./object-store.js";
 export { PreconditionFailedError } from "./object-store.js";
+export {
+  COMPACTION_GRACE_MS,
+  type OriginCompactionInput,
+  type OriginCompactionReport,
+  RETIRED_PACK_DELAY_MS,
+} from "./origin-compaction.js";
 export {
   DraftBusyError,
   type DraftChange,

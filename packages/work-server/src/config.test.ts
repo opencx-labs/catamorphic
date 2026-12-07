@@ -94,3 +94,40 @@ it("reads how long waiting work waits for its machine, and no machine classes, c
     expect.arrayContaining(["machines", "hetznerToken", "workerImage"]),
   );
 });
+
+it("reads the bucket for origins' Git bytes, on network Postgres only (ADR 0376)", () => {
+  const env = {
+    WORK_DATA_DIR: dir,
+    DATABASE_URL: "postgres://work@db/work",
+  };
+  expect(workServerConfigFromEnv(env).originBucket).toBeUndefined();
+  const bucket = {
+    ...env,
+    WORK_ORIGIN_BUCKET: "work-origins",
+    WORK_ORIGIN_BUCKET_ENDPOINT: "https://account.r2.cloudflarestorage.com",
+    WORK_ORIGIN_BUCKET_ACCESS_KEY_ID: "key",
+    WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY: "secret",
+  };
+  expect(workServerConfigFromEnv(bucket).originBucket).toEqual({
+    bucket: "work-origins",
+    endpoint: "https://account.r2.cloudflarestorage.com",
+    accessKeyId: "key",
+    secretAccessKey: "secret",
+  });
+  expect(
+    workServerConfigFromEnv({ ...bucket, WORK_ORIGIN_BUCKET_PATH_STYLE: "on" })
+      .originBucket?.forcePathStyle,
+  ).toBe(true);
+  expect(() =>
+    workServerConfigFromEnv({ ...bucket, DATABASE_URL: undefined }),
+  ).toThrow("needs DATABASE_URL");
+  expect(() =>
+    workServerConfigFromEnv({
+      ...bucket,
+      WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY: undefined,
+    }),
+  ).toThrow("WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY");
+  expect(() =>
+    workServerConfigFromEnv({ ...env, WORK_ORIGIN_BUCKET_REGION: "auto" }),
+  ).toThrow("without WORK_ORIGIN_BUCKET");
+});

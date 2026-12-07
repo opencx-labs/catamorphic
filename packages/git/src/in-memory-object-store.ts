@@ -1,15 +1,25 @@
 import { createHash } from "node:crypto";
-import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
+import {
+  type ObjectStore,
+  PreconditionFailedError,
+  type StoredEntry,
+} from "./object-store.js";
 
 /**
  * In-memory `ObjectStore` mirroring S3 conditional-write semantics. Intended
- * for unit tests (both catamorphic's and host apps').
+ * for unit tests (both catamorphic's and host apps'). `now` sets the time
+ * a write is recorded at, so a test can age what it wrote.
  */
 export class InMemoryObjectStore implements ObjectStore {
   private readonly objects = new Map<
     string,
-    { data: Uint8Array; etag: string }
+    { data: Uint8Array; etag: string; modified: number }
   >();
+  private readonly now: () => number;
+
+  constructor(opts?: { now?: () => number }) {
+    this.now = opts?.now ?? Date.now;
+  }
 
   async get(key: string): Promise<{ data: Uint8Array; etag: string } | null> {
     const entry = this.objects.get(key);
@@ -36,11 +46,21 @@ export class InMemoryObjectStore implements ObjectStore {
       }
     }
     const etag = `"${createHash("md5").update(data).digest("hex")}"`;
-    this.objects.set(key, { data: data.slice(), etag });
+    this.objects.set(key, { data: data.slice(), etag, modified: this.now() });
   }
 
   async list(prefix: string): Promise<string[]> {
     return [...this.objects.keys()].filter((key) => key.startsWith(prefix));
+  }
+
+  async entries(prefix: string): Promise<StoredEntry[]> {
+    return [...this.objects.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([key, entry]) => ({
+        key,
+        bytes: entry.data.byteLength,
+        modified: new Date(entry.modified),
+      }));
   }
 
   async delete(key: string, opts?: { ifMatch?: string }): Promise<void> {

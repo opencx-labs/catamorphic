@@ -60,6 +60,14 @@ export interface WorkServerConfig {
   /** Network Postgres. Absent means PGlite under `dataDir`. */
   databaseUrl?: string;
   /**
+   * An S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) for projects'
+   * Git bytes, on a server with `databaseUrl` (ADR 0376): single objects
+   * and pack parts go there, refs and records stay in Postgres. Absent
+   * means Postgres keeps both. From `WORK_ORIGIN_BUCKET` and the
+   * `WORK_ORIGIN_BUCKET_*` variables.
+   */
+  originBucket?: OriginBucketConfig;
+  /**
    * Addresses of the load balancers and proxies in front of the server, as
    * IPs or CIDR ranges, from `WORK_TRUSTED_PROXIES=10.0.0.0/8,fd00::/8`. The
    * client address is the nearest `x-forwarded-for` entry that is not a
@@ -122,6 +130,63 @@ export interface WorkServerConfig {
   machineWaitMinutes?: number;
 }
 
+export interface OriginBucketConfig {
+  bucket: string;
+  /** Omit for AWS S3; `https://<account>.r2.cloudflarestorage.com` for R2. */
+  endpoint?: string;
+  /** `auto` when left out, as R2 documents. */
+  region?: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  /** Path-style URLs, which MinIO and most self-hosted stores need. */
+  forcePathStyle?: boolean;
+}
+
+/**
+ * The bucket for origins' Git bytes (ADR 0376), from `WORK_ORIGIN_BUCKET`
+ * with `WORK_ORIGIN_BUCKET_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID`,
+ * `_SECRET_ACCESS_KEY` and `_PATH_STYLE=on`.
+ */
+function originBucketFromEnv(
+  env: Record<string, string | undefined>,
+): Pick<WorkServerConfig, "originBucket"> {
+  const bucket = env.WORK_ORIGIN_BUCKET?.trim();
+  if (!bucket) {
+    const stray = Object.keys(env).find(
+      (name) => name.startsWith("WORK_ORIGIN_BUCKET_") && env[name],
+    );
+    if (stray) throw new Error(`${stray} is set without WORK_ORIGIN_BUCKET`);
+    return {};
+  }
+  if (!env.DATABASE_URL)
+    throw new Error(
+      "WORK_ORIGIN_BUCKET needs DATABASE_URL: a server on PGlite keeps its origins on its own disk",
+    );
+  const accessKeyId = env.WORK_ORIGIN_BUCKET_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY?.trim();
+  if (!accessKeyId || !secretAccessKey)
+    throw new Error(
+      "WORK_ORIGIN_BUCKET needs WORK_ORIGIN_BUCKET_ACCESS_KEY_ID and WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY",
+    );
+  const endpoint = env.WORK_ORIGIN_BUCKET_ENDPOINT?.trim();
+  const region = env.WORK_ORIGIN_BUCKET_REGION?.trim();
+  const pathStyle = env.WORK_ORIGIN_BUCKET_PATH_STYLE?.trim();
+  return {
+    originBucket: {
+      bucket,
+      ...(endpoint ? { endpoint } : {}),
+      ...(region ? { region } : {}),
+      accessKeyId,
+      secretAccessKey,
+      ...(pathStyle
+        ? {
+            forcePathStyle: onOff("WORK_ORIGIN_BUCKET_PATH_STYLE", pathStyle),
+          }
+        : {}),
+    },
+  };
+}
+
 export function workServerConfigFromEnv(
   env: Record<string, string | undefined>,
 ): WorkServerConfig {
@@ -154,6 +219,7 @@ export function workServerConfigFromEnv(
         }
       : {}),
     ...(env.DATABASE_URL ? { databaseUrl: env.DATABASE_URL } : {}),
+    ...originBucketFromEnv(env),
     ...(env.WORK_TRUSTED_PROXIES
       ? { trustedProxies: proxyEntries(env.WORK_TRUSTED_PROXIES) }
       : {}),

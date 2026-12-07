@@ -520,6 +520,15 @@ export {
   retireNodeWork,
 } from "./services/node-recovery-service.js";
 export {
+  ORIGIN_COMPACTION_INTERVAL_MS,
+  type OriginCompactionConfig,
+  OriginCompactionService,
+} from "./services/origin-compaction-service.js";
+export {
+  CLOSED_CHAT_RETENTION_MS,
+  originRootsInDatabase,
+} from "./services/origin-roots.js";
+export {
   gitignoreLiteral,
   personalExcludeBlock,
 } from "./services/personal-environment-delivery.js";

@@ -77,6 +77,7 @@ function countingStore(): {
         return inner.put(key, data, opts);
       },
       list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
       delete: (key, opts) => {
         if (refused?.(key))
           return Promise.reject(new Error(`The store refused deleting ${key}`));

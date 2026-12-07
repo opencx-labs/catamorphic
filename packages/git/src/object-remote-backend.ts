@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
+import { FallbackObjectStore } from "./fallback-object-store.js";
 import {
   type GitObjectType,
   parseCommit,
@@ -27,6 +28,11 @@ import {
 } from "./native-git.js";
 import { newObjects, ObjectOriginCache } from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
+import {
+  compactObjectOrigin,
+  type OriginCompactionInput,
+  type OriginCompactionReport,
+} from "./origin-compaction.js";
 import { absentObject, mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
@@ -119,7 +125,19 @@ export async function probeConditionalWrites(input: {
 }
 
 export interface ObjectRemoteBackendOpts {
+  /**
+   * Refs, pack descriptions and the records of where histories end: small
+   * keys that need compare-and-swap. Git's own bytes are kept here too
+   * unless `bytes` is given.
+   */
   store: ObjectStore;
+  /**
+   * Where Git's bytes go (ADR 0376): single objects and the parts of
+   * packs, in an S3-compatible bucket, say. A key it lacks is read from
+   * `store` as well, where an origin written before this was set keeps
+   * its bytes until {@link ObjectRemoteBackend.moveBytes} moves them.
+   */
+  bytes?: ObjectStore;
   /**
    * Key prefix so multiple catamorphic environments can share a bucket.
    * Project layout: `<keyPrefix><tenantId>/<projectId>/{repo.json,objects/,refs/}`.
@@ -152,12 +170,18 @@ export interface ObjectRemoteBackendOpts {
  */
 export class ObjectRemoteBackend implements RemoteBackend {
   private readonly store: ObjectStore;
+  /** `store` itself, or the bytes store reading `store` when it lacks a key. */
+  private readonly bytes: ObjectStore;
   private readonly keyPrefix: string;
   private draftCheck: Promise<DraftSupport> | undefined;
   private readonly cachePath: string;
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
+    this.bytes =
+      opts.bytes && opts.bytes !== opts.store
+        ? new FallbackObjectStore({ primary: opts.bytes, previous: opts.store })
+        : opts.store;
     this.keyPrefix = opts.keyPrefix ?? "";
     this.cachePath = opts.cachePath;
   }
@@ -170,6 +194,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
   private cache(tenantId: string, projectId: string): ObjectOriginCache {
     return new ObjectOriginCache({
       store: this.store,
+      bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
       directory: () => this.cacheDirectory(tenantId, projectId),
     });
@@ -200,6 +225,8 @@ export class ObjectRemoteBackend implements RemoteBackend {
   }
 
   async deleteRemote(tenantId: string, projectId: string): Promise<void> {
+    if (this.bytes !== this.store)
+      await this.bytes.deletePrefix(`${this.basePath(tenantId, projectId)}/`);
     await this.store.deletePrefix(`${this.basePath(tenantId, projectId)}/`);
     await this.cache(tenantId, projectId).remove();
   }
@@ -236,13 +263,81 @@ export class ObjectRemoteBackend implements RemoteBackend {
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
   ): Promise<T> {
-    return fn(
-      new ObjectOriginRepo({
-        store: this.store,
-        basePath: this.basePath(tenantId, projectId),
-        cache: this.cache(tenantId, projectId),
-      }),
+    return fn(this.origin(tenantId, projectId));
+  }
+
+  private origin(tenantId: string, projectId: string): ObjectOriginRepo {
+    return new ObjectOriginRepo({
+      store: this.store,
+      bytes: this.bytes,
+      basePath: this.basePath(tenantId, projectId),
+      cache: this.cache(tenantId, projectId),
+    });
+  }
+
+  /**
+   * Remove from the project's origin what no root reaches (ADR 0376):
+   * one pack of everything every ref, every record of `main` and every
+   * commit in `roots` reaches is written, the packs it replaces are taken
+   * off the list and removed after a delay, and single objects and marks
+   * older than the grace period go.
+   */
+  async compact(
+    input: OriginCompactionInput & { tenantId: string; projectId: string },
+  ): Promise<OriginCompactionReport> {
+    const { tenantId, projectId, ...rest } = input;
+    return withSpan(
+      {
+        tracer,
+        name: "git.origin.compact",
+        attributes: {
+          "catamorphic.git.origin": "object-store",
+          "catamorphic.project.id": projectId,
+          "catamorphic.tenant.id": tenantId,
+        },
+      },
+      async (span) => {
+        const report = await compactObjectOrigin({
+          ...rest,
+          origin: this.origin(tenantId, projectId),
+          cache: this.cache(tenantId, projectId),
+          store: this.store,
+          bytes: this.bytes,
+          basePath: this.basePath(tenantId, projectId),
+        });
+        span.setAttribute("catamorphic.git.bytes_before", report.bytesBefore);
+        span.setAttribute("catamorphic.git.bytes_after", report.bytesAfter);
+        return report;
+      },
     );
+  }
+
+  /**
+   * Move the project's Git bytes that are still in `store` to the bytes
+   * store (ADR 0376): each single object and pack part is copied, then,
+   * once all are, removed from `store`. Run again, it finds what is left
+   * and moves that; with no bytes store of its own it moves nothing.
+   */
+  async moveBytes(input: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<{ moved: number; bytes: number }> {
+    const bytes = this.bytes;
+    if (!(bytes instanceof FallbackObjectStore)) return { moved: 0, bytes: 0 };
+    const base = this.basePath(input.tenantId, input.projectId);
+    const left = [
+      ...(await this.store.entries(`${base}/objects/`)),
+      ...(await this.store.entries(`${base}/pack-parts/`)),
+    ];
+    let total = 0;
+    await mapLimit(left, WRITE_CONCURRENCY, async (entry) => {
+      const stored = await this.store.get(entry.key);
+      if (!stored) return;
+      await bytes.primary.put(entry.key, stored.data);
+      total += stored.data.byteLength;
+    });
+    for (const entry of left) await this.store.delete(entry.key);
+    return { moved: left.length, bytes: total };
   }
 }
 
@@ -265,6 +360,8 @@ export class ObjectRemoteBackend implements RemoteBackend {
  */
 export class ObjectOriginRepo implements OriginRepo {
   private readonly store: ObjectStore;
+  /** Where single objects are (ADR 0376); `store` unless set apart. */
+  private readonly bytes: ObjectStore;
   private readonly basePath: string;
   private readonly cache: ObjectOriginCache;
   /** Synthetic identifier — this origin has no on-disk git directory. */
@@ -272,11 +369,13 @@ export class ObjectOriginRepo implements OriginRepo {
 
   constructor(opts: {
     store: ObjectStore;
+    bytes?: ObjectStore;
     basePath: string;
     /** This origin's packs on this machine. */
     cache: ObjectOriginCache;
   }) {
     this.store = opts.store;
+    this.bytes = opts.bytes ?? opts.store;
     this.basePath = opts.basePath;
     this.gitdir = `objectstore://${opts.basePath}`;
     this.cache = opts.cache;
@@ -454,7 +553,7 @@ export class ObjectOriginRepo implements OriginRepo {
 
   async hasObject(sha: string): Promise<boolean> {
     if (await this.cache.has(sha)) return true;
-    if (await this.store.has(this.objectKey(sha))) return true;
+    if (await this.bytes.has(this.objectKey(sha))) return true;
     // Not a single object: it may be in a pack this machine lacks, or in
     // one another reader brought while this one looked. Whoever brought
     // it, the cache is asked again.
@@ -473,7 +572,7 @@ export class ObjectOriginRepo implements OriginRepo {
     // A packed object's size is asked before it is read.
     const held = await this.cache.read(sha, maxBytes);
     if (held) return { type: held.type, data: held.data };
-    const entry = await this.store.get(this.objectKey(sha));
+    const entry = await this.bytes.get(this.objectKey(sha));
     if (entry) {
       // A single object arrives whole: the store names no size first.
       if (entry.data.byteLength > maxBytes + 64)
@@ -494,12 +593,11 @@ export class ObjectOriginRepo implements OriginRepo {
     data: Uint8Array;
   }): Promise<string> {
     const { wrapped, sha } = wrapObject(opts);
-    // Objects are immutable and content-addressed; skip the PUT when the
-    // object is already stored, otherwise write unconditionally (an
-    // overwrite is byte-identical by construction).
-    if (!(await this.store.has(this.objectKey(sha)))) {
-      await this.store.put(this.objectKey(sha), wrapped);
-    }
+    // Written even when stored already (an overwrite is byte-identical by
+    // construction): the write makes it new, so a compaction that found
+    // nothing reaching it keeps it for its grace period, until the ref
+    // this write is for moves (ADR 0376).
+    await this.bytes.put(this.objectKey(sha), wrapped);
     return sha;
   }
 
@@ -526,6 +624,10 @@ export class ObjectOriginRepo implements OriginRepo {
         attributes: { "catamorphic.git.origin": "object-store" },
       },
       async (span) => {
+        // What this save takes the origin to hold is asked of the cache: a
+        // cache made before a compaction may hold what the store no
+        // longer does (ADR 0376).
+        await this.cache.renew();
         const held = async (sha: string | null) =>
           sha !== null &&
           (await nativeGit(input.repoPath, [
@@ -839,7 +941,7 @@ export class ObjectOriginRepo implements OriginRepo {
       if (!object)
         throw new Error(`Object ${oid} is missing from the copy being saved`);
       const { wrapped, sha } = wrapObject(object);
-      await this.store.put(this.objectKey(sha), wrapped);
+      await this.bytes.put(this.objectKey(sha), wrapped);
     };
     try {
       await mapLimit(others, WRITE_CONCURRENCY, store);

@@ -115,6 +115,10 @@ import {
   ModelGatewayService,
 } from "./services/model-gateway.js";
 import { NodeRecoveryService } from "./services/node-recovery-service.js";
+import {
+  type OriginCompactionConfig,
+  OriginCompactionService,
+} from "./services/origin-compaction-service.js";
 import { PersonalEnvironmentService } from "./services/personal-environment-service.js";
 import { PlacementWaitsService } from "./services/placement-waits.js";
 import { PluginsService } from "./services/plugins-service.js";
@@ -378,6 +382,12 @@ export interface CatamorphicCoreConfig {
    */
   retention?: RetentionConfig;
   /**
+   * How often each project's origin is compacted to what something still
+   * reaches, and how long what was written or what a closed chat made is
+   * kept (ADR 0376). The host starts the loop: `originCompaction.start()`.
+   */
+  originCompaction?: OriginCompactionConfig;
+  /**
    * Production runtime sandbox tuning. Everything here trades cold-start
    * latency against idle sandbox cost; the defaults match the previous
    * hardcoded values.
@@ -594,6 +604,8 @@ export class CatamorphicCore {
   readonly publications: PublicationsService;
   readonly tenantPolicies: TenantPoliciesService;
   readonly retention: RetentionService;
+  /** Keeps each project's origin to what something still reaches (ADR 0376). */
+  readonly originCompaction: OriginCompactionService;
   readonly plugins?: PluginsService;
   readonly secrets?: SecretsService;
   /** Members' own logins and files for their own chats (ADR 0184). */
@@ -1301,6 +1313,10 @@ export class CatamorphicCore {
       config.resolveMemberIdentity ??
       ((args) => this.memberships.identityFor(args));
     this.retention = new RetentionService(this.db, config.retention);
+    this.originCompaction = new OriginCompactionService(this.db, {
+      projectManager: this.projectManager,
+      ...(config.originCompaction ? { config: config.originCompaction } : {}),
+    });
     const executionWorker = new ExecutionWorkerService(
       executionJobs,
       this.retention,
