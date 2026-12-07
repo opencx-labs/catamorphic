@@ -21,8 +21,13 @@ import type { SandboxProvider } from "../types.js";
  */
 function shellSandbox(
   root: string,
-  options: { failUpload?: number } = {},
+  options: {
+    failUpload?: number;
+    /** Rewrites each command, as a broken stage or a writer would. */
+    command?: (command: string, run: number) => string;
+  } = {},
 ): SandboxProvider {
+  let runs = 0;
   let uploads = 0;
   const unused = async () => {
     throw new Error("unused");
@@ -40,7 +45,10 @@ function shellSandbox(
     executeCommand: async (_id, command, opts) => {
       const run = spawnSync(
         "sh",
-        ["-c", `echo "profile: a warning as the shell starts" >&2; ${command}`],
+        [
+          "-c",
+          `echo "profile: a warning as the shell starts" >&2; ${options.command?.(command, runs++) ?? command}`,
+        ],
         {
           cwd: opts?.cwd ?? root,
           encoding: "utf8",
@@ -82,6 +90,37 @@ describe("sandbox files through commands (ADR 0375)", () => {
     }))
       parts.push(part);
     expect(Buffer.concat(parts).equals(bytes)).toBe(true);
+  });
+
+  it("refuses a part a failing stage cut short, rather than take it for the end", async () => {
+    fs.writeFileSync(path.join(root, "pack"), randomBytes(4 * 1024 * 1024));
+    const read = async () => {
+      for await (const _ of readSandboxFile(
+        shellSandbox(root, {
+          // `base64` is missing: its stage prints nothing.
+          command: (command) =>
+            command.replace("base64 2>/dev/null", "false 2>/dev/null"),
+        }),
+        { sandboxId: "s", cwd: root, path: "pack" },
+      ));
+    };
+    await expect(read()).rejects.toThrow("could not be read");
+  });
+
+  it("refuses a file that changed while it was read", async () => {
+    const file = path.join(root, "log");
+    fs.writeFileSync(file, randomBytes(4 * 1024 * 1024));
+    const read = async () => {
+      for await (const _ of readSandboxFile(
+        shellSandbox(root, {
+          // The log grows after its first part was read.
+          command: (command, run) =>
+            run === 2 ? `printf more >> log; ${command}` : command,
+        }),
+        { sandboxId: "s", cwd: root, path: "log" },
+      ));
+    };
+    await expect(read()).rejects.toThrow("changed while it was read");
   });
 
   it("writes a file whole, and a write that fails leaves no part behind", async () => {

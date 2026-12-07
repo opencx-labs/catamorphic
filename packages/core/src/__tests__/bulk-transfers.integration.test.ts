@@ -166,7 +166,7 @@ describeIf(
       });
       transfers = new TransfersService({
         db,
-        secret: "transfers-test-secret",
+        secret: "transfers-test-secret-of-thirty-two-bytes",
         url: ({ transferId }) =>
           `https://work.example.test/api/transfers/${transferId}`,
       });
@@ -419,6 +419,13 @@ describeIf(
       );
       expect(start.grewBytes).toBeLessThan(HEAP_BOUND_BYTES);
       expect(start.value).toBe("x".repeat(400 * 1024));
+      // A caller that asks for more than any caller may hold gets that most.
+      const asked = await remote.downloadFile(
+        sandboxId,
+        "/workspace/huge.log",
+        { maxBytes: 100 * MIB },
+      );
+      expect(asked.length).toBe(FILE_DOWNLOAD_MAX_BYTES);
       // All of it: refused once it passed what a caller may hold whole,
       // having held no more than that.
       const whole = await measured(() =>
@@ -488,6 +495,7 @@ describeIf(
         sealTransfer({
           key: transfer.key,
           transferId: transfer.transferId,
+          direction: "upload",
           plaintext: bytes(text),
         });
 
@@ -586,7 +594,7 @@ describeIf(
         const one = await taking();
         const elsewhere = new TransfersService({
           db,
-          secret: "transfers-test-secret",
+          secret: "transfers-test-secret-of-thirty-two-bytes",
           url: ({ transferId }) => `https://other.example.test/${transferId}`,
         });
         await expect(
@@ -603,6 +611,17 @@ describeIf(
           body: sealed(one, "held"),
         });
         expect(passed.sizeBytes).toBe(4);
+      });
+
+      it("needs a secret as strong as the keys it derives", () => {
+        expect(
+          () =>
+            new TransfersService({
+              db,
+              secret: "too-short",
+              url: ({ transferId }) => `https://a.example.test/${transferId}`,
+            }),
+        ).toThrow("at least 32 bytes");
       });
 
       it("is swept by the queue once nobody finished it in its time", async () => {
@@ -646,33 +665,49 @@ describeIf(
         const [first, second] = [await node(), await node()];
         const holding = new TransfersService({
           db,
-          secret: "transfers-test-secret",
+          secret: "transfers-test-secret-of-thirty-two-bytes",
           url: ({ transferId }) => `https://a.example.test/${transferId}`,
           node: first,
         });
         const asked = new TransfersService({
           db,
-          secret: "transfers-test-secret",
+          secret: "transfers-test-secret-of-thirty-two-bytes",
           url: ({ transferId }) => `https://b.example.test/${transferId}`,
           node: second,
         });
         const held = await holding.upload({ maxBytes: 16, minutes: 5 });
-        const request = () =>
+        const token =
+          held.transfer.headers?.authorization?.replace("Bearer ", "") ?? "";
+        const request = (withToken = token) =>
           asked.receive({
             transferId: held.transfer.id,
-            token: "unused",
+            token: withToken,
             body: bytes("x"),
           });
+        // A wrong token is refused alike, and learns nothing of its holder.
+        await expect(request("not-its-token")).rejects.toBeInstanceOf(
+          TransferRefusedError,
+        );
         // While the holder lives, the machine is sent to look for it.
         await expect(request()).rejects.toBeInstanceOf(
           TransferMisdirectedError,
         );
-        // Its lease lapsed: refused at once, so the machine stops.
-        await db
-          .updateTable("worker_nodes")
-          .set({ lease_expires_at: sql<Date>`now() - interval '1 second'` })
-          .where("id", "=", first)
-          .execute();
+        const lapsed = (seconds: number) =>
+          db
+            .updateTable("worker_nodes")
+            .set({
+              lease_expires_at: sql<Date>`now() - make_interval(secs => ${seconds})`,
+            })
+            .where("id", "=", first)
+            .execute();
+        // A renewal a few seconds late is not a replica gone.
+        await lapsed(5);
+        await expect(request()).rejects.toBeInstanceOf(
+          TransferMisdirectedError,
+        );
+        // Its lease lapsed a renewal ago: refused at once, so the machine
+        // stops.
+        await lapsed(60);
         await expect(request()).rejects.toThrow(/held this transfer is gone/);
         await held.close();
       });
@@ -727,6 +762,7 @@ describeIf(
         for await (const chunk of openTransfer({
           key: operation.from.key,
           transferId: operation.from.id,
+          direction: "download",
           sealed: (async function* () {
             yield onTheWire;
           })(),
@@ -741,6 +777,7 @@ describeIf(
             for await (const _ of openTransfer({
               key: operation.from.key,
               transferId: operation.from.id,
+              direction: "download",
               sealed: (async function* () {
                 yield tampered;
               })(),
@@ -753,6 +790,7 @@ describeIf(
             for await (const _ of openTransfer({
               key: operation.from.key,
               transferId: operation.from.id,
+              direction: "download",
               sealed: (async function* () {
                 yield onTheWire.subarray(0, onTheWire.length - 20);
               })(),

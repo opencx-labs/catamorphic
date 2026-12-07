@@ -57,7 +57,13 @@ import { WorkerNodesService } from "../services/worker-nodes-service.js";
 const sealedFor = (
   transfer: { id: string; key: string },
   plaintext: AsyncIterable<Uint8Array>,
-) => sealTransfer({ key: transfer.key, transferId: transfer.id, plaintext });
+) =>
+  sealTransfer({
+    key: transfer.key,
+    transferId: transfer.id,
+    direction: "upload",
+    plaintext,
+  });
 
 const connectionString = process.env.DATABASE_URL ?? "";
 const describeIf = connectionString ? describe : describe.skip;
@@ -278,6 +284,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         const stream = openTransfer({
           key: from.key,
           transferId: from.id,
+          direction: "download",
           sealed,
         });
         // Unpacked as it arrives, as a machine does: what came before a
@@ -381,7 +388,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     });
     transferService = new TransfersService({
       db,
-      secret: "transfers-test-secret",
+      secret: "transfers-test-secret-of-thirty-two-bytes",
       url: ({ transferId }) =>
         `https://work.example.test/api/transfers/${transferId}`,
     });

@@ -399,10 +399,13 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     expect(
       saved.changes.find((change) => change.path === "old.txt")?.kind,
     ).toBe("deleted");
-    // The snapshot, the pack in two parts (this provider streams no files,
-    // so it is read through its commands, ADR 0375), the mark: never one
-    // operation per file, and none more for the commits.
+    // The snapshot; the pack measured, read in two parts and measured
+    // again (this provider streams no files, so it is read through its
+    // commands, ADR 0375); the mark: never one operation per file, and none
+    // more for the commits.
     expect(operations).toEqual([
+      "executeCommand",
+      "executeCommand",
       "executeCommand",
       "executeCommand",
       "executeCommand",

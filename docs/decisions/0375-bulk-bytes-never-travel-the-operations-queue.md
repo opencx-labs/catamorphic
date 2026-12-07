@@ -58,11 +58,15 @@ the sha256 and length of the bytes.
   providers (the desktop's local-process and microsandbox) take that road,
   as their saves and restores did, and never touch the queue.
 - **Bodies are sealed.** Every body travels sealed with a key of its own,
-  derived from a secret the control plane's replicas share and the
-  transfer's id, and carried to the machine only inside its operation,
-  itself sealed to the machine's key (ADR 0207). AES-256-GCM in frames of
-  64 KiB, each authenticated as it streams, its nonce its index, its
-  additional data the transfer, the index and whether it is the last, the
+  derived (HKDF) from a secret of at least 32 bytes the control plane's
+  replicas share, the transfer's id and its direction, and carried to the
+  machine only inside its operation, itself sealed to the machine's key
+  (ADR 0207). Each attempt of a body starts with a version byte and a
+  random 32-byte salt, and its frames are sealed under a key derived from
+  the transfer's key and that salt, so a request sent again over bytes that
+  changed never reuses a keystream. AES-256-GCM in frames of 64 KiB, each
+  authenticated as it streams, its nonce its index, its additional data the
+  version, transfer, direction, salt, index and whether it is the last, the
   last one empty. A body cut short, damaged, reordered or sealed for
   another transfer does not open. Secrets, personal files and seed packs
   stay as confidential as when they travelled inside operations, over a
@@ -79,8 +83,8 @@ the sha256 and length of the bytes.
   queued, twice, late, the other way, or after its machine restarted is
   refused. Nothing outlives the operation.
 - **Replicas.** A transfer held by another replica is answered 421 before
-  anything is used up, and the machine asks again, up to 40 times, on a new
-  connection each time: a balancer that spreads requests brings it home. A
+  anything is used up, and the machine asks again, up to 120 times, on a
+  new connection each time (16 replicas at most are supported): a balancer that spreads requests brings it home. A
   holder is a replica's worker node: one whose lease lapsed is gone, and
   its transfers are refused at once, so the machine stops and the next save
   starts clean. 502 to 504 and no answer are ridden out for two minutes.

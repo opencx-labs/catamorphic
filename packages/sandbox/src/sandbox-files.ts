@@ -67,30 +67,46 @@ async function* readThroughCommands(
     ...(at.side ? { side: at.side } : {}),
   };
   const file = shellQuote(at.path);
-  // Part after part, until one comes back short: whoever reads the file
-  // checks it came whole. The part stands between two marks, and no stage
-  // says anything on its error stream: a provider that merges that stream
-  // into the output (local-process), or a shell that prints a warning as it
-  // starts, adds nothing the part is read from.
-  for (let offset = 0; ; offset += PART_BYTES) {
-    const part = await provider.executeCommand(
+  // What the command printed between its two marks: a provider that merges
+  // the error stream into the output (local-process), or a shell that
+  // prints a warning as it starts, adds nothing that is read.
+  const marked = async (command: string): Promise<string> => {
+    const answer = await provider.executeCommand(
       at.sandboxId,
-      `[ -f ${file} ] && { printf '${PART_MARK}'; tail -c +${offset + 1} ${file} 2>/dev/null | head -c ${PART_BYTES} 2>/dev/null | base64 2>/dev/null | tr -d '\\n' 2>/dev/null; printf '${PART_MARK}'; }`,
+      `[ -f ${file} ] && { printf '${PART_MARK}'; ${command}; printf '${PART_MARK}'; }`,
       exec,
     );
-    const marked = part.result.split(PART_MARK);
-    const text = marked.length === 3 ? (marked[1] ?? "") : "!";
+    const parts = answer.result.split(PART_MARK);
+    if (answer.exitCode !== 0 || parts.length !== 3)
+      throw new Error(`${at.path} could not be read in the sandbox`);
+    return parts[1] ?? "";
+  };
+  const measured = async (): Promise<number> => {
+    const size = Number((await marked(`wc -c < ${file} 2>/dev/null`)).trim());
+    if (!Number.isSafeInteger(size) || size < 0)
+      throw new Error(`${at.path} could not be measured in the sandbox`);
+    return size;
+  };
+  // Its length first, then exactly that many bytes, a part at a time: a
+  // stage that fails prints less, and is never taken for the file's end.
+  const size = await measured();
+  for (let offset = 0; offset < size; offset += PART_BYTES) {
+    const length = Math.min(PART_BYTES, size - offset);
+    const text = (
+      await marked(
+        `tail -c +${offset + 1} ${file} 2>/dev/null | head -c ${length} 2>/dev/null | base64 2>/dev/null | tr -d '\\n' 2>/dev/null`,
+      )
+    ).trim();
     if (
-      part.exitCode !== 0 ||
-      text.length > Math.ceil(PART_BYTES / 3) * 4 ||
-      text.length % 4 !== 0 ||
+      text.length !== Math.ceil(length / 3) * 4 ||
       !/^[A-Za-z0-9+/]*={0,2}$/.test(text)
     )
       throw new Error(`Part of ${at.path} could not be read in the sandbox`);
-    const bytes = Buffer.from(text, "base64");
-    if (bytes.byteLength > 0) yield bytes;
-    if (bytes.byteLength < PART_BYTES) return;
+    yield Buffer.from(text, "base64");
   }
+  // A file that changed while it was read is not one file: refused.
+  if ((await measured()) !== size)
+    throw new Error(`${at.path} changed while it was read`);
 }
 
 async function writeThroughUploads(

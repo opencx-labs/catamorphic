@@ -107,6 +107,12 @@ type HeldEnd =
       abandon(error: unknown): void;
     };
 
+/**
+ * How long past its lease a holder still counts as living: a renewal's
+ * timeout and its interval, so one renewal that came late fails nothing.
+ */
+const HOLDER_GRACE_SECONDS = 30;
+
 /** What a store answered when it had no archive. */
 const MISSING = "missing";
 
@@ -175,6 +181,11 @@ export class TransfersService {
       node?: string;
     },
   ) {
+    // Each transfer's key is as strong as this secret (ADR 0375).
+    if (Buffer.byteLength(deps.secret, "utf8") < 32)
+      throw new Error(
+        "Transfers need a secret of at least 32 bytes, shared by every replica",
+      );
     this.holder = deps.node ?? randomUUID();
   }
 
@@ -327,8 +338,9 @@ export class TransfersService {
         const claimed = await this.claim({ ...args, direction: "upload" });
         const counted = countedStream(
           openTransfer({
-            key: this.keyOf(args.transferId),
+            key: this.keyOf(args.transferId, "upload"),
             transferId: args.transferId,
+            direction: "upload",
             sealed: args.body,
           }),
           claimed.maxBytes,
@@ -393,10 +405,15 @@ export class TransfersService {
       this.record({ transferId, passed });
     const failed = (error: unknown) => this.failed({ transferId, error });
     const held = end?.direction === "download" ? end : undefined;
-    const key = this.keyOf(transferId);
+    const key = this.keyOf(transferId, "download");
     return (async function* () {
       try {
-        yield* sealTransfer({ key, transferId, plaintext: counted.stream });
+        yield* sealTransfer({
+          key,
+          transferId,
+          direction: "download",
+          plaintext: counted.stream,
+        });
       } catch (error) {
         held?.failed(error);
         await failed(error);
@@ -447,17 +464,25 @@ export class TransfersService {
   }
 
   /** One transfer's key on the wire (ADR 0375). */
-  private keyOf(transferId: string): string {
-    return transferKey({ secret: this.deps.secret, transferId });
+  private keyOf(transferId: string, direction: TransferDirection): string {
+    return transferKey({ secret: this.deps.secret, transferId, direction });
   }
 
-  /** Whether the replica holding a transfer still holds its node's lease. */
+  /**
+   * Whether the replica holding a transfer still lives: its node's lease
+   * is live, or lapsed less than a renewal ago, so a heartbeat that is
+   * late fails nothing a live replica holds.
+   */
   private async lives(holder: string): Promise<boolean> {
     const node = await this.deps.db
       .selectFrom("worker_nodes")
       .select("id")
       .where("id", "=", holder)
-      .where("lease_expires_at", ">", sql<Date>`now()`)
+      .where(
+        "lease_expires_at",
+        ">",
+        sql<Date>`now() - make_interval(secs => ${HOLDER_GRACE_SECONDS})`,
+      )
       .executeTakeFirst();
     return node !== undefined;
   }
@@ -492,7 +517,7 @@ export class TransfersService {
       transferId: row.id,
       transfer: {
         id: row.id,
-        key: this.keyOf(row.id),
+        key: this.keyOf(row.id, args.direction),
         url: this.deps.url({ transferId: row.id }),
         headers: { authorization: `Bearer ${token}` },
       },
@@ -514,10 +539,13 @@ export class TransfersService {
   }): Promise<{ maxBytes: number; archiveId: string | null }> {
     if (!/^[0-9a-f-]{36}$/i.test(args.transferId))
       throw new TransferRefusedError();
+    // Its own token first: a wrong one is refused alike whatever the
+    // transfer, and learns nothing of where it is held.
     const where = await this.deps.db
       .selectFrom("transfers")
       .select("holder")
       .where("id", "=", args.transferId)
+      .where("token_hash", "=", hashOf(args.token))
       .executeTakeFirst();
     if (!where) throw new TransferRefusedError();
     if (where.holder !== null && where.holder !== this.holder) {

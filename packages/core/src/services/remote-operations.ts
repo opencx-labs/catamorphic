@@ -1057,11 +1057,15 @@ function forwardingSandboxProvider(args: {
     },
     downloadFile: async (sandboxId, path, options) => {
       // All of it, up to the most a caller may hold: one byte more says
-      // the file is larger. Or the start a caller asked for.
-      const maxBytes = Math.max(
-        1,
-        Math.floor(options?.maxBytes ?? FILE_DOWNLOAD_MAX_BYTES + 1),
-      );
+      // the file is larger. Or the start a caller asked for, never more
+      // than that most either.
+      const maxBytes =
+        options?.maxBytes === undefined
+          ? FILE_DOWNLOAD_MAX_BYTES + 1
+          : Math.max(
+              1,
+              Math.floor(Math.min(options.maxBytes, FILE_DOWNLOAD_MAX_BYTES)),
+            );
       const held = await transfers().upload({
         maxBytes,
         minutes: FILE_TRANSFER_TIMEOUT_MS / 60_000,

@@ -677,6 +677,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
             sealTransfer({
               key: args.to.key,
               transferId: args.to.id,
+              direction: "upload",
               plaintext: counted.stream,
             }),
           ),
@@ -721,6 +722,7 @@ export class ContainerSandboxProvider implements SandboxProvider {
           openTransfer({
             key: args.from.key,
             transferId: args.from.id,
+            direction: "download",
             sealed: chunksOf(response.body),
           }),
         );

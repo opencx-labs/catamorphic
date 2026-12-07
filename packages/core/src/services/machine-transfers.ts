@@ -137,7 +137,7 @@ const UPLOAD_BATCH_BYTES = 4 * 1024 * 1024;
  * 504, is ridden out for a while (ADR 0187). A request made again after
  * the first one claimed its transfer is refused, so nothing is done twice.
  */
-export const MISDIRECTED_ATTEMPTS = 40;
+export const MISDIRECTED_ATTEMPTS = 120;
 const TRANSIENT_GIVE_UP_MS = 2 * 60_000;
 const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
@@ -150,6 +150,11 @@ async function transferRequest(args: {
   fetch: TransferFetch;
   transfer: VolumeTransfer;
   init: () => StreamingInit;
+  /**
+   * What made the body itself fail, if it did (a file gone, a part that
+   * could not be read): asking again would only fail the same way.
+   */
+  bodyFailed?: () => unknown;
 }): Promise<Response> {
   const giveUpAt = Date.now() + TRANSIENT_GIVE_UP_MS;
   let misdirected = 0;
@@ -165,6 +170,8 @@ async function transferRequest(args: {
         },
       })
       .catch((error: unknown) => {
+        const failed = args.bodyFailed?.();
+        if (failed !== undefined) throw failed;
         if (Date.now() >= giveUpAt) throw error;
         return undefined;
       });
@@ -217,11 +224,27 @@ async function sent(args: {
   body: () => AsyncIterable<Uint8Array>;
 }): Promise<VolumeArchive> {
   let counted: ReturnType<typeof countedStream> | undefined;
+  let bodyError: unknown;
   const response = await transferRequest({
     fetch: args.fetch,
     transfer: args.to,
+    bodyFailed: () => bodyError,
     init: () => {
-      counted = countedStream(args.body(), Number.POSITIVE_INFINITY);
+      bodyError = undefined;
+      // Read again for each attempt, and sealed under a salt of its own
+      // each time (ADR 0375): bytes that changed meanwhile never share a
+      // keystream with those sent before.
+      counted = countedStream(
+        (async function* () {
+          try {
+            yield* args.body();
+          } catch (error) {
+            bodyError = error;
+            throw error;
+          }
+        })(),
+        Number.POSITIVE_INFINITY,
+      );
       return {
         method: "PUT",
         headers: { "content-type": "application/octet-stream" },
@@ -230,6 +253,7 @@ async function sent(args: {
           sealTransfer({
             key: args.to.key,
             transferId: args.to.id,
+            direction: "upload",
             plaintext: counted.stream,
           }),
         ),
@@ -237,6 +261,12 @@ async function sent(args: {
       };
     },
   });
+  // A body that failed says why, whatever the control plane answered to
+  // what it cut short.
+  if (bodyError !== undefined) {
+    await response.body?.cancel().catch(() => {});
+    throw bodyError;
+  }
   if (!response.ok) throw await refusal(response, "a file it was sent");
   await response.body?.cancel().catch(() => {});
   if (!counted) throw new Error("The file was never sent");
@@ -267,6 +297,7 @@ async function received(args: {
       openTransfer({
         key: args.from.key,
         transferId: args.from.id,
+        direction: "download",
         sealed: chunksOf(response.body),
       }),
       args.content.sizeBytes,

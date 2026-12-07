@@ -177,8 +177,10 @@ route reachable from every worker. Its body is sealed with a key only the
 operation carries, so a plain-HTTP link (a LAN or `.local` address) shows
 nothing and can change nothing. With several replicas, a transfer is served
 by the replica whose operation waits on it; another answers 421, using
-nothing up, and the worker asks again, up to 40 times, on a new connection
-each time. So the balancer must spread a worker's requests rather than pin
+nothing up, and the worker asks again, up to 120 times, on a new
+connection each time: with up to 16 replicas behind a balancer that spreads
+requests evenly, a transfer misses its replica 120 times in a row less than
+once in 2,000 transfers. More replicas than that are not supported. So the balancer must spread a worker's requests rather than pin
 its connections, and must not buffer a transfer's body: a buffered upload
 travels whole before the 421 that sends it back. A transfer whose replica
 is gone is refused at once, and the operation that needed it fails; the

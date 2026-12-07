@@ -949,6 +949,7 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           for await (const frame of sealTransfer({
             key: from.key,
             transferId: from.id,
+            direction: "download",
             plaintext: (async function* () {
               yield entry.archive;
             })(),

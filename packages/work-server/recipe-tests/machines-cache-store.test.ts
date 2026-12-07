@@ -208,7 +208,7 @@ describe.skipIf(!db)(
       app = Fastify();
       const transfers = new TransfersService({
         db,
-        secret: "transfers-test-secret",
+        secret: "transfers-test-secret-of-thirty-two-bytes",
         url: ({ transferId }) => transferUrl({ base, transferId }),
       });
       archives = new CacheArchivesService({ db, store, transfers });
@@ -238,6 +238,7 @@ describe.skipIf(!db)(
       const sealed = sealTransfer({
         key: to.key,
         transferId: to.id,
+        direction: "upload",
         plaintext: (async function* () {
           while (produced < chunks) {
             const chunk = Buffer.alloc(MIB, produced % 251);
@@ -314,6 +315,7 @@ describe.skipIf(!db)(
       for await (const chunk of openTransfer({
         key: opened.from.key,
         transferId: opened.from.id,
+        direction: "download",
         sealed: (async function* () {
           for (;;) {
             const next = await reader?.read();
@@ -436,10 +438,13 @@ describe.skipIf(!db)(
         }
       })().catch(() => true);
       expect(cut).toBe(true);
-      // What arrived, sealed: no more than the recorded size and each
-      // frame's 20 bytes of length and tag (ADR 0375).
+      // What arrived, sealed: no more than the recorded size, the body's
+      // 33-byte header and each frame's 20 bytes of length and tag (ADR
+      // 0375).
       expect(got).toBeLessThanOrEqual(
-        recorded.sizeBytes + Math.ceil(recorded.sizeBytes / 65536 + 1) * 20,
+        33 +
+          recorded.sizeBytes +
+          Math.ceil(recorded.sizeBytes / 65536 + 1) * 20,
       );
       expect(
         await archives.restored({
