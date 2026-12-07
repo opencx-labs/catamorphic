@@ -108,6 +108,7 @@ export {
   InvalidRefNameError,
   isValidRefName,
 } from "./ref-names.js";
+export { makeScratch, scratchRoot, useScratchRoot } from "./scratch.js";
 export {
   checkpointWork,
   isSessionBranchName,

@@ -161,15 +161,31 @@ function storageBytes(): number {
   return bytesUnder(projects) - bytesUnder(path.join(projects, ".mirrors"));
 }
 
-/** Bare repositories made for one operation and not removed (ADR 0374). */
+/**
+ * Bare repositories and files made for one operation and not removed (ADR
+ * 0374): in the control plane's own temporary folder on its data disk,
+ * and in this process's temporary folder.
+ */
 function leftScratch(before: ReadonlySet<string>): string[] {
-  return fs
-    .readdirSync(os.tmpdir())
-    .filter(
-      (name) =>
-        /^work-(session|origin|bare|checkout|seed|save)-/.test(name) &&
-        !before.has(name),
-    );
+  const own = path.join(controlPlane(), "tmp");
+  const listed = (folder: string) => {
+    try {
+      return fs.readdirSync(folder).map((name) => path.join(folder, name));
+    } catch {
+      return [];
+    }
+  };
+  return [...listed(os.tmpdir()), ...listed(own)].filter(
+    (entry) =>
+      /^work-(session|origin|bare|checkout|seed|save|published|probe|follow|transfer)-/.test(
+        path.basename(entry),
+      ) && !before.has(entry),
+  );
+}
+
+/** What is in the temporary folders now. */
+function scratchNow(): Set<string> {
+  return new Set(leftScratch(new Set()));
 }
 
 async function startServer(): Promise<void> {
@@ -418,7 +434,7 @@ describe("a chat on a worker is a ref on the control plane (ADR 0374)", () => {
   };
 
   it("leaves no working tree through a chat's life: saves, moves, a shared subsession, close", async () => {
-    const scratch = new Set(fs.readdirSync(os.tmpdir()));
+    const scratch = scratchNow();
     const before = storageBytes();
     const origins = bytesUnder(path.join(controlPlane(), "remotes"));
     const chat = await sessions().create(identity, projectId, {
@@ -573,7 +589,7 @@ describe("a chat on a worker is a ref on the control plane (ADR 0374)", () => {
   }, 300_000);
 
   it("rebuilds nothing per chat when the control plane restarts with chats open", async () => {
-    const scratch = new Set(fs.readdirSync(os.tmpdir()));
+    const scratch = scratchNow();
     const before = storageBytes();
     const listing = () =>
       fs
@@ -666,7 +682,7 @@ describe("a chat on a worker is a ref on the control plane (ADR 0374)", () => {
   }, 300_000);
 
   it("forgets a closed chat's ref and leaves nothing of it behind", async () => {
-    const scratch = new Set(fs.readdirSync(os.tmpdir()));
+    const scratch = scratchNow();
     expect(await sessionRef(sessionId)).toMatch(/^[0-9a-f]{40}$/);
     await sessions().close(identity, projectId, sessionId);
     await waitFor(

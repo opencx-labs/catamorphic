@@ -57,6 +57,11 @@ export interface CheckoutRequest {
   authorization: string | undefined;
   headers: Readonly<Record<string, string | undefined>>;
   body?: AsyncIterable<Uint8Array>;
+  /**
+   * Aborted when the request ends, answered or not: what was made to serve
+   * it is removed then, even when its answer was never read.
+   */
+  signal?: AbortSignal;
 }
 
 class CheckoutRefusal extends Error {
@@ -240,10 +245,22 @@ export class WorkspaceCheckoutsService {
       await repo.dispose();
       throw error;
     });
-    const release = async () => {
-      await source.dispose().catch(() => {});
-      await repo.dispose().catch(() => {});
+    // Once, whichever comes first: the answer read to its end, or the
+    // request ending without it (a body never read never runs its own
+    // `finally`).
+    let released: Promise<void> | undefined;
+    const release = () => {
+      released ??= (async () => {
+        await source.dispose().catch(() => {});
+        await repo.dispose().catch(() => {});
+      })();
+      return released;
     };
+    if (request.signal?.aborted) void release();
+    else
+      request.signal?.addEventListener("abort", () => void release(), {
+        once: true,
+      });
     const body = request.body;
     const answer =
       request.operation === "advertise" || !body

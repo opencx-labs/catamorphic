@@ -35,6 +35,7 @@ import {
   FsBundleStore,
   type GithubConnectionProvider,
   githubCodeHost,
+  useScratchRoot,
 } from "@catamorphic/server-sdk";
 import { createPushTransport } from "@catamorphic/server-sdk/web-push";
 import cors from "@fastify/cors";
@@ -257,6 +258,9 @@ export async function startEmbeddedServer(
   validateDatabaseFiles(paths.db);
   fs.mkdirSync(paths.db, { recursive: true });
   const hostId = loadOrCreateHostId(path.join(paths.root, "host-id"));
+  // Every operation's temporary repositories and files go beside this
+  // profile's data, and what a stopped app left there goes now (ADR 0374).
+  await useScratchRoot({ directory: path.join(paths.root, "tmp") });
 
   // The database runs on a thread of its own: a statement never holds up
   // the thread that routes every window's input.

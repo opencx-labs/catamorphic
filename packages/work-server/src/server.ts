@@ -59,6 +59,7 @@ import {
   ProjectManager,
   SESSION_TRIGGER_KINDS,
   schedule,
+  useScratchRoot,
   webhook,
 } from "@catamorphic/server-sdk";
 import { createPushTransport } from "@catamorphic/server-sdk/web-push";
@@ -333,6 +334,10 @@ async function createWorkServerInner(
   // first project.
   const git = await assertNativeGit();
   log(`Git ${git.version}`);
+  // Every operation's temporary repositories and files go on the data
+  // disk, never in a temporary folder that may be memory, and what a
+  // stopped process left there goes now (ADR 0374).
+  await useScratchRoot({ directory: path.join(data, "tmp") });
   // Config is data, validated by the schemas the image's files use; only
   // the image's environment layer reads files for it (ADR 0183).
   const workAuthConfig = parseWorkAuthConfig(config.auth ?? {});

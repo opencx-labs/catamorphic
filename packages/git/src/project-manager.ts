@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import {
@@ -27,6 +26,7 @@ import {
 import { GitObjectCache, isPublishedCommit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { assertObjectId, assertValidRefName, isObjectId } from "./ref-names.js";
+import { makeScratch } from "./scratch.js";
 import { replayCommits } from "./session-base-move.js";
 import {
   checkpointWork,
@@ -382,7 +382,7 @@ export class ProjectManager {
     for (const ref of args.refs) assertValidRefName(ref);
     const { repo } = await this.openBare({
       projectId: args.projectId,
-      prefix: "work-origin-",
+      prefix: "origin",
       within: (fn) => remote.withOrigin(args.tenantId, args.projectId, fn),
       refs: args.refs.map((ref) => ({ origin: ref, own: ref })),
     });
@@ -403,7 +403,7 @@ export class ProjectManager {
     repo: NativeProjectRepo;
     found: ReadonlyMap<string, string>;
   }> {
-    const directory = await fs.mkdtemp(path.join(tmpdir(), args.prefix));
+    const directory = await makeScratch(args.prefix);
     const dispose = async () => {
       // Only this repository reads the folder: its reader goes with it.
       closeObjectReaders(directory);
@@ -462,7 +462,7 @@ export class ProjectManager {
     if (!remote)
       throw new Error("A published commit requires durable project storage");
     assertObjectId(args.commit);
-    const directory = await fs.mkdtemp(path.join(tmpdir(), "work-published-"));
+    const directory = await makeScratch("published");
     const dispose = () => fs.rm(directory, { recursive: true, force: true });
     try {
       await initManagedRepository({
@@ -545,7 +545,7 @@ export class ProjectManager {
   }): Promise<SessionRepository> {
     const { repo, found } = await this.openBare({
       projectId: args.projectId,
-      prefix: "work-session-",
+      prefix: "session",
       within: (fn) => this.withSessionOrigin(args, (origin) => fn(origin)),
       refs: [{ origin: this.sessionRef(args.sessionId), own: CHECKPOINT_REF }],
     });

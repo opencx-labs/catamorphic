@@ -67,6 +67,10 @@ async function serveCheckout(
   const headers: Record<string, string | undefined> = {};
   for (const [name, value] of Object.entries(request.headers))
     headers[name] = Array.isArray(value) ? value.join(", ") : value;
+  // The response closes when it was sent whole and when the client went
+  // away before: either ends what was made to serve the request.
+  const ended = new AbortController();
+  reply.raw.once("close", () => ended.abort());
   return send(
     reply,
     method,
@@ -75,6 +79,7 @@ async function serveCheckout(
       operation: target.operation,
       authorization: headers.authorization,
       headers,
+      signal: ended.signal,
       ...(method === "POST" ? { body: request.raw } : {}),
     }),
   );

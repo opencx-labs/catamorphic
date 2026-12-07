@@ -179,6 +179,7 @@ export {
   NativeGitUnavailableError,
   ObjectRemoteBackend,
   ProjectManager,
+  useScratchRoot,
 } from "@catamorphic/git";
 export type { PluginResolver } from "@catamorphic/plugins";
 export { LocalPluginResolver } from "@catamorphic/plugins";
