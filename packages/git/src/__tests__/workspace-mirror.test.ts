@@ -17,6 +17,7 @@ import {
   parseWorkspaceRef,
   seedPackInstallScript,
 } from "../workspace-mirror.js";
+import { saveSession, sessionFile } from "./session-saves.js";
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -104,27 +105,28 @@ describe("workspace refs (ADR 0178)", () => {
       commit: head,
       history: "whole",
     });
-    const copy = await manager.openSession(args);
-    const checkpoint = await copy.resolveRef("HEAD");
+    const checkpoint = await manager.sessionCheckpoint(args);
+    expect(checkpoint).toMatch(/^[0-9a-f]{40}$/);
     expect(checkpoint).not.toBe(head);
     expect(await manager.sessionWork({ ...args, base: head })).toMatchObject({
       checkpoint,
       head,
     });
-    expect(await copy.readFile("app.ts")).toBe("two\n");
-    // Nothing of the project's own main survives in a copy at another base.
-    expect((await copy.status()).dirty).toBe(false);
-    await expect(copy.readFile(".work/.gitignore")).rejects.toThrow();
-    await copy.dispose();
+    expect(await sessionFile({ manager, args, path: "app.ts" })).toBe("two\n");
+    // Nothing of the project's own main is in a chat at another base.
+    expect(
+      await sessionFile({ manager, args, path: ".work/.gitignore" }),
+    ).toBeNull();
 
-    // Another machine's cache rehydrates the same base from the session branch.
+    // Another machine reads the same base from the chat's ref.
     const other = new ProjectManager(
       new FsBackend(path.join(dir, "b")),
       remote,
     );
-    const moved = await other.openSession(args);
-    expect(await moved.resolveRef("HEAD")).toBe(checkpoint);
-    await moved.dispose();
+    expect(await other.sessionCheckpoint(args)).toBe(checkpoint);
+    expect(await sessionFile({ manager: other, args, path: "app.ts" })).toBe(
+      "two\n",
+    );
 
     // A force-pushed head moves the base, and the change is summarized.
     await nativeGit(work, ["checkout", "-q", "main"]);
@@ -164,9 +166,10 @@ describe("workspace refs (ADR 0178)", () => {
       commit: next,
       history: "whole",
     });
-    const reset = await manager.openSession(args);
-    expect(await reset.readFile("app.ts")).toBe("three\n");
-    await reset.dispose();
+    expect(await sessionFile({ manager, args, path: "app.ts" })).toBe(
+      "three\n",
+    );
+    expect(await sessionFile({ manager, args, path: "new.ts" })).toBe("x\n");
   });
 
   it("rebases a session's checkpoints onto a new base, and undoes a conflicting rebase", async () => {
@@ -204,14 +207,11 @@ describe("workspace refs (ADR 0178)", () => {
       commit: first,
       history: "whole",
     });
-    const copy = await manager.openSession(args);
-    await copy.writeFile("notes.md", "review notes\n");
-    await copy.dispose();
-    await manager.checkpointSession({
-      ...args,
+    await saveSession({
+      manager,
+      args,
       base: first,
-      message: "Turn",
-      author: { name: "Agent", email: "agent@example.test" },
+      work: { files: { "notes.md": "review notes\n" } },
     });
 
     const second = await commit({ [readme]: "hello again\n" }, "Second");
@@ -234,16 +234,21 @@ describe("workspace refs (ADR 0178)", () => {
     });
     // No commit of the agent's: its HEAD is the new base, its file kept.
     expect(rebased).toEqual({ status: "moved", head: second });
-    const moved = await manager.openSession(args);
-    expect(await moved.readFile("notes.md")).toBe("review notes\n");
-    expect(await moved.readFile(readme)).toBe("hello again\n");
-    await moved.writeFile(readme, "session edit\n");
-    await moved.dispose();
-    await manager.checkpointSession({
-      ...args,
+    expect(await sessionFile({ manager, args, path: "notes.md" })).toBe(
+      "review notes\n",
+    );
+    expect(await sessionFile({ manager, args, path: readme })).toBe(
+      "hello again\n",
+    );
+    expect(await manager.sessionWork({ ...args, base: second })).toMatchObject({
+      head: second,
+    });
+    await saveSession({
+      manager,
+      args,
       base: second,
       message: "Edit readme",
-      author: { name: "Agent", email: "agent@example.test" },
+      work: { files: { [readme]: "session edit\n" } },
     });
 
     const third = await commit({ [readme]: "upstream edit\n" }, "Third");
@@ -255,9 +260,7 @@ describe("workspace refs (ADR 0178)", () => {
       pin,
       history: "whole",
     });
-    const before = await manager.openSession(args);
-    const headBefore = await before.resolveRef("HEAD");
-    await before.dispose();
+    const headBefore = await manager.sessionCheckpoint(args);
     const conflict = await manager.moveSessionBase({
       ...args,
       pin,
@@ -273,13 +276,33 @@ describe("workspace refs (ADR 0178)", () => {
       head: second,
       files: [readme],
     });
-    const unchanged = await manager.openSession(args);
-    expect(await unchanged.resolveRef("HEAD")).toBe(headBefore);
-    await unchanged.dispose();
-    const kept = await manager.openSession(args);
-    expect(await kept.readFile(readme)).toBe("session edit\n");
-    expect((await kept.status()).dirty).toBe(false);
-    await kept.dispose();
+    expect(await manager.sessionCheckpoint(args)).toBe(headBefore);
+    expect(await sessionFile({ manager, args, path: readme })).toBe(
+      "session edit\n",
+    );
+    expect(await sessionFile({ manager, args, path: "notes.md" })).toBe(
+      "review notes\n",
+    );
+    expect(await manager.sessionWork({ ...args, base: second })).toMatchObject({
+      head: second,
+    });
+
+    // A reset onto the same base discards the agent's work.
+    const reset = await manager.moveSessionBase({
+      ...args,
+      pin,
+      from: second,
+      to: third,
+      update: "reset",
+      author: { name: "Work", email: "system@work.software" },
+      history: "whole",
+    });
+    expect(reset).toEqual({ status: "moved", head: third });
+    expect(await manager.sessionCheckpoint(args)).not.toBe(headBefore);
+    expect(await sessionFile({ manager, args, path: readme })).toBe(
+      "upstream edit\n",
+    );
+    expect(await sessionFile({ manager, args, path: "notes.md" })).toBeNull();
   });
 
   it("builds a shallow seed pack a fresh repository can check out", async () => {

@@ -10,12 +10,13 @@ import { NativeProjectRepo } from "../native-project-repo.js";
 import { ProjectManager } from "../project-manager.js";
 import { revisionThenPaths } from "../ref-names.js";
 import { fetchIntoMirror, moveCheckoutBase } from "../workspace-mirror.js";
+import { saveSession, sessionFile } from "./session-saves.js";
 
 /**
  * `git checkout` and `git reset` are given their revision followed by
  * `--`, never `--end-of-options` before it. Git older than 2.43.1 (Debian
  * 12, Ubuntu 22.04 and 24.04, older Xcode) reads that marker as the
- * revision and fails, and Work supports Git from 2.32. A machine with a
+ * revision and fails, and Work supports Git from 2.38. A machine with a
  * new Git runs either form, so these tests look at what Git was asked.
  */
 
@@ -195,7 +196,7 @@ describe("a revision given to checkout and reset", () => {
     ]);
   });
 
-  it("puts a chat's copy back on a commit without the marker", async () => {
+  it("puts a chat back on a checkpoint without asking Git to check out or reset", async () => {
     const manager = new ProjectManager(
       new FsBackend(path.join(directory, "projects")),
       new FsRemoteBackend(path.join(directory, "origins")),
@@ -211,24 +212,31 @@ describe("a revision given to checkout and reset", () => {
       projectId: PROJECT,
       sessionId: SESSION,
     };
-    const copy = await manager.openSession(session);
-    const copyPath = copy.repoPath;
-    await copy.dispose();
-    await fs.writeFile(path.join(copyPath, "file.txt"), "changed\n");
+    await manager.setSessionBase({
+      ...session,
+      commit: main,
+      history: "whole",
+    });
+    const kept = await manager.sessionCheckpoint(session);
+    if (!kept) throw new Error("expected a checkpoint");
+    await saveSession({
+      manager,
+      args: session,
+      base: main,
+      work: { files: { "file.txt": "changed\n" } },
+    });
+    expect(
+      await sessionFile({ manager, args: session, path: "file.txt" }),
+    ).toBe("changed\n");
     await fs.writeFile(log, "");
 
-    await manager.resetSession({ ...session, commit: main });
-    expect(await fs.readFile(path.join(copyPath, "file.txt"), "utf8")).toBe(
-      "kept\n",
-    );
-    const resets = (await asked()).filter((command) => command[0] === "reset");
-    expect(resets.length).toBeGreaterThan(0);
-    for (const command of resets) {
-      expect(command).not.toContain("--end-of-options");
-      if (command.includes("--hard"))
-        expect(command.slice(-2)).toEqual([main, "--"]);
-    }
-    expect(resets.some((command) => command.includes("--hard"))).toBe(true);
+    await manager.resetSession({ ...session, commit: kept });
+    expect(await manager.sessionCheckpoint(session)).toBe(kept);
+    expect(
+      await sessionFile({ manager, args: session, path: "file.txt" }),
+    ).toBe("kept\n");
+    // A chat is its ref: going back moves it, and no checkout is touched.
+    expect(await asked()).toEqual([]);
   });
 
   it("is never given after the marker anywhere in the product", async () => {

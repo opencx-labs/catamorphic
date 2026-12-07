@@ -276,6 +276,50 @@ for (const [label, makeOrigin] of [
         author: { name: member, email: `${member}@test.dev` },
       });
 
+    /** Publish a commit on main that makes `file` executable. */
+    const publishExecutable = async (file: string) => {
+      const seed = await manager.openOrigin({
+        tenantId: TENANT,
+        projectId: PROJECT,
+        refs: ["refs/heads/main"],
+      });
+      try {
+        const git = (args: readonly string[]) =>
+          nativeGit(seed.repoPath, args).then((output) => output.trim());
+        await git(["read-tree", "refs/heads/main"]);
+        const [, , blob] = (
+          await git(["ls-tree", "refs/heads/main", "--", file])
+        ).split(/\s+/);
+        await nativeGitBytes(
+          seed.repoPath,
+          ["update-index", "--index-info"],
+          new TextEncoder().encode(`100755 ${blob}\t${file}\n`),
+        );
+        const tree = await git(["write-tree"]);
+        const sha = await git([
+          "-c",
+          "user.name=t",
+          "-c",
+          "user.email=t@test.dev",
+          "commit-tree",
+          tree,
+          "-p",
+          "refs/heads/main",
+          "-m",
+          "Executable",
+        ]);
+        await push({
+          dev: seed,
+          remote: origin,
+          tenantId: TENANT,
+          projectId: PROJECT,
+          localSha: sha,
+        });
+      } finally {
+        await seed.dispose();
+      }
+    };
+
     beforeEach(async () => {
       dir = await fs.mkdtemp(path.join(os.tmpdir(), "origin-draft-"));
       origin = makeOrigin(dir);
@@ -317,36 +361,34 @@ for (const [label, makeOrigin] of [
       expect(files["src/index.ts"]).toBe("export {};\n");
       expect(files["docs/nested/b.md"]).toBeUndefined();
       expect((await publish("alice", "Edit docs")).status).toBe("deployed");
-      const checkout = await manager.openEphemeral({
+      const published = await manager.openOrigin({
         tenantId: TENANT,
         projectId: PROJECT,
+        refs: ["refs/heads/main"],
       });
       try {
-        expect(await checkout.readAllFiles()).toEqual(files);
-        const [commit] = await checkout.log({ maxCount: 1 });
-        expect(commit?.message).toBe("Edit docs\n");
+        expect(await published.readAllFilesAtRef("refs/heads/main")).toEqual(
+          files,
+        );
+        // The Git program reads every object back, and the commit's message.
+        await nativeGit(published.repoPath, ["fsck", "--strict"]);
+        expect(
+          (
+            await nativeGit(published.repoPath, [
+              "show",
+              "-s",
+              "--format=%B",
+              "refs/heads/main",
+            ])
+          ).trim(),
+        ).toBe("Edit docs");
       } finally {
-        await checkout.dispose();
+        await published.dispose();
       }
     });
 
     it("keeps a file's mode when its content changes", async () => {
-      const seed = await manager.openEphemeral({
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      try {
-        await fs.chmod(path.join(seed.repoPath, "bin/run.sh"), 0o755);
-        await seed.commit("Executable", { name: "t", email: "t@test.dev" });
-        await push({
-          dev: seed,
-          remote: origin,
-          tenantId: TENANT,
-          projectId: PROJECT,
-        });
-      } finally {
-        await seed.dispose();
-      }
+      await publishExecutable("bin/run.sh");
       const alice = await draft();
       await alice.writeFile("bin/run.sh", "#!/bin/sh\necho hi\n");
       const tip = await alice.resolveRef("HEAD");
@@ -913,22 +955,7 @@ for (const [label, makeOrigin] of [
     });
 
     it("keeps a resolved file's mode", async () => {
-      const seed = await manager.openEphemeral({
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      try {
-        await fs.chmod(path.join(seed.repoPath, "bin/run.sh"), 0o755);
-        await seed.commit("Executable", { name: "t", email: "t@test.dev" });
-        await push({
-          dev: seed,
-          remote: origin,
-          tenantId: TENANT,
-          projectId: PROJECT,
-        });
-      } finally {
-        await seed.dispose();
-      }
+      await publishExecutable("bin/run.sh");
       await (await draft("alice")).writeFile("bin/run.sh", "alice\n");
       await (await draft("bob")).writeFile("bin/run.sh", "bob\n");
       await publish("bob", "Bob");
@@ -968,23 +995,49 @@ for (const [label, makeOrigin] of [
       );
     });
 
-    it("prepares a session copy once for concurrent first opens", async () => {
-      const opens = await Promise.all(
-        Array.from({ length: 4 }, () =>
-          manager.openSession({
-            tenantId: TENANT,
-            projectId: PROJECT,
-            sessionId: "s-concurrent",
-          }),
-        ),
+    it("gives concurrent reads of a chat a bare repository each, removed on disposal", async () => {
+      const args = {
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: "s-concurrent",
+      };
+      const main = await origin.withOrigin(TENANT, PROJECT, (repo) =>
+        repo.resolveRef("refs/heads/main"),
       );
-      for (const copy of opens) {
-        expect(await copy.readFile("docs/a.md")).toBe("a");
-        await copy.dispose();
+      if (!main) throw new Error("No main");
+      await manager.setSessionBase({ ...args, commit: main, history: "whole" });
+      const opens = await Promise.all(
+        Array.from({ length: 4 }, () => manager.openSessionRepository(args)),
+      );
+      expect(new Set(opens.map((repo) => repo.repoPath)).size).toBe(4);
+      for (const repo of opens) {
+        expect(repo.checkpoint).toMatch(/^[0-9a-f]{40}$/);
+        const bytes = await repo.readFile("docs/a.md");
+        expect(bytes && new TextDecoder().decode(bytes)).toBe("a");
+        expect(
+          (
+            await nativeGit(repo.repoPath, [
+              "rev-parse",
+              "--is-bare-repository",
+            ])
+          ).trim(),
+        ).toBe("true");
+        await repo.dispose();
+        expect(nodeFs.existsSync(repo.repoPath)).toBe(false);
       }
     });
 
-    it("starts a copy over when its seeding failed", async () => {
+    it("reads a chat again after a read that failed", async () => {
+      const args = {
+        tenantId: TENANT,
+        projectId: PROJECT,
+        sessionId: "s-flaky",
+      };
+      const main = await origin.withOrigin(TENANT, PROJECT, (repo) =>
+        repo.resolveRef("refs/heads/main"),
+      );
+      if (!main) throw new Error("No main");
+      await manager.setSessionBase({ ...args, commit: main, history: "whole" });
       let failures = 1;
       const flaky: RemoteBackend = {
         initRemote: (t, p) => origin.initRemote(t, p),
@@ -999,22 +1052,15 @@ for (const [label, makeOrigin] of [
         new FsBackend(path.join(dir, "flaky")),
         flaky,
       );
-      await expect(
-        flakyManager.openSession({
-          tenantId: TENANT,
-          projectId: PROJECT,
-          sessionId: "s-flaky",
-        }),
-      ).rejects.toThrow("origin unavailable");
-      const copy = await flakyManager.openSession({
-        tenantId: TENANT,
-        projectId: PROJECT,
-        sessionId: "s-flaky",
-      });
+      await expect(flakyManager.openSessionRepository(args)).rejects.toThrow(
+        "origin unavailable",
+      );
+      const repo = await flakyManager.openSessionRepository(args);
       try {
-        expect(await copy.readFile("docs/a.md")).toBe("a");
+        const bytes = await repo.readFile("docs/a.md");
+        expect(bytes && new TextDecoder().decode(bytes)).toBe("a");
       } finally {
-        await copy.dispose();
+        await repo.dispose();
       }
     });
 

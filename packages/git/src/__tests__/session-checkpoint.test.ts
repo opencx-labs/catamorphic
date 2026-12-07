@@ -19,12 +19,12 @@ import {
   sessionBranchName,
 } from "../session-checkpoint.js";
 import { buildSeedPack, seedPackInstallScript } from "../workspace-mirror.js";
-import { inSession, saveSession, sessionFile } from "./session-saves.js";
 import {
   assertSavedTree,
   ReceivedPack,
   WorkspaceSaveError,
 } from "../workspace-save.js";
+import { inSession, saveSession, sessionFile } from "./session-saves.js";
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -718,9 +718,9 @@ describe("a session's checkpoints (ADR 0344)", () => {
       work: { head, branch: "feature/y" },
     });
     expect(renamed).not.toBe(first);
-    expect(
-      await sessionFile({ manager, args, path: "draft.md" }),
-    ).toBe("uncommitted\n");
+    expect(await sessionFile({ manager, args, path: "draft.md" })).toBe(
+      "uncommitted\n",
+    );
     await inSession({
       manager,
       args,
@@ -865,8 +865,8 @@ describe("a session's checkpoints (ADR 0344)", () => {
     });
     const work = await manager.sessionWork({ ...legacy, base });
     expect(work).toMatchObject({ head: base, branch: "work/1b2c3d4e" });
-    expect(
-      await sessionFile({ manager, args: legacy, path: "notes.md" }),
-    ).toBe("edited before\n");
+    expect(await sessionFile({ manager, args: legacy, path: "notes.md" })).toBe(
+      "edited before\n",
+    );
   });
 });

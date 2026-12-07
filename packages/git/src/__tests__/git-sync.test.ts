@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { commitFiles } from "../bare-commit.js";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { fetchRemote, PushNotFastForwardError, push } from "../git-sync.js";
@@ -42,6 +43,38 @@ describe("git-sync", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  /** Another machine commits a file on the origin's main and publishes it. */
+  async function publishElsewhere(input: {
+    path: string;
+    content: string;
+    message: string;
+  }): Promise<string> {
+    const repoB = await manager.openOrigin({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      refs: ["refs/heads/main"],
+    });
+    try {
+      const sha = await commitFiles({
+        repoPath: repoB.repoPath,
+        parent: await repoB.resolveRef("refs/heads/main"),
+        changes: [{ path: input.path, content: input.content }],
+        message: input.message,
+        author: AUTHOR_B,
+      });
+      await push({
+        dev: repoB,
+        remote,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        localSha: sha,
+      });
+      return sha;
+    } finally {
+      await repoB.dispose();
+    }
+  }
+
   it("create initializes origin and pushes initial commit", async () => {
     await remote.withOrigin(TENANT, PROJECT, async (origin) => {
       const mainSha = await origin.resolveRef("refs/heads/main");
@@ -73,62 +106,40 @@ describe("git-sync", () => {
     await repoA.commit("A: add a", AUTHOR_A);
     await push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT });
 
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
+    await publishElsewhere({
+      path: "src/b.ts",
+      content: "b",
+      message: "B: add b",
     });
-    try {
-      await repoB.writeFile("src/b.ts", "b");
-      await repoB.commit("B: add b", AUTHOR_B);
-      await push({
-        dev: repoB,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
 
-      await repoA.writeFile("src/a.ts", "a2");
-      await repoA.commit("A: change a", AUTHOR_A);
+    await repoA.writeFile("src/a.ts", "a2");
+    await repoA.commit("A: change a", AUTHOR_A);
 
-      await expect(
-        push({
-          dev: repoA,
-          remote,
-          tenantId: TENANT,
-          projectId: PROJECT,
-        }),
-      ).rejects.toBeInstanceOf(PushNotFastForwardError);
-    } finally {
-      await repoB.dispose();
-    }
-  });
-
-  it("fetchRemote brings new commits into dev repo tracking ref", async () => {
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    try {
-      await repoB.writeFile("src/b.ts", "b");
-      const bSha = await repoB.commit("B: add b", AUTHOR_B);
-      await push({
-        dev: repoB,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-
-      const result = await fetchRemote({
+    await expect(
+      push({
         dev: repoA,
         remote,
         tenantId: TENANT,
         projectId: PROJECT,
-      });
-      expect(result.sha).toBe(bSha);
-      const trackingSha = await repoA.resolveRef("refs/work/published/main");
-      expect(trackingSha).toBe(bSha);
-    } finally {
-      await repoB.dispose();
-    }
+      }),
+    ).rejects.toBeInstanceOf(PushNotFastForwardError);
+  });
+
+  it("fetchRemote brings new commits into dev repo tracking ref", async () => {
+    const bSha = await publishElsewhere({
+      path: "src/b.ts",
+      content: "b",
+      message: "B: add b",
+    });
+
+    const result = await fetchRemote({
+      dev: repoA,
+      remote,
+      tenantId: TENANT,
+      projectId: PROJECT,
+    });
+    expect(result.sha).toBe(bSha);
+    const trackingSha = await repoA.resolveRef("refs/work/published/main");
+    expect(trackingSha).toBe(bSha);
   });
 });
