@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   comparedPin,
   originPin,
+  originPins,
   SessionWorkspaces,
 } from "../services/session-workspaces.js";
 
@@ -119,6 +120,18 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
         pin: comparedPin(SESSION),
       });
       expect(pinned.commit).toBe(host.head);
+      // Each commit compared has a ref of its own, named by the session.
+      expect(
+        await remote.withOrigin(TENANT, PROJECT, (origin) =>
+          origin.resolveRef(
+            originPin({
+              sessionId: SESSION,
+              pin: comparedPin(SESSION),
+              commit: host.head,
+            }),
+          ),
+        ),
+      ).toBe(host.head);
       // The other chat closes; a compaction days later runs.
       await remote.withOrigin(TENANT, PROJECT, (origin) =>
         origin.deleteRef({ ref: "refs/heads/sessions/other" }),
@@ -162,8 +175,8 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
       });
       expect(
         await remote.withOrigin(TENANT, PROJECT, (origin) =>
-          origin.resolveRef(originPin(comparedPin(SESSION))),
+          origin.listRefs(originPins(SESSION)),
         ),
-      ).toBeNull();
+      ).toEqual([]);
     });
 });

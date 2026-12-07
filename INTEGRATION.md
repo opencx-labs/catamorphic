@@ -1273,8 +1273,9 @@ A workspace's base through the gateway (ADR 0353): with `gatewayUrl` set, a
 new sandbox fetches the commit its chat stands on from
 `/gateway/checkout/:id/*` (public route, Git smart HTTP, fetch only; a bearer
 token core issues for one session and one commit and revokes when the checkout
-command ends). The commit is served from the session's copy, so a project
-without a repository is served from Work's own `main`. An Environment's
+command ends). The commit is served from a bare repository made for the
+request that reads the chat's ref, and only a commit that ref reaches (ADR
+0374), so a project without a repository is served from Work's own `main`. An Environment's
 `checkout.command` replaces the default fetch. Without `gatewayUrl`, or when a
 sandbox cannot reach it, core uploads the base to the sandbox in parts; an
 Environment that names a checkout command needs the gateway. A cache fill's
@@ -1419,7 +1420,7 @@ for) and start a new worktree at that commit when the session has none of
 its own. `resolve` returns `{ path, owned }`: `owned` is true only for a
 checkout the host made for that session, and core moves a base only in an
 owned checkout, never in a person's own folder. A session at a ref always
-works in its own session copy, and its DTO reports `workspace: { ref, commit }`.
+stands on its own ref (ADR 0374), and its DTO reports `workspace: { ref, commit }`.
 
 Long-lived API keys and service-account material use service connections, not
 project secrets. A provider's `completeAuthorization` turns the challenge's

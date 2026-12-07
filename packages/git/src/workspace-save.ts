@@ -6,7 +6,6 @@ import {
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   addBoundary,
@@ -23,6 +22,7 @@ import {
 } from "./native-git.js";
 import type { DraftChange } from "./origin-draft.js";
 import { isPersonalFile } from "./personal-files.js";
+import { makeScratch } from "./scratch.js";
 
 /**
  * Saving a sandbox's workspace (ADRs 0343, 0344). The sandbox packs the
@@ -287,7 +287,7 @@ export class ReceivedPack {
      */
     borrow?: string;
   }): Promise<ReceivedPack> {
-    const directory = await fs.mkdtemp(path.join(tmpdir(), "work-save-"));
+    const directory = await makeScratch("save");
     try {
       await initManagedRepository({
         path: directory,

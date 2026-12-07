@@ -57,6 +57,7 @@ import {
   PostgresObjectStore,
   PROJECT_TRIGGER_KINDS,
   ProjectManager,
+  prepareScratchRoot,
   SESSION_TRIGGER_KINDS,
   schedule,
   webhook,
@@ -333,6 +334,10 @@ async function createWorkServerInner(
   // first project.
   const git = await assertNativeGit();
   log(`Git ${git.version}`);
+  // Every operation's temporary repositories and files go on the data
+  // disk, never in a temporary folder that may be memory, and what a
+  // stopped process left there goes now (ADR 0374).
+  await prepareScratchRoot({ directory: path.join(data, "tmp") });
   // Config is data, validated by the schemas the image's files use; only
   // the image's environment layer reads files for it (ADR 0183).
   const workAuthConfig = parseWorkAuthConfig(config.auth ?? {});
@@ -858,6 +863,16 @@ async function createWorkServerInner(
   });
   disposers.push(() => catamorphic.close());
   await catamorphic.migrate();
+  // Copies an earlier version kept for chats are nobody's now (ADR 0374):
+  // removed in the background, so a large one never holds up the boot.
+  void catamorphic.core.projectManager.removeSessionCopies().then(
+    (removed) => {
+      if (removed > 0)
+        log(`Removed ${removed} chat copies an earlier version kept`);
+    },
+    (error: unknown) =>
+      log(`Could not remove the chat copies an earlier version kept: ${error}`),
+  );
   // Members draft in the project origin (ADR 0191); an origin that cannot
   // keep drafts safely stops the boot instead of failing a member later.
   const drafts = await catamorphic.core.projectManager.draftSupport();

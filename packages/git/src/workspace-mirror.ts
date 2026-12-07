@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   addBoundary,
@@ -20,6 +19,7 @@ import {
   wasStopped,
 } from "./native-git.js";
 import { revisionThenPaths } from "./ref-names.js";
+import { makeScratch } from "./scratch.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -197,7 +197,7 @@ export async function fetchIntoMirror(opts: {
         () => false,
       ));
     if (readable) {
-      const probe = await fs.mkdtemp(path.join(tmpdir(), "work-probe-"));
+      const probe = await makeScratch("probe");
       try {
         await initManagedRepository({
           path: probe,
@@ -632,7 +632,7 @@ export async function buildSeedPack(opts: {
   );
   if (/[\n"]/.test(objects))
     throw new Error("The repository's path cannot be packed from");
-  const folder = await fs.mkdtemp(path.join(tmpdir(), "work-seed-"));
+  const folder = await makeScratch("seed");
   const dispose = () => fs.rm(folder, { recursive: true, force: true });
   try {
     // A repository of its own that borrows the copy's objects and ends

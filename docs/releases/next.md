@@ -11,9 +11,10 @@ and `currentSessionWork` are removed: use `openSessionRepository`,
 `openOrigin` with `commitFiles`, and `checkpointWork`.
 `seedSandboxRepository` takes `repoPath`.
 
-What to do: install Git 2.38 or newer where the server runs. Folders an
-earlier version left under `dev/session-*` are removed as their chats
-close, or may be deleted once the new version runs.
+What to do: install Git 2.38 or newer where the server runs; a host on
+Ubuntu 22.04's Git (2.34) refuses to start until it is upgraded. Folders
+an earlier version left under `dev/session-*` are removed when the new
+version boots. Migration 114 records the base each turn began on.
 
 ### Workers upgrade with the control plane
 

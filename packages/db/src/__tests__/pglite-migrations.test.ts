@@ -185,6 +185,7 @@ describe("PGlite migrations", () => {
       "111_placement_says_why.sql",
       "112_suspension_checked_sequence.sql",
       "113_uncertain_create_attempts.sql",
+      "114_turn_workspace_before.sql",
       "115_transfers.sql",
     ]);
 
@@ -278,6 +279,7 @@ describe("PGlite migrations", () => {
         "111_placement_says_why.sql",
         "112_suspension_checked_sequence.sql",
         "113_uncertain_create_attempts.sql",
+        "114_turn_workspace_before.sql",
         "115_transfers.sql",
       ]);
       const columns = await sql<{ count: number }>`

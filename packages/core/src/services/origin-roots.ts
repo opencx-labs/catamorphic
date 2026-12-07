@@ -47,6 +47,7 @@ export const ORIGIN_ROOT_COLUMNS = [
 export const ORIGIN_ROOT_JSON_PATHS = [
   "agent_sessions.workspace->commit",
   "agent_sessions.workspace_move->commit",
+  "agent_turns.workspace_before->commit",
   "agent_items.payload->commit",
   "workflow_runs.provenance->commitSha",
 ] as const;
@@ -77,7 +78,8 @@ export const NOT_COMMIT_COLUMNS: Readonly<Record<string, string>> = {
  *
  * Every root is kept for as long as its row lives, except a chat's own
  * commits (its base, its workspace and a move of it, its turns'
- * checkpoints, its workspace checkouts), which lapse
+ * checkpoints and the bases they began on, its workspace checkouts), which
+ * lapse
  * {@link CLOSED_CHAT_RETENTION_MS} after the chat closed. The commits its
  * results name are kept as long as the results are: workflows, the project
  * MCP and parent agents read results after a chat ends (ADR 0323).
@@ -115,6 +117,8 @@ export async function originRootsInDatabase(input: {
     UNION SELECT turn.checkpoint_before FROM agent_turns AS turn
       JOIN chats ON chats.id = turn.session_id
     UNION SELECT turn.checkpoint_after FROM agent_turns AS turn
+      JOIN chats ON chats.id = turn.session_id
+    UNION SELECT turn.workspace_before->>'commit' FROM agent_turns AS turn
       JOIN chats ON chats.id = turn.session_id
     UNION SELECT item.payload->>'commit' FROM agent_items AS item
       JOIN agent_sessions AS chat ON chat.id = item.session_id

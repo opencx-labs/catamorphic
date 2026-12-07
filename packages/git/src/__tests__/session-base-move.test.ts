@@ -3,8 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { commitFiles } from "../bare-commit.js";
-import { initManagedRepository, nativeGit } from "../native-git.js";
-import { replayCommits } from "../session-base-move.js";
+import {
+  initManagedRepository,
+  nativeGit,
+  nativeGitBytes,
+} from "../native-git.js";
+import { ReplayTimeoutError, replayCommits } from "../session-base-move.js";
 
 /**
  * A chat's base moves on the server with no working tree (ADR 0374): each
@@ -162,5 +166,108 @@ describe("replaying a chat's commits onto a new base", () => {
     ).toEqual(["Left", "Right"]);
     expect(await read(moved.tip, "l.txt")).toBe("left");
     expect(await read(moved.tip, "r.txt")).toBe("right");
+  });
+
+  it("leaves out what the new base's history holds, so a change it reverted stays reverted", async () => {
+    // The chat merged a commit of main that main later reverted.
+    const added = await commit(oldBase, { "m.txt": "from main\n" }, "Add m");
+    const reverted = await commit(added, { "m.txt": null }, "Revert m");
+    const own = await commit(oldBase, { "a.txt": "mine\n" }, "Mine");
+    const both = await commitFiles({
+      repoPath,
+      parent: own,
+      changes: [{ path: "m.txt", content: "from main\n" }],
+      message: "x",
+      author,
+    });
+    const merged = await git([
+      "commit-tree",
+      `${both}^{tree}`,
+      "-p",
+      own,
+      "-p",
+      added,
+      "-m",
+      "Merge main",
+    ]);
+    const moved = await replayCommits({
+      repoPath,
+      from: oldBase,
+      to: reverted,
+      start: merged,
+    });
+    if (moved.status !== "moved") throw new Error("expected a move");
+    expect(await git(["log", "--format=%s", `${reverted}..${moved.tip}`])).toBe(
+      "Mine",
+    );
+    await expect(read(moved.tip, "m.txt")).rejects.toThrow();
+  });
+
+  it("refuses more commits than a move replays, and stops a move that runs too long", async () => {
+    let tip = oldBase;
+    for (const index of [1, 2, 3])
+      tip = await commit(tip, { [`f${index}.txt`]: `${index}\n` }, `C${index}`);
+    const newBase = await commit(oldBase, { "n.txt": "new\n" }, "Upstream");
+    await expect(
+      replayCommits({
+        repoPath,
+        from: oldBase,
+        to: newBase,
+        start: tip,
+        maxCommits: 2,
+      }),
+    ).rejects.toThrow("more than 2 commits");
+    await expect(
+      replayCommits({
+        repoPath,
+        from: oldBase,
+        to: newBase,
+        start: tip,
+        timeoutMs: 1,
+      }),
+    ).rejects.toBeInstanceOf(ReplayTimeoutError);
+  });
+
+  it("keeps a commit's author and message bytes as they were, in their own encoding", async () => {
+    const changed = await commit(oldBase, { "e.txt": "e\n" }, "x");
+    const text = Buffer.concat([
+      Buffer.from(
+        `tree ${await git(["rev-parse", `${changed}^{tree}`])}\nparent ${oldBase}\nauthor Ren\xe9 <r@example.test> 1700000000 +0100\ncommitter Ren\xe9 <r@example.test> 1700000000 +0100\nencoding ISO-8859-1\n\n`,
+        "latin1",
+      ),
+      Buffer.from("Caf\xe9 au lait\n\nBody.\n\n\n", "latin1"),
+    ]);
+    const latin = Buffer.from(
+      await nativeGitBytes(
+        repoPath,
+        ["hash-object", "-t", "commit", "-w", "--stdin"],
+        new Uint8Array(text),
+      ),
+    )
+      .toString("utf8")
+      .trim();
+    const newBase = await commit(oldBase, { "n.txt": "new\n" }, "Upstream");
+    const moved = await replayCommits({
+      repoPath,
+      from: oldBase,
+      to: newBase,
+      start: latin,
+    });
+    if (moved.status !== "moved") throw new Error("expected a move");
+    const raw = async (commitId: string) => {
+      const buffer = Buffer.from(
+        await nativeGitBytes(repoPath, ["cat-file", "commit", commitId]),
+      );
+      const split = buffer.indexOf("\n\n");
+      return {
+        author: /^author .+$/m.exec(
+          buffer.subarray(0, split).toString("latin1"),
+        )?.[0],
+        message: buffer.subarray(split + 2),
+      };
+    };
+    const [before, after] = await Promise.all([raw(latin), raw(moved.tip)]);
+    expect(after.message.equals(before.message)).toBe(true);
+    expect(after.author).toBe(before.author);
   });
 });

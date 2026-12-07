@@ -5,7 +5,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { DB } from "@catamorphic/db";
 import { migrateToLatest } from "@catamorphic/db";
-import { FsBackend, FsRemoteBackend, ProjectManager } from "@catamorphic/git";
+import {
+  FsBackend,
+  FsRemoteBackend,
+  ProjectManager,
+  prepareScratchRoot,
+} from "@catamorphic/git";
 import { LocalProcessSandboxProvider } from "@catamorphic/local-process";
 import type { EnvironmentRuntimeBinding } from "@catamorphic/sandbox";
 import {
@@ -554,6 +559,42 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
     });
     expect(refused.ok).toBe(false);
     expect(refused.text).toContain("this chat's workspace does not hold");
+  }, 60_000);
+
+  it("removes what it made to serve a checkout when the request ends with its answer unread (ADR 0374)", async () => {
+    const main = await environment();
+    const chat = await sessions.create(identity, projectId, {});
+    expect((await turn({ sessionId: chat.id, commands: "true" })).status).toBe(
+      "completed",
+    );
+    // This file's operations work in a folder of its own from here on.
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "checkout-scratch-"));
+    await prepareScratchRoot({ directory: root });
+    const made = async () =>
+      (await fs.readdir(root)).filter((name) => name.startsWith("work-"));
+    const issued = await checkouts.issue({
+      tenantId: identity.tenantId,
+      projectId,
+      sessionId: chat.id,
+      commit: main,
+    });
+    const ended = new AbortController();
+    const answer = await checkouts.handle({
+      id: issued.id,
+      operation: "advertise",
+      authorization: `Bearer ${issued.token}`,
+      headers: {},
+      signal: ended.signal,
+    });
+    expect(answer.status).toBe(200);
+    expect((await made()).length).toBeGreaterThan(0);
+    // The client went away: the answer is never read.
+    ended.abort();
+    const deadline = Date.now() + 10_000;
+    while ((await made()).length > 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await made()).toEqual([]);
+    await fs.rm(root, { recursive: true, force: true });
   }, 60_000);
 
   it("fetches a new chat's base from Work, whole, with a token that has ended", async () => {

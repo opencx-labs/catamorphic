@@ -1,8 +1,8 @@
 import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
+import { makeScratch } from "@catamorphic/git";
 import {
   countedStream,
   readFileSet,
@@ -223,7 +223,7 @@ async function received(args: {
   });
   if (!response.ok || !response.body)
     throw await refusal(response, "a file it sends");
-  const folder = await fs.mkdtemp(path.join(tmpdir(), "work-transfer-"));
+  const folder = await makeScratch("transfer");
   try {
     const file = path.join(folder, "content");
     const counted = countedStream(

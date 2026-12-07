@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   initManagedRepository,
@@ -8,6 +7,7 @@ import {
   nativeGitEnvironment,
   nativeGitLines,
 } from "./native-git.js";
+import { makeScratch } from "./scratch.js";
 
 /*
  * A workspace's base as a Git remote (ADR 0353). A sandbox fetches the
@@ -81,7 +81,7 @@ export async function openCheckoutSource(opts: {
     throw new Error("The repository's path cannot be served from");
   // The commit must be there whole before anything is advertised.
   await nativeGit(opts.repoPath, ["cat-file", "-e", `${opts.commit}^{commit}`]);
-  const directory = await fs.mkdtemp(path.join(tmpdir(), "work-checkout-"));
+  const directory = await makeScratch("checkout");
   const dispose = () => fs.rm(directory, { recursive: true, force: true });
   try {
     await initManagedRepository({

@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import {
@@ -27,6 +26,7 @@ import {
 import { GitObjectCache, isPublishedCommit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { assertObjectId, assertValidRefName, isObjectId } from "./ref-names.js";
+import { makeScratch } from "./scratch.js";
 import { replayCommits } from "./session-base-move.js";
 import {
   checkpointWork,
@@ -100,13 +100,22 @@ const SYSTEM_AUTHOR = {
 };
 
 /** Where a chat's repository keeps the chat's checkpoint (ADR 0374). */
-const CHECKPOINT_REF = "refs/work/checkpoint";
+export const SESSION_CHECKPOINT_REF = "refs/work/checkpoint";
+const CHECKPOINT_REF = SESSION_CHECKPOINT_REF;
 /** Where a chat's repository keeps the base it is given. */
 const BASE_REF = "refs/work/base";
 
-/** What a save that lost its race to another save is told. */
-const CHECKPOINT_MOVED =
-  "The workspace checkpoint changed before it could be published.";
+/**
+ * A chat's ref moved between reading it and publishing on it: another
+ * save, move or rollback of the chat came first. Nothing was published;
+ * what was built is on the ref as it was, and may be built again.
+ */
+export class CheckpointMovedError extends Error {
+  constructor() {
+    super("The workspace checkpoint changed before it could be published.");
+    this.name = "CheckpointMovedError";
+  }
+}
 
 /** What an operation on a chat with no checkpoint yet is told. */
 const NO_CHECKPOINT =
@@ -383,7 +392,7 @@ export class ProjectManager {
     for (const ref of args.refs) assertValidRefName(ref);
     const { repo } = await this.openBare({
       projectId: args.projectId,
-      prefix: "work-origin-",
+      prefix: "origin",
       within: (fn) => remote.withOrigin(args.tenantId, args.projectId, fn),
       refs: args.refs.map((ref) => ({ origin: ref, own: ref })),
     });
@@ -404,7 +413,7 @@ export class ProjectManager {
     repo: NativeProjectRepo;
     found: ReadonlyMap<string, string>;
   }> {
-    const directory = await fs.mkdtemp(path.join(tmpdir(), args.prefix));
+    const directory = await makeScratch(args.prefix);
     const dispose = async () => {
       // Only this repository reads the folder: its reader goes with it.
       closeObjectReaders(directory);
@@ -463,7 +472,7 @@ export class ProjectManager {
     if (!remote)
       throw new Error("A published commit requires durable project storage");
     assertObjectId(args.commit);
-    const directory = await fs.mkdtemp(path.join(tmpdir(), "work-published-"));
+    const directory = await makeScratch("published");
     const dispose = () => fs.rm(directory, { recursive: true, force: true });
     try {
       await initManagedRepository({
@@ -546,7 +555,7 @@ export class ProjectManager {
   }): Promise<SessionRepository> {
     const { repo, found } = await this.openBare({
       projectId: args.projectId,
-      prefix: "work-session-",
+      prefix: "session",
       within: (fn) => this.withSessionOrigin(args, (origin) => fn(origin)),
       refs: [{ origin: this.sessionRef(args.sessionId), own: CHECKPOINT_REF }],
     });
@@ -613,7 +622,7 @@ export class ProjectManager {
     await this.withSessionOrigin(args, async (origin, ref) => {
       if (args.head === args.expected) {
         if ((await origin.resolveRef(ref)) !== args.expected)
-          throw new Error(CHECKPOINT_MOVED);
+          throw new CheckpointMovedError();
         return;
       }
       await origin.receive({ repoPath: args.repoPath, commit: args.head, ref });
@@ -621,7 +630,7 @@ export class ProjectManager {
         .updateRef({ ref, sha: args.head, expected: args.expected })
         .catch((error: unknown) => {
           throw error instanceof RefMovedError
-            ? new Error(CHECKPOINT_MOVED)
+            ? new CheckpointMovedError()
             : error;
         });
     });
@@ -809,17 +818,18 @@ export class ProjectManager {
     });
   }
 
-  /** Remove refs {@link keepInOrigin} made. Missing ones are no-ops. */
+  /** Remove the refs {@link keepInOrigin} made under `prefix`. */
   async dropFromOrigin(args: {
     tenantId: string;
     projectId: string;
-    refs: readonly string[];
+    prefix: string;
   }): Promise<void> {
     const remote = this.remote;
     if (!remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
     await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
-      for (const ref of args.refs) await origin.deleteRef({ ref });
+      for (const { ref } of await origin.listRefs(args.prefix))
+        await origin.deleteRef({ ref });
     });
   }
 
@@ -1181,8 +1191,7 @@ export class ProjectManager {
 
   /**
    * Forget a closed chat's workspace: its ref (ADR 0374). Commits already
-   * reachable elsewhere stay. A copy an earlier version of Work kept on
-   * this machine for the chat goes too. Missing pieces are no-ops.
+   * reachable elsewhere stay. Missing pieces are no-ops.
    */
   async deleteSession(args: {
     tenantId: string;
@@ -1199,11 +1208,15 @@ export class ProjectManager {
         // A project whose own repository is gone has no ref to forget.
         if (this.remote) throw error;
       });
-    await this.storage.deleteCopy(
-      args.tenantId,
-      args.projectId,
-      `session-${args.sessionId}`,
-    );
+  }
+
+  /**
+   * Remove the copies an earlier version of Work kept for chats on this
+   * machine (`dev/session-<id>`, ADR 0374): a chat is a ref now, and
+   * nothing reads them. A host calls it once at boot. Returns how many.
+   */
+  async removeSessionCopies(): Promise<number> {
+    return (await this.storage.removeSessionCopies?.()) ?? 0;
   }
 
   async localPath(input: {

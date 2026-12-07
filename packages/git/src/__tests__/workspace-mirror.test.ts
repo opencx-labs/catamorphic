@@ -68,7 +68,7 @@ describe("workspace refs (ADR 0178)", () => {
       expect(() => parseWorkspaceRef(ref)).toThrow(/not a branch/);
   });
 
-  it("fetches a pull request head into the mirror and seeds a session copy at it", async () => {
+  it("fetches a pull request head into the mirror and stands a chat's ref on it", async () => {
     await nativeGit(work, ["checkout", "-q", "-b", "feature"]);
     const head = await commit({ "app.ts": "two\n" }, "Change app");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/42/head"]);

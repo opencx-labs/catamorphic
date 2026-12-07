@@ -43,18 +43,46 @@ Git operation is plumbing on bare repositories:
   tree; `rebase` replays the agent's commits, and its uncommitted changes
   as one more commit, one `git merge-tree --write-tree` per commit (Git
   2.38, rename detection as a rebase has), each written back with its
-  author and message. A commit that clashes ends the move with nothing
-  changed and the paths named: the conflict contract of 0178 and 0344 is
-  unchanged. Moving it into the sandbox was considered: the move happens
-  before a turn's sandbox exists, and would have tied a move to placement
-  and setup ordering. Doing it on the server needs a newer Git and
-  nothing else.
+  author, encoding and message as bytes. Commits the new base's history
+  holds are left out, so a change it reverted stays reverted. A commit
+  that clashes ends the move with nothing changed and the paths named:
+  the conflict contract of 0178 and 0344 is unchanged. A move replays at
+  most 1,000 commits and runs within 30 minutes, the budget a rebase in a
+  checkout had; past it, it stops as "took too long", never a conflict.
+  A move that lost its compare-and-swap to a save from elsewhere is built
+  once more on that save. Two differences from a rebase in a checkout
+  remain: `merge-tree` in a bare repository applies no `.gitattributes`
+  merge attributes (a managed repository runs no merge driver anyway),
+  and the committer is Work with the time of the move. Moving it into the
+  sandbox was considered: the move happens before a turn's sandbox
+  exists, and would have tied a move to placement and setup ordering.
+  Doing it on the server needs a newer Git and nothing else.
+- **A turn records the base it began on** beside its checkpoint
+  (`agent_turns.workspace_before`, migration 114): a rollback to the turn
+  puts the chat's ref and its base back together, so the gateway, which
+  serves only what the ref reaches, never refuses the base a rolled-back
+  chat stands on.
+- **What may be compared or served is what the chat's ref reaches.** A
+  repository that borrows can read every object of the origin, other
+  chats' checkpoints included; the checkout gateway and
+  `session_changed_paths` take a commit only from the chat's own history
+  or from what was brought for the request.
 - **No temporary checkouts.** `openOrigin` is a bare repository that
   borrows named origin refs; `commitFiles` writes a commit through that
   repository's own index (`read-tree`, `update-index`, `write-tree`,
-  `commit-tree`). Proposals, session artifacts, a code-host publish and
-  the sync of a repository Work does not follow use them.
-  `openEphemeral` is gone.
+  `commit-tree`), as a commit of a checkout would: a tracked file keeps
+  its mode, a new path the project's `.gitignore` keeps out is refused,
+  and nothing is written through a link or into a nested repository.
+  Proposals, session artifacts, a code-host publish and the sync of a
+  repository Work does not follow use them. `openEphemeral` is gone.
+- **Every operation's temporary folder is on the data disk.** A host names
+  one folder (`prepareScratchRoot`; `<data>/tmp` on the Work server, the
+  profile's `tmp` on the desktop) for every bare repository, save pack,
+  checkout source, seed pack and transfer, never the system's temporary
+  folder, which may be memory. What a stopped process left there goes at
+  boot, as do the `dev/session-<id>` copies an earlier version kept. The
+  gateway removes what it made for a request when the request ends,
+  answered or not.
 - **Providers own the agent's working tree.** Local-process and
   microsandbox already seed their checkout from the chat's objects as a
   remote sandbox does; nothing changes for them. Native agents (Claude
@@ -76,8 +104,8 @@ reads a checkpoint by its id).
   startup.
 - A server's chat state survives a restart with an empty data folder
   wherever its origin does (an object store): there is nothing else.
-- A copy an earlier version left under `dev/session-<id>` is removed when
-  its chat closes; nothing reads it.
+- Copies an earlier version left under `dev/session-<id>` are removed at
+  boot; nothing reads them.
 - Every operation pays for making a bare repository and borrowing
   (milliseconds, and a walk of the chat's own commits to learn where its
   history ends).

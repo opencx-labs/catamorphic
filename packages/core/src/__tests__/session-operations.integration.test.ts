@@ -752,6 +752,27 @@ describe("session operations", () => {
         from: "0123456789abcdef0123456789abcdef01234567",
       }),
     ).toEqual({ paths: [], truncated: false, complete: false });
+    // Another chat's checkpoint is in the same origin, and readable through
+    // what the chat's repository borrows: it is not this chat's to compare.
+    const other = { ...args, sessionId: randomUUID() };
+    await projectManager.setSessionBase({
+      ...other,
+      commit: base,
+      history: "whole",
+    });
+    const theirs = await saveSession({
+      manager: projectManager,
+      args: other,
+      base,
+      message: "Theirs",
+      work: { files: { "private.md": "theirs\n" } },
+    });
+    expect(
+      await run<ChangedPaths>("session_changed_paths", {
+        ...compare,
+        to: theirs,
+      }),
+    ).toEqual({ paths: [], truncated: false, complete: false });
     // A commit is named by its full id, never a ref.
     for (const named of ["main", from.slice(0, 12), "--output=leaked.txt"])
       expect(

@@ -59,6 +59,7 @@ import {
   storedJson,
 } from "@catamorphic/db";
 import {
+  CheckpointMovedError,
   checkpointWork,
   moveCheckoutBase,
   nativeGit,
@@ -5864,6 +5865,9 @@ export class AgentSessionsService {
         404,
       );
     const target = turnFromRow(targetRow);
+    // The base the chat stood on when the turn began (ADR 0374), which a
+    // rollback to it puts back with its checkpoint.
+    const targetBase = parseWorkspaceBase(targetRow.workspace_before);
     if (target.status === "rolled_back")
       throw new SessionCommandRejectedError(
         "already_rolled_back",
@@ -5877,7 +5881,7 @@ export class AgentSessionsService {
       .where("status", "!=", "rolled_back")
       .orderBy("ordinal")
       .execute();
-    return { target, later };
+    return { target, targetBase, later };
   }
 
   /**
@@ -5889,7 +5893,10 @@ export class AgentSessionsService {
     session: SessionRow;
     turnId: string;
   }): Promise<{ undo: string[] }> {
-    const { target, later } = await this.rollbackPlan(this.db, input);
+    const { target, targetBase, later } = await this.rollbackPlan(
+      this.db,
+      input,
+    );
     const last = later.at(-1);
     const restore = target.checkpoint.before;
     if (restore) {
@@ -5897,6 +5904,7 @@ export class AgentSessionsService {
         identity: input.identity,
         session: input.session,
         commit: restore,
+        base: targetBase,
         // A last turn that changed nothing recorded no checkpoint: the
         // workspace is still where that turn started.
         expectedHead:
@@ -6071,6 +6079,11 @@ export class AgentSessionsService {
     identity: Identity;
     session: SessionRow;
     commit: string;
+    /**
+     * The base the chat stood on at `commit`, when its turn recorded one
+     * (ADR 0374): a base moved since goes back with the checkpoint.
+     */
+    base?: SessionWorkspaceBase | null;
     expectedHead: string | null;
   }): Promise<"restored" | string> {
     // Files several sessions work on are no one's to rewind (ADR 0322).
@@ -6121,6 +6134,18 @@ export class AgentSessionsService {
       sessionId: input.session.id,
       commit: input.commit,
     });
+    // The checkpoint and the base it stands on go back together: the base
+    // a later move gave the chat is not one its ref reaches now.
+    const current = parseWorkspaceBase(input.session.workspace);
+    if (
+      input.base &&
+      (current?.commit !== input.base.commit || current.ref !== input.base.ref)
+    )
+      await this.db
+        .updateTable("agent_sessions")
+        .set({ workspace: workspaceJson(input.base) })
+        .where("id", "=", input.session.id)
+        .execute();
     if (input.session.allocation_id) {
       await this.executionAllocations.release({
         identity: input.identity,
@@ -8065,6 +8090,20 @@ export class AgentSessionsService {
       agent,
       workspace,
     }).catch(() => null);
+    // The base the chat stands on as the turn begins, kept with the
+    // checkpoint it begins on (ADR 0374): a rollback to this turn puts
+    // both back. Recorded once, as the checkpoint is.
+    const standsOn =
+      agent.topology !== "native" && !session.workspace_session_id
+        ? parseWorkspaceBase(session.workspace)
+        : null;
+    if (checkpointBefore && standsOn && input.turn.checkpoint.before === null)
+      await this.db
+        .updateTable("agent_turns")
+        .set({ workspace_before: workspaceJson(standsOn) })
+        .where("id", "=", input.turn.id)
+        .where("workspace_before", "is", null)
+        .execute();
     // The runner's own and its harness's state: beside it, so in the
     // sandbox's session folder for a sandboxed runner and in host storage
     // for one in this process, never in the checkout it works in. (A
@@ -9357,7 +9396,7 @@ export class AgentSessionsService {
           update,
           history,
         })
-      : await this.projectManager.moveSessionBase({
+      : await this.moveSessionBase({
           tenantId: identity.tenantId,
           projectId,
           sessionId: session.id,
@@ -9403,6 +9442,20 @@ export class AgentSessionsService {
             })
             .catch((): "unknown" => "unknown")
         : null,
+    });
+  }
+
+  /**
+   * Move a chat's base on its ref (ADR 0374), once more when a save of the
+   * chat from elsewhere moved the ref while the move was built: the second
+   * builds on that save, and a second loss is the turn's to report.
+   */
+  private async moveSessionBase(
+    args: Parameters<ProjectManager["moveSessionBase"]>[0],
+  ): ReturnType<ProjectManager["moveSessionBase"]> {
+    return this.projectManager.moveSessionBase(args).catch((error: unknown) => {
+      if (!(error instanceof CheckpointMovedError)) throw error;
+      return this.projectManager.moveSessionBase(args);
     });
   }
 

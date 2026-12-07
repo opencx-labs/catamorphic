@@ -1310,10 +1310,10 @@ caches (ADR 0208):
   "session"` never asks for a new sandbox, and without a setup network
   `in: "setup"` runs in place. To decide,
   `host["catamorphic.sessions"].changedPaths({ sessionId, from, to })`
-  answers `{ paths, truncated, complete }` from the session's copy on the
+  answers `{ paths, truncated, complete }` from the chat's ref on the
   control plane: at most 2000 paths, and `complete: false` with no paths
-  when the copy lacks a commit, to be read as "everything may have
-  changed". A workflow compares `previous.commit` with `workspace.commit`
+  when the chat's history does not hold a commit, to be read as
+  "everything may have changed". A workflow compares `previous.commit` with `workspace.commit`
   and asks only when a lockfile changed. The `session-workflows` skill and
   the `pull-request-reviews` pack's skill each hold a worked example.
 - This changed what a push costs. Where a workflow listens, a push no

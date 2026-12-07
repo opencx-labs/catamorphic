@@ -91,6 +91,15 @@ const kinds: {
         .then(() => {}),
   },
   {
+    column: "agent_turns.workspace_before->commit",
+    chat: true,
+    record: ({ commit, session }) =>
+      sql`INSERT INTO agent_turns (session_id, ordinal, workspace_before)
+        VALUES (${session}, 3, ${JSON.stringify({ ref: "main", commit })}::jsonb)`
+        .execute(db)
+        .then(() => {}),
+  },
+  {
     column: "agent_items.payload->commit",
     record: ({ commit, session }) =>
       sql`INSERT INTO agent_items (id, session_id, position, kind, status, payload)
