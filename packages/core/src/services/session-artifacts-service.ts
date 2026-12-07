@@ -878,7 +878,11 @@ export class SessionArtifactsService {
     }
     if (parent)
       for (const file of Object.keys(files))
-        await assertNoSymlink({ repoPath: repo.repoPath, commit: parent, file });
+        await assertNoSymlink({
+          repoPath: repo.repoPath,
+          commit: parent,
+          file,
+        });
     const commitSha = await commitFiles({
       repoPath: repo.repoPath,
       parent,

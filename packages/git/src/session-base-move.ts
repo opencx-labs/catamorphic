@@ -103,8 +103,7 @@ async function mergeTrees(input: {
   ours: string;
   theirs: string;
 }): Promise<
-  | { status: "merged"; tree: string }
-  | { status: "conflict"; files: string[] }
+  { status: "merged"; tree: string } | { status: "conflict"; files: string[] }
 > {
   const git = (args: readonly string[]) =>
     nativeGit(input.repoPath, args).then((output) => output.trim());

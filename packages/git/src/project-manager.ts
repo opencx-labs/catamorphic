@@ -376,7 +376,9 @@ export class ProjectManager {
   }): Promise<BareRepository> {
     const remote = this.remote;
     if (!remote)
-      throw new Error("Reading a project's origin requires durable project storage");
+      throw new Error(
+        "Reading a project's origin requires durable project storage",
+      );
     for (const ref of args.refs) assertValidRefName(ref);
     const { repo } = await this.openBare({
       projectId: args.projectId,
@@ -1076,7 +1078,8 @@ export class ProjectManager {
         const { tip } = replayed;
         // The changes' commit is gone when the new base already has them.
         const carried =
-          uncommitted && (await git(["log", "-1", "--format=%s", tip])) === marker;
+          uncommitted &&
+          (await git(["log", "-1", "--format=%s", tip])) === marker;
         moved = {
           tip,
           head: carried ? await git(["rev-parse", `${tip}^`]) : tip,
@@ -1161,7 +1164,6 @@ export class ProjectManager {
       `session-${args.sessionId}`,
     );
   }
-
 
   async localPath(input: {
     tenantId: string;
@@ -1376,4 +1378,3 @@ export class ProjectManager {
     return this.remote;
   }
 }
-
