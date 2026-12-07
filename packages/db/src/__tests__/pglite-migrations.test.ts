@@ -292,6 +292,60 @@ describe("PGlite migrations", () => {
     PGLITE_TIMEOUT,
   );
 
+  it("ends every member runner's lease as transfers arrive, so one of an earlier release registers again (ADR 0375)", {
+    timeout: PGLITE_TIMEOUT,
+  }, async () => {
+    const pglite = new PGlite({ extensions: { pgcrypto } });
+    const schema = "catamorphic_runner_leases";
+    const db = new Kysely<DB>({
+      dialect: new PGliteDialect({ pglite }),
+      plugins: [new WithSchemaPlugin(schema)],
+    });
+    try {
+      await migrateToLatest({ db, schema });
+      const tenant = await db
+        .insertInto("tenants")
+        .values({ name: "Tenant" })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      const project = await db
+        .insertInto("projects")
+        .values({ name: "Project", tenant_id: tenant.id })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      // A runner of the release before, leased for another minute.
+      const runner = crypto.randomUUID();
+      await db
+        .insertInto("client_runners")
+        .values({
+          id: runner,
+          tenant_id: tenant.id,
+          project_id: project.id,
+          external_user_id: "member",
+          environment_name: "laptop",
+          label: "Laptop",
+          lease_token: crypto.randomUUID(),
+          lease_expires_at: new Date(Date.now() + 60_000),
+        })
+        .execute();
+      // The upgrade arrives.
+      await sql`DELETE FROM ${sql.id(schema, "_migrations")} WHERE name = '115_transfers.sql'`.execute(
+        db,
+      );
+      expect((await migrateToLatest({ db, schema })).applied).toEqual([
+        "115_transfers.sql",
+      ]);
+      const after = await db
+        .selectFrom("client_runners")
+        .select(sql<boolean>`lease_expires_at <= now()`.as("ended"))
+        .where("id", "=", runner)
+        .executeTakeFirstOrThrow();
+      expect(after.ended).toBe(true);
+    } finally {
+      await db.destroy();
+    }
+  });
+
   it("supports the runtime primitives core relies on", {
     timeout: PGLITE_TIMEOUT,
   }, async () => {
