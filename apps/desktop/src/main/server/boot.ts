@@ -898,6 +898,11 @@ export async function startEmbeddedServer(
     console.warn("[desktop] Table compaction failed", error);
   });
   tableCompactor.start({ intervalMs: 30 * 60_000 });
+  // Each project's origin keeps only what something still reaches (ADR
+  // 0376); a person's own folder is never touched.
+  const stopOriginCompaction = catamorphic.core.originCompaction.start({
+    log: (message) => console.log(`[desktop] ${message}`),
+  });
 
   const desktopIdentity = {
     tenantId: DESKTOP_TENANT_ID,
@@ -1940,6 +1945,7 @@ export async function startEmbeddedServer(
       clearInterval(sessionMirrorTimer);
       // Before the slow steps below: no rewrite may start during shutdown.
       const compactionStopped = tableCompactor.stop();
+      stopOriginCompaction();
       const sessionImports = externalSessions.dispose();
       sessionHints.dispose();
       sessionsListeners.clear();

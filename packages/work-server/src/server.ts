@@ -1553,8 +1553,14 @@ async function createWorkServerInner(
   registerOriginSetup({
     app: operatorApp,
     operatorSecret,
-    core: () => core,
-    db: core.db,
+    compaction: () => core.originCompaction,
+    projects: async ({ projectId }) => {
+      let query = core.db
+        .selectFrom("projects")
+        .select(["id as projectId", "tenant_id as tenantId"]);
+      if (projectId) query = query.where("id", "=", projectId);
+      return query.execute();
+    },
     origins,
   });
   registerConnectionSetup({

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CheckoutRemoteBackend } from "../checkout-remote-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import { initManagedRepository, nativeGit } from "../native-git.js";
@@ -153,7 +154,7 @@ const holds = (backend: RemoteBackend, sha: string) =>
   origin(backend, (o) => o.hasObject(sha));
 
 const compact = (
-  backend: ObjectRemoteBackend | FsRemoteBackend,
+  backend: ObjectRemoteBackend | FsRemoteBackend | CheckoutRemoteBackend,
   input: { roots?: readonly string[]; retireAfterMs?: number } = {},
 ) =>
   backend.compact({
@@ -792,6 +793,37 @@ describe("compacting an origin on this machine's disk", () => {
     expect(
       await origin(backend, (o) => o.listRefs("refs/work/retained/")),
     ).toEqual([]);
+  });
+
+  it("never touches a person's own folder", async () => {
+    const repo = await workRepo();
+    const kept = await repo.commit({
+      files: { "mine.md": "mine\n" },
+      message: "Mine",
+    });
+    await repo.commit({ files: { "later.md": "later\n" }, message: "Later" });
+    // Nothing reaches the first commit's file once it is amended away.
+    await git(repo.work, ["reset", "--quiet", "--hard", "HEAD~1"]);
+    await git(repo.work, [
+      ...person,
+      "commit",
+      "--quiet",
+      "--amend",
+      "-m",
+      "Mine, again",
+    ]);
+    const backend = new CheckoutRemoteBackend(
+      async () => repo.work,
+      new FsRemoteBackend(path.join(temp, "origins")),
+    );
+    const before = await git(repo.work, ["count-objects", "-v"]);
+    skew += 2 * DAY;
+
+    const report = await compact(backend);
+
+    expect(report.skipped).toBe(true);
+    expect(await git(repo.work, ["count-objects", "-v"])).toBe(before);
+    expect(await git(repo.work, ["cat-file", "-t", kept])).toBe("commit");
   });
 
   it("keeps what nothing reaches yet within the grace period", async () => {

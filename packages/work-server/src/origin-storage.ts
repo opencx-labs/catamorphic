@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { DB } from "@catamorphic/db";
 import { S3ObjectStore } from "@catamorphic/s3";
 import type {
   CatamorphicCore,
@@ -7,7 +6,6 @@ import type {
   ObjectStore,
 } from "@catamorphic/server-sdk";
 import type { FastifyInstance } from "fastify";
-import type { Kysely } from "kysely";
 import { z } from "zod";
 import type { WorkServerConfig } from "./config.js";
 import { verifyWorkOperatorSecret } from "./setup/operator-access.js";
@@ -75,10 +73,13 @@ const MoveInput = z.strictObject({ projectId: z.string().uuid().optional() });
 export function registerOriginSetup(args: {
   app: FastifyInstance;
   operatorSecret: string;
-  core: () => CatamorphicCore;
-  db: Kysely<DB>;
+  compaction: () => Pick<CatamorphicCore["originCompaction"], "compactProject">;
+  /** The projects of this server, or the one asked for. */
+  projects: (input: {
+    projectId?: string;
+  }) => Promise<{ projectId: string; tenantId: string }[]>;
   /** The object-store origin; absent on PGlite. */
-  origins: ObjectRemoteBackend | undefined;
+  origins: Pick<ObjectRemoteBackend, "moveBytes"> | undefined;
 }): void {
   args.app.register(async (app) => {
     app.addHook("onRequest", async (request, reply) => {
@@ -94,13 +95,8 @@ export function registerOriginSetup(args: {
           .send({ error: "Operator credential required" });
     });
 
-    const projectsOf = async (projectId?: string) => {
-      let query = args.db
-        .selectFrom("projects")
-        .select(["id as projectId", "tenant_id as tenantId"]);
-      if (projectId) query = query.where("id", "=", projectId);
-      return query.execute();
-    };
+    const projectsOf = (projectId?: string) =>
+      args.projects(projectId ? { projectId } : {});
 
     app.post("/_work/operator/origins/compact", async (request, reply) => {
       const parsed = ProjectInput.safeParse(request.body ?? {});
@@ -108,7 +104,7 @@ export function registerOriginSetup(args: {
         return reply.status(400).send({ error: parsed.error.message });
       const [project] = await projectsOf(parsed.data.projectId);
       if (!project) return reply.status(404).send({ error: "No such project" });
-      const report = await args.core().originCompaction.compactProject({
+      const report = await args.compaction().compactProject({
         ...project,
         waitMs: 60_000,
       });

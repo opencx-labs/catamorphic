@@ -76,6 +76,23 @@ export interface OriginCompactionReport {
   bytesAfter: number;
 }
 
+/** The report of a compaction that had nothing it may compact. */
+export function nothingCompacted(): OriginCompactionReport {
+  return {
+    skipped: true,
+    roots: 0,
+    absentRoots: 0,
+    reachable: 0,
+    packBytes: 0,
+    packsRetired: 0,
+    packsRemoved: 0,
+    objectsRemoved: 0,
+    marksRemoved: 0,
+    bytesBefore: 0,
+    bytesAfter: 0,
+  };
+}
+
 const rootsOf = (input: OriginCompactionInput) =>
   typeof input.roots === "function"
     ? input.roots()
