@@ -33,6 +33,7 @@ import {
   compactObjectOrigin,
   type OriginCompactionInput,
   type OriginCompactionReport,
+  reachedFrom,
 } from "./origin-compaction.js";
 import { absentObject, mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
@@ -65,9 +66,6 @@ const SHA_RE = /^[0-9a-f]{40}$/;
  */
 const SINGLE_OBJECTS_MAX = 512;
 const SINGLE_OBJECTS_MAX_BYTES = 16 * 1024 * 1024;
-
-/** Times a save is stored again when compactions keep removing under it. */
-const RECEIVE_ATTEMPTS = 3;
 
 /** Single objects written to the store at once. */
 const WRITE_CONCURRENCY = 16;
@@ -267,7 +265,14 @@ export class ObjectRemoteBackend implements RemoteBackend {
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
   ): Promise<T> {
-    return fn(this.origin(tenantId, projectId));
+    const origin = this.origin(tenantId, projectId);
+    try {
+      return await fn(origin);
+    } finally {
+      // Whatever its saves took for stored, their refs have moved by now,
+      // or never will.
+      await origin.release();
+    }
   }
 
   private origin(tenantId: string, projectId: string): ObjectOriginRepo {
@@ -370,6 +375,8 @@ export class ObjectOriginRepo implements OriginRepo {
   private readonly cache: ObjectOriginCache;
   /** Synthetic identifier — this origin has no on-disk git directory. */
   readonly gitdir: string;
+  /** The records of what this origin's saves took for stored (ADR 0376). */
+  private readonly holdings: string[] = [];
 
   constructor(opts: {
     store: ObjectStore;
@@ -627,23 +634,45 @@ export class ObjectOriginRepo implements OriginRepo {
         attributes: { "catamorphic.git.origin": "object-store" },
       },
       async (span) => {
-        for (let attempt = 1; ; attempt++) {
-          // A cache made before a compaction is brought up to the store
-          // first (ADR 0376).
-          const epoch = await this.cache.renew();
-          await this.receiveOnce({ ...input, span });
-          // A compaction that began while this ran may have removed what
-          // it took for stored: it is done again against the store as it
-          // is now, before the caller moves a ref onto it.
-          if ((await this.cache.epoch()) === epoch) return;
-          if (attempt >= RECEIVE_ATTEMPTS)
-            throw new Error(
-              `The project's origin was compacted ${attempt} times while ${input.commit.slice(0, 12)} was stored; try again`,
-            );
-          span.setAttribute("catamorphic.git.receive_attempts", attempt + 1);
-        }
+        // A cache made before a compaction drops what it removed first
+        // (ADR 0376). What a save takes for stored is decided by the
+        // store's refs and held until its ref moves, never by this cache.
+        await this.cache.renew();
+        await this.receiveOnce({ ...input, span });
       },
     );
+  }
+
+  /**
+   * Whether `commit` may be taken for stored (ADR 0376): a root reaches it.
+   * It is held first, by a record every compaction reads after the refs,
+   * so that a ref that reached it and goes before this save's own ref
+   * moves leaves it kept. The record goes when this origin's `withOrigin`
+   * ends, or, left by a save that stopped, with a compaction a grace
+   * period on.
+   */
+  private async reliedOn(commit: string): Promise<boolean> {
+    const key = `${this.cache.holdingPrefix()}${randomUUID()}`;
+    await this.store.put(key, new TextEncoder().encode(commit));
+    if (await this.rootReaches(commit)) {
+      this.holdings.push(key);
+      return true;
+    }
+    await this.store.delete(key);
+    return false;
+  }
+
+  /** Remove the records of what this origin's saves took for stored. */
+  async release(): Promise<void> {
+    for (const key of this.holdings.splice(0))
+      await this.store
+        .delete(key)
+        .catch((error: unknown) =>
+          console.warn(
+            "[catamorphic] A save's record of what it took for stored stays until a compaction removes it",
+            error,
+          ),
+        );
   }
 
   private async receiveOnce(input: {
@@ -716,26 +745,34 @@ export class ObjectOriginRepo implements OriginRepo {
    * Whether a root of the origin reaches `commit`: a ref, `main` or a
    * commit `main` stood on (ADR 0371). The only history a save takes for
    * stored without storing it again, since every compaction keeps it (ADR
-   * 0376). Asked of Git: an ancestry, which no cache can answer wrongly.
-   * Cheap first: a ref at the commit itself, then main and its records,
-   * then every other ref.
+   * 0376). A commit the store does not hold is no root's, not even when a
+   * ref names it. Asked of Git in this machine's cache, once for every
+   * root: an ancestry, which no cache can answer wrongly.
    */
   private async rootReaches(commit: string): Promise<boolean> {
+    const held = async (sha: string) =>
+      (await this.readObject(sha).catch(absentObject))?.type === "commit";
+    if (!(await held(commit))) return false;
     if (await this.wasMain(commit)) return true;
-    const tips: string[] = [];
-    for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
-      for (const { sha } of await this.listRefs(prefix)) tips.push(sha);
-    if (tips.includes(commit)) return true;
+    const tips = new Set<string>();
     const main = await this.resolveRef("refs/heads/main");
-    const ordered = [
-      ...(main ? [main] : []),
-      ...(await this.mainHistories()),
-      ...tips.filter((tip) => tip !== main),
-    ];
-    for (const tip of new Set(ordered))
-      if (await this.isAncestor({ ancestor: commit, descendant: tip }))
-        return true;
-    return false;
+    if (main) tips.add(main);
+    for (const sha of await this.mainHistories()) tips.add(sha);
+    for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
+      for (const { sha } of await this.listRefs(prefix)) tips.add(sha);
+    if (tips.has(commit)) return true;
+    const gathered: string[] = [];
+    for (const tip of tips) {
+      if (!(await held(tip))) continue;
+      await this.cache.materialize(tip);
+      gathered.push(tip);
+    }
+    if (gathered.length === 0) return false;
+    return reachedFrom({
+      directory: await this.cache.materialize(commit),
+      commit,
+      tips: gathered,
+    });
   }
 
   /**
@@ -849,7 +886,7 @@ export class ObjectOriginRepo implements OriginRepo {
       // Only a commit a root reaches (a base is a ref's) is taken for
       // stored (ADR 0376). Any other is stored again, with its parents, by
       // the arriving range, and its mark goes after.
-      if (!input.bases.includes(commit) && !(await this.rootReaches(commit))) {
+      if (!input.bases.includes(commit) && !(await this.reliedOn(commit))) {
         lone.push(commit);
         continue;
       }
@@ -943,14 +980,8 @@ export class ObjectOriginRepo implements OriginRepo {
       // keeps it. Otherwise stored again, whatever the store or a
       // replica's cache still holds (ADR 0376); a snapshot's mark is
       // written again, which keeps it until this save's ref has moved.
-      if (await this.rootReaches(commit)) held.push(commit);
-      else if (await this.isBoundary(commit)) {
-        await this.store.put(
-          this.cache.boundaryKey(commit),
-          new TextEncoder().encode(commit),
-        );
-        recorded.push(commit);
-      } else {
+      if (await this.reliedOn(commit)) held.push(commit);
+      else {
         await this.store.put(
           this.cache.boundaryKey(commit),
           new TextEncoder().encode(commit),

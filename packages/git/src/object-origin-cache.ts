@@ -135,6 +135,46 @@ export function parseManifest(data: Uint8Array): PackManifest {
   };
 }
 
+/**
+ * The record that a compaction took a pack off the list (ADR 0376): when,
+ * and the description the pack was listed with, so its parts can still be
+ * read until they go.
+ */
+export function retiredRecord(input: {
+  at: number;
+  manifest: PackManifest;
+}): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({ at: input.at, manifest: input.manifest }),
+  );
+}
+
+/** A retired pack's record: when it was taken off, and its description. */
+export function parseRetired(data: Uint8Array): {
+  at: number;
+  manifest?: PackManifest;
+} {
+  const text = new TextDecoder().decode(data).trim();
+  if (/^\d+$/.test(text)) return { at: Number(text) };
+  const value: unknown = JSON.parse(text);
+  const at =
+    value && typeof value === "object" && "at" in value ? value.at : undefined;
+  const manifest =
+    value && typeof value === "object" && "manifest" in value
+      ? value.manifest
+      : undefined;
+  return {
+    at: typeof at === "number" ? at : Number.NaN,
+    ...(manifest && typeof manifest === "object"
+      ? {
+          manifest: parseManifest(
+            new TextEncoder().encode(JSON.stringify(manifest)),
+          ),
+        }
+      : {}),
+  };
+}
+
 /** When a stored pack's upload began, read off its id; null for none. */
 export function packStartedAt(id: string): number | null {
   const began = Number.parseInt(PACK_ID.exec(id)?.[1] ?? "", 36);
@@ -288,6 +328,14 @@ export class ObjectOriginCache {
   /** The record that a compaction took a pack off the list, and when. */
   retiredKey(id: string): string {
     return `${this.basePath}/retired/${id}`;
+  }
+
+  /**
+   * Where saves record what they took for stored until their refs move
+   * (ADR 0376): a compaction reads these after the refs.
+   */
+  holdingPrefix(): string {
+    return `${this.basePath}/holding/`;
   }
 
   partsPrefix(id: string): string {
@@ -643,47 +691,116 @@ export class ObjectOriginCache {
       // first, so nothing here is ever found without what it reaches.
       for (const base of manifest.bases)
         await this.materializeLocked({ directory, commit: base, installing });
-      // Where the pack's history ends is known here before the pack is.
-      await this.endHistoryAt(directory, manifest.shallow ?? []);
-      const store = this.bytes;
-      const partKey = (part: number) => this.partKey(id, part);
-      async function* parts(): AsyncGenerator<Uint8Array> {
-        for (let part = 0; part < manifest.parts; part++) {
-          const stored = await store.get(partKey(part));
-          if (!stored)
-            throw new Error(
-              `The project's origin store has lost part ${part + 1} of ${manifest.parts} of a pack`,
-            );
-          yield stored.data;
-        }
-      }
-      const printed: string[] = [];
-      const decoder = new TextDecoder();
-      await nativeGitStream({
-        cwd: directory,
-        args: ["index-pack", "--stdin"],
-        input: parts(),
-        onOutput: (chunk) => {
-          printed.push(decoder.decode(chunk, { stream: true }));
-        },
-      }).catch((error: unknown) => {
-        throw new Error(
-          `Could not read a pack from the project's origin store: ${gitErrorText(error)}`,
-        );
-      });
-      // Git names the pack it wrote: `pack` or `keep`, then its hash.
-      const hash = /^(?:pack|keep)\t([0-9a-f]{40,64})$/m.exec(
-        printed.join(""),
-      )?.[1];
-      if (!hash) throw new Error("Git did not say which pack it indexed");
-      await this.markInstalled({
-        directory,
-        id,
-        pack: `pack-${hash}`,
-        tip: manifest.tip,
-      });
+      await this.installPack({ directory, id, manifest });
     }
     if (vanished) await this.installMissing(input);
+  }
+
+  /** Read a stored pack's parts into this cache, as Git indexes them. */
+  private async installPack(input: {
+    directory: string;
+    id: string;
+    manifest: PackManifest;
+  }): Promise<void> {
+    const { directory, id, manifest } = input;
+    // Where the pack's history ends is known here before the pack is.
+    await this.endHistoryAt(directory, manifest.shallow ?? []);
+    const store = this.bytes;
+    const partKey = (part: number) => this.partKey(id, part);
+    async function* parts(): AsyncGenerator<Uint8Array> {
+      for (let part = 0; part < manifest.parts; part++) {
+        const stored = await store.get(partKey(part));
+        if (!stored)
+          throw new Error(
+            `The project's origin store has lost part ${part + 1} of ${manifest.parts} of a pack`,
+          );
+        yield stored.data;
+      }
+    }
+    const printed: string[] = [];
+    const decoder = new TextDecoder();
+    await nativeGitStream({
+      cwd: directory,
+      args: ["index-pack", "--stdin"],
+      input: parts(),
+      onOutput: (chunk) => {
+        printed.push(decoder.decode(chunk, { stream: true }));
+      },
+    }).catch((error: unknown) => {
+      throw new Error(
+        `Could not read a pack from the project's origin store: ${gitErrorText(error)}`,
+      );
+    });
+    // Git names the pack it wrote: `pack` or `keep`, then its hash.
+    const hash = /^(?:pack|keep)\t([0-9a-f]{40,64})$/m.exec(
+      printed.join(""),
+    )?.[1];
+    if (!hash) throw new Error("Git did not say which pack it indexed");
+    await this.markInstalled({
+      directory,
+      id,
+      pack: `pack-${hash}`,
+      tip: manifest.tip,
+    });
+  }
+
+  /**
+   * Install here the packs a compaction took off the list whose parts are
+   * still kept (ADR 0376), which this cache lacks: a compaction looks
+   * there for what a ref names before it says the origin lost it. Answers
+   * the ids installed, which {@link dropPacks} removes again.
+   */
+  async installRetired(): Promise<string[]> {
+    const prefix = `${this.basePath}/retired/`;
+    const keys = await this.store.list(prefix);
+    if (keys.length === 0) return [];
+    const directory = await this.ensure();
+    const installed: string[] = [];
+    await withCacheLock(directory, async () => {
+      const held = await this.installedPacks(directory);
+      for (const key of keys) {
+        const id = key.slice(prefix.length);
+        if (!PACK_ID.test(id) || held.has(id)) continue;
+        const entry = await this.store.get(key);
+        const manifest = entry ? parseRetired(entry.data).manifest : undefined;
+        if (!manifest) continue;
+        // Its parts may be going: a pack read part way is never placed.
+        const read = await this.installPack({ directory, id, manifest }).then(
+          () => true,
+          () => false,
+        );
+        if (read) installed.push(id);
+      }
+    });
+    return installed;
+  }
+
+  /** Remove packs installed here by {@link installRetired}. */
+  async dropPacks(ids: readonly string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const directory = await this.exists();
+    if (!directory) return;
+    await withCacheLock(directory, async () => {
+      const marks = path.join(directory, "work-packs");
+      for (const id of ids) {
+        const name = (
+          await fs.readFile(path.join(marks, id), "utf8").catch(() => "")
+        ).trim();
+        await nativeGit(directory, [
+          "update-ref",
+          "-d",
+          `refs/work/packs/${id}`,
+        ]).catch(() => "");
+        await fs.rm(path.join(marks, id), { force: true });
+        if (!/^pack-[0-9a-f]{40,64}$/.test(name)) continue;
+        for (const extension of PACK_FILES)
+          await fs.rm(
+            path.join(directory, "objects", "pack", `${name}.${extension}`),
+            { force: true },
+          );
+      }
+    });
+    closeObjectReaders(directory);
   }
 
   private async markInstalled(input: {

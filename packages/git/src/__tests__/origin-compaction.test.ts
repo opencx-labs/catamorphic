@@ -751,34 +751,47 @@ describe("what a replica's cache may answer after a compaction", () => {
     await readsWhole(replica({ store: watched.store }), next);
   });
 
-  it("moves the epoch before it removes anything, so one that stops has moved it", async () => {
+  it("stores a save once, however many compactions run while it does", async () => {
     const { store, hooks, backend, repo, main } = await project();
     const chat = await repo.commit({
-      files: { "chat.md": "closed\n" },
+      files: { "chat.md": "a chat's work\n" },
       message: "Chat",
       on: main,
     });
+    // Compactions run while the save writes its objects, up to three.
+    let running = false;
+    let compactions = 0;
+    hooks.put = async (key) => {
+      if (running || compactions >= 3 || !key.includes("/objects/")) return;
+      running = true;
+      try {
+        skew += DAY;
+        await compact(backend);
+        compactions++;
+      } finally {
+        running = false;
+      }
+    };
+    // A compaction writes no single object: each one written is the save's.
+    let objects = 0;
+    const counting = hooks.put;
+    hooks.put = async (key) => {
+      if (key.includes("/objects/")) objects++;
+      await counting(key);
+    };
+
     await save({
       backend,
       work: repo.work,
       commit: chat,
       ref: "refs/sessions/c",
     });
-    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
-    skew += 2 * DAY;
-    // The first run finds the chat's objects unreached; the next removes them.
-    await compact(backend);
-    skew += DAY;
-    const epoch = `${TENANT}/${PROJECT}/epoch`;
-    const before = (await store.get(epoch))?.etag ?? null;
-    // Stopped at its first removal of a single object.
-    hooks.delete = (key) => {
-      if (key.includes("/objects/")) throw new Error("stopped");
-    };
+    hooks.put = undefined;
 
-    await expect(compact(backend)).rejects.toThrow("stopped");
-
-    expect((await store.get(epoch))?.etag ?? null).not.toBe(before);
+    expect(compactions).toBeGreaterThan(0);
+    // The commit, its folder and its file: once each.
+    expect(objects).toBe(3);
+    await readsWhole(replica({ store }), chat);
   });
 
   it("stores a save again when a compaction removed what it took for stored", async () => {
@@ -909,6 +922,228 @@ describe("what a replica's cache may answer after a compaction", () => {
     } finally {
       reopen.mockRestore();
     }
+  });
+});
+
+describe("what a save in flight takes for stored (ADR 0376)", () => {
+  /** A chat's commit on `main`, kept only by another chat's pin, in a pack. */
+  async function pinnedOnly() {
+    const made = await project();
+    const { backend, repo, main } = made;
+    const chat = await repo.commit({
+      files: { "chat.md": "a chat's work\n" },
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/x",
+    });
+    await origin(backend, async (o) => {
+      await o.updateRef({
+        ref: `refs/work/pins/y/compared/${chat}`,
+        sha: chat,
+      });
+      await o.deleteRef({ ref: "refs/sessions/x" });
+    });
+    // Past the grace period, the compaction's pack is all that holds it.
+    skew += 2 * DAY;
+    await compact(backend);
+    expect(await made.store.has(`${TENANT}/${PROJECT}/objects/${chat}`)).toBe(
+      false,
+    );
+    return { ...made, chat };
+  }
+
+  const holdings = (store: ObjectStore) =>
+    store.list(`${TENANT}/${PROJECT}/holding/`);
+
+  it("keeps a commit a save took for stored when the ref that reached it goes before the save's own moves", async () => {
+    const { store, backend, repo, chat } = await pinnedOnly();
+    // Another chat pins the same commit from a mirror that holds it alone:
+    // the origin takes it for stored, since a pin reaches it.
+    const taken = await snapshotOf({ work: repo.work, commit: chat });
+    await origin(backend, async (o) => {
+      await o.receive({
+        repoPath: taken.snapshot,
+        commit: chat,
+        ref: `refs/work/pins/z/compared/${chat}`,
+      });
+      expect(await holdings(store)).toHaveLength(1);
+      // Before its pin is written, the first chat closes and a compaction
+      // runs to the end.
+      await o.deleteRef({ ref: `refs/work/pins/y/compared/${chat}` });
+      await compact(backend);
+      await o.updateRef({
+        ref: `refs/work/pins/z/compared/${chat}`,
+        sha: chat,
+      });
+    });
+
+    expect(await holdings(store)).toEqual([]);
+    await readsWhole(replica({ store }), chat);
+  });
+
+  it("removes what a save that stopped took for stored, a grace period on", async () => {
+    const { store, backend, main } = await project();
+    const key = `${TENANT}/${PROJECT}/holding/left-by-a-save-that-stopped`;
+    await store.put(key, new TextEncoder().encode(main));
+
+    await compact(backend);
+    expect(await holdings(store)).toEqual([key]);
+    skew += 2 * DAY;
+    await compact(backend);
+
+    expect(await holdings(store)).toEqual([]);
+  });
+
+  it("gathers what a ref names from a pack taken off the list before that pack goes", async () => {
+    const { store, backend, chat } = await pinnedOnly();
+    // A compaction takes the pack off the list and keeps its parts, while
+    // nothing names the commit; then a ref names it again.
+    await origin(backend, (o) =>
+      o.deleteRef({ ref: `refs/work/pins/y/compared/${chat}` }),
+    );
+    await compact(backend, { retireAfterMs: DAY });
+    await origin(backend, (o) =>
+      o.updateRef({ ref: "refs/sessions/again", sha: chat }),
+    );
+
+    // A replica that never held that pack compacts, past the delay.
+    skew += 2 * DAY;
+    await compact(replica({ store }));
+
+    await readsWhole(replica({ store }), chat);
+  });
+
+  it("removes no pack it took off the list while a ref names a commit held only there", async () => {
+    const { store, hooks, backend, chat } = await pinnedOnly();
+    await origin(backend, (o) =>
+      o.deleteRef({ ref: `refs/work/pins/y/compared/${chat}` }),
+    );
+    // Once the run has read its roots, a ref moves to the commit.
+    let moved = false;
+    hooks.put = async (key) => {
+      if (moved || !key.includes("/retired/")) return;
+      moved = true;
+      await origin(replica({ store }), (o) =>
+        o.updateRef({ ref: "refs/sessions/again", sha: chat }),
+      );
+    };
+    await compact(backend);
+    hooks.put = undefined;
+    expect(moved).toBe(true);
+
+    // The next run gathers it, and only then removes the pack.
+    await compact(replica({ store }));
+    await readsWhole(replica({ store }), chat);
+  });
+
+  it("stops, removing nothing, when a ref names a commit the origin does not hold", async () => {
+    const { store, backend, repo, main } = await project();
+    const never = await repo.commit({
+      files: { "never.md": "never stored\n" },
+      message: "Never",
+      on: main,
+    });
+    await origin(backend, (o) =>
+      o.updateRef({ ref: "refs/sessions/lost", sha: never }),
+    );
+    const before = await store.list(`${TENANT}/${PROJECT}/`);
+    skew += 2 * DAY;
+
+    await expect(compact(backend)).rejects.toThrow(
+      `does not hold ${never.slice(0, 12)} (refs/sessions/lost)`,
+    );
+    expect(await store.list(`${TENANT}/${PROJECT}/`)).toEqual(before);
+  });
+
+  it("stores again a commit a ref names that the store lost", async () => {
+    const { store, inner, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: { "chat.md": "a chat's work\n" },
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/x",
+    });
+    // Lost, as before ADR 0376's fixes could lose it: the ref stays.
+    await inner.delete(`${TENANT}/${PROJECT}/objects/${chat}`);
+    // A review of it, taken one commit deep, through a replica that never
+    // read it.
+    const taken = await snapshotOf({ work: repo.work, commit: chat });
+    const review = await taken.commit("review.md", "looks good\n");
+    await save({
+      backend: replica({ store }),
+      work: taken.snapshot,
+      commit: review,
+      ref: "refs/sessions/review",
+    });
+
+    await readsWhole(replica({ store }), review);
+  });
+
+  it("takes for stored a commit one of hundreds of refs reaches", async () => {
+    const { store, backend, repo, main } = await project();
+    // A chat's work, and three hundred other refs at other commits.
+    const chat = await repo.commit({
+      files: { "chat.md": "a chat's work\n" },
+      message: "Chat",
+      on: main,
+    });
+    const above = await repo.commit({
+      files: { "more.md": "more\n" },
+      message: "More",
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: above,
+      ref: "refs/sessions/x",
+    });
+    const others: string[] = [];
+    await git(repo.work, ["checkout", "--quiet", "--detach", main]);
+    for (let index = 0; index < 300; index++) {
+      await git(repo.work, [
+        ...person,
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        `Other ${index}`,
+      ]);
+      others.push(await git(repo.work, ["rev-parse", "HEAD"]));
+    }
+    const last = others[others.length - 1] ?? main;
+    await save({
+      backend,
+      work: repo.work,
+      commit: last,
+      ref: "refs/heads/other",
+    });
+    await origin(backend, async (o) => {
+      for (const [index, sha] of others.entries())
+        await o.updateRef({ ref: `refs/sessions/other-${index}`, sha });
+    });
+    // A review of the chat's first commit, one commit deep.
+    const taken = await snapshotOf({ work: repo.work, commit: chat });
+    const review = await taken.commit("review.md", "looks good\n");
+    await save({
+      backend: replica({ store }),
+      work: taken.snapshot,
+      commit: review,
+      ref: "refs/sessions/review",
+    });
+
+    // Held as stored, with its parents: no mark says its history ends.
+    expect(await origin(backend, (o) => o.isBoundary(chat))).toBe(false);
+    await readsWhole(replica({ store }), review);
   });
 });
 

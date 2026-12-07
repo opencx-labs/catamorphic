@@ -1787,8 +1787,11 @@ describe("an object-store origin whose save stopped after a mark (ADR 0371)", ()
   it("stores a commit whose mark was all the store held, with its parents, when its author's save brings them", async () => {
     await attach(fixture);
     const author = await authorWithPullRequest(fixture);
-    // A reviewing chat's first save stops once the head's mark is written.
-    fixture.refusePuts((key) => !key.includes("/shallow/"));
+    // A reviewing chat's first save stops once the head's mark is written
+    // (after its record of what it would take for stored).
+    fixture.refusePuts(
+      (key) => !key.includes("/shallow/") && !key.includes("/holding/"),
+    );
     await expect(reviewOn({ fixture, head: author.two })).rejects.toThrow();
     fixture.refusePuts(null);
     expect(

@@ -12,6 +12,8 @@ import {
   type ObjectOriginCache,
   type PackManifest,
   parseManifest,
+  parseRetired,
+  retiredRecord,
 } from "./object-origin-cache.js";
 import type { ObjectStore } from "./object-store.js";
 import type { OriginRepo } from "./types.js";
@@ -169,15 +171,18 @@ async function storedBytes(input: {
  *    after this is not looked at.
  * 2. Gather every root in this machine's cache: every ref, every record of
  *    `main`, the tip and bases of every pack younger than the grace period
- *    (a save in flight), and `roots`.
+ *    (a save in flight), `roots`, and last what saves in flight took for
+ *    stored. A ref or record whose commit cannot be gathered, from the
+ *    listed packs or those taken off the list, stops the run.
  * 3. Write one pack of everything they reach, listed like any other.
  * 4. Take older packs off the list, recording when; their parts outlive
- *    any reader that listed them, and a later run removes them.
+ *    any reader that listed them, and a later run removes them, once
+ *    nothing a ref names is held only there.
  * 5. Remove single objects and marks older than the grace period: what a
  *    root reaches is in the new pack, the rest nothing reaches. The
  *    program of `main` stays single, for replicas that read it without a
  *    pack.
- * 6. Write a new epoch, so caches made before renew before a save.
+ * 6. Write a new epoch, so caches made before drop what is gone.
  */
 export async function compactObjectOrigin(
   input: OriginCompactionInput & {
@@ -222,22 +227,11 @@ export async function compactObjectOrigin(
     });
   }
 
-  // 2. The roots.
+  // 2. The roots. What a ref or a record of `main` names the origin must
+  // hold: each one is kept with what names it, for when it does not.
   const named = new Set<string>();
-  const refsPrefix = `${basePath}/refs/`;
-  for (const key of await store.list(refsPrefix)) {
-    const entry = await store.get(key);
-    const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
-    if (skipSha256(sha, basePath)) continue;
-    if (OBJECT_ID.test(sha)) named.add(sha);
-  }
-  for (const kind of ["followed", "history"]) {
-    const prefix = `${basePath}/${kind}/`;
-    for (const key of await store.list(prefix)) {
-      const sha = key.slice(prefix.length);
-      if (OBJECT_ID.test(sha)) named.add(sha);
-    }
-  }
+  const required = await requiredRoots({ store, basePath });
+  for (const sha of required.keys()) named.add(sha);
   for (const { manifest } of listed.filter((pack) => pack.young))
     for (const sha of [
       ...(manifest.tip ? [manifest.tip] : []),
@@ -248,6 +242,16 @@ export async function compactObjectOrigin(
     if (skipSha256(sha, basePath)) continue;
     if (OBJECT_ID.test(sha)) named.add(sha);
   }
+  // What saves in flight took for stored, read after every ref: a ref
+  // that reached such a commit and went since leaves it held here.
+  const holdingEntries = await store.entries(cache.holdingPrefix());
+  const holding = new Set<string>();
+  for (const { key } of holdingEntries) {
+    const entry = await store.get(key);
+    const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    if (OBJECT_ID.test(sha)) holding.add(sha);
+  }
+  for (const sha of holding) named.add(sha);
   const rootsDigest = createHash("sha256")
     .update([...named].sort().join("\n"))
     .digest("hex");
@@ -277,6 +281,8 @@ export async function compactObjectOrigin(
       bytes,
       basePath,
       before: clock() - retireAfterMs,
+      kept: named,
+      directory: null,
     });
     return {
       skipped: true,
@@ -294,10 +300,108 @@ export async function compactObjectOrigin(
   }
 
   await cache.refreshPacks();
-  const present: string[] = [];
-  for (const sha of named)
+  const found = new Set<string>();
+  const look = async (sha: string) => {
     if ((await cache.has(sha)) || (await bytes.has(cache.objectKey(sha))))
-      present.push(sha);
+      found.add(sha);
+  };
+  for (const sha of named) await look(sha);
+  // What a ref or a save names that the listed packs lack may be in a pack
+  // taken off the list whose parts are kept a while: it is looked for
+  // there before the origin is said to have lost it.
+  const lacking = () =>
+    [...required.keys(), ...holding].filter((sha) => !found.has(sha));
+  const fromRetired = lacking().length > 0 ? await cache.installRetired() : [];
+  try {
+    for (const sha of lacking()) await look(sha);
+    // A ref the origin cannot read is never compacted around: nothing is
+    // rewritten or removed until it is repaired or removed.
+    const lost = [...required.keys()].filter((sha) => !found.has(sha));
+    if (lost.length > 0)
+      throw new Error(
+        `The project's origin does not hold ${lost
+          .map((sha) => `${sha.slice(0, 12)} (${required.get(sha)})`)
+          .join(", ")}: nothing was compacted or removed`,
+      );
+    return await compactFound({
+      ...input,
+      present: [...named].filter((sha) => found.has(sha)),
+      named,
+      started,
+      keepAfter,
+      graceMs,
+      retireAfterMs,
+      bytesBefore,
+      listed,
+      objectEntries,
+      markEntries,
+      holdingEntries,
+      rootsDigest,
+      earlier,
+      candidatesKey,
+    });
+  } finally {
+    await cache.dropPacks(fromRetired);
+  }
+}
+
+/** Every commit a ref or a record of `main` names, with what names it. */
+async function requiredRoots(input: {
+  store: ObjectStore;
+  basePath: string;
+}): Promise<Map<string, string>> {
+  const { store, basePath } = input;
+  const required = new Map<string, string>();
+  const refsPrefix = `${basePath}/refs/`;
+  for (const key of await store.list(refsPrefix)) {
+    const entry = await store.get(key);
+    const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    if (skipSha256(sha, basePath)) continue;
+    if (OBJECT_ID.test(sha) && !required.has(sha))
+      required.set(sha, key.slice(basePath.length + 1));
+  }
+  for (const kind of ["followed", "history"]) {
+    const prefix = `${basePath}/${kind}/`;
+    for (const key of await store.list(prefix)) {
+      const sha = key.slice(prefix.length);
+      if (OBJECT_ID.test(sha) && !required.has(sha))
+        required.set(sha, `the record ${kind}/${sha.slice(0, 12)}`);
+    }
+  }
+  return required;
+}
+
+/** Steps 3 to 6, once every root that must be is gathered here. */
+async function compactFound(
+  input: OriginCompactionInput & {
+    origin: OriginRepo;
+    cache: ObjectOriginCache;
+    store: ObjectStore;
+    bytes: ObjectStore;
+    basePath: string;
+    present: string[];
+    named: ReadonlySet<string>;
+    started: number;
+    keepAfter: number;
+    graceMs: number;
+    retireAfterMs: number;
+    bytesBefore: number;
+    listed: { id: string; manifest: PackManifest; young: boolean }[];
+    objectEntries: { key: string; modified: Date }[];
+    markEntries: { key: string; modified: Date }[];
+    holdingEntries: { key: string; modified: Date }[];
+    rootsDigest: string;
+    earlier: { at: number; candidates: Map<string, number> };
+    candidatesKey: string;
+  },
+): Promise<OriginCompactionReport> {
+  const { cache, store, bytes, basePath, present, named } = input;
+  const { started, keepAfter, graceMs, retireAfterMs, bytesBefore } = input;
+  const { listed, objectEntries, markEntries, rootsDigest } = input;
+  const { earlier, candidatesKey } = input;
+  const clock = input.now ?? Date.now;
+  const objectsPrefix = `${basePath}/objects/`;
+  const marksPrefix = `${basePath}/shallow/`;
   // Everything they reach, gathered here; a root that cannot be gathered
   // stops the compaction before anything is removed.
   for (const sha of present) await cache.materialize(sha);
@@ -365,34 +469,19 @@ export async function compactObjectOrigin(
     });
   }
 
-  // A cache made before this may come to hold what is about to go: the
-  // epoch moves before anything is removed, so a compaction that stops
-  // part way has moved it, and saves that began before ask the store
-  // again (`ObjectOriginRepo.receive`).
-  // The epoch says, in this machine's time, when the run began: a cache
-  // compares it with the times of the files it gathered.
-  const began = Date.now() - (clock() - started);
-  const bump = () =>
-    store.put(
-      cache.epochKey(),
-      new TextEncoder().encode(`${randomUUID()} ${began}`),
-    );
-  await bump();
-
-  // 4. Older packs off the list: the time first, then the description.
+  // 4. Older packs off the list: the record first, with the description
+  // the pack's parts are read by until they go, then the description.
   let packsRetired = 0;
-  for (const { id, young } of listed) {
+  for (const { id, young, manifest } of listed) {
     if (id === written?.id || young) continue;
     input.signal?.throwIfAborted();
     await store.put(
       cache.retiredKey(id),
-      new TextEncoder().encode(String(started)),
+      retiredRecord({ at: started, manifest }),
     );
     await store.delete(cache.manifestKey(id));
     packsRetired++;
   }
-
-  await bump();
 
   // 5. Single objects older than the grace period. One a root reaches is
   // in the new pack, and goes. One nothing reaches goes only when the last
@@ -462,8 +551,23 @@ export async function compactObjectOrigin(
       marksRemoved++;
   }
 
-  // 6. A cache made before this may hold what is gone now.
-  await bump();
+  // What a save that stopped before its ref moved left: it took nothing
+  // for stored a whole grace period ago that a save in flight still does.
+  for (const entry of input.holdingEntries)
+    if (entry.modified.getTime() < keepAfter) {
+      input.signal?.throwIfAborted();
+      await store.deleteIfOlder(entry.key, new Date(keepAfter));
+    }
+
+  // 6. A cache made before this may hold what is gone now: it drops what
+  // the store no longer lists when it sees the epoch move. The epoch says,
+  // in this machine's time, when the run began: a cache keeps what it
+  // gathered after that.
+  const began = Date.now() - (clock() - started);
+  await store.put(
+    cache.epochKey(),
+    new TextEncoder().encode(`${randomUUID()} ${began}`),
+  );
 
   input.signal?.throwIfAborted();
   const packsRemoved = await removeRetiredPacks({
@@ -472,6 +576,8 @@ export async function compactObjectOrigin(
     bytes,
     basePath,
     before: clock() - retireAfterMs,
+    kept: new Set(present),
+    directory,
   });
   return {
     skipped: false,
@@ -491,7 +597,9 @@ export async function compactObjectOrigin(
 /**
  * Remove the parts of packs taken off the list before `before`, then their
  * records. A pack listed again (a compaction that stopped between its
- * record and its description) is left for the next one to take off.
+ * record and its description) is left for the next one to take off. None
+ * goes while a ref, a record of `main` or a save in flight names a commit
+ * that may be held only there: the next run gathers it from them first.
  */
 async function removeRetiredPacks(input: {
   cache: ObjectOriginCache;
@@ -499,20 +607,107 @@ async function removeRetiredPacks(input: {
   bytes: ObjectStore;
   basePath: string;
   before: number;
+  /** Commits this run's pack (or, skipped, the last one's) was built from. */
+  kept: ReadonlySet<string>;
+  /** The cache's repository they were gathered in, if they were. */
+  directory: string | null;
 }): Promise<number> {
   const prefix = `${input.basePath}/retired/`;
-  let removed = 0;
+  const due: { key: string; id: string }[] = [];
   for (const key of await input.store.list(prefix)) {
     const id = key.slice(prefix.length);
     const entry = await input.store.get(key);
-    const at = Number(entry ? new TextDecoder().decode(entry.data) : NaN);
+    const at = entry ? parseRetired(entry.data).at : Number.NaN;
     if (!Number.isFinite(at) || at > input.before) continue;
     if (await input.store.has(input.cache.manifestKey(id))) continue;
+    due.push({ key, id });
+  }
+  if (due.length === 0) return 0;
+  const unsure = await namedOutsideKept(input);
+  if (unsure.length > 0) {
+    console.warn(
+      `[catamorphic] Packs taken off the list of the origin at ${input.basePath} are kept: ${unsure.map((sha) => sha.slice(0, 12)).join(", ")} may be held only there until the next compaction`,
+    );
+    return 0;
+  }
+  for (const { key, id } of due) {
     await input.bytes.deletePrefix(input.cache.partsPrefix(id));
     await input.store.delete(key);
-    removed++;
   }
-  return removed;
+  return due.length;
+}
+
+/**
+ * What a ref, a record of `main` or a save in flight names now that may be
+ * held only in packs taken off the list: not a commit a run's pack was
+ * built from or one it reaches, not a single object, not the commit a
+ * listed pack was built for.
+ */
+async function namedOutsideKept(input: {
+  cache: ObjectOriginCache;
+  store: ObjectStore;
+  bytes: ObjectStore;
+  basePath: string;
+  kept: ReadonlySet<string>;
+  directory: string | null;
+}): Promise<string[]> {
+  const { cache, store, bytes, basePath, kept } = input;
+  const now = new Set((await requiredRoots({ store, basePath })).keys());
+  for (const key of await store.list(cache.holdingPrefix())) {
+    const entry = await store.get(key);
+    const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    if (OBJECT_ID.test(sha)) now.add(sha);
+  }
+  const outside = [...now].filter((sha) => !kept.has(sha));
+  if (outside.length === 0) return [];
+  const tips = new Set<string>();
+  const packsPrefix = `${basePath}/packs/`;
+  for (const key of await store.list(packsPrefix)) {
+    const entry = key.endsWith(".json") ? await store.get(key) : null;
+    const tip = entry ? parseManifest(entry.data).tip : undefined;
+    if (tip) tips.add(tip);
+  }
+  const unsure: string[] = [];
+  for (const sha of outside) {
+    if (tips.has(sha) || (await bytes.has(cache.objectKey(sha)))) continue;
+    if (
+      input.directory &&
+      kept.size > 0 &&
+      (await reachedFrom({
+        directory: input.directory,
+        commit: sha,
+        tips: [...kept],
+      }))
+    )
+      continue;
+    unsure.push(sha);
+  }
+  return unsure;
+}
+
+/**
+ * Whether one of `tips` reaches `commit`, asked of Git in `directory` in one
+ * process: nothing `commit` reaches is left once what they reach is taken
+ * away. False when Git cannot tell (a commit it does not hold).
+ */
+export async function reachedFrom(input: {
+  directory: string;
+  commit: string;
+  tips: readonly string[];
+}): Promise<boolean> {
+  if (input.tips.includes(input.commit)) return true;
+  let beyond = "";
+  try {
+    for await (const line of nativeGitLines({
+      cwd: input.directory,
+      args: ["rev-list", "--max-count=1", "--stdin"],
+      input: `${input.commit}\n--not\n${input.tips.join("\n")}\n`,
+    }))
+      beyond ||= line.trim();
+  } catch {
+    return false;
+  }
+  return beyond === "";
 }
 
 async function commitHeld(input: {
