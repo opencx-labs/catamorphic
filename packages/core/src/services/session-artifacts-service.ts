@@ -845,7 +845,19 @@ export class SessionArtifactsService {
       ],
     });
     try {
-      return await this.snapshotIn({ ...input, repo, remote });
+      // Parsing and publication see one origin, as one operation.
+      return await remote.withOrigin(
+        input.identity.tenantId,
+        input.projectId,
+        (origin) =>
+          this.snapshotIn({
+            ...input,
+            repo,
+            remote: {
+              withOrigin: async (_tenantId, _projectId, use) => use(origin),
+            },
+          }),
+      );
     } finally {
       await repo.dispose();
     }
