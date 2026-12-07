@@ -66,6 +66,7 @@ export async function executeFileOperation(args: {
               cwd: path.posix.dirname(operation.path),
               path: path.posix.basename(operation.path),
               ...(operation.side ? { side: operation.side } : {}),
+              ...(operation.growing ? { growing: true } : {}),
             }),
             operation.maxBytes,
           ),
@@ -224,13 +225,16 @@ async function sent(args: {
   body: () => AsyncIterable<Uint8Array>;
 }): Promise<VolumeArchive> {
   let counted: ReturnType<typeof countedStream> | undefined;
-  let bodyError: unknown;
+  // Each attempt's body fails on its own: an abandoned attempt that fails
+  // late is never blamed on the one after it.
+  let attempt: { error?: unknown } = {};
   const response = await transferRequest({
     fetch: args.fetch,
     transfer: args.to,
-    bodyFailed: () => bodyError,
+    bodyFailed: () => attempt.error,
     init: () => {
-      bodyError = undefined;
+      const current: { error?: unknown } = {};
+      attempt = current;
       // Read again for each attempt, and sealed under a salt of its own
       // each time (ADR 0375): bytes that changed meanwhile never share a
       // keystream with those sent before.
@@ -239,7 +243,7 @@ async function sent(args: {
           try {
             yield* args.body();
           } catch (error) {
-            bodyError = error;
+            current.error = error;
             throw error;
           }
         })(),
@@ -263,9 +267,9 @@ async function sent(args: {
   });
   // A body that failed says why, whatever the control plane answered to
   // what it cut short.
-  if (bodyError !== undefined) {
+  if (attempt.error !== undefined) {
     await response.body?.cancel().catch(() => {});
-    throw bodyError;
+    throw attempt.error;
   }
   if (!response.ok) throw await refusal(response, "a file it was sent");
   await response.body?.cancel().catch(() => {});

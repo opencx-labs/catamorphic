@@ -198,7 +198,8 @@ export function workspaceTools(context: WorkspaceToolContext): ToolSetWithMeta {
           await context.provider.downloadFile(
             context.sandboxId,
             resolveReadablePath(filePath),
-            { maxBytes: READ_MAX_BYTES },
+            // A log a server is writing is read as it was.
+            { maxBytes: READ_MAX_BYTES, growing: true },
           ),
         ),
     }),

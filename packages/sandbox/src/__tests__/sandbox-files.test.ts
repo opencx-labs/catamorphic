@@ -25,6 +25,8 @@ function shellSandbox(
     failUpload?: number;
     /** Rewrites each command, as a broken stage or a writer would. */
     command?: (command: string, run: number) => string;
+    /** What commands print to their error stream is lost, as on containers. */
+    separateStderr?: boolean;
   } = {},
 ): SandboxProvider {
   let runs = 0;
@@ -57,7 +59,9 @@ function shellSandbox(
       );
       return {
         exitCode: run.status ?? 1,
-        result: `${run.stderr}${run.stdout}`,
+        result: options.separateStderr
+          ? run.stdout
+          : `${run.stderr}${run.stdout}`,
       };
     },
     uploadFiles: async (_id, files, basePath) => {
@@ -121,6 +125,53 @@ describe("sandbox files through commands (ADR 0375)", () => {
       ));
     };
     await expect(read()).rejects.toThrow("changed while it was read");
+  });
+
+  it("reads a log that grows as it was measured, when asked to, and refuses one that shrank", async () => {
+    const file = path.join(root, "server.log");
+    const start = randomBytes(4 * 1024 * 1024);
+    fs.writeFileSync(file, start);
+    const read = async (command: (command: string, run: number) => string) => {
+      const parts: Uint8Array[] = [];
+      for await (const part of readSandboxFile(
+        shellSandbox(root, { command }),
+        { sandboxId: "s", cwd: root, path: "server.log", growing: true },
+      ))
+        parts.push(part);
+      return Buffer.concat(parts);
+    };
+    // A server appends while it is read: what was there when it began.
+    const grown = await read((command, run) =>
+      run === 2 ? `printf 'more lines' >> server.log; ${command}` : command,
+    );
+    expect(grown.equals(start)).toBe(true);
+    // Cut short while it is read: refused, even as a log.
+    fs.writeFileSync(file, start);
+    await expect(
+      read((command, run) =>
+        run === 2 ? `: > server.log; ${command}` : command,
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("refuses a file it cannot read, rather than read it as empty", async () => {
+    const file = path.join(root, "secret");
+    fs.writeFileSync(file, "not for this reader");
+    fs.chmodSync(file, 0o000);
+    try {
+      const read = async () => {
+        const parts: Uint8Array[] = [];
+        for await (const part of readSandboxFile(
+          shellSandbox(root, { separateStderr: true }),
+          { sandboxId: "s", cwd: root, path: "secret" },
+        ))
+          parts.push(part);
+        return Buffer.concat(parts);
+      };
+      await expect(read()).rejects.toThrow("could not be measured");
+    } finally {
+      fs.chmodSync(file, 0o600);
+    }
   });
 
   it("writes a file whole, and a write that fails leaves no part behind", async () => {
