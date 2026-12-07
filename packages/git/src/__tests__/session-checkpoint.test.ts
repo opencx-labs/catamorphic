@@ -5,6 +5,7 @@ import os, { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { commitFiles } from "../bare-commit.js";
 import { FsBackend } from "../fs-backend.js";
 import { push } from "../git-sync.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
@@ -18,6 +19,7 @@ import {
   sessionBranchName,
 } from "../session-checkpoint.js";
 import { buildSeedPack, seedPackInstallScript } from "../workspace-mirror.js";
+import { inSession, saveSession, sessionFile } from "./session-saves.js";
 import {
   assertSavedTree,
   ReceivedPack,
@@ -672,33 +674,40 @@ describe("a session's checkpoints (ADR 0344)", () => {
   });
 
   it("keeps the agent's commits and branch beside the saved files", async () => {
-    const copy = await manager.openSession(args);
     // The agent committed one file and left another uncommitted.
-    const tree = await git(copy.repoPath, ["rev-parse", `${base}^{tree}`]);
-    const head = await git(copy.repoPath, [
-      ...agent,
-      "commit-tree",
-      tree,
-      "-p",
-      base,
-      "-m",
-      "Agent commit",
-    ]);
-    await copy.writeFile("draft.md", "uncommitted\n");
-    await copy.dispose();
-    const first = await manager.checkpointSession({
-      ...args,
+    const agentCommit = async ({
+      git: run,
+    }: {
+      git: (gitArgs: readonly string[]) => Promise<string>;
+    }) =>
+      run([
+        ...agent,
+        "commit-tree",
+        await run(["rev-parse", `${base}^{tree}`]),
+        "-p",
+        base,
+        "-m",
+        "Agent commit",
+      ]);
+    const first = await saveSession({
+      manager,
+      args,
       base,
       message: "First turn",
-      author: AUTHOR,
-      work: { head, branch: "feature/x" },
+      work: {
+        commit: agentCommit,
+        files: { "draft.md": "uncommitted\n" },
+        branch: "feature/x",
+      },
     });
     expect(first).not.toBe(base);
+    const { head } = await manager.sessionWork({ ...args, base });
     expect(await manager.sessionWork({ ...args, base })).toEqual({
       checkpoint: first,
       head,
       branch: "feature/x",
     });
+    expect(head).not.toBe(base);
 
     // The branch alone moving is a checkpoint too, with the same files.
     const renamed = await manager.checkpointSession({
@@ -709,16 +718,21 @@ describe("a session's checkpoints (ADR 0344)", () => {
       work: { head, branch: "feature/y" },
     });
     expect(renamed).not.toBe(first);
-    const after = await manager.openSession(args);
-    expect(await after.readFile("draft.md")).toBe("uncommitted\n");
-    expect((await after.status()).dirty).toBe(false);
     expect(
-      await git(after.repoPath, ["log", "-1", "--format=%P", renamed]),
-    ).toBe(`${first} ${head}`);
-    expect(await git(after.repoPath, ["rev-parse", `${renamed}^{tree}`])).toBe(
-      await git(after.repoPath, ["rev-parse", `${first}^{tree}`]),
-    );
-    await after.dispose();
+      await sessionFile({ manager, args, path: "draft.md" }),
+    ).toBe("uncommitted\n");
+    await inSession({
+      manager,
+      args,
+      run: async ({ git: run }) => {
+        expect(await run(["log", "-1", "--format=%P", renamed])).toBe(
+          `${first} ${head}`,
+        );
+        expect(await run(["rev-parse", `${renamed}^{tree}`])).toBe(
+          await run(["rev-parse", `${first}^{tree}`]),
+        );
+      },
+    });
 
     // The pushed branch travels with the checkpoints that follow.
     const pushed = { branch: "work/feature-y-0a1b2c3d", commit: head };
@@ -729,14 +743,12 @@ describe("a session's checkpoints (ADR 0344)", () => {
       author: AUTHOR,
       pushed,
     });
-    const next = await manager.openSession(args);
-    await next.writeFile("draft.md", "more\n");
-    await next.dispose();
-    await manager.checkpointSession({
-      ...args,
+    await saveSession({
+      manager,
+      args,
       base,
       message: "Third turn",
-      author: AUTHOR,
+      work: { files: { "draft.md": "more\n" } },
     });
     expect(await manager.sessionWork({ ...args, base })).toMatchObject({
       head,
@@ -746,26 +758,26 @@ describe("a session's checkpoints (ADR 0344)", () => {
   });
 
   it("carries commits, branch and files to another machine through one ref", async () => {
-    const copy = await manager.openSession(args);
-    const tree = await git(copy.repoPath, ["rev-parse", `${base}^{tree}`]);
-    const head = await git(copy.repoPath, [
-      ...agent,
-      "commit-tree",
-      tree,
-      "-p",
+    const checkpoint = await saveSession({
+      manager,
+      args,
       base,
-      "-m",
-      "Agent commit",
-    ]);
-    await copy.writeFile("draft.md", "uncommitted\n");
-    await copy.dispose();
-    const checkpoint = await manager.checkpointSession({
-      ...args,
-      base,
-      message: "Turn",
-      author: AUTHOR,
-      work: { head, branch: "feature/x" },
+      work: {
+        commit: async ({ git: run }) =>
+          run([
+            ...agent,
+            "commit-tree",
+            await run(["rev-parse", `${base}^{tree}`]),
+            "-p",
+            base,
+            "-m",
+            "Agent commit",
+          ]),
+        files: { "draft.md": "uncommitted\n" },
+        branch: "feature/x",
+      },
     });
+    const { head } = await manager.sessionWork({ ...args, base });
 
     const other = new ProjectManager(
       new FsBackend(path.join(dir, "b")),
@@ -776,12 +788,17 @@ describe("a session's checkpoints (ADR 0344)", () => {
       head,
       branch: "feature/x",
     });
-    const there = await other.openSession(args);
-    expect(await there.readFile("draft.md")).toBe("uncommitted\n");
-    expect(await git(there.repoPath, ["log", "-1", "--format=%s", head])).toBe(
-      "Agent commit",
+    expect(await sessionFile({ manager: other, args, path: "draft.md" })).toBe(
+      "uncommitted\n",
     );
-    await there.dispose();
+    await inSession({
+      manager: other,
+      args,
+      run: async ({ git: run }) =>
+        expect(await run(["log", "-1", "--format=%s", head])).toBe(
+          "Agent commit",
+        ),
+    });
 
     // A rollback to the base forgets the branch with the files.
     await other.resetSession({ ...args, commit: base });
@@ -792,7 +809,7 @@ describe("a session's checkpoints (ADR 0344)", () => {
     });
   });
 
-  it("refuses a checkpoint whose agent commit is not in the copy", async () => {
+  it("refuses a checkpoint whose agent commit the chat does not hold", async () => {
     const initial = await manager.sessionWork({ ...args, base });
     await expect(
       manager.checkpointSession({
@@ -811,10 +828,34 @@ describe("a session's checkpoints (ADR 0344)", () => {
       ...args,
       sessionId: "1b2c3d4e-0000-4000-8000-000000000001",
     };
-    const copy = await manager.openSession(legacy);
-    await copy.writeFile("notes.md", "edited before\n");
-    await copy.commit("Old checkpoint", AUTHOR);
-    await copy.dispose();
+    // A chat from before chats stood on a base: its ref holds a commit of
+    // saved files with no checkpoint's trailers.
+    const origin = manager.remoteBackend;
+    if (!origin) throw new Error("The fixture needs an origin");
+    const bare = await manager.openOrigin({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      refs: ["refs/heads/main"],
+    });
+    try {
+      const old = await commitFiles({
+        repoPath: bare.repoPath,
+        parent: base,
+        changes: [{ path: "notes.md", content: "edited before\n" }],
+        message: "Old checkpoint",
+        author: AUTHOR,
+      });
+      await push({
+        dev: bare,
+        remote: origin,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        remoteBranch: `sessions/${legacy.sessionId}`,
+        localSha: old,
+      });
+    } finally {
+      await bare.dispose();
+    }
     await manager.adoptSessionBase({
       ...legacy,
       commit: base,
@@ -824,9 +865,8 @@ describe("a session's checkpoints (ADR 0344)", () => {
     });
     const work = await manager.sessionWork({ ...legacy, base });
     expect(work).toMatchObject({ head: base, branch: "work/1b2c3d4e" });
-    const after = await manager.openSession(legacy);
-    expect(await after.readFile("notes.md")).toBe("edited before\n");
-    expect((await after.status()).dirty).toBe(false);
-    await after.dispose();
+    expect(
+      await sessionFile({ manager, args: legacy, path: "notes.md" }),
+    ).toBe("edited before\n");
   });
 });
