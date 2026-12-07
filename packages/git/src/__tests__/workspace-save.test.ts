@@ -511,6 +511,38 @@ describe("writing a save into a checkout (ADR 0343)", () => {
     await expect(fs.lstat(path.join(checkout, "long"))).rejects.toThrow();
   });
 
+  it("reads its stream to the end when Git is done before it, so the sender's checks still run (ADR 0375)", async () => {
+    const oid = await blob("a pack Git finishes early\n");
+    const bytes = await packBytes([oid]);
+    let ended = false;
+    const pack = await ReceivedPack.receive({
+      objectFormat: "sha1",
+      chunks: (async function* () {
+        yield bytes;
+        // Git has the whole pack and is done before the rest arrives.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        yield new TextEncoder().encode("what follows the pack");
+        ended = true;
+      })(),
+    });
+    packs.push(pack);
+    expect(ended).toBe(true);
+  });
+
+  it("refuses a pack larger than its sender said it is", async () => {
+    const oid = await blob("x".repeat(64 * 1024));
+    const bytes = await packBytes([oid]);
+    await expect(
+      ReceivedPack.receive({
+        objectFormat: "sha1",
+        chunks: (async function* () {
+          yield bytes;
+        })(),
+        maxBytes: Math.floor(bytes.length / 2),
+      }),
+    ).rejects.toThrow(WorkspaceSaveError);
+  });
+
   it("refuses a tree or commit where a file's content is named", async () => {
     await fs.writeFile(path.join(source, "f"), "f");
     await nativeGit(source, ["add", "-A"]);

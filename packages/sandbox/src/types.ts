@@ -35,6 +35,12 @@ export type SandboxSide = "agent" | "commands";
 /** Options naming the side of a file operation (ADR 0332). */
 export interface SandboxFileOpts {
   side?: SandboxSide;
+  /**
+   * `downloadFile`: read at most this many bytes from the file's start
+   * (ADR 0375). A remote machine sends no more; a provider that reads
+   * files whole may return more, so a caller keeps only what it needs.
+   */
+  maxBytes?: number;
 }
 
 /**
@@ -659,6 +665,11 @@ export interface SandboxProvider {
 export interface VolumeTransfer {
   /** The transfer's id: what binds it to the one operation it serves. */
   id: string;
+  /**
+   * The key its body is sealed with on the wire (ADR 0375): base64url, 32
+   * bytes. Only operations sealed to a machine carry it.
+   */
+  key: string;
   url: string;
   headers?: Readonly<Record<string, string>>;
 }

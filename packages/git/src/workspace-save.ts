@@ -286,6 +286,8 @@ export class ReceivedPack {
      * build on (the chat's repository): read through, never written.
      */
     borrow?: string;
+    /** The most the pack may be: Git reads no further. */
+    maxBytes?: number;
   }): Promise<ReceivedPack> {
     const directory = await makeScratch("save");
     try {
@@ -296,7 +298,11 @@ export class ReceivedPack {
       });
       // The pack is self-contained: it is indexed, and what it brought
       // listed, before this repository can see any other object.
-      await indexPack({ directory, chunks: input.chunks });
+      await indexPack({
+        directory,
+        chunks: input.chunks,
+        ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+      });
       const own = new Set<string>();
       for await (const line of nativeGitLines({
         cwd: directory,
@@ -687,11 +693,22 @@ export class ReceivedPack {
 async function indexPack(input: {
   directory: string;
   chunks: AsyncIterable<Uint8Array>;
+  maxBytes?: number;
 }): Promise<void> {
   const child = spawn(
     "git",
-    // Git checks every object's form as it indexes, not only its checksum.
-    ["-C", input.directory, "index-pack", "--stdin", "--fsck-objects"],
+    // Git checks every object's form as it indexes, not only its checksum,
+    // and reads no more than the most a save may send.
+    [
+      "-C",
+      input.directory,
+      "index-pack",
+      "--stdin",
+      "--fsck-objects",
+      ...(input.maxBytes !== undefined
+        ? [`--max-input-size=${Math.floor(input.maxBytes)}`]
+        : []),
+    ],
     {
       env: await nativeGitEnvironment({ cwd: input.directory }),
       stdio: ["pipe", "ignore", "pipe"],
@@ -709,7 +726,11 @@ async function indexPack(input: {
   });
   try {
     for await (const chunk of input.chunks) {
-      if (child.exitCode !== null || child.stdin.destroyed) break;
+      // Git that ended in success before the stream did is read to the
+      // end anyway: whoever sends the stream checks its length and digest
+      // only once it ended (ADR 0375). One that failed is not waited on.
+      if (child.exitCode !== null && child.exitCode !== 0) break;
+      if (child.exitCode !== null || child.stdin.destroyed) continue;
       if (!child.stdin.write(chunk))
         await new Promise<void>((resolve) => {
           const done = () => {

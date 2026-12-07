@@ -41,6 +41,7 @@ async function executor() {
   let held = true;
   const transfers = new TransfersService({
     db,
+    secret: "transfers-test-secret-of-thirty-two-bytes",
     url: ({ transferId }) =>
       `https://work.example.test/api/transfers/${transferId}`,
   });

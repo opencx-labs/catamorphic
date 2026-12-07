@@ -57,6 +57,7 @@ const signInHarnessSchema = z.enum([
  */
 const transferSchema = z.object({
   id: z.string().uuid(),
+  key: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   url: z.string().url(),
   headers: stringMap.optional(),
 });
@@ -193,6 +194,8 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
     sandboxId: z.string(),
     path: z.string(),
     side: sideSchema.optional(),
+    /** The machine sends at most this many bytes of the file's start. */
+    maxBytes: z.number().int().positive(),
     to: transferSchema,
   }),
   // One file's bytes as they are (ADR 0375): a save's pack out, a
@@ -452,8 +455,13 @@ export const REMOTE_PROCESS_CHUNK_BYTES = 128 * 1024;
 
 /** The most one file read from a sandbox may stream (ADR 0375). */
 const FILE_READ_MAX_BYTES = 4 * 1024 * 1024 * 1024;
-/** The most one downloaded file may be: callers hold it as one string. */
-const FILE_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024;
+/**
+ * The most a downloaded file may be when its caller asks for all of it
+ * (ADR 0375): a caller holds it as one string. A preview's response is the
+ * largest that needs it whole, 16 MiB as base64. A caller that keeps only a
+ * part (an agent reading a log) asks for that part with `maxBytes`.
+ */
+export const FILE_DOWNLOAD_MAX_BYTES = 24 * 1024 * 1024;
 /** How long a file's transfer may take, and its operation. */
 const FILE_TRANSFER_TIMEOUT_MS = 30 * 60_000;
 
@@ -852,6 +860,19 @@ function sandboxCapabilitiesIn(
   );
 }
 
+/**
+ * A file asked for whole is larger than a caller may hold (ADR 0375): read
+ * part of it (`maxBytes`), or stream it.
+ */
+export class FileTooLargeError extends Error {
+  constructor(args: { path: string; limitBytes: number }) {
+    super(
+      `${args.path} is larger than ${args.limitBytes} bytes, the most read whole from a remote machine; read part of it`,
+    );
+    this.name = "FileTooLargeError";
+  }
+}
+
 /** UTF-8 text in pieces of at most `maxBytes`, never splitting a character. */
 function utf8Pieces(text: string, maxBytes: number): string[] {
   const bytes = Buffer.from(text, "utf8");
@@ -898,12 +919,19 @@ async function* receiveFileStream(args: {
     if ("error" in first) throw first.error;
     throw new Error("The machine answered without sending the file");
   }
-  let taken = false;
+  let settled = false;
+  let whole = false;
   try {
     yield* first.counted.stream;
-    taken = true;
+    whole = true;
+  } catch (error) {
+    // The machine hears why: a body that did not open, or was too large.
+    settled = true;
+    args.held.done(error);
+    throw error;
   } finally {
-    if (!taken) args.held.done(new Error("The file's reader stopped"));
+    if (!settled && !whole)
+      args.held.done(new Error("The file's reader stopped"));
   }
   args.held.done();
   const end = await answered;
@@ -1028,8 +1056,18 @@ function forwardingSandboxProvider(args: {
       }
     },
     downloadFile: async (sandboxId, path, options) => {
+      // All of it, up to the most a caller may hold: one byte more says
+      // the file is larger. Or the start a caller asked for, never more
+      // than that most either.
+      const maxBytes =
+        options?.maxBytes === undefined
+          ? FILE_DOWNLOAD_MAX_BYTES + 1
+          : Math.max(
+              1,
+              Math.floor(Math.min(options.maxBytes, FILE_DOWNLOAD_MAX_BYTES)),
+            );
       const held = await transfers().upload({
-        maxBytes: FILE_DOWNLOAD_MAX_BYTES,
+        maxBytes,
         minutes: FILE_TRANSFER_TIMEOUT_MS / 60_000,
       });
       try {
@@ -1041,13 +1079,23 @@ function forwardingSandboxProvider(args: {
             sandboxId,
             path,
             ...(options?.side ? { side: options.side } : {}),
+            maxBytes,
             to: held.transfer,
           }),
           consume: async (stream) => {
             for await (const part of stream) parts.push(part);
           },
         });
-        return Buffer.concat(parts).toString("utf8");
+        const bytes = Buffer.concat(parts);
+        if (
+          options?.maxBytes === undefined &&
+          bytes.byteLength > FILE_DOWNLOAD_MAX_BYTES
+        )
+          throw new FileTooLargeError({
+            path,
+            limitBytes: FILE_DOWNLOAD_MAX_BYTES,
+          });
+        return bytes.toString("utf8");
       } finally {
         await held.close();
       }
@@ -1854,6 +1902,8 @@ export class RemoteOperationQueue {
       .deleteFrom("remote_operations")
       .where("expires_at", "<", sql<Date>`now() - interval '10 minutes'`)
       .execute();
+    // And the transfers no operation finished with (ADR 0375).
+    await this.transfers?.sweep();
   }
 
   private sweepSoon(): void {
