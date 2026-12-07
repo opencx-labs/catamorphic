@@ -119,19 +119,24 @@ export function nothingCompacted(): OriginCompactionReport {
 /** The single objects the last compaction found unreached, and when each was written. */
 async function readCandidates(
   entry: { data: Uint8Array } | null,
-): Promise<Map<string, number>> {
+): Promise<{ at: number; candidates: Map<string, number> }> {
   const found = new Map<string, number>();
-  if (!entry) return found;
+  if (!entry) return { at: Number.POSITIVE_INFINITY, candidates: found };
   const value: unknown = JSON.parse(new TextDecoder().decode(entry.data));
+  const at =
+    value && typeof value === "object" && "at" in value ? value.at : undefined;
   const listed =
     value && typeof value === "object" && "candidates" in value
       ? value.candidates
       : undefined;
-  if (!listed || typeof listed !== "object") return found;
-  for (const [sha, written] of Object.entries(listed))
-    if (OBJECT_ID.test(sha) && typeof written === "number")
-      found.set(sha, written);
-  return found;
+  if (listed && typeof listed === "object")
+    for (const [sha, written] of Object.entries(listed))
+      if (OBJECT_ID.test(sha) && typeof written === "number")
+        found.set(sha, written);
+  return {
+    at: typeof at === "number" ? at : Number.POSITIVE_INFINITY,
+    candidates: found,
+  };
 }
 
 const rootsOf = (input: OriginCompactionInput) =>
@@ -258,7 +263,7 @@ export async function compactObjectOrigin(
   // make every replica refill.
   const last = listed.length === 1 ? listed[0]?.manifest : undefined;
   if (
-    earlier.size === 0 &&
+    earlier.candidates.size === 0 &&
     last?.compacted &&
     last.rootsDigest === rootsDigest &&
     last.startedAt !== undefined &&
@@ -408,7 +413,9 @@ export async function compactObjectOrigin(
       continue;
     }
     if (
-      earlier.get(sha) === written &&
+      // Found unreached a grace period ago at least, and not written since.
+      started - earlier.at >= graceMs &&
+      earlier.candidates.get(sha) === written &&
       (await bytes.deleteIfOlder(entry.key, new Date(written + 1)))
     ) {
       objectsRemoved++;

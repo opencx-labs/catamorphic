@@ -713,18 +713,26 @@ export class ObjectOriginRepo implements OriginRepo {
   }
 
   /**
-   * Whether `main`, or a commit `main` stood on (ADR 0371), reaches
-   * `commit`: the only history a save takes for stored without storing it
-   * again, since every compaction keeps it (ADR 0376). Asked of Git: an
-   * ancestry, which no cache can answer wrongly.
+   * Whether a root of the origin reaches `commit`: a ref, `main` or a
+   * commit `main` stood on (ADR 0371). The only history a save takes for
+   * stored without storing it again, since every compaction keeps it (ADR
+   * 0376). Asked of Git: an ancestry, which no cache can answer wrongly.
+   * Cheap first: a ref at the commit itself, then main and its records,
+   * then every other ref.
    */
   private async rootReaches(commit: string): Promise<boolean> {
     if (await this.wasMain(commit)) return true;
+    const tips: string[] = [];
+    for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
+      for (const { sha } of await this.listRefs(prefix)) tips.push(sha);
+    if (tips.includes(commit)) return true;
     const main = await this.resolveRef("refs/heads/main");
-    for (const tip of [
+    const ordered = [
       ...(main ? [main] : []),
       ...(await this.mainHistories()),
-    ])
+      ...tips.filter((tip) => tip !== main),
+    ];
+    for (const tip of new Set(ordered))
       if (await this.isAncestor({ ancestor: commit, descendant: tip }))
         return true;
     return false;
@@ -838,10 +846,10 @@ export class ObjectOriginRepo implements OriginRepo {
     for (const commit of marked) {
       const of = parents.get(commit);
       if (!of) continue;
-      // Only a base (a ref's commit, which every compaction keeps) is
-      // taken for stored (ADR 0376). Any other is stored again, with its
-      // parents, by the arriving range, and its mark goes after.
-      if (!input.bases.includes(commit)) {
+      // Only a commit a root reaches (a base is a ref's) is taken for
+      // stored (ADR 0376). Any other is stored again, with its parents, by
+      // the arriving range, and its mark goes after.
+      if (!input.bases.includes(commit) && !(await this.rootReaches(commit))) {
         lone.push(commit);
         continue;
       }
@@ -931,18 +939,18 @@ export class ObjectOriginRepo implements OriginRepo {
       // in the store is there with everything it reaches. Whether it is
       // stored is asked of the store; a commit stored with its history
       // (no mark) is asked of the cache, which `receive` keeps current.
-      if (await this.isBoundary(commit)) {
-        // A snapshot is stored again, whether or not the store still
-        // holds it: a save never takes for stored what no root reaches
-        // (ADR 0376). Its mark is written again, which keeps it from a
-        // compaction until this save's ref has moved.
+      // Held as it was stored when a root reaches it: every compaction
+      // keeps it. Otherwise stored again, whatever the store or a
+      // replica's cache still holds (ADR 0376); a snapshot's mark is
+      // written again, which keeps it until this save's ref has moved.
+      if (await this.rootReaches(commit)) held.push(commit);
+      else if (await this.isBoundary(commit)) {
         await this.store.put(
           this.cache.boundaryKey(commit),
           new TextEncoder().encode(commit),
         );
         recorded.push(commit);
-      } else if (await this.rootReaches(commit)) held.push(commit);
-      else {
+      } else {
         await this.store.put(
           this.cache.boundaryKey(commit),
           new TextEncoder().encode(commit),

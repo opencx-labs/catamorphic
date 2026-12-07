@@ -433,6 +433,14 @@ describeIf("the commits a compaction keeps (ADR 0376)", () => {
       ).toBe(1);
 
       expect(reports[0]?.roots).toBeGreaterThan(0);
+      // What the closed chat alone wrote goes on a run a day later.
+      await manager.remoteBackend?.compact?.({
+        tenantId,
+        projectId,
+        roots: () => originRootsInDatabase({ db, projectId }),
+        graceMs: DAY,
+        now: () => Date.now() + 2 * DAY,
+      });
       const fresh = backend("fresh");
       await fresh.withOrigin(tenantId, projectId, async (repo) => {
         expect(await repo.hasObject(deployed)).toBe(true);

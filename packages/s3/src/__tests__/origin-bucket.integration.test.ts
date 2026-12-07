@@ -224,15 +224,21 @@ describeIf(
       await first.backend.withOrigin(TENANT, project, (origin) =>
         origin.deleteRef({ ref: "refs/sessions/c" }),
       );
-      const report = await first.backend.compact({
-        tenantId: TENANT,
-        projectId: project,
-        roots: [],
-        graceMs: DAY,
-        retireAfterMs: 0,
-        now: () => Date.now() + 2 * DAY,
-      });
-      expect(report.bytesAfter).toBeLessThan(report.bytesBefore);
+      const compact = (days: number) =>
+        first.backend.compact({
+          tenantId: TENANT,
+          projectId: project,
+          roots: [],
+          graceMs: DAY,
+          retireAfterMs: 0,
+          now: () => Date.now() + days * DAY,
+        });
+      const report = await compact(2);
+      // What the chat alone wrote one object at a time goes a run later,
+      // still unreached and written at the same time.
+      const next = await compact(3);
+      expect(next.bytesAfter).toBeLessThan(report.bytesBefore);
+      expect(next.objectsRemoved).toBeGreaterThan(0);
       const after = replica({ records, name: "after" });
       await readsWhole({ backend: after.backend, project, commit: main });
       await after.backend.withOrigin(TENANT, project, async (origin) => {

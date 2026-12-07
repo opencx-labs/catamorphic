@@ -945,6 +945,31 @@ describe("what a compaction deletes", () => {
     expect(await store.has(`${TENANT}/${PROJECT}/objects/${two}`)).toBe(true);
   });
 
+  it("removes nothing unreached on a second run a moment after the first", async () => {
+    const { store, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: { "moment.md": "a moment\n" },
+      message: "Chat",
+      on: main,
+    });
+    const blob = await repo.blob(chat, "moment.md");
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/c",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
+    skew += 2 * DAY;
+    await compact(backend);
+    // Asked again at once, as an operator might.
+    await compact(backend);
+    expect(await store.has(`${TENANT}/${PROJECT}/objects/${blob}`)).toBe(true);
+    skew += DAY;
+    await compact(backend);
+    expect(await store.has(`${TENANT}/${PROJECT}/objects/${blob}`)).toBe(false);
+  });
+
   it("keeps a single object a save writes again while it deletes", async () => {
     const { store, hooks, backend, repo, main } = await project();
     const chat = await repo.commit({
