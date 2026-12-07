@@ -467,6 +467,7 @@ export async function readSandboxSave(opts: {
         bytes: size,
       }),
       ...(opts.history ? { borrow: opts.history.borrow } : {}),
+      maxBytes: size,
     });
     try {
       return {
@@ -495,6 +496,8 @@ export function receiveSandboxPack(input: {
   objectFormat: "sha1" | "sha256";
   chunks: AsyncIterable<Uint8Array>;
   borrow?: string;
+  /** The pack's size as the snapshot measured it: Git reads no more. */
+  maxBytes?: number;
 }): Promise<ReceivedPack> {
   return ReceivedPack.receive(input);
 }
