@@ -106,7 +106,7 @@ export type TransferFetch = (
 type StreamingInit = RequestInit & { duplex?: "half" };
 
 /** Bytes of files one upload into a sandbox carries at once. */
-const UPLOAD_BATCH_BYTES = 8 * 1024 * 1024;
+const UPLOAD_BATCH_BYTES = 4 * 1024 * 1024;
 
 /**
  * How long a transfer another replica holds is asked again for (ADR
