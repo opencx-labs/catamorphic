@@ -40,17 +40,28 @@ reach (not the public URL).
 ### Object stores list their entries, and origins are compacted
 
 What changes: `ObjectStore` gains `entries(prefix)`, each key with its
-size and write time, so a host that supplies its own store no longer
-compiles until it adds it (ADR 0376). Once a day each project's origin
-drops what no ref, open chat, result or other record reaches and that was
-written over a day ago. A chat closed over a week ago loses the commits it
-never published, and a closed chat is not forked (409). Cloudflare
-Artifacts and Daytona origins, and a person's own folder, are not
-compacted. A server on network Postgres may keep Git objects in an
-S3-compatible bucket (`WORK_ORIGIN_BUCKET` and `WORK_ORIGIN_BUCKET_*`, or
-the `originBytes` hook); refs stay in Postgres.
+size and write time, and `deleteIfOlder(key, before)`, which must not
+delete a key last written at or after `before`, checked as it deletes; a
+host that supplies its own store no longer compiles until it adds both
+(ADR 0376). Once a day each project's origin drops what no ref, open
+chat, result or other record reaches and that was written over a day ago.
+A single object goes only when two runs at least that long apart both
+found it unreached and unwritten, so the first run after upgrading removes
+no single objects. A run that finds a ref or a record of `main` naming a
+commit the origin does not hold stops and removes nothing, logging
+"Compacting the origin of project <id> failed: The project's origin does
+not hold <sha> (<ref>)". A chat closed over a week ago loses the commits
+it never published, and a closed chat is not forked (409). Cloudflare
+Artifacts and Daytona origins, a person's own folder, and SHA-256 origins
+on an object store (skipped with a warning) are not compacted. Each
+replica's first fetch into a project mirror after upgrading drops the
+mirror's `previous` and `compared` pins once. A server on network Postgres
+may keep Git objects in an S3-compatible bucket (`WORK_ORIGIN_BUCKET` and
+`WORK_ORIGIN_BUCKET_*`, or the `originBytes` hook); refs stay in Postgres.
 
-What to do: a host with its own `ObjectStore` adds `entries()`. To use a
+What to do: a host with its own `ObjectStore` adds `entries()` and
+`deleteIfOlder()`. When a compaction logs that the origin does not hold a
+commit, remove or repair that ref and the next run proceeds. To use a
 bucket, stop every replica, set the same `WORK_ORIGIN_BUCKET*` values on
 all of them, start them, then call `POST /_work/operator/origins/move-bytes`
 with `{}` (safe to repeat). A replica with another bucket, or none, refuses
