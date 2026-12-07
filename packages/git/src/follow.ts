@@ -1,6 +1,5 @@
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { closeObjectReaders } from "./git-objects.js";
 import {

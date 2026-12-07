@@ -9,7 +9,7 @@ import {
   FsBackend,
   FsRemoteBackend,
   ProjectManager,
-  useScratchRoot,
+  prepareScratchRoot,
 } from "@catamorphic/git";
 import { LocalProcessSandboxProvider } from "@catamorphic/local-process";
 import type { EnvironmentRuntimeBinding } from "@catamorphic/sandbox";
@@ -569,7 +569,7 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
     );
     // This file's operations work in a folder of its own from here on.
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "checkout-scratch-"));
-    await useScratchRoot({ directory: root });
+    await prepareScratchRoot({ directory: root });
     const made = async () =>
       (await fs.readdir(root)).filter((name) => name.startsWith("work-"));
     const issued = await checkouts.issue({

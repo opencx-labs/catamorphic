@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Identity } from "@catamorphic/core";
+import { CheckpointMovedError } from "@catamorphic/server-sdk";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { executionSettingsFromEnv } from "../execution-config.js";
 import {
@@ -356,7 +357,7 @@ beforeAll(async () => {
       execution: executionSettingsFromEnv({
         WORK_SANDBOX: "local-process",
         PATH: process.env.PATH,
-        WORK_MAX_WORKSPACES: "3",
+        WORK_MAX_WORKSPACES: "8",
       }),
     }),
   );
@@ -601,7 +602,23 @@ describe("a chat on a worker is a ref on the control plane (ADR 0374)", () => {
         .sort();
     const listed = listing();
     await server.shutdown();
+    // A copy an earlier version kept for a chat, on this disk across the
+    // upgrade: nothing reads it, and the boot removes it.
+    const old = path.join(
+      controlPlane(),
+      "projects",
+      SERVER_TENANT_ID,
+      projectId,
+      "dev",
+      `session-${randomUUID()}`,
+    );
+    fs.mkdirSync(path.join(old, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(old, "large.bin"), randomBytes(64 * 1024));
     await startServer();
+    await waitFor(
+      async () => !fs.existsSync(path.dirname(old)),
+      "the boot to remove the copy an earlier version kept",
+    );
     await waitFor(workerConnected, "the worker to connect again");
     // The open chat's next turn finds its work where its ref keeps it.
     expect(await say(sessionId, "read-file shared.md")).toBe("from the parent");
@@ -679,6 +696,48 @@ describe("a chat on a worker is a ref on the control plane (ADR 0374)", () => {
     } finally {
       warn.mockRestore();
     }
+  }, 300_000);
+
+  it("tries a base move once more when a save from elsewhere moved the chat's ref first", async () => {
+    const manager = server.catamorphic.core.projectManager;
+    const chat = await sessions().create(identity, projectId, {
+      agentId: `project:${projectId}:reviewer`,
+      workspace: { ref: "refs/pull/43/head" },
+    });
+    expect(await say(chat.id, "write-file elsewhere.md first")).toBe(
+      "Wrote elsewhere.md",
+    );
+    await settled(chat.id);
+    const moved = await pushPullRequest(
+      { "raced.md": "the base the move goes to\n" },
+      "Raced",
+    );
+    await sessions().requestWorkspace(identity, projectId, chat.id, {
+      ref: "refs/pull/43/head",
+      update: "rebase",
+    });
+    // The first try loses its compare-and-swap, as when another replica
+    // saved the chat while the move was built.
+    const original = manager.moveSessionBase.bind(manager);
+    let tries = 0;
+    manager.moveSessionBase = async (args) => {
+      tries++;
+      if (tries === 1) throw new CheckpointMovedError();
+      return original(args);
+    };
+    try {
+      expect(
+        await say(
+          chat.id,
+          "run git rev-parse refs/work/base && cat elsewhere.md",
+        ),
+      ).toBe(`exit=0\n${moved}\nfirst`);
+    } finally {
+      manager.moveSessionBase = original;
+    }
+    expect(tries).toBe(2);
+    await settled(chat.id);
+    await sessions().close(identity, projectId, chat.id);
   }, 300_000);
 
   it("forgets a closed chat's ref and leaves nothing of it behind", async () => {

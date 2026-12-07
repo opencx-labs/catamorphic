@@ -174,12 +174,13 @@ export type {
 } from "@catamorphic/git";
 export {
   assertNativeGit,
+  CheckpointMovedError,
   FsBackend,
   FsRemoteBackend,
   NativeGitUnavailableError,
   ObjectRemoteBackend,
   ProjectManager,
-  useScratchRoot,
+  prepareScratchRoot,
 } from "@catamorphic/git";
 export type { PluginResolver } from "@catamorphic/plugins";
 export { LocalPluginResolver } from "@catamorphic/plugins";

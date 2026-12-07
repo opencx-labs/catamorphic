@@ -7,7 +7,7 @@ import { FsBackend } from "../fs-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import { ProjectManager } from "../project-manager.js";
-import { scratchRoot, useScratchRoot } from "../scratch.js";
+import { prepareScratchRoot, scratchRoot } from "../scratch.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -31,7 +31,7 @@ describe("the folder operations work in", () => {
     await fs.mkdir(path.join(root, "work-session-left"), { recursive: true });
     await fs.writeFile(path.join(root, "work-save-left"), "half a pack");
     await fs.writeFile(path.join(root, "operator-notes.txt"), "mine");
-    await useScratchRoot({ directory: root });
+    await prepareScratchRoot({ directory: root });
     expect((await fs.readdir(root)).sort()).toEqual(["operator-notes.txt"]);
     expect(scratchRoot()).toBe(root);
 

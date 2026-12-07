@@ -67,6 +67,12 @@ export function comparedPin(sessionId: string): string {
   return `refs/work/compared/${sessionId}`;
 }
 
+/**
+ * Where a repository that reads a chat's ref keeps each commit brought
+ * for a comparison (ADR 0374): one ref per commit, all under this prefix.
+ */
+export const COMPARED_REFS = "refs/work/compared/";
+
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
   const parsed = SessionWorkspaceRequestSchema.safeParse(value);
   if (!parsed.success)
@@ -446,7 +452,7 @@ export class SessionWorkspaces {
       mirrorPath: this.mirrorPath(scope),
       pin,
       repoPath: input.repoPath,
-      into: "refs/work/compared",
+      into: `${COMPARED_REFS}${input.commit}`,
       history: await this.history(scope),
     });
   }

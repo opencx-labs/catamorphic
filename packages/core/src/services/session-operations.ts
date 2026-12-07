@@ -5,7 +5,7 @@ import {
   SessionMetadataError,
 } from "@catamorphic/agent-protocol";
 import { type DB, type Json, jsonbText } from "@catamorphic/db";
-import type { ProjectManager } from "@catamorphic/git";
+import { type ProjectManager, SESSION_CHECKPOINT_REF } from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { type Kysely, sql } from "kysely";
 import { z } from "zod";
@@ -41,7 +41,10 @@ import {
   SessionStateSchema,
   sessionStateOutputSchema,
 } from "./session-state.js";
-import { SessionWorkspaceRequestSchema } from "./session-workspaces.js";
+import {
+  COMPARED_REFS,
+  SessionWorkspaceRequestSchema,
+} from "./session-workspaces.js";
 import {
   CHANGED_PATHS_LIMIT,
   COMMIT_ID_PATTERN,
@@ -1492,11 +1495,15 @@ export class SessionOperationsService {
       sessionId: session.workspace_session_id ?? session.id,
     });
     try {
+      // Only commits of the chat's own history, or one brought for this
+      // comparison: what its repository borrows holds other chats' work.
+      const within = [SESSION_CHECKPOINT_REF, COMPARED_REFS];
       const compare = () =>
         changedPaths({
           repoPath: copy.repoPath,
           from: args.from,
           to: args.to,
+          within,
         });
       const held = await compare();
       const bring = this.deps.bringCommit;
@@ -1507,7 +1514,8 @@ export class SessionOperationsService {
       // as it was, not complete.
       const copyOwner = session.workspace_session_id ?? session.id;
       for (const commit of [args.from, args.to]) {
-        if (await holdsCommit({ repoPath: copy.repoPath, commit })) continue;
+        if (await holdsCommit({ repoPath: copy.repoPath, commit, within }))
+          continue;
         await bring({
           identity: input.identity,
           projectId,

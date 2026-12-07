@@ -6,7 +6,7 @@ import path from "node:path";
  * Where Work makes the repositories and files that one operation needs and
  * removes when it ends (ADR 0374): a chat's bare repository, a save's pack,
  * a checkout being served, a seed pack, a transfer. A host names a folder
- * of its own on the data disk at boot ({@link useScratchRoot}), which is
+ * of its own on the data disk at boot ({@link prepareScratchRoot}), which is
  * emptied then: whatever an operation that stopped with the process left
  * there is nobody's. Until a host names one, the system's temporary folder
  * is used, which is never emptied, and which may be memory (tmpfs).
@@ -24,7 +24,7 @@ const PREFIX = "work-";
  * an operation made (named `work-…`) are removed; anything else in it is
  * left alone.
  */
-export async function useScratchRoot(input: {
+export async function prepareScratchRoot(input: {
   directory: string;
 }): Promise<void> {
   const directory = path.resolve(input.directory);

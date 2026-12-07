@@ -49,9 +49,9 @@ export interface StorageBackend {
   ): Promise<string>;
   deleteProject(tenantId: string, projectId: string): Promise<void>;
   /**
-   * Remove one user's internal working copy (a member's copy on a host
-   * without an origin, or a chat's `session-<id>` copy an earlier version
-   * kept). A copy that is a user-visible project folder is never removed.
+   * Remove one member's internal working copy (on a host without an
+   * origin). A copy that is a user-visible project folder is never
+   * removed.
    * Missing is a no-op.
    */
   deleteCopy(
@@ -64,6 +64,11 @@ export interface StorageBackend {
     projectId: string,
     externalUserId?: string,
   ): Promise<boolean>;
+  /**
+   * Remove every chat's copy an earlier version of Work kept on this
+   * machine (`session-<id>`); see ProjectManager.removeSessionCopies.
+   */
+  removeSessionCopies?(): Promise<number>;
   /**
    * Where this host keeps its bare mirror of the project's linked remote
    * (ADR 0178): a cache sessions are seeded from. Backends without local

@@ -59,6 +59,7 @@ import {
   storedJson,
 } from "@catamorphic/db";
 import {
+  CheckpointMovedError,
   checkpointWork,
   moveCheckoutBase,
   nativeGit,
@@ -9395,7 +9396,7 @@ export class AgentSessionsService {
           update,
           history,
         })
-      : await this.projectManager.moveSessionBase({
+      : await this.moveSessionBase({
           tenantId: identity.tenantId,
           projectId,
           sessionId: session.id,
@@ -9441,6 +9442,20 @@ export class AgentSessionsService {
             })
             .catch((): "unknown" => "unknown")
         : null,
+    });
+  }
+
+  /**
+   * Move a chat's base on its ref (ADR 0374), once more when a save of the
+   * chat from elsewhere moved the ref while the move was built: the second
+   * builds on that save, and a second loss is the turn's to report.
+   */
+  private async moveSessionBase(
+    args: Parameters<ProjectManager["moveSessionBase"]>[0],
+  ): ReturnType<ProjectManager["moveSessionBase"]> {
+    return this.projectManager.moveSessionBase(args).catch((error: unknown) => {
+      if (!(error instanceof CheckpointMovedError)) throw error;
+      return this.projectManager.moveSessionBase(args);
     });
   }
 

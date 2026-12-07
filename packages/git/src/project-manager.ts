@@ -99,13 +99,22 @@ const SYSTEM_AUTHOR = {
 };
 
 /** Where a chat's repository keeps the chat's checkpoint (ADR 0374). */
-const CHECKPOINT_REF = "refs/work/checkpoint";
+export const SESSION_CHECKPOINT_REF = "refs/work/checkpoint";
+const CHECKPOINT_REF = SESSION_CHECKPOINT_REF;
 /** Where a chat's repository keeps the base it is given. */
 const BASE_REF = "refs/work/base";
 
-/** What a save that lost its race to another save is told. */
-const CHECKPOINT_MOVED =
-  "The workspace checkpoint changed before it could be published.";
+/**
+ * A chat's ref moved between reading it and publishing on it: another
+ * save, move or rollback of the chat came first. Nothing was published;
+ * what was built is on the ref as it was, and may be built again.
+ */
+export class CheckpointMovedError extends Error {
+  constructor() {
+    super("The workspace checkpoint changed before it could be published.");
+    this.name = "CheckpointMovedError";
+  }
+}
 
 /** What an operation on a chat with no checkpoint yet is told. */
 const NO_CHECKPOINT =
@@ -612,7 +621,7 @@ export class ProjectManager {
     await this.withSessionOrigin(args, async (origin, ref) => {
       if (args.head === args.expected) {
         if ((await origin.resolveRef(ref)) !== args.expected)
-          throw new Error(CHECKPOINT_MOVED);
+          throw new CheckpointMovedError();
         return;
       }
       await origin.receive({ repoPath: args.repoPath, commit: args.head, ref });
@@ -620,7 +629,7 @@ export class ProjectManager {
         .updateRef({ ref, sha: args.head, expected: args.expected })
         .catch((error: unknown) => {
           throw error instanceof RefMovedError
-            ? new Error(CHECKPOINT_MOVED)
+            ? new CheckpointMovedError()
             : error;
         });
     });
@@ -1140,8 +1149,7 @@ export class ProjectManager {
 
   /**
    * Forget a closed chat's workspace: its ref (ADR 0374). Commits already
-   * reachable elsewhere stay. A copy an earlier version of Work kept on
-   * this machine for the chat goes too. Missing pieces are no-ops.
+   * reachable elsewhere stay. Missing pieces are no-ops.
    */
   async deleteSession(args: {
     tenantId: string;
@@ -1158,11 +1166,15 @@ export class ProjectManager {
         // A project whose own repository is gone has no ref to forget.
         if (this.remote) throw error;
       });
-    await this.storage.deleteCopy(
-      args.tenantId,
-      args.projectId,
-      `session-${args.sessionId}`,
-    );
+  }
+
+  /**
+   * Remove the copies an earlier version of Work kept for chats on this
+   * machine (`dev/session-<id>`, ADR 0374): a chat is a ref now, and
+   * nothing reads them. A host calls it once at boot. Returns how many.
+   */
+  async removeSessionCopies(): Promise<number> {
+    return (await this.storage.removeSessionCopies?.()) ?? 0;
   }
 
   async localPath(input: {

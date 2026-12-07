@@ -30,6 +30,11 @@ export async function changedPaths(input: {
   repoPath: string;
   from: string;
   to: string;
+  /**
+   * The refs whose history a commit must be in to be compared: a
+   * repository that borrows objects can read commits that are not its own.
+   */
+  within?: readonly string[];
   /** Default {@link CHANGED_PATHS_LIMIT}. */
   limit?: number;
 }): Promise<ChangedPaths> {
@@ -41,7 +46,13 @@ export async function changedPaths(input: {
   if (input.from === input.to)
     return { paths: [], truncated: false, complete: true };
   for (const commit of [input.from, input.to])
-    if (!(await holdsCommit({ repoPath: input.repoPath, commit })))
+    if (
+      !(await holdsCommit({
+        repoPath: input.repoPath,
+        commit,
+        ...(input.within ? { within: input.within } : {}),
+      }))
+    )
       return { paths: [], truncated: false, complete: false };
   const listed = await nativeGit(input.repoPath, [
     "diff-tree",
@@ -70,24 +81,48 @@ export async function changedPaths(input: {
   };
 }
 
-/** Whether the repository holds this commit. */
+/**
+ * Whether the repository holds this commit: can read it, and with
+ * `within`, has it in the history of one of those refs (a full ref, or a
+ * prefix ending in `/`). A repository that borrows objects (ADR 0374) can
+ * read every commit of what it borrows; only the history of its refs is
+ * its own.
+ */
 export async function holdsCommit(input: {
   repoPath: string;
   commit: string;
+  within?: readonly string[];
 }): Promise<boolean> {
-  return nativeGit(input.repoPath, [
+  // Git ran and said no. Anything else (no Git, a timeout) is a failure,
+  // never an answer.
+  const no = (error: unknown) => {
+    if (typeof property(error, "code") === "number") return false;
+    throw error;
+  };
+  const readable = await nativeGit(input.repoPath, [
     "cat-file",
     "-e",
     `${input.commit}^{commit}`,
-  ]).then(
-    () => true,
-    (error: unknown) => {
-      // Git ran and said no. Anything else (no Git, a timeout) is a
-      // failure, never an answer.
-      if (typeof property(error, "code") === "number") return false;
-      throw error;
-    },
-  );
+  ]).then(() => true, no);
+  if (!readable || !input.within) return readable;
+  const tips = (
+    await nativeGit(input.repoPath, [
+      "for-each-ref",
+      "--format=%(objectname)",
+      ...input.within,
+    ])
+  )
+    .split("\n")
+    .filter(Boolean);
+  if (tips.length === 0) return false;
+  // Nothing the commit reaches lies outside the refs' history.
+  return nativeGit(input.repoPath, [
+    "rev-list",
+    "--max-count=1",
+    input.commit,
+    "--not",
+    ...tips,
+  ]).then((beyond) => beyond.trim() === "", no);
 }
 
 /**

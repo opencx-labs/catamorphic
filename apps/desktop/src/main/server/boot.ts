@@ -35,7 +35,7 @@ import {
   FsBundleStore,
   type GithubConnectionProvider,
   githubCodeHost,
-  useScratchRoot,
+  prepareScratchRoot,
 } from "@catamorphic/server-sdk";
 import { createPushTransport } from "@catamorphic/server-sdk/web-push";
 import cors from "@fastify/cors";
@@ -260,7 +260,7 @@ export async function startEmbeddedServer(
   const hostId = loadOrCreateHostId(path.join(paths.root, "host-id"));
   // Every operation's temporary repositories and files go beside this
   // profile's data, and what a stopped app left there goes now (ADR 0374).
-  await useScratchRoot({ directory: path.join(paths.root, "tmp") });
+  await prepareScratchRoot({ directory: path.join(paths.root, "tmp") });
 
   // The database runs on a thread of its own: a statement never holds up
   // the thread that routes every window's input.
@@ -873,6 +873,15 @@ export async function startEmbeddedServer(
     },
   });
   const triggers = new DesktopTriggers(catamorphic);
+  // Copies an earlier version kept for chats are nobody's now (ADR 0374).
+  void catamorphic.core.projectManager
+    .removeSessionCopies()
+    .catch((error: unknown) =>
+      console.warn(
+        "[desktop] Could not remove the chat copies an earlier version kept",
+        error,
+      ),
+    );
 
   // Secret-credentialed project agents (credentials.source: "secret") read
   // their key from the project's secrets — production value first, test

@@ -95,11 +95,13 @@ export {
 } from "./personal-files.js";
 export {
   type BareRepository,
+  CheckpointMovedError,
   CommitNotPublishedError,
   PROGRAM_READER_ID,
   PROJECT_GITIGNORE,
   ProjectManager,
   type PublishedCommit,
+  SESSION_CHECKPOINT_REF,
   type SessionRepository,
 } from "./project-manager.js";
 export { RefMovedError } from "./ref-moved-error.js";
@@ -108,7 +110,7 @@ export {
   InvalidRefNameError,
   isValidRefName,
 } from "./ref-names.js";
-export { makeScratch, scratchRoot, useScratchRoot } from "./scratch.js";
+export { makeScratch, prepareScratchRoot, scratchRoot } from "./scratch.js";
 export {
   checkpointWork,
   isSessionBranchName,
