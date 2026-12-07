@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -408,6 +409,126 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await new Promise((resolve) => abrupt.close(resolve));
       }
     }, 60_000);
+
+    it("refuses a check that carries a body, and stops reading it", async () => {
+      // No token, and a body that never ends, chunk after chunk.
+      const url = new URL(
+        transferUrl({ base: reachedBase, transferId: randomUUID() }),
+      );
+      const socket = net.connect(Number(url.port), url.hostname);
+      await new Promise<void>((resolve) => socket.once("connect", resolve));
+      let answer = "";
+      socket.on("data", (chunk: Buffer) => {
+        answer += chunk.toString("utf8");
+      });
+      socket.on("error", () => {});
+      const closed = new Promise<void>((resolve) =>
+        socket.once("close", () => resolve()),
+      );
+      socket.write(
+        `PUT ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\ncontent-type: application/octet-stream\r\nwork-transfer-check: 1\r\ntransfer-encoding: chunked\r\n\r\n`,
+      );
+      const chunk = Buffer.alloc(64 * 1024, 1);
+      const sending = setInterval(() => {
+        if (!socket.destroyed)
+          socket.write(`${chunk.length.toString(16)}\r\n${chunk}\r\n`);
+      }, 5);
+      try {
+        // Answered and hung up on: the server reads no more of it.
+        const hungUp = await Promise.race([
+          closed.then(() => true),
+          new Promise<boolean>((resolve) =>
+            setTimeout(() => resolve(false), 3_000),
+          ),
+        ]);
+        expect(hungUp).toBe(true);
+        expect(answer).toMatch(/^HTTP\/1\.1 400/);
+      } finally {
+        clearInterval(sending);
+        socket.destroy();
+      }
+    }, 30_000);
+
+    describe("a holder that takes requests and never answers", () => {
+      let sockets: Array<{ closed: boolean }>;
+      let stalled: http.Server;
+      let stalledBase: string;
+      beforeAll(async () => {
+        sockets = [];
+        stalled = http.createServer(() => {});
+        stalled.on("connection", (socket) => {
+          const entry = { closed: false };
+          sockets.push(entry);
+          socket.once("close", () => {
+            entry.closed = true;
+          });
+        });
+        await new Promise<void>((resolve) =>
+          stalled.listen(0, "127.0.0.1", () => resolve()),
+        );
+        const address = stalled.address();
+        stalledBase = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+      });
+      afterAll(async () => {
+        stalled.closeAllConnections();
+        await new Promise((resolve) => stalled.close(resolve));
+      });
+      const upload = async (signal?: AbortSignal) => {
+        const elsewhere = new TransfersService({
+          db,
+          secret: SECRET,
+          url: ({ transferId }) =>
+            transferUrl({ base: reachedBase, transferId }),
+          replicaUrl: () => stalledBase,
+        });
+        const transfer = await elsewhere.upload({ maxBytes: 1024, minutes: 5 });
+        // A stream, as a machine sends: never sent again by fetch itself.
+        const init: RequestInit & { duplex: "half" } = {
+          method: "PUT",
+          headers: {
+            ...transfer.transfer.headers,
+            "content-type": "application/octet-stream",
+          },
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([120]));
+              controller.close();
+            },
+          }),
+          duplex: "half",
+          ...(signal ? { signal } : {}),
+        };
+        return fetch(
+          transferUrl({ base: reachedBase, transferId: transfer.transfer.id }),
+          init,
+        );
+      };
+
+      it("is let go as soon as the machine hangs up", async () => {
+        sockets.length = 0;
+        const hangUp = new AbortController();
+        const answer = upload(hangUp.signal).catch(() => undefined);
+        const deadline = Date.now() + 3_000;
+        while (sockets.length === 0 && Date.now() < deadline)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(sockets.length).toBeGreaterThan(0);
+        hangUp.abort();
+        await answer;
+        const closedBy = Date.now() + 2_000;
+        while (sockets.some((entry) => !entry.closed) && Date.now() < closedBy)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(sockets.every((entry) => entry.closed)).toBe(true);
+      }, 30_000);
+
+      it("is given up after a while, and the machine asks again", async () => {
+        sockets.length = 0;
+        const started = Date.now();
+        const answer = await upload();
+        expect(answer.status).toBe(421);
+        expect(Date.now() - started).toBeLessThan(15_000);
+        await answer.text();
+      }, 30_000);
+    });
 
     it("never follows a redirect from where a holder said it is reached", async () => {
       const followed: string[] = [];
