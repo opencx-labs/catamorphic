@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
 import {
   nativeGit,
@@ -28,6 +30,25 @@ export const COMPACTION_GRACE_MS = 24 * 60 * 60_000;
 export const RETIRED_PACK_DELAY_MS = 2 * TRANSFER_TIMEOUT_MS;
 
 const OBJECT_ID = /^[0-9a-f]{40}$/;
+/** A commit of a repository that names its objects with SHA-256. */
+const SHA256_ID = /^[0-9a-f]{64}$/;
+
+/**
+ * A root an object-store origin, which holds SHA-1 objects only, cannot
+ * hold: never left out without a word, or what it reaches would go.
+ */
+function refuseSha256(sha: string): void {
+  if (SHA256_ID.test(sha))
+    throw new Error(
+      `A root of this origin names a SHA-256 commit (${sha.slice(0, 12)}), which an object-store origin does not hold; nothing was compacted`,
+    );
+}
+
+/** How long a mark outlives the commit it marks (ADR 0376). */
+export const MARK_OUTLIVES_MS = 7 * 24 * 60 * 60_000;
+
+/** A mark's body once a compaction found its commit gone, then the time. */
+export const REMOVED_MARK = "removed ";
 
 export interface OriginCompactionInput {
   /**
@@ -182,6 +203,7 @@ export async function compactObjectOrigin(
   for (const key of await store.list(refsPrefix)) {
     const entry = await store.get(key);
     const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    refuseSha256(sha);
     if (OBJECT_ID.test(sha)) named.add(sha);
   }
   for (const kind of ["followed", "history"]) {
@@ -197,8 +219,10 @@ export async function compactObjectOrigin(
       ...manifest.bases,
     ])
       named.add(sha);
-  for (const sha of await rootsOf(input))
+  for (const sha of await rootsOf(input)) {
+    refuseSha256(sha);
     if (OBJECT_ID.test(sha)) named.add(sha);
+  }
   const rootsDigest = createHash("sha256")
     .update([...named].sort().join("\n"))
     .digest("hex");
@@ -303,6 +327,14 @@ export async function compactObjectOrigin(
     });
   }
 
+  // A cache made before this may come to hold what is about to go: the
+  // epoch moves before anything is removed, so a compaction that stops
+  // part way has moved it, and saves that began before ask the store
+  // again (`ObjectOriginRepo.receive`).
+  const bump = () =>
+    store.put(cache.epochKey(), new TextEncoder().encode(randomUUID()));
+  await bump();
+
   // 4. Older packs off the list: the time first, then the description.
   let packsRetired = 0;
   for (const { id, young } of listed) {
@@ -316,6 +348,8 @@ export async function compactObjectOrigin(
     packsRetired++;
   }
 
+  await bump();
+
   // 5. Single objects and marks older than the grace period.
   const program = await programObjects({ store, basePath, directory });
   let objectsRemoved = 0;
@@ -326,17 +360,42 @@ export async function compactObjectOrigin(
     await bytes.delete(entry.key);
     objectsRemoved++;
   }
+  // A mark outlives its commit by a week: a save that finds the mark and
+  // not the commit stores the commit again, whatever a replica's cache
+  // still holds. The first compaction that finds its commit gone notes
+  // when; a later one removes it.
   let marksRemoved = 0;
   for (const entry of markEntries) {
+    const commit = entry.key.slice(marksPrefix.length);
+    const body = async () => {
+      const stored = await store.get(entry.key);
+      return stored ? new TextDecoder().decode(stored.data).trim() : null;
+    };
+    if (live.has(commit)) {
+      // Stored again since it was noted gone: an ordinary mark once more.
+      if ((await body())?.startsWith(REMOVED_MARK))
+        await store.put(entry.key, new TextEncoder().encode(commit));
+      continue;
+    }
     if (entry.modified.getTime() >= keepAfter) continue;
-    if (live.has(entry.key.slice(marksPrefix.length))) continue;
+    const noted = await body();
+    if (noted === null) continue;
     input.signal?.throwIfAborted();
+    if (!noted.startsWith(REMOVED_MARK)) {
+      await store.put(
+        entry.key,
+        new TextEncoder().encode(`${REMOVED_MARK}${started}`),
+      );
+      continue;
+    }
+    const at = Number(noted.slice(REMOVED_MARK.length));
+    if (Number.isFinite(at) && at > started - MARK_OUTLIVES_MS) continue;
     await store.delete(entry.key);
     marksRemoved++;
   }
 
   // 6. A cache made before this may hold what is gone now.
-  await store.put(cache.epochKey(), new TextEncoder().encode(randomUUID()));
+  await bump();
 
   input.signal?.throwIfAborted();
   const packsRemoved = await removeRetiredPacks({
@@ -462,8 +521,17 @@ const RETAINED_REF_PREFIX = "refs/work/retained/";
  * go from packs with the repack and loose ones with `git prune`.
  */
 export async function compactRepositoryOrigin(
-  input: OriginCompactionInput & { gitdir: string },
+  input: OriginCompactionInput & {
+    gitdir: string;
+    /**
+     * Run one phase (a repack, a prune) with no save under way. Each phase
+     * reads the refs again as it starts.
+     */
+    phase?: <T>(work: () => Promise<T>) => Promise<T>;
+  },
 ): Promise<OriginCompactionReport> {
+  const phase =
+    input.phase ?? (<T>(work: () => Promise<T>): Promise<T> => work());
   const { gitdir } = input;
   const clock = input.now ?? Date.now;
   const expire = Math.floor(
@@ -477,7 +545,12 @@ export async function compactRepositoryOrigin(
   };
   const bytesBefore = await size();
   const named = [
-    ...new Set((await rootsOf(input)).filter((sha) => OBJECT_ID.test(sha))),
+    // A repository on disk may name its objects with SHA-256.
+    ...new Set(
+      (await rootsOf(input)).filter(
+        (sha) => OBJECT_ID.test(sha) || SHA256_ID.test(sha),
+      ),
+    ),
   ];
   const present: string[] = [];
   if (named.length > 0)
@@ -489,6 +562,39 @@ export async function compactRepositoryOrigin(
       const [sha, type] = line.split(" ");
       if (sha && type && type !== "missing") present.push(sha);
     }
+  // Nothing to do when the refs and roots are the last run's, nothing
+  // arrived loose, and one pack holds everything: a repack would write the
+  // same pack again.
+  const digest = createHash("sha256")
+    .update(
+      (
+        await nativeGit(gitdir, [
+          "for-each-ref",
+          "--format=%(objectname) %(refname)",
+        ])
+      )
+        .split("\n")
+        .filter((line) => line && !line.includes(` ${RETAINED_REF_PREFIX}`))
+        .sort()
+        .join("\n"),
+    )
+    .update("\0")
+    .update([...present].sort().join("\n"))
+    .digest("hex");
+  const record = path.join(gitdir, "work-compacted");
+  {
+    const counted = await nativeGit(gitdir, ["count-objects", "-v"]);
+    const field = (key: string) =>
+      Number(new RegExp(`^${key}: (\\d+)$`, "m").exec(counted)?.[1] ?? -1);
+    const last = (await fs.readFile(record, "utf8").catch(() => "")).trim();
+    if (field("count") === 0 && field("packs") === 1 && last === digest)
+      return {
+        ...nothingCompacted(),
+        roots: present.length,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+      };
+  }
   const retained = async () =>
     (
       await nativeGit(gitdir, [
@@ -512,21 +618,23 @@ export async function compactRepositoryOrigin(
       present.map((sha) => `update ${RETAINED_REF_PREFIX}${sha} ${sha}`),
     );
     input.signal?.throwIfAborted();
-    await nativeGit(
-      gitdir,
-      [
-        "-c",
-        "repack.writeBitmaps=false",
-        "-c",
-        "gc.auto=0",
-        "repack",
-        "-q",
-        "-d",
-        "--cruft",
-        `--cruft-expiration=@${expire}`,
-      ],
-      undefined,
-      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    await phase(() =>
+      nativeGit(
+        gitdir,
+        [
+          "-c",
+          "repack.writeBitmaps=false",
+          "-c",
+          "gc.auto=0",
+          "repack",
+          "-q",
+          "-d",
+          "--cruft",
+          `--cruft-expiration=@${expire}`,
+        ],
+        undefined,
+        { timeoutMs: TRANSFER_TIMEOUT_MS },
+      ),
     );
     // A small save arrives as loose objects, which a repack leaves where
     // they are: Git's own prune removes those nothing reaches, past the
@@ -534,9 +642,12 @@ export async function compactRepositoryOrigin(
     // commit's history ends (its `shallow` line) only with the commit,
     // so a save in flight keeps both.
     input.signal?.throwIfAborted();
-    await nativeGit(gitdir, ["prune", `--expire=@${expire}`], undefined, {
-      timeoutMs: TRANSFER_TIMEOUT_MS,
-    });
+    await phase(() =>
+      nativeGit(gitdir, ["prune", `--expire=@${expire}`], undefined, {
+        timeoutMs: TRANSFER_TIMEOUT_MS,
+      }),
+    );
+    await fs.writeFile(record, `${digest}\n`);
   } finally {
     // Every one goes, a stopped run's included: they are roots only while
     // Git repacks.

@@ -179,6 +179,7 @@ export {
   FsRemoteBackend,
   NativeGitUnavailableError,
   ObjectRemoteBackend,
+  PreconditionFailedError,
   ProjectManager,
   prepareScratchRoot,
 } from "@catamorphic/git";

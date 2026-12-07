@@ -153,8 +153,8 @@ describe("the store for origins' Git bytes", () => {
       objectStore: memoryStore(),
     });
     expect(store).toBe(hook);
-    // The probe left nothing behind.
-    expect(hook.keys.size).toBe(0);
+    // The probe left nothing behind but the store's mark.
+    expect([...hook.keys.keys()]).toEqual(["origins/bytes-store"]);
   });
 
   it("is none without a hook or a bucket", async () => {
@@ -182,5 +182,25 @@ describe("the store for origins' Git bytes", () => {
         objectStore: undefined,
       }),
     ).rejects.toThrow("network Postgres");
+  });
+
+  it("is the same on every replica: one with another store, or none, refuses to start", async () => {
+    const postgres = memoryStore();
+    const bucket = memoryStore();
+    const boot = (originBytes?: ObjectStore) =>
+      originBytesStore({
+        config: {},
+        hooks: originBytes ? { originBytes } : {},
+        objectStore: postgres,
+      });
+    // Postgres kept the bytes first; a restart with a bucket moves them on.
+    await boot();
+    await boot(bucket);
+    await boot(bucket);
+
+    await expect(boot()).rejects.toThrow("this replica has none");
+    await expect(boot(memoryStore())).rejects.toThrow(
+      "not the one this deployment keeps them in",
+    );
   });
 });

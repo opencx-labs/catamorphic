@@ -1,20 +1,38 @@
 import { randomUUID } from "node:crypto";
 import { S3ObjectStore } from "@catamorphic/s3";
-import type {
-  CatamorphicCore,
-  ObjectRemoteBackend,
-  ObjectStore,
+import {
+  type CatamorphicCore,
+  type ObjectRemoteBackend,
+  type ObjectStore,
+  PreconditionFailedError,
 } from "@catamorphic/server-sdk";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { WorkServerConfig } from "./config.js";
 import { verifyWorkOperatorSecret } from "./setup/operator-access.js";
 
+/** The deployment's record, in Postgres, of where its Git bytes are. */
+const BYTES_RECORD = "work/origin-bytes";
+/** The mark a bytes store carries that names it to the record. */
+const BYTES_MARKER = "origins/bytes-store";
+
+const BytesRecord = z.union([
+  z.strictObject({ store: z.literal("postgres") }),
+  z.strictObject({ store: z.literal("own"), marker: z.string().uuid() }),
+]);
+
 /**
  * Where projects' Git bytes go (ADR 0376): the host's store, else the
  * configured bucket, else nowhere of their own (Postgres keeps them). The
  * store is written, read and removed from once before the server serves, so
  * a bucket that refuses any of them stops the boot instead of a save.
+ *
+ * Every replica of a deployment keeps its bytes in the same place: the
+ * first boot records in Postgres where that is (a store of their own,
+ * named by a mark written into it, or Postgres), and a replica configured
+ * otherwise refuses to start. A deployment that kept its bytes in Postgres
+ * moves to a store of their own when its replicas restart with one;
+ * moving back is not supported.
  */
 export async function originBytesStore(input: {
   config: Pick<WorkServerConfig, "originBucket">;
@@ -39,7 +57,11 @@ export async function originBytesStore(input: {
           },
         })
       : undefined);
-  if (!store) return undefined;
+  if (!store) {
+    if (input.objectStore)
+      await checkBytesStore({ records: input.objectStore, bytes: undefined });
+    return undefined;
+  }
   if (!input.objectStore)
     throw new Error(
       "A store for origins' Git bytes needs network Postgres (DATABASE_URL): a server on PGlite keeps its origins on its own disk",
@@ -58,7 +80,61 @@ export async function originBytesStore(input: {
       { cause: error },
     );
   }
+  await checkBytesStore({ records: input.objectStore, bytes: store });
   return store;
+}
+
+/**
+ * Check, and on first use record, that this replica keeps Git bytes where
+ * every other replica of the deployment does (`bytes`, or Postgres when it
+ * has none). Called at boot on network Postgres only.
+ */
+export async function checkBytesStore(input: {
+  records: ObjectStore;
+  bytes: ObjectStore | undefined;
+}): Promise<void> {
+  const stored = await input.records.get(BYTES_RECORD);
+  const record = stored
+    ? BytesRecord.parse(JSON.parse(new TextDecoder().decode(stored.data)))
+    : null;
+  const write = (value: z.infer<typeof BytesRecord>) =>
+    input.records.put(
+      BYTES_RECORD,
+      new TextEncoder().encode(JSON.stringify(value)),
+    );
+  if (!input.bytes) {
+    if (record?.store === "own")
+      throw new Error(
+        "This deployment keeps its projects' Git bytes in a store of their own (WORK_ORIGIN_BUCKET or the originBytes hook), and this replica has none: configure it as on the other replicas",
+      );
+    if (!record) await write({ store: "postgres" });
+    return;
+  }
+  const marked = await input.bytes.get(BYTES_MARKER);
+  const marker = marked ? new TextDecoder().decode(marked.data).trim() : null;
+  if (record?.store === "own") {
+    if (marker !== record.marker)
+      throw new Error(
+        "This replica's store for Git bytes is not the one this deployment keeps them in: configure the same bucket as on the other replicas",
+      );
+    return;
+  }
+  // The first replica with a store of their own: it is marked, then
+  // recorded as the deployment's.
+  let chosen = marker ?? randomUUID();
+  if (!marker)
+    await input.bytes
+      .put(BYTES_MARKER, new TextEncoder().encode(chosen), {
+        ifNoneMatch: "*",
+      })
+      .catch(async (error: unknown) => {
+        // Another replica marked it first: its mark is the store's.
+        if (!(error instanceof PreconditionFailedError)) throw error;
+        const won = await input.bytes?.get(BYTES_MARKER);
+        if (!won) throw error;
+        chosen = new TextDecoder().decode(won.data).trim();
+      });
+  await write({ store: "own", marker: chosen });
 }
 
 const ProjectInput = z.strictObject({ projectId: z.string().uuid() });

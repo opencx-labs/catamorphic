@@ -1,11 +1,12 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CheckoutRemoteBackend } from "../checkout-remote-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import { initManagedRepository, nativeGit } from "../native-git.js";
+import { ObjectOriginCache } from "../object-origin-cache.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import type { ObjectStore } from "../object-store.js";
 import type { OriginRepo, RemoteBackend } from "../types.js";
@@ -643,6 +644,243 @@ describe("compacting an object-store origin", () => {
   });
 });
 
+/** A copy of `commit` one commit deep, as a code host's branch is taken. */
+async function snapshotOf(input: { work: string; commit: string }) {
+  await git(input.work, ["branch", "--force", "snapshot-source", input.commit]);
+  const snapshot = await fs.mkdtemp(path.join(temp, "snapshot-"));
+  await git(temp, [
+    "clone",
+    "--quiet",
+    "--depth",
+    "1",
+    "--branch",
+    "snapshot-source",
+    `file://${input.work}`,
+    snapshot,
+  ]);
+  const commit = async (file: string, content: string) => {
+    await fs.writeFile(path.join(snapshot, file), content);
+    await git(snapshot, ["add", "-A"]);
+    await git(snapshot, [...person, "commit", "--quiet", "-m", `Add ${file}`]);
+    return git(snapshot, ["rev-parse", "HEAD"]);
+  };
+  return { snapshot, commit };
+}
+
+/** A replica and the folder its cache is in. */
+function replicaWithCache(store: ObjectStore) {
+  const backend = replica({ store });
+  return {
+    backend,
+    folder: path.join(temp, `replica-${replicas}`, TENANT, PROJECT),
+  };
+}
+
+describe("what a replica's cache may answer after a compaction", () => {
+  it("stores again a snapshot a compaction removed, whatever a replica's cache holds", async () => {
+    const watched = watchedStore();
+    const backend = replica({ store: watched.store });
+    await backend.initRemote(TENANT, PROJECT);
+    const repo = await workRepo();
+    const main = await repo.commit({
+      files: { "README.md": "small\n" },
+      message: "Start",
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: main,
+      ref: "refs/heads/main",
+    });
+    await repo.commit({
+      files: { "pr.md": "one\n" },
+      message: "One",
+      on: main,
+    });
+    const head = await repo.commit({
+      files: { "pr.md": "two\n" },
+      message: "Two",
+    });
+    // A review chat took the pull request's head as a snapshot, stored one
+    // object at a time; another replica read it.
+    const taken = await snapshotOf({ work: repo.work, commit: head });
+    await save({
+      backend,
+      work: taken.snapshot,
+      commit: head,
+      ref: "refs/sessions/review",
+    });
+    expect(await origin(backend, (o) => o.isBoundary(head))).toBe(true);
+    const other = replica({ store: watched.store });
+    await readsWhole(other, head);
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/review" }));
+    skew += 2 * DAY;
+    await compact(backend);
+    expect(await holds(replica({ store: watched.store }), head)).toBe(false);
+
+    // A new chat on the same head saves through the replica that read it.
+    const next = await taken.commit("review.md", "looks good\n");
+    await save({
+      backend: other,
+      work: taken.snapshot,
+      commit: next,
+      ref: "refs/sessions/again",
+    });
+
+    await readsWhole(replica({ store: watched.store }), next);
+  });
+
+  it("moves the epoch before it removes anything, so one that stops has moved it", async () => {
+    const { store, hooks, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: { "chat.md": "closed\n" },
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/c",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
+    skew += 2 * DAY;
+    const epoch = `${TENANT}/${PROJECT}/epoch`;
+    const before = (await store.get(epoch))?.etag ?? null;
+    // Stopped at its first removal of a single object.
+    hooks.delete = (key) => {
+      if (key.includes("/objects/")) throw new Error("stopped");
+    };
+
+    await expect(compact(backend)).rejects.toThrow("stopped");
+
+    expect((await store.get(epoch))?.etag ?? null).not.toBe(before);
+  });
+
+  it("stores a save again when a compaction removed what it took for stored", async () => {
+    const { store, hooks, backend, repo, main } = await project();
+    // A chat's large commit, stored with its parents (no mark), read by
+    // another replica; then the chat closes.
+    const kept = await repo.commit({
+      files: repo.many("chat"),
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: kept,
+      ref: "refs/sessions/h",
+    });
+    const other = replica({ store });
+    await readsWhole(other, kept);
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/h" }));
+    skew += 2 * DAY;
+    // A pull request on that commit, taken one commit deep, is saved
+    // through the replica that holds it, while a compaction runs.
+    const taken = await snapshotOf({ work: repo.work, commit: kept });
+    const next = await taken.commit("review.md", "on the chat's commit\n");
+    let compacted = false;
+    hooks.put = async (key) => {
+      if (compacted || !key.includes("/objects/")) return;
+      compacted = true;
+      await compact(backend);
+    };
+
+    await save({
+      backend: other,
+      work: taken.snapshot,
+      commit: next,
+      ref: "refs/sessions/review",
+    });
+    hooks.put = undefined;
+
+    expect(compacted).toBe(true);
+    await readsWhole(replica({ store }), next);
+  });
+
+  it("keeps a replica's cache where it is, and drops only the packs no longer listed", async () => {
+    const { store, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: repo.many("chat"),
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/c",
+    });
+    const other = replicaWithCache(store);
+    await readsWhole(other.backend, chat);
+    const generation = await fs.readFile(
+      path.join(other.folder, "current"),
+      "utf8",
+    );
+    const packs = async () =>
+      (
+        await fs.readdir(
+          path.join(
+            other.folder,
+            `${generation.trim()}.git`,
+            "objects",
+            "pack",
+          ),
+        )
+      ).filter((name) => name.endsWith(".pack"));
+    const before = await packs();
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
+    skew += 2 * DAY;
+    await compact(backend);
+
+    // The replica's next save brings its cache up to the store.
+    const small = await repo.commit({
+      files: { "small.md": "small\n" },
+      message: "Small",
+      on: main,
+    });
+    await save({
+      backend: other.backend,
+      work: repo.work,
+      commit: small,
+      ref: "refs/sessions/s",
+    });
+
+    expect(await fs.readFile(path.join(other.folder, "current"), "utf8")).toBe(
+      generation,
+    );
+    const after = await packs();
+    for (const old of before) expect(after).not.toContain(old);
+    expect(await holds(other.backend, chat)).toBe(false);
+    await readsWhole(other.backend, main);
+  });
+
+  it("lends a copy the cache it made the commit readable in", async () => {
+    const { store, main } = await project();
+    const other = replicaWithCache(store);
+    // The cache is made again between making the commit readable and
+    // lending it (its pointer lost), as another call on this machine could.
+    const reopen = vi
+      .spyOn(ObjectOriginCache.prototype, "reopenBelow")
+      .mockImplementationOnce(async () => {
+        await fs.rm(path.join(other.folder, "current"));
+      });
+    try {
+      const target = await fs.mkdtemp(path.join(temp, "borrower-"));
+      await initManagedRepository({ path: target, bare: true });
+      await origin(other.backend, (o) =>
+        o.send({ repoPath: target, commit: main, borrow: true }),
+      );
+      expect(
+        await git(target, ["rev-list", "--objects", "--missing=print", main]),
+      ).not.toMatch(/^\?/m);
+    } finally {
+      reopen.mockRestore();
+    }
+  });
+});
+
 describe("an origin whose bytes are in a store of their own", () => {
   it("reads what the records store kept, and moves it once", async () => {
     const records = new InMemoryObjectStore({ now });
@@ -810,6 +1048,68 @@ describe("compacting an origin on this machine's disk", () => {
     ).toEqual([]);
   });
 
+  it("waits for a save from its receive to its ref, which an old object may depend on", async () => {
+    const { backend, repo, main } = await fsProject();
+    const old = await repo.commit({
+      files: { "old.md": "old\n" },
+      message: "Old",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: old,
+      ref: "refs/sessions/old",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/old" }));
+    skew += 2 * DAY;
+    let compaction: Promise<unknown> = Promise.resolve();
+    await origin(backend, async (o) => {
+      // The origin holds it already: Git fetches nothing and makes
+      // nothing new, so only the ref below makes it reachable.
+      await o.receive({ repoPath: repo.work, commit: old });
+      compaction = compact(backend);
+      // Time to finish, were it not waiting for this save.
+      await Promise.race([
+        compaction,
+        new Promise((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+      await o.updateRef({ ref: "refs/sessions/again", sha: old });
+    });
+    await compaction;
+
+    await readsWhole(backend, old);
+  });
+
+  it("rewrites nothing when nothing changed since it last ran", async () => {
+    const { backend, main } = await fsProject();
+    expect((await compact(backend)).skipped).toBe(false);
+    const packs = path.join(
+      temp,
+      "origins",
+      TENANT,
+      `${PROJECT}.git`,
+      "objects",
+      "pack",
+    );
+    const times = async () =>
+      Promise.all(
+        (await fs.readdir(packs)).map(
+          async (name) =>
+            `${name} ${(await fs.stat(path.join(packs, name))).mtimeMs}`,
+        ),
+      );
+    const before = await times();
+
+    expect((await compact(backend)).skipped).toBe(true);
+    expect(await times()).toEqual(before);
+    // A ref that moved is a change.
+    await origin(backend, (o) =>
+      o.updateRef({ ref: "refs/sessions/new", sha: main }),
+    );
+    expect((await compact(backend)).skipped).toBe(false);
+  });
+
   it("keeps where an arriving history ends, before its ref moves", async () => {
     const { backend, repo, main } = await fsProject();
     await repo.commit({ files: { "a.md": "one\n" }, message: "One", on: main });
@@ -837,6 +1137,44 @@ describe("compacting an origin on this machine's disk", () => {
 
     expect(await origin(backend, (o) => o.isBoundary(tip))).toBe(true);
     await readsWhole(backend, tip);
+  });
+
+  it("keeps a root of a repository that names its objects with SHA-256", async () => {
+    const backend = new FsRemoteBackend(path.join(temp, "origins"));
+    const gitdir = path.join(temp, "origins", TENANT, `${PROJECT}.git`);
+    await initManagedRepository({
+      path: gitdir,
+      bare: true,
+      objectFormat: "sha256",
+    });
+    const work = path.join(temp, "sha256-work");
+    await initManagedRepository({ path: work, objectFormat: "sha256" });
+    await fs.writeFile(path.join(work, "a.md"), "a\n");
+    await git(work, ["add", "-A"]);
+    await git(work, [...person, "commit", "--quiet", "-m", "A"]);
+    const commit = await git(work, ["rev-parse", "HEAD"]);
+    expect(commit).toHaveLength(64);
+    // Stored by a chat that is gone; a turn's checkpoint still names it.
+    await git(gitdir, [
+      "fetch",
+      "--quiet",
+      work,
+      `${commit}:refs/sessions/gone`,
+    ]);
+    await git(gitdir, ["update-ref", "-d", "refs/sessions/gone"]);
+    skew += 2 * DAY;
+
+    await compact(backend, { roots: [commit] });
+
+    expect(await git(gitdir, ["cat-file", "-t", commit])).toBe("commit");
+  });
+
+  it("refuses a SHA-256 root in an object store rather than leaving it out", async () => {
+    const { backend } = await project();
+    skew += 2 * DAY;
+    await expect(compact(backend, { roots: ["a".repeat(64)] })).rejects.toThrow(
+      "SHA-256",
+    );
   });
 
   it("never touches a person's own folder", async () => {

@@ -146,6 +146,9 @@ export function newPackId(now = Date.now()): string {
   return `${now.toString(36)}-${randomUUID()}`;
 }
 
+/** The files Git keeps for one pack. */
+const PACK_FILES = ["pack", "idx", "rev", "keep", "bitmap", "mtimes"];
+
 /** What a cache generation's `work-epoch` holds when nothing compacted it. */
 const NEVER_COMPACTED = "none";
 
@@ -366,46 +369,85 @@ export class ObjectOriginCache {
   }
 
   /**
-   * Start a new generation when a compaction ran since this one was made
-   * (ADR 0376): it may hold objects the store removed, and a save that
-   * took one of them for stored would leave a history other replicas
-   * cannot read. Asked before a save decides what the origin holds. The
-   * generation before stays for copies still borrowing from it, and goes
-   * once it has been retired for longer than any transfer runs.
+   * Bring this cache up to the store after a compaction (ADR 0376), in
+   * place: the packs the store lists that this cache lacks (the
+   * compaction's own) are installed first, then the files of the packs it
+   * no longer lists are removed. Everything a root reaches is in the
+   * compaction's pack, so a repository borrowing from this cache (the
+   * project mirror, a chat's repository for one operation) loses only what
+   * nothing reaches. Single objects gathered here stay: whether a snapshot
+   * is stored is asked of the store ({@link snapshotsInPacks}), never of
+   * this cache. Returns the store's epoch this cache now matches.
    */
-  async renew(): Promise<void> {
+  async renew(): Promise<string> {
+    const epoch = await this.storeEpoch();
     const present = await this.exists();
-    if (!present) return;
+    if (!present) return epoch;
     const held = (
       (await fs
         .readFile(path.join(present, "work-epoch"), "utf8")
         .catch(missingFile)) ?? NEVER_COMPACTED
     ).trim();
-    if (held === (await this.storeEpoch())) return;
-    const folder = await this.locate();
-    await withCacheLock(`${folder}\0create`, async () => {
-      if ((await this.exists()) !== present) return;
-      await fs.writeFile(path.join(present, "work-retired"), `${Date.now()}\n`);
-      await this.makeGeneration(folder);
+    if (held === epoch) return epoch;
+    await withCacheLock(present, async () => {
+      await this.installMissing({ directory: present, installing: new Set() });
+      const listed = new Set(await this.listedPacks());
+      const marks = path.join(present, "work-packs");
+      for (const id of await fs.readdir(marks).catch(() => [])) {
+        if (listed.has(id)) continue;
+        const name = (
+          await fs.readFile(path.join(marks, id), "utf8").catch(() => "")
+        ).trim();
+        if (/^pack-[0-9a-f]{40,64}$/.test(name))
+          for (const extension of PACK_FILES)
+            await fs.rm(
+              path.join(present, "objects", "pack", `${name}.${extension}`),
+              {
+                force: true,
+              },
+            );
+        await nativeGit(present, [
+          "update-ref",
+          "-d",
+          `refs/work/packs/${id}`,
+        ]).catch(() => "");
+        await fs.rm(path.join(marks, id), { force: true });
+      }
+      await fs.writeFile(path.join(present, "work-epoch"), `${epoch}\n`);
     });
-    await this.sweepRetired(folder);
+    // Readers this process keeps open reopen what is there now.
+    closeObjectReaders(present);
+    return epoch;
   }
 
-  /** Remove generations retired for longer than any transfer runs. */
-  private async sweepRetired(folder: string): Promise<void> {
-    const current = await this.exists();
-    for (const name of await fs.readdir(folder).catch(() => [])) {
-      if (!name.endsWith(".git")) continue;
-      const directory = path.join(folder, name);
-      if (directory === current) continue;
-      const retired = await fs
-        .stat(path.join(directory, "work-retired"))
-        .catch(() => null);
-      if (!retired || Date.now() - retired.mtimeMs <= ABANDONED_AFTER_MS)
-        continue;
-      closeObjectReaders(directory);
-      await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+  /** The store's epoch now, for a save that checks it did not change. */
+  epoch(): Promise<string> {
+    return this.storeEpoch();
+  }
+
+  /** The ids of the packs the store lists now. */
+  private async listedPacks(): Promise<string[]> {
+    const prefix = `${this.basePath}/packs/`;
+    return (await this.store.list(prefix)).flatMap((key) => {
+      const name = key.slice(prefix.length);
+      const id = name.endsWith(".json") ? name.slice(0, -5) : "";
+      return PACK_ID.test(id) ? [id] : [];
+    });
+  }
+
+  /**
+   * The commits stored as snapshots in the packs the store lists now:
+   * where each pack says its history ends. Asked of the store alone.
+   */
+  async snapshotsInPacks(): Promise<Set<string>> {
+    const commits = new Set<string>();
+    for (const id of await this.listedPacks()) {
+      const entry = await this.store.get(this.manifestKey(id));
+      if (!entry) continue;
+      for (const commit of parseManifest(entry.data).shallow ?? [])
+        commits.add(commit);
     }
+    return commits;
   }
 
   /** An object held here, with its content, or null. Never asks the store. */
@@ -453,24 +495,22 @@ export class ObjectOriginCache {
     );
   }
 
-  /** Make `commit` and everything it reaches readable here. */
-  async materialize(commit: string): Promise<void> {
+  /**
+   * Make `commit` and everything it reaches readable here. Returns the
+   * cache's repository it is readable in, which a caller borrows from:
+   * asked again, the cache could name another one.
+   */
+  async materialize(commit: string): Promise<string> {
     // The first time this process works in the cache, what a stopped one
     // left behind goes first.
     const present = await this.exists();
-    if (present) {
-      await this.sweepScratch(present);
-      if (!swept.has(`${present}\0retired`)) {
-        swept.add(`${present}\0retired`);
-        await this.sweepRetired(path.dirname(present));
-      }
-    }
+    if (present) await this.sweepScratch(present);
     if (
       present &&
       (await this.has(commit)) &&
       !(await this.reopened({ directory: present, commit }))
     )
-      return;
+      return present;
     const directory = await this.ensure();
     await withCacheLock(directory, async () => {
       await this.materializeLocked({
@@ -479,6 +519,7 @@ export class ObjectOriginCache {
         installing: new Set(),
       });
     });
+    return directory;
   }
 
   /**
@@ -570,12 +611,7 @@ export class ObjectOriginCache {
   }
 
   private async missingPacks(installing: ReadonlySet<string>) {
-    const keys = await this.store.list(`${this.basePath}/packs/`);
-    const ids = keys.flatMap((key) => {
-      const name = key.slice(`${this.basePath}/packs/`.length);
-      const id = name.endsWith(".json") ? name.slice(0, -5) : "";
-      return PACK_ID.test(id) ? [id] : [];
-    });
+    const ids = await this.listedPacks();
     if (ids.length === 0) return [];
     const directory = await this.exists();
     const installed = directory

@@ -73,6 +73,37 @@ export function comparedPin(sessionId: string): string {
  */
 export const COMPARED_REFS = "refs/work/compared/";
 
+/** Where the project's origin keeps a session's pins (ADR 0376). */
+export function originPins(sessionId: string): string {
+  return `refs/work/pins/${sessionId}/`;
+}
+
+/**
+ * The ref of the project's origin that keeps what a session's mirror pin
+ * holds (ADR 0376): `refs/work/pins/<session>/<kind>`, and one ref per
+ * commit compared. The mirror borrows the origin's objects, so a pinned
+ * commit may be one it reads only there; as a ref there, everything it
+ * reaches is a root of every compaction until the session is released.
+ */
+export function originPin(input: {
+  sessionId: string;
+  pin: string;
+  commit: string;
+}): string {
+  if (!input.pin.startsWith("refs/"))
+    throw new Error(`'${input.pin}' is not a ref`);
+  const name = input.pin.slice("refs/".length);
+  const own = name.endsWith(`/${input.sessionId}`)
+    ? name.slice(0, -input.sessionId.length - 1)
+    : name;
+  const kind = own.startsWith("work/") ? own.slice("work/".length) : own;
+  return `${originPins(input.sessionId)}${
+    input.pin === comparedPin(input.sessionId)
+      ? `compared/${input.commit}`
+      : kind
+  }`;
+}
+
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
   const parsed = SessionWorkspaceRequestSchema.safeParse(value);
   if (!parsed.success)
@@ -294,11 +325,12 @@ export class SessionWorkspaces {
               error,
             ),
           );
+        const mirrorPath = this.mirrorPath({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+        });
         const { commit } = await fetchIntoMirror({
-          mirrorPath: this.mirrorPath({
-            tenantId: input.identity.tenantId,
-            projectId: input.projectId,
-          }),
+          mirrorPath,
           url: origin.url,
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
@@ -309,6 +341,16 @@ export class SessionWorkspaces {
           history: await this.history({
             tenantId: input.identity.tenantId,
             projectId: input.projectId,
+          }),
+        });
+        await this.deps.projectManager.keepInOrigin({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+          commit,
+          ref: originPin({
+            sessionId: input.sessionId,
+            pin: input.pin,
+            commit,
           }),
         });
         return { ref: input.ref, commit };
@@ -457,12 +499,17 @@ export class SessionWorkspaces {
     });
   }
 
-  /** Forget a closed session's pins. */
+  /** Forget a closed session's pins, in the mirror and in the origin. */
   async release(input: {
     tenantId: string;
     projectId: string;
     sessionId: string;
   }): Promise<void> {
+    await this.deps.projectManager.dropFromOrigin({
+      tenantId: input.tenantId,
+      projectId: input.projectId,
+      prefix: originPins(input.sessionId),
+    });
     const mirrorPath = this.deps.projectManager.mirrorPath(input);
     if (!mirrorPath) return;
     await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });

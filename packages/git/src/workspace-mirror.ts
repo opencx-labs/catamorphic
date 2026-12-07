@@ -102,6 +102,20 @@ async function withMirrorLock<T>(
 }
 
 /**
+ * Empty the mirror when `gone` says its lender is gone, under the mirror's
+ * lock, so no fetch or pin in this process is under way while it goes.
+ */
+export async function emptyMirrorIf(input: {
+  mirrorPath: string;
+  gone: () => Promise<boolean>;
+}): Promise<void> {
+  await withMirrorLock(input.mirrorPath, async () => {
+    if (await input.gone())
+      await fs.rm(input.mirrorPath, { recursive: true, force: true });
+  });
+}
+
+/**
  * Make the mirror when it is missing. Callers that then write into it do so
  * under {@link withMirrorLock}.
  */

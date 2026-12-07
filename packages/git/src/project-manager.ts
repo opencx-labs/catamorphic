@@ -48,6 +48,7 @@ import {
   type BaseHistory,
   type BaseMoveOutcome,
   borrowFromMirror,
+  emptyMirrorIf,
   prepareMirror,
 } from "./workspace-mirror.js";
 
@@ -773,8 +774,10 @@ export class ProjectManager {
     // A person's own folder never lends its objects.
     if (!mirrorPath || !remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
-    if (await borrowsFromMissing(mirrorPath))
-      await fs.rm(mirrorPath, { recursive: true, force: true });
+    await emptyMirrorIf({
+      mirrorPath,
+      gone: () => borrowsFromMissing(mirrorPath),
+    });
     await prepareMirror(mirrorPath);
     await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
       const main = await origin.resolveRef("refs/heads/main");
@@ -788,6 +791,45 @@ export class ProjectManager {
         "refs/work/origin/main",
         main,
       ]);
+    });
+  }
+
+  /**
+   * Keep `commit` in the project's origin as `ref` when the origin holds it
+   * (ADR 0376): a commit the project mirror pins for a chat may be one it
+   * reads only through the origin (another chat's, say), and a compaction
+   * keeps what every ref reaches. A commit the origin does not hold is the
+   * mirror's own, fetched from the code host, and needs nothing here. A
+   * person's own folder is never written to.
+   */
+  async keepInOrigin(args: {
+    tenantId: string;
+    projectId: string;
+    commit: string;
+    ref: string;
+  }): Promise<void> {
+    const remote = this.remote;
+    if (!remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      if (!(await origin.hasObject(args.commit))) return;
+      if ((await origin.resolveRef(args.ref)) === args.commit) return;
+      await origin.updateRef({ ref: args.ref, sha: args.commit });
+    });
+  }
+
+  /** Remove the refs {@link keepInOrigin} made under `prefix`. */
+  async dropFromOrigin(args: {
+    tenantId: string;
+    projectId: string;
+    prefix: string;
+  }): Promise<void> {
+    const remote = this.remote;
+    if (!remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      for (const { ref } of await origin.listRefs(args.prefix))
+        await origin.deleteRef({ ref });
     });
   }
 

@@ -9,7 +9,65 @@ import { type Kysely, sql } from "kysely";
  */
 export const CLOSED_CHAT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
-const OBJECT_ID = /^[0-9a-f]{40}$/;
+/** A commit id: SHA-1, or SHA-256 for a repository that names its objects so. */
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * Every column {@link originRootsInDatabase} reads a commit from, as
+ * `table.column`. A test inserts a row for each and finds its commit, and
+ * fails when the schema gains a column shaped like a commit id that is
+ * neither here nor in {@link NOT_COMMIT_COLUMNS}.
+ */
+export const ORIGIN_ROOT_COLUMNS = [
+  "agent_sessions.base_commit_sha",
+  "agent_turns.checkpoint_before",
+  "agent_turns.checkpoint_after",
+  "workspace_checkouts.commit_sha",
+  "project_sandboxes.commit_sha",
+  "deployment_artifacts.commit_sha",
+  "workflow_enablements.commit_sha",
+  "watchers.commit_sha",
+  "trigger_definitions.commit_sha",
+  "trigger_definition_scans.commit_sha",
+  "published_revisions.commit_sha",
+  "published_revisions.previous_commit_sha",
+  "app_versions.commit_sha",
+  "session_artifacts.commit_sha",
+  "session_artifact_revisions.commit_sha",
+  "project_events.at_commit",
+  "environment_cache_archives.commit_sha",
+  "environment_cache_fills.commit_sha",
+  "machine_preparations.commit_sha",
+] as const;
+
+/**
+ * Every commit {@link originRootsInDatabase} reads from inside a JSON
+ * column, as `table.column->key`. A test inserts a row for each.
+ */
+export const ORIGIN_ROOT_JSON_PATHS = [
+  "agent_sessions.workspace->commit",
+  "agent_sessions.workspace_move->commit",
+  "agent_turns.workspace_before->commit",
+  "agent_items.payload->commit",
+  "workflow_runs.provenance->commitSha",
+] as const;
+
+/**
+ * Columns shaped like a commit id (a `sha` in the name, or 40 or 64
+ * characters wide) that hold something else, with what they hold.
+ */
+export const NOT_COMMIT_COLUMNS: Readonly<Record<string, string>> = {
+  "batch_step_invocations.compatibility_key": "a digest of a step's inputs",
+  "deployment_artifacts.artifact_digest": "a digest of a built artifact",
+  "deployment_artifacts.plugin_digest": "a digest of the plugins it ran with",
+  "push_subscriptions.endpoint_hash": "a digest of a push endpoint",
+  "session_terminals.process_id": "a terminal's process",
+  "session_terminals.terminal_key": "a terminal's key",
+  "workflow_enablements.authority_digest": "a digest of who enabled it",
+  "workflow_enablements.consent_digest": "a digest of what was consented to",
+  "workflow_pauses.resume_payload_hash": "a digest of a resume payload",
+  "workflow_signals.payload_hash": "a digest of a signal's payload",
+};
 
 /**
  * The commits Work recorded in its database for one project that it may
@@ -20,9 +78,11 @@ const OBJECT_ID = /^[0-9a-f]{40}$/;
  *
  * Every root is kept for as long as its row lives, except a chat's own
  * commits (its base, its workspace and a move of it, its turns'
- * checkpoints, the commits its results name, its workspace copies and
- * sandboxes), which lapse {@link CLOSED_CHAT_RETENTION_MS} after the chat
- * closed.
+ * checkpoints and the bases they began on, its workspace checkouts), which
+ * lapse
+ * {@link CLOSED_CHAT_RETENTION_MS} after the chat closed. The commits its
+ * results name are kept as long as the results are: workflows, the project
+ * MCP and parent agents read results after a chat ends (ADR 0323).
  *
  * The project mirror (`ProjectManager.mirrorPath`, a bare repository at
  * `<projects>/.mirrors/<tenant>/<project>.git` on each replica) borrows the
@@ -58,9 +118,11 @@ export async function originRootsInDatabase(input: {
       JOIN chats ON chats.id = turn.session_id
     UNION SELECT turn.checkpoint_after FROM agent_turns AS turn
       JOIN chats ON chats.id = turn.session_id
+    UNION SELECT turn.workspace_before->>'commit' FROM agent_turns AS turn
+      JOIN chats ON chats.id = turn.session_id
     UNION SELECT item.payload->>'commit' FROM agent_items AS item
-      JOIN chats ON chats.id = item.session_id
-      WHERE item.kind = 'result'
+      JOIN agent_sessions AS chat ON chat.id = item.session_id
+      WHERE chat.project_id = ${projectId} AND item.kind = 'result'
     UNION SELECT commit_sha FROM workspace_checkouts
       WHERE project_id = ${projectId}
         AND (session_id IS NULL OR session_id IN (SELECT id FROM chats))
