@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,9 +18,10 @@ import type { OriginRepo, RemoteBackend } from "../types.js";
  * random, reproducible histories: saves that reuse old content, snapshots
  * of pull requests (old ones again), drafts, pins, moves of main and chats
  * closing, with time passing the grace period and a closed chat's lapse,
- * and compactions that let other work run inside their deletions. After
- * every compaction, and every few steps, every ref and every root must be
- * readable whole from a replica that has nothing on its disk.
+ * and compactions that let other work run inside their deletions: often,
+ * just before a compaction deletes an object, a save writes that very
+ * object again. After every compaction, and at the end, every ref and every
+ * root must be readable whole from a replica that has nothing on its disk.
  */
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -27,8 +29,11 @@ const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
 const HOUR = 60 * 60_000;
 const DAY = 24 * HOUR;
 const GRACE = DAY;
-/** How long a closed chat's commits stay roots (the database's rule). */
-const LAPSE = 7 * DAY;
+/**
+ * How long a closed chat's commits stay roots: shorter than the database's
+ * week, so that chats lapse within a run.
+ */
+const LAPSE = 2 * DAY;
 const MEMBERS = ["alice", "bob"];
 
 /** Seeds this suite runs; a failure names its seed and step. */
@@ -74,6 +79,16 @@ function random(seed: number) {
 const POOL = Array.from({ length: 40 }, (_, index) =>
   `content ${index}\n`.repeat((index % 7) + 1),
 );
+/** The blob each content of the pool is stored as. */
+const POOL_BLOBS = new Map(
+  POOL.map((content) => [
+    crypto
+      .createHash("sha1")
+      .update(`blob ${Buffer.byteLength(content)}\0${content}`)
+      .digest("hex"),
+    content,
+  ]),
+);
 
 /** Run `body` in a folder of its own, removed after: seeds run at once. */
 async function inFolder<T>(body: (temp: string) => Promise<T>): Promise<T> {
@@ -117,10 +132,19 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
     closedContents.length > 0 && rng.chance(0.6)
       ? rng.pick(closedContents)
       : rng.pick(POOL);
-  /** A commit on `on`, changing a few files to contents of the pool. */
-  const commit = async (on: string, bulk = false) => {
+  /** Each commit made here by its tree: a tree names the commit to save. */
+  const byTree = new Map<string, string>();
+  /**
+   * A commit on `on`, changing a few files to contents of the pool, or to
+   * `contents` when given.
+   */
+  const commit = async (
+    on: string,
+    options: { bulk?: boolean; contents?: readonly string[] } = {},
+  ) => {
+    const { bulk = false } = options;
     await git(work, ["checkout", "--quiet", "--detach", on]);
-    const files = bulk ? 560 : rng.between(1, 3);
+    const files = bulk ? 560 : (options.contents?.length ?? rng.between(1, 3));
     for (let index = 0; index < files; index++) {
       const file = bulk
         ? `bulk-${made}/file-${index}.md`
@@ -128,7 +152,9 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
       await fs.mkdir(path.dirname(path.join(work, file)), { recursive: true });
       await fs.writeFile(
         path.join(work, file),
-        bulk ? `bulk ${made} ${index}\n` : content(),
+        bulk
+          ? `bulk ${made} ${index}\n`
+          : (options.contents?.[index] ?? content()),
       );
     }
     await git(work, ["add", "-A"]);
@@ -141,6 +167,7 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
       `Commit ${++made}`,
     ]);
     const sha = await git(work, ["rev-parse", "HEAD"]);
+    byTree.set(await git(work, ["rev-parse", "HEAD^{tree}"]), sha);
     wrote.set(
       sha,
       await Promise.all(
@@ -203,6 +230,21 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
       ? rng.pick(closedOnes)
       : rng.pick(chats);
   };
+  /**
+   * What a save may write again to store `sha`: the content of a blob of
+   * the pool, or a commit made here, named by itself or by its tree.
+   */
+  const toWriteAgain = async (
+    sha: string,
+  ): Promise<{ content: string } | { commit: string } | null> => {
+    const content = POOL_BLOBS.get(sha);
+    if (content !== undefined) return { content };
+    const commit = byTree.get(sha) ?? (wrote.has(sha) ? sha : undefined);
+    return commit ? { commit } : null;
+  };
+  /** Whether a chat's commits stopped being roots: closed past its lapse. */
+  const lapsed = (chat: Chat) =>
+    chat.closedAt !== null && input.now() - chat.closedAt >= LAPSE;
   /** What Work's database names: chats' checkpoints, within their lapse. */
   const roots = () =>
     chats.flatMap((chat) =>
@@ -230,6 +272,8 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
     newestRoots,
     closed,
     someChat,
+    toWriteAgain,
+    lapsed,
   };
 }
 
@@ -289,25 +333,27 @@ describe("compacting an object-store origin, over random histories", () => {
           // The compaction's own calls, and nothing else, may let other work
           // run before them: inside its deletions, between its steps.
           const compacting = new AsyncLocalStorage<boolean>();
-          let interleave: (deleting: boolean) => Promise<void> = async () => {};
-          const pause = async (deleting: boolean) => {
+          let interleave: (deleting: string | null) => Promise<void> =
+            async () => {};
+          /** Before a compaction's write, or its deletion of `deleting`. */
+          const pause = async (deleting: string | null) => {
             if (compacting.getStore()) await interleave(deleting);
           };
           const store: ObjectStore = {
             get: (key) => inner.get(key),
             has: (key) => inner.has(key),
             put: async (key, data, opts) => {
-              await pause(false);
+              await pause(null);
               return inner.put(key, data, opts);
             },
             list: (prefix) => inner.list(prefix),
             entries: (prefix) => inner.entries(prefix),
             delete: async (key, opts) => {
-              await pause(true);
+              await pause(key);
               return inner.delete(key, opts);
             },
             deleteIfOlder: async (key, before) => {
-              await pause(true);
+              await pause(key);
               return inner.deleteIfOlder(key, before);
             },
             deletePrefix: (prefix) => inner.deletePrefix(prefix),
@@ -367,53 +413,114 @@ describe("compacting an object-store origin, over random histories", () => {
           };
           const openChats = () =>
             w.chats.filter((chat) => chat.closedAt === null);
+          /** Each replica's reads: what it gathered into its cache. */
+          const readBy = replicas.map(() => new Set<Chat>());
+
+          /** A chat's turn: new or open chat, a commit on its tip, saved. */
+          const chatTurn = async (
+            on: (typeof replicas)[number],
+            contents?: readonly string[],
+          ) => {
+            const saving = openChats().filter((chat) => !chat.review);
+            const chat =
+              saving.length > 0 && w.rng.chance(0.7)
+                ? w.rng.pick(saving)
+                : (() => {
+                    const created: Chat = {
+                      id: `chat-${w.chats.length}`,
+                      tip: null,
+                      checkpoints: [],
+                      closedAt: null,
+                    };
+                    w.chats.push(created);
+                    return created;
+                  })();
+            const main = (await resolve("refs/heads/main")) ?? w.start;
+            const commit = await w.commit(chat.tip ?? main, {
+              bulk: !contents && w.rng.chance(0.04),
+              contents,
+            });
+            await save({
+              on,
+              repoPath: w.work,
+              commit,
+              ref: `refs/sessions/${chat.id}`,
+            });
+            chat.tip = commit;
+            chat.checkpoints.push(commit);
+            if (w.rng.chance(0.3)) w.heads.push(commit);
+            return chat;
+          };
+
+          /**
+           * Work that writes `sha` again, just before a compaction deletes
+           * it: a draft or a chat's turn writing the same content, or a chat
+           * resumed from the old checkpoint. Answers whether it could.
+           */
+          const writeAgain = async (sha: string): Promise<boolean> => {
+            const again = await w.toWriteAgain(sha);
+            if (!again) return false;
+            const on = w.rng.pick(replicas);
+            if ("content" in again) {
+              if (w.rng.chance(0.5)) {
+                const draft = await on.manager.openDraft({
+                  tenantId: TENANT,
+                  projectId: PROJECT,
+                  externalUserId: w.rng.pick(MEMBERS),
+                });
+                await draft.writeFile(
+                  `notes/n${w.rng.between(0, 4)}.md`,
+                  again.content,
+                );
+                await draft.dispose();
+              } else await chatTurn(on, [again.content]);
+              return true;
+            }
+            const chat: Chat = {
+              id: `chat-${w.chats.length}`,
+              tip: again.commit,
+              checkpoints: [again.commit],
+              closedAt: null,
+            };
+            w.chats.push(chat);
+            await save({
+              on,
+              repoPath: w.work,
+              commit: again.commit,
+              ref: `refs/sessions/${chat.id}`,
+            });
+            return true;
+          };
 
           /** One step of work a person or an automation does. */
           const act = async (step: string): Promise<string> => {
-            const on = w.rng.pick(replicas);
+            let on = w.rng.pick(replicas);
             const roll = w.rng.between(0, 99);
             if (roll < 30) {
-              // A chat's turn: new or open chat, a commit on its tip, saved.
-              const saving = openChats().filter((chat) => !chat.review);
-              const chat =
-                saving.length > 0 && w.rng.chance(0.7)
-                  ? w.rng.pick(saving)
-                  : (() => {
-                      const created: Chat = {
-                        id: `chat-${w.chats.length}`,
-                        tip: null,
-                        checkpoints: [],
-                        closedAt: null,
-                      };
-                      w.chats.push(created);
-                      return created;
-                    })();
-              const main = (await resolve("refs/heads/main")) ?? w.start;
-              const commit = await w.commit(
-                chat.tip ?? main,
-                w.rng.chance(0.04),
-              );
-              await save({
-                on,
-                repoPath: w.work,
-                commit,
-                ref: `refs/sessions/${chat.id}`,
-              });
-              chat.tip = commit;
-              chat.checkpoints.push(commit);
-              if (w.rng.chance(0.3)) w.heads.push(commit);
+              const chat = await chatTurn(on);
               return `${step} save ${chat.id}`;
             }
             if (roll < 45 && w.heads.length > 0) {
               // A review of a pull request, often an old one: taken one commit
-              // deep, saved as a new chat.
+              // deep, saved as a new chat. Often on a replica that read the
+              // pull request's chat, long closed, into its cache.
+              const reread = replicas.flatMap((replica, index) =>
+                [...(readBy[index] ?? [])]
+                  .filter((chat) => w.lapsed(chat) && chat.tip)
+                  .map((chat) => ({ replica, tip: chat.tip ?? "" })),
+              );
               const owner = w.someChat();
-              const head =
+              let head =
                 owner.checkpoints.length > 0 &&
                 !owner.review &&
                 w.rng.chance(0.5)
                   ? w.rng.pick(owner.checkpoints)
                   : w.rng.pick(w.heads);
+              if (reread.length > 0 && w.rng.chance(0.6)) {
+                const pick = w.rng.pick(reread);
+                on = pick.replica;
+                head = pick.tip;
+              }
               const taken = await w.snapshotOf(head);
               const chat: Chat = {
                 id: `chat-${w.chats.length}`,
@@ -440,7 +547,7 @@ describe("compacting an object-store origin, over random histories", () => {
               if (tip) {
                 const target = await fs.mkdtemp(path.join(temp, "operation-"));
                 await initManagedRepository({ path: target, bare: true });
-                await on.backend
+                const read = await on.backend
                   .withOrigin(TENANT, PROJECT, (origin) =>
                     origin.send({
                       repoPath: target,
@@ -448,7 +555,12 @@ describe("compacting an object-store origin, over random histories", () => {
                       borrow: true,
                     }),
                   )
-                  .catch(() => {});
+                  .then(
+                    () => true,
+                    () => false,
+                  );
+                if (read && !chat.review)
+                  readBy[replicas.indexOf(on)]?.add(chat);
                 await fs.rm(target, { recursive: true, force: true });
               }
               return `${step} read ${chat.id}`;
@@ -530,8 +642,18 @@ describe("compacting an object-store origin, over random histories", () => {
           for (let step = 0; step < STORE_STEPS; step++) {
             if (w.rng.chance(0.15)) {
               const compactor = w.rng.pick(replicas);
-              // Inside the compaction's deletions, other work runs.
+              // Inside the compaction's deletions, other work runs: often
+              // work that writes again the very object about to go.
+              let writtenAgain = 0;
               interleave = async (deleting) => {
+                const sha = /\/objects\/([0-9a-f]{40})$/.exec(
+                  deleting ?? "",
+                )?.[1];
+                if (sha && writtenAgain < 3 && w.rng.chance(0.5))
+                  if (await compacting.exit(() => writeAgain(sha))) {
+                    writtenAgain++;
+                    return;
+                  }
                 if (!w.rng.chance(deleting ? 0.3 : 0.04)) return;
                 await compacting.exit(() => act(`${step} (inside)`));
               };
@@ -636,10 +758,9 @@ describe("compacting an origin on disk, over random histories", () => {
                       return created;
                     })();
               const main = (await resolve("refs/heads/main")) ?? w.start;
-              const commit = await w.commit(
-                chat.tip ?? main,
-                w.rng.chance(0.04),
-              );
+              const commit = await w.commit(chat.tip ?? main, {
+                bulk: w.rng.chance(0.04),
+              });
               await save({
                 repoPath: w.work,
                 commit,
