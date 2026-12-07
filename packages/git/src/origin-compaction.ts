@@ -364,10 +364,13 @@ export async function compactObjectOrigin(
   // epoch moves before anything is removed, so a compaction that stops
   // part way has moved it, and saves that began before ask the store
   // again (`ObjectOriginRepo.receive`).
+  // The epoch says, in this machine's time, when the run began: a cache
+  // compares it with the times of the files it gathered.
+  const began = Date.now() - (clock() - started);
   const bump = () =>
     store.put(
       cache.epochKey(),
-      new TextEncoder().encode(`${randomUUID()} ${started}`),
+      new TextEncoder().encode(`${randomUUID()} ${began}`),
     );
   await bump();
 
@@ -592,9 +595,8 @@ export async function compactRepositoryOrigin(
     input.phase ?? (<T>(work: () => Promise<T>): Promise<T> => work());
   const { gitdir } = input;
   const clock = input.now ?? Date.now;
-  const expire = Math.floor(
-    (clock() - (input.graceMs ?? COMPACTION_GRACE_MS)) / 1000,
-  );
+  const graceMs = input.graceMs ?? COMPACTION_GRACE_MS;
+  const expire = Math.floor((clock() - graceMs) / 1000);
   const size = async () => {
     const counted = await nativeGit(gitdir, ["count-objects", "-v"]);
     const field = (key: string) =>
@@ -621,8 +623,10 @@ export async function compactRepositoryOrigin(
       if (sha && type && type !== "missing") present.push(sha);
     }
   // Nothing to do when the refs and roots are the last run's, nothing
-  // arrived loose, and one pack holds everything: a repack would write the
-  // same pack again.
+  // arrived loose, and the packs are the ones it left: a repack would
+  // write the same ones again. A pack of what nothing reached (Git's cruft
+  // pack) keeps objects written within the grace period; once the period
+  // has passed since it was written, they have expired and a run is due.
   const digest = createHash("sha256")
     .update(
       (
@@ -640,12 +644,35 @@ export async function compactRepositoryOrigin(
     .update([...present].sort().join("\n"))
     .digest("hex");
   const record = path.join(gitdir, "work-compacted");
+  const packsHere = async () => {
+    const folder = path.join(gitdir, "objects", "pack");
+    const names = (await fs.readdir(folder).catch(() => [])).sort();
+    const expired = await Promise.all(
+      names
+        .filter((name) => name.endsWith(".mtimes"))
+        .map(async (name) => {
+          const stat = await fs
+            .stat(path.join(folder, name))
+            .catch(() => null);
+          return stat !== null && stat.mtimeMs < clock() - graceMs;
+        }),
+    );
+    return {
+      list: names.filter((name) => name.endsWith(".pack")).join(" "),
+      expired: expired.some(Boolean),
+    };
+  };
   {
     const counted = await nativeGit(gitdir, ["count-objects", "-v"]);
     const field = (key: string) =>
       Number(new RegExp(`^${key}: (\\d+)$`, "m").exec(counted)?.[1] ?? -1);
     const last = (await fs.readFile(record, "utf8").catch(() => "")).trim();
-    if (field("count") === 0 && field("packs") === 1 && last === digest)
+    const packs = await packsHere();
+    if (
+      field("count") === 0 &&
+      !packs.expired &&
+      last === `${digest}\n${packs.list}`
+    )
       return {
         ...nothingCompacted(),
         roots: present.length,
@@ -705,7 +732,7 @@ export async function compactRepositoryOrigin(
         timeoutMs: TRANSFER_TIMEOUT_MS,
       }),
     );
-    await fs.writeFile(record, `${digest}\n`);
+    await fs.writeFile(record, `${digest}\n${(await packsHere()).list}\n`);
   } finally {
     // Every one goes, a stopped run's included: they are roots only while
     // Git repacks.

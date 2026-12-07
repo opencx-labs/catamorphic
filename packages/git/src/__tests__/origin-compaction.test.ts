@@ -722,12 +722,21 @@ describe("what a replica's cache may answer after a compaction", () => {
     });
     expect(await origin(backend, (o) => o.isBoundary(head))).toBe(true);
     const other = replica({ store: watched.store });
-    await readsWhole(other, head);
     await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/review" }));
     skew += 2 * DAY;
     await compact(backend);
     skew += DAY;
+    // Another replica reads it as the run that removes it begins, so what
+    // it gathered is newer than that run and stays in its cache.
+    let gathered = false;
+    watched.hooks.delete = async () => {
+      if (gathered) return;
+      gathered = true;
+      await readsWhole(other, head);
+    };
     await compact(backend);
+    watched.hooks.delete = undefined;
+    expect(gathered).toBe(true);
     expect(await holds(replica({ store: watched.store }), head)).toBe(false);
 
     // A new chat on the same head saves through the replica that read it.
@@ -900,6 +909,123 @@ describe("what a replica's cache may answer after a compaction", () => {
     } finally {
       reopen.mockRestore();
     }
+  });
+});
+
+describe("what a compaction deletes", () => {
+  it("removes an unreached single object only on the next run, if nobody wrote it since", async () => {
+    const { store, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: { "one.md": "one\n", "two.md": "two\n" },
+      message: "Chat",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/c",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
+    const one = await repo.blob(chat, "one.md");
+    const two = await repo.blob(chat, "two.md");
+    skew += 2 * DAY;
+
+    await compact(backend);
+    expect(await store.has(`${TENANT}/${PROJECT}/objects/${one}`)).toBe(true);
+    // A draft writes `two` again between the runs.
+    skew += DAY;
+    await origin(backend, (o) =>
+      o.writeObject({ type: "blob", data: new TextEncoder().encode("two\n") }),
+    );
+    skew += 2 * DAY;
+    await compact(backend);
+
+    expect(await store.has(`${TENANT}/${PROJECT}/objects/${one}`)).toBe(false);
+    expect(await store.has(`${TENANT}/${PROJECT}/objects/${two}`)).toBe(true);
+  });
+
+  it("keeps a single object a save writes again while it deletes", async () => {
+    const { store, hooks, backend, repo, main } = await project();
+    const chat = await repo.commit({
+      files: { "reused.md": "reused\n" },
+      message: "Chat",
+      on: main,
+    });
+    const reused = await repo.blob(chat, "reused.md");
+    await save({
+      backend,
+      work: repo.work,
+      commit: chat,
+      ref: "refs/sessions/c",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
+    skew += 2 * DAY;
+    await compact(backend);
+    skew += DAY;
+    // As the next run deletes it, a save writes the same file again.
+    hooks.delete = async (key) => {
+      if (!key.endsWith(reused)) return;
+      hooks.delete = undefined;
+      await origin(replica({ store }), (o) =>
+        o.writeObject({
+          type: "blob",
+          data: new TextEncoder().encode("reused\n"),
+        }),
+      );
+    };
+
+    await compact(backend);
+
+    expect(await store.has(`${TENANT}/${PROJECT}/objects/${reused}`)).toBe(
+      true,
+    );
+  });
+
+  it("stores again a commit nobody reaches that a replica gathered once", async () => {
+    const { store, hooks, backend, repo, main } = await project();
+    // A chat's small commit, stored one object at a time, with its parent.
+    const kept = await repo.commit({
+      files: { "kept.md": "a chat's commit\n" },
+      message: "Kept",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: kept,
+      ref: "refs/sessions/k",
+    });
+    const other = replica({ store });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/k" }));
+    skew += 2 * DAY;
+    await compact(backend);
+    skew += 2 * DAY;
+    // Another replica gathers it as the run that removes it begins, so
+    // what it gathered is newer than that run and stays in its cache.
+    let gathered = false;
+    hooks.delete = async () => {
+      if (gathered) return;
+      gathered = true;
+      await readsWhole(other, kept);
+    };
+    await compact(backend);
+    hooks.delete = undefined;
+    expect(gathered).toBe(true);
+    expect(await holds(replica({ store }), kept)).toBe(false);
+
+    // A review of that commit, taken one commit deep, through the replica
+    // that gathered it.
+    const taken = await snapshotOf({ work: repo.work, commit: kept });
+    const next = await taken.commit("review.md", "on the chat's commit\n");
+    await save({
+      backend: other,
+      work: taken.snapshot,
+      commit: next,
+      ref: "refs/sessions/review",
+    });
+
+    await readsWhole(replica({ store }), next);
   });
 });
 
@@ -1101,6 +1227,98 @@ describe("compacting an origin on this machine's disk", () => {
     await compaction;
 
     await readsWhole(backend, old);
+  });
+
+  /** Make every object of the origin on disk look written `days` ago. */
+  async function age(days: number) {
+    const objects = path.join(
+      temp,
+      "origins",
+      TENANT,
+      `${PROJECT}.git`,
+      "objects",
+    );
+    const then = new Date(Date.now() - days * DAY);
+    const walk = async (folder: string): Promise<void> => {
+      for (const entry of await fs.readdir(folder, { withFileTypes: true })) {
+        const file = path.join(folder, entry.name);
+        if (entry.isDirectory()) await walk(file);
+        else await fs.utimes(file, then, then);
+      }
+    };
+    await walk(objects);
+  }
+
+  it("keeps an old object a save writes again, before its ref moves", async () => {
+    const { backend, repo, main } = await fsProject();
+    const gone = await repo.commit({
+      files: { "again.md": "the same bytes again\n" },
+      message: "Gone",
+      on: main,
+    });
+    const blob = await repo.blob(gone, "again.md");
+    await save({
+      backend,
+      work: repo.work,
+      commit: gone,
+      ref: "refs/sessions/g",
+    });
+    await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/g" }));
+    await age(3);
+    // A draft writes the same file; nothing reaches it until its ref moves.
+    const data = await fs.readFile(path.join(repo.work, "again.md"));
+    await origin(backend, (o) => o.writeObject({ type: "blob", data }));
+
+    await backend.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      graceMs: DAY,
+    });
+
+    expect(await holds(backend, blob)).toBe(true);
+  });
+
+  it("waits for a save that moved a ref, as for one that received", async () => {
+    const { backend, main } = await fsProject();
+    let compaction: Promise<unknown> = Promise.resolve();
+    let finished = false;
+    await origin(backend, async (o) => {
+      await o.updateRef({ ref: "refs/sessions/moved", sha: main });
+      compaction = compact(backend).then(() => {
+        finished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      // Until this save ends, no phase of it runs.
+      expect(finished).toBe(false);
+    });
+    await compaction;
+    expect(finished).toBe(true);
+  });
+
+  it("rewrites nothing when nothing changed, with a pack of what nothing reached", async () => {
+    const { backend, repo, main } = await fsProject();
+    // Written within the grace period and reached by nothing: a cruft pack.
+    const young = await repo.commit({
+      files: repo.many("young"),
+      message: "Young",
+      on: main,
+    });
+    await save({ backend, work: repo.work, commit: young });
+    await backend.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      graceMs: DAY,
+    });
+    const again = await backend.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      graceMs: DAY,
+    });
+    expect(again.skipped).toBe(true);
+    expect(await holds(backend, young)).toBe(true);
   });
 
   it("rewrites nothing when nothing changed since it last ran", async () => {

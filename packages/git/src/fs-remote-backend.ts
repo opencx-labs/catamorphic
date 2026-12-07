@@ -319,6 +319,8 @@ export class FsOriginRepo implements OriginRepo {
     sha: string;
     expected?: string | null;
   }): Promise<void> {
+    // A ref moved onto what the origin holds may be all that reaches it.
+    await this.hooks?.writing?.();
     assertValidRefName(opts.ref);
     assertObjectId(opts.sha);
     if (opts.expected) assertObjectId(opts.expected);
@@ -403,6 +405,7 @@ export class FsOriginRepo implements OriginRepo {
     type: GitObjectType;
     data: Uint8Array;
   }): Promise<string> {
+    await this.hooks?.writing?.();
     return writeLooseObject({
       objects: path.join(this.gitdir, "objects"),
       type: opts.type,
