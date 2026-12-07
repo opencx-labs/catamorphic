@@ -3,7 +3,7 @@ import { type Kysely, sql } from "kysely";
 
 /**
  * How long a closed chat's own commits stay roots after it closed (ADR
- * 0376). Closing ends a chat (ADR 0173): its ref and copy go, nothing
+ * 0376). Closing ends a chat (ADR 0173): its ref goes, nothing
  * continues it, and its transcript stays readable as text. What it
  * published is on `main`.
  */
@@ -23,6 +23,18 @@ const OBJECT_ID = /^[0-9a-f]{40}$/;
  * checkpoints, the commits its results name, its workspace copies and
  * sandboxes), which lapse {@link CLOSED_CHAT_RETENTION_MS} after the chat
  * closed.
+ *
+ * The project mirror (`ProjectManager.mirrorPath`, a bare repository at
+ * `<projects>/.mirrors/<tenant>/<project>.git` on each replica) borrows the
+ * origin's objects (ADR 0356) and pins what chats stand on: a chat's base
+ * at `refs/work/base/<session>` and a move it was asked for at
+ * `refs/work/move/<session>` (here as `workspace` and `workspace_move`),
+ * the base it last moved off at `refs/work/previous/<session>` and a
+ * commit it compared at `refs/work/compared/<session>` (neither recorded
+ * here; `basePin`, `movePin`, `previousPin` and `comparedPin` in
+ * session-workspaces.ts), and the origin's main at `refs/work/origin/main`
+ * (`lendToMirror`). A pin whose objects came only from the origin reads
+ * them there.
  */
 export async function originRootsInDatabase(input: {
   db: Kysely<DB>;
