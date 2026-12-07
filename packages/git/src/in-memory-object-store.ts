@@ -72,6 +72,13 @@ export class InMemoryObjectStore implements ObjectStore {
     this.objects.delete(key);
   }
 
+  async deleteIfOlder(key: string, before: Date): Promise<boolean> {
+    const entry = this.objects.get(key);
+    if (!entry || entry.modified >= before.getTime()) return false;
+    this.objects.delete(key);
+    return true;
+  }
+
   async deletePrefix(prefix: string): Promise<void> {
     for (const key of await this.list(prefix)) {
       this.objects.delete(key);

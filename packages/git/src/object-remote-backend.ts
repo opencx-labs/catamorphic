@@ -713,28 +713,21 @@ export class ObjectOriginRepo implements OriginRepo {
   }
 
   /**
-   * Whether the store holds `commit`, which has a mark, as a snapshot:
-   * stored one by one, or in a pack the store lists that says its history
-   * ends there. Asked of the store alone, never of this machine's cache,
-   * which may still hold what a compaction removed (ADR 0376); a mark
-   * outlives its commit for that, so a removed snapshot is found missing
-   * and stored again.
+   * Whether `main`, or a commit `main` stood on (ADR 0371), reaches
+   * `commit`: the only history a save takes for stored without storing it
+   * again, since every compaction keeps it (ADR 0376). Asked of Git: an
+   * ancestry, which no cache can answer wrongly.
    */
-  private async snapshotStored(input: {
-    commit: string;
-    inPacks: () => Promise<ReadonlySet<string>>;
-  }): Promise<boolean> {
-    if (await this.bytes.has(this.objectKey(input.commit))) return true;
-    return (await input.inPacks()).has(input.commit);
-  }
-
-  /** The store's listed snapshots, read once by whoever asks first. */
-  private snapshotsOnce(): () => Promise<ReadonlySet<string>> {
-    let read: Promise<ReadonlySet<string>> | undefined;
-    return () => {
-      read ??= this.cache.snapshotsInPacks();
-      return read;
-    };
+  private async rootReaches(commit: string): Promise<boolean> {
+    if (await this.wasMain(commit)) return true;
+    const main = await this.resolveRef("refs/heads/main");
+    for (const tip of [
+      ...(main ? [main] : []),
+      ...(await this.mainHistories()),
+    ])
+      if (await this.isAncestor({ ancestor: commit, descendant: tip }))
+        return true;
+    return false;
   }
 
   /**
@@ -842,12 +835,14 @@ export class ObjectOriginRepo implements OriginRepo {
     const bases = input.bases.filter((sha) => !parents.has(sha));
     const cured: string[] = [];
     const lone: string[] = [];
-    const inPacks = this.snapshotsOnce();
     for (const commit of marked) {
       const of = parents.get(commit);
       if (!of) continue;
-      if (!(await this.snapshotStored({ commit, inPacks }))) {
-        if (!input.bases.includes(commit)) lone.push(commit);
+      // Only a base (a ref's commit, which every compaction keeps) is
+      // taken for stored (ADR 0376). Any other is stored again, with its
+      // parents, by the arriving range, and its mark goes after.
+      if (!input.bases.includes(commit)) {
+        lone.push(commit);
         continue;
       }
       for (const parent of of)
@@ -931,25 +926,22 @@ export class ObjectOriginRepo implements OriginRepo {
       if (ends.has(line.trim())) arriving.push(line.trim());
     const recorded: string[] = [];
     const held: string[] = [];
-    const inPacks = this.snapshotsOnce();
     for (const commit of arriving) {
       // A snapshot already stored is held as it was stored: a commit found
       // in the store is there with everything it reaches. Whether it is
       // stored is asked of the store; a commit stored with its history
       // (no mark) is asked of the cache, which `receive` keeps current.
       if (await this.isBoundary(commit)) {
-        if (await this.snapshotStored({ commit, inPacks })) held.push(commit);
-        else {
-          // A snapshot a compaction removed: its mark is written again,
-          // which keeps it from the next compaction until this save's
-          // ref has moved.
-          await this.store.put(
-            this.cache.boundaryKey(commit),
-            new TextEncoder().encode(commit),
-          );
-          recorded.push(commit);
-        }
-      } else if (await this.hasObject(commit)) held.push(commit);
+        // A snapshot is stored again, whether or not the store still
+        // holds it: a save never takes for stored what no root reaches
+        // (ADR 0376). Its mark is written again, which keeps it from a
+        // compaction until this save's ref has moved.
+        await this.store.put(
+          this.cache.boundaryKey(commit),
+          new TextEncoder().encode(commit),
+        );
+        recorded.push(commit);
+      } else if (await this.rootReaches(commit)) held.push(commit);
       else {
         await this.store.put(
           this.cache.boundaryKey(commit),

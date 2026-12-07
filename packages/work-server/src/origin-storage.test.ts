@@ -41,6 +41,7 @@ function memoryStore(refuse = false): ObjectStore & {
       check();
       keys.delete(key);
     },
+    deleteIfOlder: async () => false,
     deletePrefix: async () => {},
   };
 }

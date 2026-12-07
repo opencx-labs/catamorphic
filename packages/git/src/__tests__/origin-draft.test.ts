@@ -193,6 +193,7 @@ describe("store conformance probe", () => {
       list: (prefix) => inner.list(prefix),
       entries: (prefix) => inner.entries(prefix),
       delete: (key) => inner.delete(key),
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     };
     expect(
@@ -225,6 +226,7 @@ describe("store conformance probe", () => {
       list: (prefix) => inner.list(prefix),
       entries: (prefix) => inner.entries(prefix),
       delete: (key, opts) => inner.delete(key, opts),
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     };
     const manager = new ProjectManager(

@@ -172,6 +172,29 @@ export class S3ObjectStore implements ObjectStore {
     }
   }
 
+  /**
+   * Asked with a HEAD just before the DELETE: S3 deletes on no write time.
+   * A write that lands between the two is the one gap left (ADR 0376).
+   */
+  async deleteIfOlder(key: string, before: Date): Promise<boolean> {
+    let modified: Date | undefined;
+    try {
+      modified = (
+        await this.client.send(
+          new HeadObjectCommand({ Bucket: this.bucket, Key: key }),
+        )
+      ).LastModified;
+    } catch (err) {
+      if (isNotFound(err)) return false;
+      throw err;
+    }
+    if (!modified || modified >= before) return false;
+    await this.client.send(
+      new DeleteObjectCommand({ Bucket: this.bucket, Key: key }),
+    );
+    return true;
+  }
+
   async deletePrefix(prefix: string): Promise<void> {
     const keys = await this.list(prefix);
     for (let i = 0; i < keys.length; i += 1000) {

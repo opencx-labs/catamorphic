@@ -42,6 +42,14 @@ export interface ObjectStore {
    * differs.
    */
   delete(key: string, opts?: { ifMatch?: string }): Promise<void>;
+  /**
+   * Delete the key only if it was last written before `before`, checked as
+   * it is deleted: a key written again since (a save that needs it) stays.
+   * Answers whether it deleted. A compaction deletes only this way (ADR
+   * 0376). A store that cannot check and delete in one step checks just
+   * before it deletes.
+   */
+  deleteIfOlder(key: string, before: Date): Promise<boolean>;
   /** Delete every object under a prefix. */
   deletePrefix(prefix: string): Promise<void>;
 }

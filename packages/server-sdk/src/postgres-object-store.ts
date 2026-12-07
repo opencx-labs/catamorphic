@@ -128,6 +128,16 @@ export class PostgresObjectStore implements ObjectStore {
     if (!deleted) throw new PreconditionFailedError(key);
   }
 
+  async deleteIfOlder(key: string, before: Date): Promise<boolean> {
+    const deleted = await this.db
+      .deleteFrom("stored_objects")
+      .where("key", "=", key)
+      .where("updated_at", "<", before)
+      .returning("key")
+      .executeTakeFirst();
+    return Boolean(deleted);
+  }
+
   async deletePrefix(prefix: string): Promise<void> {
     await this.db
       .deleteFrom("stored_objects")

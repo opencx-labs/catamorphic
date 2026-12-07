@@ -61,6 +61,12 @@ export class FallbackObjectStore implements ObjectStore {
     await this.previous.delete(key);
   }
 
+  async deleteIfOlder(key: string, before: Date): Promise<boolean> {
+    const primary = await this.primary.deleteIfOlder(key, before);
+    const previous = await this.previous.deleteIfOlder(key, before);
+    return primary || previous;
+  }
+
   async deletePrefix(prefix: string): Promise<void> {
     await this.primary.deletePrefix(prefix);
     await this.previous.deletePrefix(prefix);

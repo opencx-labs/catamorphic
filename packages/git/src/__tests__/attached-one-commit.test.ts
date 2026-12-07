@@ -83,6 +83,7 @@ function countingStore(): {
           return Promise.reject(new Error(`The store refused deleting ${key}`));
         return inner.delete(key, opts);
       },
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     },
     puts: () => [...written],

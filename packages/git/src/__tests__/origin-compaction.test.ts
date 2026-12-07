@@ -65,6 +65,10 @@ function watchedStore(inner: ObjectStore = new InMemoryObjectStore({ now })) {
       await hooks.delete?.(key);
       return inner.delete(key, opts);
     },
+    deleteIfOlder: async (key, before) => {
+      await hooks.delete?.(key);
+      return inner.deleteIfOlder(key, before);
+    },
     deletePrefix: (prefix) => inner.deletePrefix(prefix),
   };
   return { store, inner, hooks };
@@ -226,6 +230,10 @@ describe("compacting an object-store origin", () => {
     skew += 2 * DAY;
 
     const report = await compact(backend);
+    // What it alone wrote one object at a time goes a run later, still
+    // unreached and written at the same time.
+    skew += DAY;
+    await compact(backend);
 
     expect(report.bytesAfter).toBeLessThan(report.bytesBefore);
     expect(report.packsRetired).toBe(2);
@@ -256,6 +264,8 @@ describe("compacting an object-store origin", () => {
     await save({ backend, work: repo.work, commit: second, ref });
     skew += 2 * DAY;
 
+    await compact(backend);
+    skew += DAY;
     await compact(backend);
 
     const fresh = replica({ store });
@@ -716,6 +726,8 @@ describe("what a replica's cache may answer after a compaction", () => {
     await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/review" }));
     skew += 2 * DAY;
     await compact(backend);
+    skew += DAY;
+    await compact(backend);
     expect(await holds(replica({ store: watched.store }), head)).toBe(false);
 
     // A new chat on the same head saves through the replica that read it.
@@ -745,6 +757,9 @@ describe("what a replica's cache may answer after a compaction", () => {
     });
     await origin(backend, (o) => o.deleteRef({ ref: "refs/sessions/c" }));
     skew += 2 * DAY;
+    // The first run finds the chat's objects unreached; the next removes them.
+    await compact(backend);
+    skew += DAY;
     const epoch = `${TENANT}/${PROJECT}/epoch`;
     const before = (await store.get(epoch))?.etag ?? null;
     // Stopped at its first removal of a single object.
@@ -782,7 +797,11 @@ describe("what a replica's cache may answer after a compaction", () => {
     const next = await taken.commit("review.md", "on the chat's commit\n");
     let compacted = false;
     hooks.put = async (key) => {
-      if (compacted || !key.includes("/objects/")) return;
+      if (
+        compacted ||
+        !(key.includes("/objects/") || key.includes("/pack-parts/"))
+      )
+        return;
       compacted = true;
       await compact(backend);
     };
@@ -851,7 +870,10 @@ describe("what a replica's cache may answer after a compaction", () => {
       generation,
     );
     const after = await packs();
-    for (const old of before) expect(after).not.toContain(old);
+    // One pack: the compaction's (which may hold exactly what main's did,
+    // and so have its name).
+    expect(before.length).toBeGreaterThan(1);
+    expect(after).toHaveLength(1);
     expect(await holds(other.backend, chat)).toBe(false);
     await readsWhole(other.backend, main);
   });
@@ -1169,12 +1191,18 @@ describe("compacting an origin on this machine's disk", () => {
     expect(await git(gitdir, ["cat-file", "-t", commit])).toBe("commit");
   });
 
-  it("refuses a SHA-256 root in an object store rather than leaving it out", async () => {
-    const { backend } = await project();
+  it("leaves a SHA-256 root out of an object store, with a warning, and compacts the rest", async () => {
+    const { store, backend, main } = await project();
     skew += 2 * DAY;
-    await expect(compact(backend, { roots: ["a".repeat(64)] })).rejects.toThrow(
-      "SHA-256",
-    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const report = await compact(backend, { roots: ["a".repeat(64)] });
+      expect(report.skipped).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("SHA-256"));
+    } finally {
+      warn.mockRestore();
+    }
+    await readsWhole(replica({ store }), main);
   });
 
   it("never touches a person's own folder", async () => {

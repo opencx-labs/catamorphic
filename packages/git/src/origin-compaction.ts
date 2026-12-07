@@ -35,13 +35,15 @@ const SHA256_ID = /^[0-9a-f]{64}$/;
 
 /**
  * A root an object-store origin, which holds SHA-1 objects only, cannot
- * hold: never left out without a word, or what it reaches would go.
+ * hold: it names nothing the origin keeps, so it is left out, never
+ * without a word.
  */
-function refuseSha256(sha: string): void {
-  if (SHA256_ID.test(sha))
-    throw new Error(
-      `A root of this origin names a SHA-256 commit (${sha.slice(0, 12)}), which an object-store origin does not hold; nothing was compacted`,
-    );
+function skipSha256(sha: string, basePath: string): boolean {
+  if (!SHA256_ID.test(sha)) return false;
+  console.warn(
+    `[catamorphic] A root of the origin at ${basePath} names a SHA-256 commit (${sha.slice(0, 12)}), which an object-store origin does not hold; it is left out`,
+  );
+  return true;
 }
 
 /** How long a mark outlives the commit it marks (ADR 0376). */
@@ -112,6 +114,24 @@ export function nothingCompacted(): OriginCompactionReport {
     bytesBefore: 0,
     bytesAfter: 0,
   };
+}
+
+/** The single objects the last compaction found unreached, and when each was written. */
+async function readCandidates(
+  entry: { data: Uint8Array } | null,
+): Promise<Map<string, number>> {
+  const found = new Map<string, number>();
+  if (!entry) return found;
+  const value: unknown = JSON.parse(new TextDecoder().decode(entry.data));
+  const listed =
+    value && typeof value === "object" && "candidates" in value
+      ? value.candidates
+      : undefined;
+  if (!listed || typeof listed !== "object") return found;
+  for (const [sha, written] of Object.entries(listed))
+    if (OBJECT_ID.test(sha) && typeof written === "number")
+      found.set(sha, written);
+  return found;
 }
 
 const rootsOf = (input: OriginCompactionInput) =>
@@ -203,7 +223,7 @@ export async function compactObjectOrigin(
   for (const key of await store.list(refsPrefix)) {
     const entry = await store.get(key);
     const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
-    refuseSha256(sha);
+    if (skipSha256(sha, basePath)) continue;
     if (OBJECT_ID.test(sha)) named.add(sha);
   }
   for (const kind of ["followed", "history"]) {
@@ -220,18 +240,25 @@ export async function compactObjectOrigin(
     ])
       named.add(sha);
   for (const sha of await rootsOf(input)) {
-    refuseSha256(sha);
+    if (skipSha256(sha, basePath)) continue;
     if (OBJECT_ID.test(sha)) named.add(sha);
   }
   const rootsDigest = createHash("sha256")
     .update([...named].sort().join("\n"))
     .digest("hex");
 
+  // Single objects the last run found unreached: this one removes those
+  // it still finds so, written at the same time.
+  const candidatesKey = `${basePath}/compaction/candidates`;
+  const earlier = await readCandidates(await store.get(candidatesKey));
+
   // Nothing to do when the last compaction's pack is all that is listed,
-  // its roots are these, and nothing was written since that was not
-  // already old then: rewriting it would only make every replica refill.
+  // its roots are these, nothing waits to be removed, and nothing was
+  // written since that was not already old then: rewriting it would only
+  // make every replica refill.
   const last = listed.length === 1 ? listed[0]?.manifest : undefined;
   if (
+    earlier.size === 0 &&
     last?.compacted &&
     last.rootsDigest === rootsDigest &&
     last.startedAt !== undefined &&
@@ -295,6 +322,11 @@ export async function compactObjectOrigin(
     markEntries.map((entry) => entry.key.slice(marksPrefix.length)),
   );
   const live = new Set<string>();
+  const singles = new Set(
+    objectEntries.map((entry) => entry.key.slice(objectsPrefix.length)),
+  );
+  /** Single objects a root reaches: the new pack holds them too. */
+  const reachedSingles = new Set<string>();
   let reachable = 0;
   let written: { id: string; bytes: number } | null = null;
   if (present.length > 0) {
@@ -311,6 +343,7 @@ export async function compactObjectOrigin(
         reachable++;
         const id = line.slice(0, 40);
         if (marked.has(id)) live.add(id);
+        if (singles.has(id)) reachedSingles.add(id);
         pending += `${line}\n`;
         if (pending.length > 64 * 1024) {
           yield encoder.encode(pending);
@@ -332,7 +365,10 @@ export async function compactObjectOrigin(
   // part way has moved it, and saves that began before ask the store
   // again (`ObjectOriginRepo.receive`).
   const bump = () =>
-    store.put(cache.epochKey(), new TextEncoder().encode(randomUUID()));
+    store.put(
+      cache.epochKey(),
+      new TextEncoder().encode(`${randomUUID()} ${started}`),
+    );
   await bump();
 
   // 4. Older packs off the list: the time first, then the description.
@@ -350,16 +386,37 @@ export async function compactObjectOrigin(
 
   await bump();
 
-  // 5. Single objects and marks older than the grace period.
+  // 5. Single objects older than the grace period. One a root reaches is
+  // in the new pack, and goes. One nothing reaches goes only when the last
+  // compaction found it unreached too, written at the same time: it has
+  // been nobody's for a whole interval. Every deletion checks the key's
+  // write time as it deletes, so one a save wrote again since stays.
   const program = await programObjects({ store, basePath, directory });
+  const candidates: Record<string, number> = {};
   let objectsRemoved = 0;
   for (const entry of objectEntries) {
-    if (entry.modified.getTime() >= keepAfter) continue;
-    if (program.has(entry.key.slice(objectsPrefix.length))) continue;
+    const sha = entry.key.slice(objectsPrefix.length);
+    const written = entry.modified.getTime();
+    if (written >= keepAfter || program.has(sha)) continue;
     input.signal?.throwIfAborted();
-    await bytes.delete(entry.key);
-    objectsRemoved++;
+    if (reachedSingles.has(sha)) {
+      if (await bytes.deleteIfOlder(entry.key, new Date(keepAfter)))
+        objectsRemoved++;
+      continue;
+    }
+    if (
+      earlier.get(sha) === written &&
+      (await bytes.deleteIfOlder(entry.key, new Date(written + 1)))
+    ) {
+      objectsRemoved++;
+      continue;
+    }
+    candidates[sha] = written;
   }
+  await store.put(
+    candidatesKey,
+    new TextEncoder().encode(JSON.stringify({ at: started, candidates })),
+  );
   // A mark outlives its commit by a week: a save that finds the mark and
   // not the commit stores the commit again, whatever a replica's cache
   // still holds. The first compaction that finds its commit gone notes
@@ -390,8 +447,9 @@ export async function compactObjectOrigin(
     }
     const at = Number(noted.slice(REMOVED_MARK.length));
     if (Number.isFinite(at) && at > started - MARK_OUTLIVES_MS) continue;
-    await store.delete(entry.key);
-    marksRemoved++;
+    // A save that stores the commit again writes its mark again first.
+    if (await store.deleteIfOlder(entry.key, new Date(keepAfter)))
+      marksRemoved++;
   }
 
   // 6. A cache made before this may hold what is gone now.

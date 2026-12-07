@@ -259,7 +259,7 @@ export class ObjectOriginCache {
   private async storeEpoch(): Promise<string> {
     const entry = await this.store.get(this.epochKey());
     const epoch = entry ? new TextDecoder().decode(entry.data).trim() : "";
-    return UUID.test(epoch) ? epoch : NEVER_COMPACTED;
+    return UUID.test(epoch.split(" ")[0] ?? "") ? epoch : NEVER_COMPACTED;
   }
 
   objectKey(sha: string): string {
@@ -375,9 +375,9 @@ export class ObjectOriginCache {
    * no longer lists are removed. Everything a root reaches is in the
    * compaction's pack, so a repository borrowing from this cache (the
    * project mirror, a chat's repository for one operation) loses only what
-   * nothing reaches. Single objects gathered here stay: whether a snapshot
-   * is stored is asked of the store ({@link snapshotsInPacks}), never of
-   * this cache. Returns the store's epoch this cache now matches.
+   * nothing reaches. Packs gathered here from single objects before the
+   * compaction began go too. No save decides what is stored by what this
+   * cache holds. Returns the store's epoch this cache now matches.
    */
   async renew(): Promise<string> {
     const epoch = await this.storeEpoch();
@@ -389,29 +389,45 @@ export class ObjectOriginCache {
         .catch(missingFile)) ?? NEVER_COMPACTED
     ).trim();
     if (held === epoch) return epoch;
+    // When the compaction began: a pack this cache gathered from single
+    // objects before then may hold what it removed.
+    const began = Number(epoch.split(" ")[1]);
     await withCacheLock(present, async () => {
       await this.installMissing({ directory: present, installing: new Set() });
       const listed = new Set(await this.listedPacks());
       const marks = path.join(present, "work-packs");
+      const keep = new Set<string>();
       for (const id of await fs.readdir(marks).catch(() => [])) {
-        if (listed.has(id)) continue;
         const name = (
           await fs.readFile(path.join(marks, id), "utf8").catch(() => "")
         ).trim();
-        if (/^pack-[0-9a-f]{40,64}$/.test(name))
-          for (const extension of PACK_FILES)
-            await fs.rm(
-              path.join(present, "objects", "pack", `${name}.${extension}`),
-              {
-                force: true,
-              },
-            );
+        if (listed.has(id)) {
+          keep.add(name);
+          continue;
+        }
         await nativeGit(present, [
           "update-ref",
           "-d",
           `refs/work/packs/${id}`,
         ]).catch(() => "");
         await fs.rm(path.join(marks, id), { force: true });
+      }
+      // The files of the packs the store no longer lists, and of packs
+      // gathered here from single objects before the compaction began.
+      // Everything a root reached is in the pack just installed.
+      const packs = path.join(present, "objects", "pack");
+      for (const file of await fs.readdir(packs).catch(() => [])) {
+        const name = /^(pack-[0-9a-f]{40,64})\.pack$/.exec(file)?.[1];
+        if (!name || keep.has(name)) continue;
+        const written = await fs
+          .stat(path.join(packs, file))
+          .then((stat) => stat.mtimeMs, missingFile);
+        if (written === null) continue;
+        if (Number.isFinite(began) && written >= began) continue;
+        for (const extension of PACK_FILES)
+          await fs.rm(path.join(packs, `${name}.${extension}`), {
+            force: true,
+          });
       }
       await fs.writeFile(path.join(present, "work-epoch"), `${epoch}\n`);
     });
@@ -433,21 +449,6 @@ export class ObjectOriginCache {
       const id = name.endsWith(".json") ? name.slice(0, -5) : "";
       return PACK_ID.test(id) ? [id] : [];
     });
-  }
-
-  /**
-   * The commits stored as snapshots in the packs the store lists now:
-   * where each pack says its history ends. Asked of the store alone.
-   */
-  async snapshotsInPacks(): Promise<Set<string>> {
-    const commits = new Set<string>();
-    for (const id of await this.listedPacks()) {
-      const entry = await this.store.get(this.manifestKey(id));
-      if (!entry) continue;
-      for (const commit of parseManifest(entry.data).shallow ?? [])
-        commits.add(commit);
-    }
-    return commits;
   }
 
   /** An object held here, with its content, or null. Never asks the store. */
@@ -957,7 +958,7 @@ export class ObjectOriginCache {
         into: scratch,
       });
       const shallow = input.shallow();
-      return await this.storePack({
+      const stored = await this.storePack({
         file: pack.pack,
         id: newPackId(input.now),
         manifest: {
@@ -968,6 +969,16 @@ export class ObjectOriginCache {
           startedAt: input.now,
         },
       });
+      // Kept here as written: this cache need not fetch it back.
+      await withCacheLock(directory, async () => {
+        await placePack({ directory, pack });
+        await this.markInstalled({
+          directory,
+          id: stored.id,
+          pack: path.basename(pack.pack, ".pack"),
+        });
+      });
+      return stored;
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });
     }

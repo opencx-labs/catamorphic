@@ -133,6 +133,7 @@ function watchedStore(
     entries: (prefix) => inner.entries(prefix),
     put: (key, data, opts) => inner.put(key, data, opts),
     delete: (key, opts) => inner.delete(key, opts),
+    deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
     deletePrefix: (prefix) => inner.deletePrefix(prefix),
   };
 }
