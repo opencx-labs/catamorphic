@@ -516,6 +516,46 @@ describe("a workspace's base arrives by Git (ADR 0353)", () => {
       expect(checkoutTarget({ service: undefined, ...refused })).toBeNull();
   }, 60_000);
 
+  it("serves a chat's checkout from the chat's ref, and no commit that ref does not reach (ADR 0374)", async () => {
+    const main = await environment();
+    const mine = await sessions.create(identity, projectId, {});
+    const theirs = await sessions.create(identity, projectId, {});
+    for (const chat of [mine, theirs])
+      expect(
+        (
+          await turn({
+            sessionId: chat.id,
+            commands: `echo ${chat.id} > own-work.txt`,
+          })
+        ).status,
+      ).toBe("completed");
+    const theirCheckpoint =
+      (await projectManager.sessionCheckpoint({
+        tenantId: identity.tenantId,
+        projectId,
+        sessionId: theirs.id,
+      })) ?? "";
+    expect(theirCheckpoint).toMatch(/^[0-9a-f]{40}$/);
+    const of = (commit: string) =>
+      checkouts.issue({
+        tenantId: identity.tenantId,
+        projectId,
+        sessionId: mine.id,
+        commit,
+      });
+    // The base the chat stands on, read from its ref: nothing of the chat
+    // is kept on this machine to read it from.
+    expect((await fetch({ ...(await of(main)), commit: main })).ok).toBe(true);
+    // Another chat's checkpoint, which the same origin holds, is not this
+    // chat's to hand out, whatever its issuer named.
+    const refused = await fetch({
+      ...(await of(theirCheckpoint)),
+      commit: theirCheckpoint,
+    });
+    expect(refused.ok).toBe(false);
+    expect(refused.text).toContain("this chat's workspace does not hold");
+  }, 60_000);
+
   it("fetches a new chat's base from Work, whole, with a token that has ended", async () => {
     const main = await environment();
     const served = { ...gateway.served };
