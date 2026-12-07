@@ -458,7 +458,8 @@ const RETAINED_REF_PREFIX = "refs/work/retained/";
  * are the same as for an object store: every ref (records of `main`
  * included) and every commit Work recorded elsewhere. Git keeps an
  * unreachable object younger than the grace period, as a fetch in flight
- * writes it, in a pack of its own.
+ * writes it: packed in a pack of its own, loose where it is; older ones
+ * go from packs with the repack and loose ones with `git prune`.
  */
 export async function compactRepositoryOrigin(
   input: OriginCompactionInput & { gitdir: string },
@@ -527,6 +528,13 @@ export async function compactRepositoryOrigin(
       undefined,
       { timeoutMs: TRANSFER_TIMEOUT_MS },
     );
+    // A small save arrives as loose objects, which a repack leaves where
+    // they are: Git's own prune removes those nothing reaches, past the
+    // same expiry, as `git gc` does after it repacks.
+    input.signal?.throwIfAborted();
+    await nativeGit(gitdir, ["prune", `--expire=@${expire}`], undefined, {
+      timeoutMs: TRANSFER_TIMEOUT_MS,
+    });
   } finally {
     // Every one goes, a stopped run's included: they are roots only while
     // Git repacks.

@@ -426,9 +426,10 @@ describe("compacting an object-store origin", () => {
     skew += 2 * DAY;
     const other = replica({ store });
     let during: string | null = null;
-    // Another replica saves a chat while this one retires packs.
+    // Another replica saves a chat after this one listed what is stored,
+    // as it writes its pack.
     hooks.put = async (key) => {
-      if (during || !key.includes("/retired/")) return;
+      if (during || !key.includes("/pack-parts/")) return;
       during = await repo.commit({
         files: repo.many("during"),
         message: "During",
@@ -775,9 +776,22 @@ describe("compacting an origin on this machine's disk", () => {
       commit: drafted,
       ref: "refs/work/drafts/carol",
     });
+    // A small save arrives as loose objects, not a pack.
+    const small = await repo.commit({
+      files: { "small.md": "a small closed chat\n" },
+      message: "Small",
+      on: main,
+    });
+    await save({
+      backend,
+      work: repo.work,
+      commit: small,
+      ref: "refs/sessions/c",
+    });
     await origin(backend, async (o) => {
       await o.deleteRef({ ref: "refs/sessions/a" });
       await o.deleteRef({ ref: "refs/sessions/b" });
+      await o.deleteRef({ ref: "refs/sessions/c" });
     });
     // Git judges age by the files' times: the grace period is over.
     skew += 2 * DAY;
@@ -786,6 +800,7 @@ describe("compacting an origin on this machine's disk", () => {
 
     expect(report.bytesAfter).toBeLessThan(report.bytesBefore);
     expect(await holds(backend, closed)).toBe(false);
+    expect(await holds(backend, small)).toBe(false);
     for (const kept of [main, recorded, drafted]) {
       await readsWhole(backend, kept);
     }
