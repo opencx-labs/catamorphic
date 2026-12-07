@@ -142,6 +142,7 @@ import { registerMemberMachineRoutes } from "./workers/member-machine-routes.js"
 import { MemberMachines } from "./workers/member-machines.js";
 import { signInCapabilities } from "./workers/sign-ins.js";
 import {
+  listeningUrl,
   registerTransferRoutes,
   transferUrl,
 } from "./workers/transfer-routes.js";
@@ -604,6 +605,8 @@ async function createWorkServerInner(
       .digest("base64url"),
     // A transfer this replica holds dies with its node's lease.
     node: nodeId,
+    // And is relayed here when a machine's request reaches another replica.
+    replicaUrl: () => config.replicaUrl ?? listeningUrl(app.server),
   });
   // Enrolled remote workers (ADR 0164). Each worker owns its node lease
   // (ADR 0192), so any replica serves its calls and runs its agents.

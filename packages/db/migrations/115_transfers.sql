@@ -15,8 +15,11 @@ CREATE TABLE IF NOT EXISTS transfers (
   -- A cache archive's transfer: any process serves it, through the host's
   -- store.
   archive_id uuid REFERENCES environment_cache_archives(id) ON DELETE CASCADE,
-  -- Otherwise the process whose operation waits on it: only it serves it.
+  -- Otherwise the process whose operation waits on it: only it serves it,
+  -- and another replica a machine reaches relays the request to it, at
+  -- the address it gave.
   holder text,
+  holder_url text,
   -- The one operation it serves, bound as that operation is queued, and the
   -- machine and lease it was sent to. It is claimed only while that
   -- operation runs under them.
@@ -33,6 +36,9 @@ CREATE TABLE IF NOT EXISTS transfers (
   created_at timestamptz NOT NULL DEFAULT now(),
   CHECK ((archive_id IS NULL) <> (holder IS NULL))
 );
+
+-- A database that took this migration before transfers were relayed.
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS holder_url text;
 
 CREATE INDEX IF NOT EXISTS transfers_expires_at ON transfers (expires_at);
 

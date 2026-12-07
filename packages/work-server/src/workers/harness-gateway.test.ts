@@ -627,6 +627,9 @@ describe("Claude Code on a worker, with its model through the gateway", () => {
         hooks: { connectionGuards: [nightGuard] },
       });
       extraServers.push(b);
+      // A replica listens, as every one does; the worker still reaches the
+      // first one alone, which relays b's transfers to it (ADR 0375).
+      await b.app.listen({ port: 0, host: "127.0.0.1" });
       await waitFor(async () => {
         const current = await core.db
           .selectFrom("agent_turns")
