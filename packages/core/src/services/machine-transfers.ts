@@ -140,6 +140,10 @@ const UPLOAD_BATCH_BYTES = 4 * 1024 * 1024;
  */
 export const MISDIRECTED_ATTEMPTS = 120;
 const TRANSIENT_GIVE_UP_MS = 2 * 60_000;
+/**
+ * Replica memory (c), ADR 0193: a constant, the same on every process:
+ * the answers a balancer or a restarting replica gives for a moment.
+ */
 const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
 /**

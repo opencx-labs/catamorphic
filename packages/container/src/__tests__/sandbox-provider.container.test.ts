@@ -11,6 +11,7 @@ import {
   followProcess,
   machineSignInHome,
   measureDisk,
+  openTransfer,
   pendingSignInHome,
   sealTransfer,
   volumeKey,
@@ -696,9 +697,16 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           generation,
         });
       // The control plane's side of a transfer: it keeps what a machine
-      // sends and hands it back.
+      // sends and hands it back, as a control plane does: it opens what was
+      // uploaded and seals it anew for the download (ADR 0375).
       let archive = Buffer.alloc(0);
+      let kept = Buffer.alloc(0);
       const machinesUsed: ContainerSandboxProvider[] = [];
+      const collect = async (stream: AsyncIterable<Uint8Array>) => {
+        const parts: Uint8Array[] = [];
+        for await (const part of stream) parts.push(part);
+        return Buffer.concat(parts);
+      };
       const transfers = http.createServer((request, response) => {
         if (request.headers.authorization !== "Bearer transfer-token") {
           response.statusCode = 404;
@@ -706,15 +714,35 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           return;
         }
         if (request.method === "PUT") {
-          const parts: Buffer[] = [];
-          request.on("data", (part: Buffer) => parts.push(part));
-          request.on("end", () => {
-            archive = Buffer.concat(parts);
+          void (async () => {
+            archive = await collect(request);
+            kept = await collect(
+              openTransfer({
+                key: transfer.key,
+                transferId: transfer.id,
+                direction: "upload",
+                sealed: (async function* () {
+                  yield archive;
+                })(),
+              }),
+            );
             response.end("{}");
+          })().catch(() => {
+            response.statusCode = 400;
+            response.end("did not open");
           });
           return;
         }
-        response.end(archive);
+        void collect(
+          sealTransfer({
+            key: transfer.key,
+            transferId: transfer.id,
+            direction: "download",
+            plaintext: (async function* () {
+              yield kept;
+            })(),
+          }),
+        ).then((sealed) => response.end(sealed));
       });
       await new Promise<void>((resolve) =>
         transfers.listen(0, "127.0.0.1", () => resolve()),
@@ -756,6 +784,7 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
         expect(sent.sizeBytes).toBeGreaterThan(5_000_000);
         // Sealed on the wire with the transfer's key (ADR 0375): a little
         // more than the archive, and none of it in the clear.
+        expect(kept.byteLength).toBe(sent.sizeBytes);
         expect(archive.byteLength).toBeGreaterThan(sent.sizeBytes);
         expect(archive.includes(Buffer.from("store/v3/package"))).toBe(false);
         // A wrong token streams nothing.
