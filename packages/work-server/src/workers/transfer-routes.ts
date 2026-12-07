@@ -1,3 +1,5 @@
+import type { Server } from "node:http";
+import os from "node:os";
 import { Readable } from "node:stream";
 import {
   TransferMisdirectedError,
@@ -44,6 +46,113 @@ function bearerOf(request: FastifyRequest): string {
   return value?.startsWith("Bearer ") ? value.slice("Bearer ".length) : "";
 }
 
+/**
+ * Where the other replicas reach this one, by default (ADR 0375): the
+ * address `server` listens on, and when that is every address of the
+ * machine, its first network address. Undefined before it listens.
+ */
+export function listeningUrl(server: Server): string | undefined {
+  const address = server.address();
+  if (!address || typeof address === "string") return undefined;
+  const any = address.address === "0.0.0.0" || address.address === "::";
+  const host = any
+    ? Object.values(os.networkInterfaces())
+        .flat()
+        .find((entry) => entry && !entry.internal && entry.family === "IPv4")
+        ?.address
+    : address.address;
+  if (!host) return undefined;
+  return `http://${host.includes(":") ? `[${host}]` : host}:${address.port}`;
+}
+
+/** Marks a request one replica relayed to another: it is never relayed again. */
+const RELAYED_HEADER = "work-transfer-relayed";
+
+/**
+ * Relay a request for a transfer another replica holds to that replica
+ * (ADR 0375), when it said where it is reached: the machine reaches the
+ * control plane by one address, which may be any replica, or always the
+ * same one. The request goes on as it came, sealed, its body and its
+ * answer piped a chunk at a time with backpressure; this replica opens,
+ * claims and keeps nothing. Undefined when the request is not relayed.
+ */
+async function relay(args: {
+  request: FastifyRequest<{ Params: { id: string } }>;
+  reply: FastifyReply;
+  error: unknown;
+  body?: Readable;
+}): Promise<FastifyReply | undefined> {
+  const { request, reply, error, body } = args;
+  if (!(error instanceof TransferMisdirectedError) || !error.holderUrl)
+    return undefined;
+  if (request.headers[RELAYED_HEADER]) return undefined;
+  const target = transferUrl({
+    base: error.holderUrl,
+    transferId: request.params.id,
+  });
+  const headers: Record<string, string> = {
+    authorization: request.headers.authorization ?? "",
+    [RELAYED_HEADER]: "1",
+  };
+  const contentType = request.headers["content-type"];
+  if (contentType) headers["content-type"] = contentType;
+  // A streamed body is sent while its answer is read (`duplex: "half"`).
+  const init: RequestInit & { duplex?: "half" } = {
+    method: request.method,
+    headers,
+    ...(body ? { body: webStream(body), duplex: "half" } : {}),
+  };
+  let answer: Response;
+  try {
+    answer = await fetch(target, init);
+  } catch {
+    // The holder cannot be reached from here now: the machine asks again.
+    if (body) body.destroy();
+    return reply
+      .header("connection", "close")
+      .status(421)
+      .send({ error: error.message });
+  }
+  reply.status(answer.status);
+  const type = answer.headers.get("content-type");
+  if (type) reply.header("content-type", type);
+  return reply.send(answer.body ? Readable.from(chunksOf(answer.body)) : "");
+}
+
+/** A request's body as a stream fetch sends, pulled as it is read. */
+function webStream(body: Readable): ReadableStream<Uint8Array> {
+  const iterator: AsyncIterator<Uint8Array> = body[Symbol.asyncIterator]();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await iterator.next();
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    async cancel() {
+      await iterator.return?.();
+    },
+  });
+}
+
+async function* chunksOf(
+  body: ReadableStream<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /** A refusal's status: 421 for another replica's, 413 past the most, 404 else. */
 function statusOf(error: unknown): number | undefined {
   if (error instanceof TransferMisdirectedError) return 421;
@@ -63,8 +172,10 @@ function statusOf(error: unknown): number | undefined {
  * or lock is held while they move. A token opens one stream, while its
  * operation runs on the machine it was sent to, and a stream carries no
  * more than Work set for it (413 past it). A transfer another replica
- * holds is answered 421 before anything is used up; the machine asks
- * again.
+ * holds is relayed to it, at the address it gave, as it arrived: still
+ * sealed, a chunk at a time, every check left to its holder (ADR 0375).
+ * Only a transfer whose holder gave none, or one already relayed once, is
+ * answered 421 before anything is used up; the machine asks again.
  */
 export function registerTransferRoutes(
   app: FastifyInstance,
@@ -91,6 +202,8 @@ export function registerTransferRoutes(
             body,
           });
         } catch (error) {
+          const relayed = await relay({ request, reply, error, body });
+          if (relayed) return relayed;
           const status = statusOf(error);
           if (status !== undefined && error instanceof Error)
             return refuseUpload({ reply, body, status, error: error.message });
@@ -115,6 +228,8 @@ export function registerTransferRoutes(
             .header("content-type", "application/octet-stream")
             .send(Readable.from(bytes));
         } catch (error) {
+          const relayed = await relay({ request, reply, error });
+          if (relayed) return relayed;
           const status = statusOf(error);
           if (status !== undefined && error instanceof Error)
             return reply

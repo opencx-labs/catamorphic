@@ -36,11 +36,18 @@ export class TransferRefusedError extends Error {
  * brings it there.
  */
 export class TransferMisdirectedError extends Error {
-  constructor() {
+  /**
+   * Where the replica that holds it is reached, if it said: the request
+   * is relayed there, sealed as it is (ADR 0375).
+   */
+  readonly holderUrl: string | undefined;
+
+  constructor(args: { holderUrl?: string | null } = {}) {
     super(
       "Another replica of the control plane serves this transfer; send it again",
     );
     this.name = "TransferMisdirectedError";
+    this.holderUrl = args.holderUrl ?? undefined;
   }
 }
 
@@ -179,6 +186,14 @@ export class TransfersService {
        * taken to live.
        */
       node?: string;
+      /**
+       * Where the other replicas reach this one (ADR 0375): a machine's
+       * request for a transfer this process holds that reaches another
+       * replica is relayed here. Read as each transfer is opened, since a
+       * host learns it once it listens. Without one, another replica can
+       * only send the machine to ask again.
+       */
+      replicaUrl?: () => string | undefined;
     },
   ) {
     // Each transfer's key is as strong as this secret (ADR 0375).
@@ -463,6 +478,12 @@ export class TransfersService {
       .execute();
   }
 
+  /** Where the other replicas reach this one, as a URL's origin. */
+  private ownUrl(): string | null {
+    const url = this.deps.replicaUrl?.();
+    return url ? url.replace(/\/+$/, "") : null;
+  }
+
   /** One transfer's key on the wire (ADR 0375). */
   private keyOf(transferId: string, direction: TransferDirection): string {
     return transferKey({ secret: this.deps.secret, transferId, direction });
@@ -509,6 +530,7 @@ export class TransfersService {
         max_bytes: String(Math.max(0, Math.floor(args.maxBytes))),
         archive_id: args.archiveId,
         holder: args.holder,
+        holder_url: args.holder === null ? null : this.ownUrl(),
         expires_at: sql<Date>`now() + make_interval(mins => ${Math.max(1, Math.ceil(args.minutes))})`,
       })
       .returning("id")
@@ -543,7 +565,7 @@ export class TransfersService {
     // transfer, and learns nothing of where it is held.
     const where = await this.deps.db
       .selectFrom("transfers")
-      .select("holder")
+      .select(["holder", "holder_url"])
       .where("id", "=", args.transferId)
       .where("token_hash", "=", hashOf(args.token))
       .executeTakeFirst();
@@ -555,7 +577,7 @@ export class TransfersService {
         throw new TransferRefusedError(
           "The replica that held this transfer is gone; its operation ended with it",
         );
-      throw new TransferMisdirectedError();
+      throw new TransferMisdirectedError({ holderUrl: where.holder_url });
     }
     const claimed = await this.deps.db
       .updateTable("transfers")

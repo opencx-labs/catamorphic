@@ -1266,6 +1266,7 @@ export interface Transfers {
   executor: string | null;
   expires_at: Timestamp;
   holder: string | null;
+  holder_url: string | null;
   id: Generated<string>;
   lease_token: string | null;
   max_bytes: Int8;

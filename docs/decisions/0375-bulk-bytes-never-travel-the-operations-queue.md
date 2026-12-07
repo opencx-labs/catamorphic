@@ -82,14 +82,26 @@ the sha256 and length of the bytes.
   operation and so the transfer. A token presented before its operation is
   queued, twice, late, the other way, or after its machine restarted is
   refused. Nothing outlives the operation.
-- **Replicas.** A transfer held by another replica is answered 421 before
-  anything is used up, and the machine asks again, up to 120 times, on a
-  new connection each time (16 replicas at most are supported): a balancer that spreads requests brings it home. A
-  holder is a replica's worker node: one whose lease lapsed is gone, and
-  its transfers are refused at once, so the machine stops and the next save
-  starts clean. 502 to 504 and no answer are ridden out for two minutes.
-  The balancer must not buffer `/api/transfers` or pin connections, and
-  must take bodies as large as a pack.
+- **Replicas.** A transfer is held by the replica whose operation waits on
+  it, which records in the transfer's row the address the other replicas
+  reach it on (`WORK_REPLICA_URL`, by default the address it listens on).
+  A machine reaches the control plane by one address, which may be any
+  replica, or always the same one (no balancer, a worker that knows one
+  address, a turn that moved to another replica). The replica its request
+  reaches relays it to the holder as it came: still sealed, body and
+  answer piped a chunk at a time with backpressure, every check (token,
+  direction, operation, machine, lease) left to the holder, nothing opened,
+  claimed or kept on the way, and never relayed twice. Only a holder that
+  gave no address, or cannot be reached, is answered 421, before anything
+  is used up; the machine asks again, up to 120 times, on a new connection
+  each time, so a balancer that spreads requests still brings it home. A
+  holder is a replica's worker node: one whose lease lapsed more than a
+  renewal ago is gone, and its transfers are refused at once, so the
+  machine stops and the next save starts clean. 502 to 504 and no answer
+  are ridden out for two minutes. The balancer must not buffer
+  `/api/transfers` and must take bodies as large as a pack; replicas must
+  reach each other on their replica addresses, as they reach their shared
+  Postgres.
 - **The cap.** `REMOTE_OPERATION_MAX_BYTES` is 1 MiB, and the worker
   routes' body limit with it. The largest legitimate message is a piece of a
   process's input or output: the forwarding provider writes at most 128 KiB
@@ -106,9 +118,15 @@ the sha256 and length of the bytes.
   ends every runner's lease, so one of an earlier release registers again
   and is told to update.
 
-Considered: routing transfers between replicas (replicas have no addresses
-of their own); staging every transfer in the host's store (a second copy,
-and a store every deployment would need); keeping inline uploads under a
+Considered for a machine that reaches the wrong replica: the operation's
+continuation done by whichever replica receives the bytes, through the
+shared store (bytes staged a second time, and on the stock Postgres host
+the store is Postgres rows); making the machine's own replica the holder
+(the bytes live on the controller's replica, which cannot reach the
+machine); retrying only (a worker that knows one replica never reaches
+another). Relaying needs only that replicas reach each other. Also
+considered: staging every transfer in the host's store (a second copy, and
+a store every deployment would need); keeping inline uploads under a
 threshold (two roads, and the small ones were the secrets).
 
 ## Consequences

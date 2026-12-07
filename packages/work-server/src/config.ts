@@ -49,6 +49,14 @@ export interface WorkServerConfig {
    * metadata, invitation links, and webhook URLs.
    */
   publicBases: string[];
+  /**
+   * Where the other replicas of this control plane reach this one (ADR
+   * 0375), such as `http://10.0.3.7:4700`: a machine's transfer that
+   * reaches another replica is relayed here when this one holds it. By
+   * default, the address this process listens on, with its first network
+   * address when it listens on all of them.
+   */
+  replicaUrl?: string;
   /** Deployment secret; required with `databaseUrl`. Generated when absent. */
   secret?: string;
   /**
@@ -141,6 +149,9 @@ export function workServerConfigFromEnv(
     publicBases: [...(publicUrl ? [publicUrl] : []), loopbackBase].filter(
       (base, index, all) => all.indexOf(base) === index,
     ),
+    ...(env.WORK_REPLICA_URL
+      ? { replicaUrl: env.WORK_REPLICA_URL.replace(/\/+$/, "") }
+      : {}),
     ...(env.WORK_SECRET ? { secret: env.WORK_SECRET } : {}),
     ...(env.WORK_VAULT_KEY
       ? {

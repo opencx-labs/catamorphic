@@ -176,12 +176,16 @@ at `/api/transfers/<transfer>`, which the worker makes itself. Keep that
 route reachable from every worker. Its body is sealed with a key only the
 operation carries, so a plain-HTTP link (a LAN or `.local` address) shows
 nothing and can change nothing. With several replicas, a transfer is served
-by the replica whose operation waits on it; another answers 421, using
-nothing up, and the worker asks again, up to 120 times, on a new
-connection each time: with up to 16 replicas behind a balancer that spreads
-requests evenly, a transfer misses its replica 120 times in a row less than
-once in 2,000 transfers. More replicas than that are not supported. So the balancer must spread a worker's requests rather than pin
-its connections, and must not buffer a transfer's body: a buffered upload
+by the replica whose operation waits on it, and a worker's request that
+reaches another replica is relayed to it, still sealed, so a worker may
+know one replica's address alone. Each replica gives the others its
+address: `WORK_REPLICA_URL` (for example `http://10.0.3.7:4700`), by default
+the address it listens on, with its first network address when it listens
+on all of them. Replicas must reach each other there, as they reach their
+shared Postgres. Only a holder no replica can reach is answered 421, using
+nothing up, and the worker asks again, up to 120 times, on a new connection
+each time; up to 16 replicas are supported. The balancer must not buffer a
+transfer's body: a buffered upload
 travels whole before the 421 that sends it back. A transfer whose replica
 is gone is refused at once, and the operation that needed it fails; the
 next save or restore starts clean. Anything larger than a control message is
@@ -548,7 +552,10 @@ fresh one with an empty disk at any time.
    server checks the certificate against the host in `DATABASE_URL`, as Node
    does: name the host the certificate was issued for, not its IP address,
    unless the certificate lists that address. All replicas share one public
-   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. Set
+   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. Give each
+   replica the address the others reach it on, `WORK_REPLICA_URL` (such as
+   its pod's `http://<pod IP>:4700`), when the address it listens on is not
+   one (ADR 0375). Set
    `WORK_TRUSTED_PROXIES` to the balancer's (and any CDN's) addresses so
    sign-in limits count each person's address, not the balancer's; the
    limits are shared by every replica
