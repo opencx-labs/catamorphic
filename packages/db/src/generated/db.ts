@@ -1872,8 +1872,8 @@ export interface DB {
   tenant_app_policies: TenantAppPolicies;
   tenant_execution_policies: TenantExecutionPolicies;
   tenants: Tenants;
-  trigger_definition_scans: TriggerDefinitionScans;
   transfers: Transfers;
+  trigger_definition_scans: TriggerDefinitionScans;
   trigger_definitions: TriggerDefinitions;
   user_notification_events: UserNotificationEvents;
   volume_holds: VolumeHolds;
