@@ -3,6 +3,9 @@ import type { DB } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import {
   countedStream,
+  openTransfer,
+  sealTransfer,
+  transferKey,
   type VolumeArchive,
   type VolumeTransfer,
 } from "@catamorphic/sandbox";
@@ -142,7 +145,7 @@ function deferred<T>() {
  */
 export class TransfersService {
   /** This process, as the holder of the transfers it waits on. */
-  readonly holder = randomUUID();
+  readonly holder: string;
   /**
    * The transfers this process's operations wait on, by id: working state
    * of requests this process serves, gone with it (ADR 0193).
@@ -155,8 +158,25 @@ export class TransfersService {
       db: Kysely<DB>;
       /** Where a machine reaches {@link receive} and {@link send} for one transfer. */
       url: (args: { transferId: string }) => string;
+      /**
+       * What every replica of the control plane shares and nothing else
+       * knows: each transfer's key is derived from it and the transfer's
+       * id (ADR 0375), so any replica seals and opens any transfer's body
+       * and no row keeps a key.
+       */
+      secret: string;
+      /**
+       * This process's worker node (ADR 0190): its lease says whether it
+       * still lives to serve the transfers it holds. A transfer whose
+       * holder's lease lapsed is refused at once, rather than sent to look
+       * for it. Without one, this process is a holder of its own that is
+       * taken to live.
+       */
+      node?: string;
     },
-  ) {}
+  ) {
+    this.holder = deps.node ?? randomUUID();
+  }
 
   /** Cache archives' transfers reach the store through `ends` (ADR 0360). */
   serveArchives(ends: ArchiveEnds): void {
@@ -305,7 +325,14 @@ export class TransfersService {
       },
       async (span) => {
         const claimed = await this.claim({ ...args, direction: "upload" });
-        const counted = countedStream(args.body, claimed.maxBytes);
+        const counted = countedStream(
+          openTransfer({
+            key: this.keyOf(args.transferId),
+            transferId: args.transferId,
+            sealed: args.body,
+          }),
+          claimed.maxBytes,
+        );
         try {
           if (claimed.archiveId) {
             const archives = this.archiveEnds();
@@ -366,9 +393,10 @@ export class TransfersService {
       this.record({ transferId, passed });
     const failed = (error: unknown) => this.failed({ transferId, error });
     const held = end?.direction === "download" ? end : undefined;
+    const key = this.keyOf(transferId);
     return (async function* () {
       try {
-        yield* counted.stream;
+        yield* sealTransfer({ key, transferId, plaintext: counted.stream });
       } catch (error) {
         held?.failed(error);
         await failed(error);
@@ -418,6 +446,22 @@ export class TransfersService {
       .execute();
   }
 
+  /** One transfer's key on the wire (ADR 0375). */
+  private keyOf(transferId: string): string {
+    return transferKey({ secret: this.deps.secret, transferId });
+  }
+
+  /** Whether the replica holding a transfer still holds its node's lease. */
+  private async lives(holder: string): Promise<boolean> {
+    const node = await this.deps.db
+      .selectFrom("worker_nodes")
+      .select("id")
+      .where("id", "=", holder)
+      .where("lease_expires_at", ">", sql<Date>`now()`)
+      .executeTakeFirst();
+    return node !== undefined;
+  }
+
   private archiveEnds(): ArchiveEnds {
     if (!this.archives)
       throw new TransferRefusedError("This host keeps no cache archives");
@@ -448,6 +492,7 @@ export class TransfersService {
       transferId: row.id,
       transfer: {
         id: row.id,
+        key: this.keyOf(row.id),
         url: this.deps.url({ transferId: row.id }),
         headers: { authorization: `Bearer ${token}` },
       },
@@ -475,8 +520,15 @@ export class TransfersService {
       .where("id", "=", args.transferId)
       .executeTakeFirst();
     if (!where) throw new TransferRefusedError();
-    if (where.holder !== null && where.holder !== this.holder)
+    if (where.holder !== null && where.holder !== this.holder) {
+      // Sent elsewhere only while its holder lives (ADR 0375): one whose
+      // replica is gone is refused, so its machine stops at once.
+      if (this.deps.node && !(await this.lives(where.holder)))
+        throw new TransferRefusedError(
+          "The replica that held this transfer is gone; its operation ended with it",
+        );
       throw new TransferMisdirectedError();
+    }
     const claimed = await this.deps.db
       .updateTable("transfers")
       .set({ claimed_at: sql<Date>`now()` })

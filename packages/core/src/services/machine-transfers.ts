@@ -5,9 +5,11 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
   countedStream,
+  openTransfer,
   readFileSet,
   readSandboxFile,
   type SandboxProvider,
+  sealTransfer,
   type VolumeArchive,
   type VolumeTransfer,
   writeSandboxFile,
@@ -195,7 +197,14 @@ async function sent(args: {
       return {
         method: "PUT",
         headers: { "content-type": "application/octet-stream" },
-        body: readable(counted.stream),
+        // Sealed with the transfer's own key (ADR 0375).
+        body: readable(
+          sealTransfer({
+            key: args.to.key,
+            transferId: args.to.id,
+            plaintext: counted.stream,
+          }),
+        ),
         duplex: "half",
       };
     },
@@ -227,7 +236,11 @@ async function received(args: {
   try {
     const file = path.join(folder, "content");
     const counted = countedStream(
-      chunksOf(response.body),
+      openTransfer({
+        key: args.from.key,
+        transferId: args.from.id,
+        sealed: chunksOf(response.body),
+      }),
       args.content.sizeBytes,
     );
     await pipeline(counted.stream, createWriteStream(file));

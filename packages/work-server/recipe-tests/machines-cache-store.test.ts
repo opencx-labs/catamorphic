@@ -8,6 +8,11 @@ import {
   TransfersService,
 } from "@catamorphic/core";
 import { createDatabase, migrateToLatest } from "@catamorphic/db";
+import {
+  openTransfer,
+  sealTransfer,
+  type VolumeTransfer,
+} from "@catamorphic/sandbox";
 import Fastify, { type FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -203,6 +208,7 @@ describe.skipIf(!db)(
       app = Fastify();
       const transfers = new TransfersService({
         db,
+        secret: "transfers-test-secret",
         url: ({ transferId }) => transferUrl({ base, transferId }),
       });
       archives = new CacheArchivesService({ db, store, transfers });
@@ -225,22 +231,27 @@ describe.skipIf(!db)(
     });
 
     /** A machine's PUT of an archive it reads as it sends. */
-    const put = async (
-      to: { url: string; headers?: Readonly<Record<string, string>> },
-      chunks: number,
-    ) => {
+    const put = async (to: VolumeTransfer, chunks: number) => {
       const hash = createHash("sha256");
       produced = 0;
-      const body = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (produced === chunks) {
-            controller.close();
-            return;
+      // Sealed with the transfer's key, as a machine sends it (ADR 0375).
+      const sealed = sealTransfer({
+        key: to.key,
+        transferId: to.id,
+        plaintext: (async function* () {
+          while (produced < chunks) {
+            const chunk = Buffer.alloc(MIB, produced % 251);
+            produced += 1;
+            hash.update(chunk);
+            yield chunk;
           }
-          const chunk = Buffer.alloc(MIB, produced % 251);
-          produced += 1;
-          hash.update(chunk);
-          controller.enqueue(chunk);
+        })(),
+      });
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const next = await sealed.next();
+          if (next.done) controller.close();
+          else controller.enqueue(next.value);
         },
       });
       const response = await fetch(to.url, {
@@ -300,11 +311,19 @@ describe.skipIf(!db)(
       const hash = createHash("sha256");
       let sizeBytes = 0;
       const reader = response.body?.getReader();
-      for (;;) {
-        const next = await reader?.read();
-        if (!next || next.done) break;
-        hash.update(next.value);
-        sizeBytes += next.value.byteLength;
+      for await (const chunk of openTransfer({
+        key: opened.from.key,
+        transferId: opened.from.id,
+        sealed: (async function* () {
+          for (;;) {
+            const next = await reader?.read();
+            if (!next || next.done) return;
+            yield next.value;
+          }
+        })(),
+      })) {
+        hash.update(chunk);
+        sizeBytes += chunk.byteLength;
       }
       const received = { digest: hash.digest("hex"), sizeBytes };
       expect(received).toEqual({ digest, sizeBytes: CHUNKS * MIB });
@@ -327,7 +346,7 @@ describe.skipIf(!db)(
       });
       if (!offered) throw new Error("not offered");
       const wrong = await put(
-        { url: offered.to.url, headers: { authorization: "Bearer nope" } },
+        { ...offered.to, headers: { authorization: "Bearer nope" } },
         1,
       );
       expect(wrong.response.status).toBe(404);
@@ -417,7 +436,11 @@ describe.skipIf(!db)(
         }
       })().catch(() => true);
       expect(cut).toBe(true);
-      expect(got).toBeLessThanOrEqual(recorded.sizeBytes);
+      // What arrived, sealed: no more than the recorded size and each
+      // frame's 20 bytes of length and tag (ADR 0375).
+      expect(got).toBeLessThanOrEqual(
+        recorded.sizeBytes + Math.ceil(recorded.sizeBytes / 65536 + 1) * 20,
+      );
       expect(
         await archives.restored({
           archive: recorded,

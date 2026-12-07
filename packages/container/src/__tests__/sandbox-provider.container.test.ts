@@ -12,6 +12,7 @@ import {
   machineSignInHome,
   measureDisk,
   pendingSignInHome,
+  sealTransfer,
   volumeKey,
 } from "@catamorphic/sandbox";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -720,6 +721,9 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       );
       const transfer = {
         id: crypto.randomUUID(),
+        key: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+          "base64url",
+        ),
         url: `http://127.0.0.1:${portOf(transfers)}/api/transfers/one`,
         headers: { authorization: "Bearer transfer-token" },
       };
@@ -749,8 +753,11 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
         const before = await a.executeCommand(fill, listing);
         await a.destroySandbox(fill);
         const sent = await a.saveVolume({ key: key(1), to: transfer });
-        expect(sent.sizeBytes).toBe(archive.byteLength);
         expect(sent.sizeBytes).toBeGreaterThan(5_000_000);
+        // Sealed on the wire with the transfer's key (ADR 0375): a little
+        // more than the archive, and none of it in the clear.
+        expect(archive.byteLength).toBeGreaterThan(sent.sizeBytes);
+        expect(archive.includes(Buffer.from("store/v3/package"))).toBe(false);
         // A wrong token streams nothing.
         await expect(
           a.saveVolume({
@@ -917,6 +924,9 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       );
       const from = {
         id: crypto.randomUUID(),
+        key: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+          "base64url",
+        ),
         url: `http://127.0.0.1:${portOf(transfers)}/archive`,
       };
       const exists = (container: string, target: string) =>
@@ -934,7 +944,17 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           const generation = index + 1;
           const seen: Record<string, unknown> = {};
           observed[entry.name] = seen;
-          serving = entry.archive;
+          // Served as the control plane serves it: sealed (ADR 0375).
+          const sealed: Uint8Array[] = [];
+          for await (const frame of sealTransfer({
+            key: from.key,
+            transferId: from.id,
+            plaintext: (async function* () {
+              yield entry.archive;
+            })(),
+          }))
+            sealed.push(frame);
+          serving = Buffer.concat(sealed);
           seen.unpack = await b
             .restoreVolume({ key: key(generation), from })
             .then(

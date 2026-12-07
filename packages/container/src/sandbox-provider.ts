@@ -34,6 +34,7 @@ import {
   imageUserHome,
   isAgentProcessId,
   machineSignInHome,
+  openTransfer,
   parseCacheVolumeKey,
   pendingSignInHome,
   SANDBOX_CAPABILITIES,
@@ -45,6 +46,7 @@ import {
   SEPARATE_COMMANDS_SOCKET,
   SEPARATE_HARNESS,
   StdioDeploymentRuntimeProvider,
+  sealTransfer,
   shellSandboxProcesses,
   signInHomePath,
   VolumeUsageLog,
@@ -670,7 +672,14 @@ export class ContainerSandboxProvider implements SandboxProvider {
         const response = await this.fetch(args.to.url, {
           method: "PUT",
           headers: { ...args.to.headers, "content-type": "application/x-tar" },
-          body: streamOf(counted.stream),
+          // Sealed with the transfer's own key (ADR 0375).
+          body: streamOf(
+            sealTransfer({
+              key: args.to.key,
+              transferId: args.to.id,
+              plaintext: counted.stream,
+            }),
+          ),
           duplex: "half",
         });
         const said = await response.text().catch(() => "");
@@ -708,7 +717,13 @@ export class ContainerSandboxProvider implements SandboxProvider {
               : `The control plane answered ${response.status} for a cache archive: ${said.slice(0, 500)}`,
           );
         }
-        const counted = countingArchive(chunksOf(response.body));
+        const counted = countingArchive(
+          openTransfer({
+            key: args.from.key,
+            transferId: args.from.id,
+            sealed: chunksOf(response.body),
+          }),
+        );
         await this.docker.putArchive({
           container: id,
           path: ARCHIVE_MOUNT,

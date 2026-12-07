@@ -566,6 +566,14 @@ async function createWorkServerInner(
   const transfers = new TransfersService({
     db: ownDb,
     url: ({ transferId }) => transferUrl({ base: publicBase, transferId }),
+    // Every replica derives each transfer's key from the secret they share,
+    // kept apart from its other uses by its own derivation (ADR 0375).
+    secret: createHash("sha256")
+      .update("work-transfers\0")
+      .update(authSecret)
+      .digest("base64url"),
+    // A transfer this replica holds dies with its node's lease.
+    node: nodeId,
   });
   // Enrolled remote workers (ADR 0164). Each worker owns its node lease
   // (ADR 0192), so any replica serves its calls and runs its agents.

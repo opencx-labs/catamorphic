@@ -659,6 +659,11 @@ export interface SandboxProvider {
 export interface VolumeTransfer {
   /** The transfer's id: what binds it to the one operation it serves. */
   id: string;
+  /**
+   * The key its body is sealed with on the wire (ADR 0375): base64url, 32
+   * bytes. Only operations sealed to a machine carry it.
+   */
+  key: string;
   url: string;
   headers?: Readonly<Record<string, string>>;
 }

@@ -47,6 +47,7 @@ async function executor(
     ...(args.controllerWakeups ? { wakeups: args.controllerWakeups } : {}),
     transfers: new TransfersService({
       db,
+      secret: "transfers-test-secret",
       url: ({ transferId }) =>
         `https://work.example.test/api/transfers/${transferId}`,
     }),

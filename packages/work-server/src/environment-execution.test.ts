@@ -302,6 +302,7 @@ it("an authenticated member executes on this machine and loses execution immedia
   // Files reach the member's machine on transfers this process serves.
   const transfers = new TransfersService({
     db,
+    secret: "transfers-test-secret",
     url: ({ transferId }) => `http://work.test/api/transfers/${transferId}`,
   });
   const cat = createCatamorphic({

@@ -57,6 +57,7 @@ const signInHarnessSchema = z.enum([
  */
 const transferSchema = z.object({
   id: z.string().uuid(),
+  key: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   url: z.string().url(),
   headers: stringMap.optional(),
 });
@@ -898,12 +899,19 @@ async function* receiveFileStream(args: {
     if ("error" in first) throw first.error;
     throw new Error("The machine answered without sending the file");
   }
-  let taken = false;
+  let settled = false;
+  let whole = false;
   try {
     yield* first.counted.stream;
-    taken = true;
+    whole = true;
+  } catch (error) {
+    // The machine hears why: a body that did not open, or was too large.
+    settled = true;
+    args.held.done(error);
+    throw error;
   } finally {
-    if (!taken) args.held.done(new Error("The file's reader stopped"));
+    if (!settled && !whole)
+      args.held.done(new Error("The file's reader stopped"));
   }
   args.held.done();
   const end = await answered;

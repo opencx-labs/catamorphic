@@ -468,6 +468,7 @@ describe.each(databases)("JSON a service builds, on %s", (name, open) => {
     const queue = new RemoteOperationQueue(db, {
       transfers: new TransfersService({
         db,
+        secret: "transfers-test-secret",
         url: ({ transferId }) =>
           `https://work.example.test/api/transfers/${transferId}`,
       }),
