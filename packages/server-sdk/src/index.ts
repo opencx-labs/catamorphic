@@ -178,6 +178,7 @@ export {
   FsRemoteBackend,
   NativeGitUnavailableError,
   ObjectRemoteBackend,
+  PreconditionFailedError,
   ProjectManager,
 } from "@catamorphic/git";
 export type { PluginResolver } from "@catamorphic/plugins";
