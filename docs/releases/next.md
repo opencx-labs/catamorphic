@@ -33,9 +33,9 @@ What to do: upgrade every worker together with the control plane. A
 balancer in front of the replicas must allow request bodies at least as
 large as the largest transfer (packs reach 1.5 GiB), must not buffer
 requests or responses for `/api/transfers`, and must not use session
-affinity. Replicas must reach each other on the address in
-`WORK_REPLICA_URL` (by default the address each listens on): a replica
-relays a transfer to the one that holds it.
+affinity. A replica relays a transfer to the one that holds it: with more
+than one replica, set `WORK_REPLICA_URL` on each to an address the others
+reach (not the public URL).
 
 ### Object stores list their entries, and origins are compacted
 
