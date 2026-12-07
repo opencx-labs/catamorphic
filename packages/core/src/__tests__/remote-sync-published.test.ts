@@ -349,10 +349,10 @@ describe("published sync of an attached project (ADR 0170)", () => {
       commit: head.commit,
       history: await workspaces.history(scope),
     });
-    const copy = await manager.openSession({ ...scope, sessionId });
+    const copy = await manager.openSessionRepository({ ...scope, sessionId });
     try {
       // The chat stands on the head alone: the pull request's base is a
-      // commit of the repository its copy never held.
+      // commit of the repository its ref never held.
       const compare = () =>
         changedPaths({ repoPath: copy.repoPath, from: base, to: head.commit });
       expect(await compare()).toMatchObject({ complete: false, paths: [] });
@@ -369,9 +369,14 @@ describe("published sync of an attached project (ADR 0170)", () => {
         complete: true,
       });
       // The chat's own history is as it was: its checkpoint, on the head.
+      expect(copy.checkpoint).not.toBeNull();
       expect(
         (
-          await nativeGit(copy.repoPath, ["rev-list", "--count", "HEAD"])
+          await nativeGit(copy.repoPath, [
+            "rev-list",
+            "--count",
+            copy.checkpoint ?? "",
+          ])
         ).trim(),
       ).toBe("2");
       // A commit the code host does not have is not brought.
@@ -441,7 +446,7 @@ describe("published sync of an attached project (ADR 0170)", () => {
         commit: head.commit,
         history: await workspaces.history(scope),
       });
-      const copy = await manager.openSession({ ...scope, sessionId });
+      const copy = await manager.openSessionRepository({ ...scope, sessionId });
       try {
         resolvedAs.length = 0;
         await workspaces.bring({

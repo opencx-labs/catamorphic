@@ -819,10 +819,11 @@ describe.skipIf(!enabled)(
       expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
       const mainHead = deployed.commitSha ?? "";
       // GitHub's main is the project's published main, as after a sync:
-      // read from Work's own origin through an ephemeral checkout.
-      const published = await core.projectManager.openEphemeral({
+      // read from Work's own origin in a repository made for the read.
+      const published = await core.projectManager.openOrigin({
         tenantId: SERVER_TENANT_ID,
         projectId: project.id,
+        refs: ["refs/heads/main"],
       });
       try {
         await git(standIn.gitDirectory, [

@@ -1046,7 +1046,7 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
           detail: payload.detail,
           exec: execOf({ runId: run.id, sessionId: payload.sessionId }),
           changed: async (from, to) => {
-            const copy = await projectManager.openSession({
+            const copy = await projectManager.openSessionRepository({
               tenantId: identity.tenantId,
               projectId,
               sessionId: payload.sessionId,

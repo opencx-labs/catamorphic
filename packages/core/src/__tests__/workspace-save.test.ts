@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  currentSessionWork,
+  checkpointWork,
   FsBackend,
   FsRemoteBackend,
   InMemoryObjectStore,
@@ -24,6 +24,13 @@ import {
   saveSessionWorkspace,
   syncSandboxChanges,
 } from "../services/sandbox-sync.js";
+import {
+  blobBytes,
+  inSession,
+  saveSession,
+  sessionFile,
+  treeEntries,
+} from "./session-refs.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const MEMBER = "member-1";
@@ -91,6 +98,36 @@ function expectSavedIn(root: string): void {
   expect(fs.readlinkSync(path.join(root, "link-to-readme"))).toBe("README.md");
   expect(fs.existsSync(path.join(root, "old.txt"))).toBe(false);
   expect(fs.readFileSync(path.join(root, "README.md"), "utf8")).toBe("hello\n");
+}
+
+/** A checkpoint holds exactly what the agent's workspace held. */
+async function expectSavedAt(input: {
+  repoPath: string;
+  commit: string;
+}): Promise<void> {
+  const entries = await treeEntries(input);
+  const blob = (file: string) =>
+    blobBytes({ repoPath: input.repoPath, oid: entries.get(file)?.oid ?? "" });
+  for (const [name, bytes] of Object.entries(FILES)) {
+    expect(entries.get(name)?.mode, name).toBe("100644");
+    const saved = await blob(name);
+    expect(saved.length, name).toBe(bytes.length);
+    expect(sha256(saved), name).toBe(sha256(bytes));
+  }
+  expect(entries.get("run.sh")?.mode).toBe("100755");
+  expect((await blob("run.sh")).toString("utf8")).toBe(SCRIPT);
+  expect(entries.get("link-to-readme")?.mode).toBe("120000");
+  expect((await blob("link-to-readme")).toString("utf8")).toBe("README.md");
+  expect(entries.has("old.txt")).toBe(false);
+  expect((await blob("README.md")).toString("utf8")).toBe("hello\n");
+  expect(
+    [...entries.keys()].filter(
+      (file) =>
+        file.startsWith("cache-dir/") ||
+        file.startsWith("node_modules/") ||
+        file === ".env",
+    ),
+  ).toEqual([]);
 }
 
 const ZERO = "0".repeat(40);
@@ -266,16 +303,18 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  /** Seed a sandbox from the session's copy, as a turn's preparation does. */
+  /** Seed a sandbox from the session's ref, as a turn's preparation does. */
   const seed = async (input: {
     session: { tenantId: string; projectId: string; sessionId: string };
     sandboxId: string;
     base: string;
   }) => {
-    const copy = await manager.openSession(input.session);
+    const copy = await manager.openSessionRepository(input.session);
     try {
-      const work = await currentSessionWork({
+      if (!copy.checkpoint) throw new Error("The session has no checkpoint");
+      const work = await checkpointWork({
         repoPath: copy.repoPath,
+        checkpoint: copy.checkpoint,
         sessionId: input.session.sessionId,
         base: input.base,
       });
@@ -283,7 +322,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         provider,
         sandboxId: input.sandboxId,
         projectDir,
-        sessionCopyPath: copy.repoPath,
+        repoPath: copy.repoPath,
         checkpoint: work.checkpoint,
         head: work.head,
         base: input.base,
@@ -312,7 +351,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
   ) =>
     saveSessionWorkspace({ ...input, message: "Save the workspace", author });
 
-  it("round-trips a branch, its commits and uncommitted work through a session's copy", async () => {
+  it("round-trips a branch, its commits and uncommitted work through a session's ref", async () => {
     const projectId = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
     const sessionId = "5e551011-0000-4000-8000-00000000000a";
     await createProject(projectId);
@@ -323,10 +362,6 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       commit: base,
       history: "whole",
     });
-    const copy = await manager.openSession(session);
-    const copyPath = copy.repoPath;
-    await copy.dispose();
-
     const first = await provider.createSandbox({});
     expect(await seed({ session, sandboxId: first.id, base })).toMatchObject({
       head: base,
@@ -393,19 +428,20 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       "executeCommand",
     ]);
 
-    expectSavedIn(copyPath);
-    expect(fs.existsSync(path.join(copyPath, "cache-dir"))).toBe(false);
-    expect(fs.existsSync(path.join(copyPath, "node_modules"))).toBe(false);
-    expect(fs.existsSync(path.join(copyPath, ".env"))).toBe(false);
-    // The agent's commit is in the copy as an object, never as a pack.
-    expect(
-      (
-        await nativeGit(copyPath, ["log", "-1", "--format=%s", agentHead])
-      ).trim(),
-    ).toBe("Agent commit");
-
     // The checkpoint the next sandbox is seeded from.
     const { checkpoint } = saved;
+    await inSession({
+      manager,
+      args: session,
+      run: async ({ repoPath, checkpoint: current, git }) => {
+        expect(current).toBe(checkpoint);
+        await expectSavedAt({ repoPath, commit: checkpoint });
+        // The agent's commit reaches the chat's ref as an object.
+        expect(await git(["log", "-1", "--format=%s", agentHead])).toBe(
+          "Agent commit",
+        );
+      },
+    });
     expect(checkpoint).not.toBe(base);
     // The session's ref is its own: never the agent's branch.
     expect(checkpoint).not.toBe(agentHead);
@@ -578,16 +614,20 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       { path: ".editorconfig", kind: "modified" },
     ]);
     expect(await marker()).not.toBe(previousMarker);
-    const restored = await manager.openSession({ ...session, refresh: true });
+    const restored = await manager.openSessionRepository(session);
     try {
-      expect(await restored.readFile(".editorconfig")).toBe("root = true\n");
-      expect(await restored.resolveRef()).toBe(saved.checkpoint);
+      expect(
+        new TextDecoder().decode(
+          (await restored.readFile(".editorconfig")) ?? undefined,
+        ),
+      ).toBe("root = true\n");
+      expect(restored.checkpoint).toBe(saved.checkpoint);
     } finally {
       await restored.dispose();
     }
   });
 
-  it("saves the files of a sandbox that was not seeded from the session's copy, and none of its history", async () => {
+  it("saves the files of a sandbox that was not seeded from the session's ref, and none of its history", async () => {
     const projectId = "7c6b5a49-3827-4615-9e0d-1c2b3a4f5e6d";
     const sessionId = "5e551011-0000-4000-8000-00000000000b";
     await createProject(projectId);
@@ -599,7 +639,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       history: "whole",
     });
     // A sandbox from before chats stood on a branch: one commit of its own
-    // making, related to nothing the copy holds.
+    // making, related to nothing the chat's ref holds.
     const sandbox = await provider.createSandbox({});
     const root = await checkout(sandbox.id);
     fs.writeFileSync(path.join(root, "README.md"), "hello\n");
@@ -623,9 +663,9 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       changes: [{ path: "notes.md", kind: "modified" }],
       work: { head: base, branch: "work/5e551011" },
     });
-    const copy = await manager.openSession(session);
-    expect(await copy.readFile("notes.md")).toBe("kept\n");
-    await copy.dispose();
+    expect(
+      await sessionFile({ manager, args: session, path: "notes.md" }),
+    ).toBe("kept\n");
 
     // A sandbox made and never seeded holds no repository: nothing to save.
     const empty = await provider.createSandbox({});
@@ -748,7 +788,6 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
   describe("from a sandbox that lies", () => {
     const sessionId = "5e551011-0000-4000-8000-0000000000ff";
     let projectId: string;
-    let copyPath: string;
     let base: string;
     let outside: string;
     let forges = 0;
@@ -791,8 +830,32 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       expect(
         attempt.commands.filter((command) => command.includes("update-ref")),
       ).toEqual([]);
-      return attempt.commands;
+      return attempt;
     };
+    const args = () => ({ tenantId: TENANT, projectId, sessionId });
+    /** The chat's checkpoint now, and every file it holds. */
+    const saved = () =>
+      inSession({
+        manager,
+        args: args(),
+        run: async ({ repoPath, checkpoint }) => ({
+          checkpoint,
+          files: await treeEntries({ repoPath, commit: checkpoint ?? "" }),
+          read: (file: string) =>
+            sessionFile({ manager, args: args(), path: file }),
+        }),
+      });
+    /** Whether the chat's ref reaches an object by this id. */
+    const holds = (oid: string) =>
+      inSession({
+        manager,
+        args: args(),
+        run: ({ git }) =>
+          git(["cat-file", "-e", oid]).then(
+            () => true,
+            () => false,
+          ),
+      });
 
     beforeAll(async () => {
       projectId = "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f";
@@ -805,20 +868,13 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         commit: base,
         history: "whole",
       });
-      const copy = await manager.openSession({
-        tenantId: TENANT,
-        projectId,
-        sessionId,
-      });
-      copyPath = copy.repoPath;
-      await copy.dispose();
       outside = path.join(dir, "outside");
       fs.mkdirSync(outside);
       fs.writeFileSync(path.join(outside, "secret"), "untouched\n");
     });
 
     it("refuses paths that leave the checkout or enter its Git directory", async () => {
-      const before = fs.readFileSync(path.join(copyPath, ".git", "config"));
+      const before = await saved();
       for (const hostile of [
         "../outside/planted",
         "a/../../../outside/planted",
@@ -834,16 +890,16 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         await refused([{ path: hostile, mode: "000000" }]);
       }
       expect(fs.readdirSync(outside)).toEqual(["secret"]);
+      // A save is refused whole: the chat's ref did not move, and the
+      // harmless file beside a hostile one was not saved either.
+      const after = await saved();
+      expect(after.checkpoint).toBe(before.checkpoint);
+      expect(after.files.has("fine.txt")).toBe(false);
       expect(
-        fs.existsSync(path.join(copyPath, ".git", "hooks", "pre-commit")),
-      ).toBe(false);
-      expect(fs.readFileSync(path.join(copyPath, ".git", "config"))).toEqual(
-        before,
-      );
-      // A save is refused whole: the harmless file beside a hostile one
-      // was not written either.
-      expect(fs.existsSync(path.join(copyPath, "fine.txt"))).toBe(false);
-      expect(fs.existsSync(path.join(copyPath, "sub"))).toBe(false);
+        [...after.files.keys()].filter(
+          (file) => /(^|\/)\.git\//i.test(file) || file.includes(".."),
+        ),
+      ).toEqual([]);
     });
 
     it("keeps a link that points outside, and never writes through it", async () => {
@@ -861,7 +917,9 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         { path: "passwd", kind: "modified" },
       ]);
       expect(linked.commands.at(-1)).toContain("update-ref refs/work/synced");
-      expect(fs.readlinkSync(path.join(copyPath, "evil"))).toBe(outside);
+      const linkedSave = await saved();
+      expect(linkedSave.files.get("evil")?.mode).toBe("120000");
+      expect(await linkedSave.read("evil")).toBe(outside);
 
       // The next save tries to write through it, and to delete through it.
       await refused([{ path: "evil/planted", mode: "100644", content: "x" }]);
@@ -873,28 +931,14 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
 
       // A file saved over a link replaces the link, not what it points at.
       await save([{ path: "passwd", mode: "100644", content: "mine\n" }]).done;
-      expect(fs.lstatSync(path.join(copyPath, "passwd")).isFile()).toBe(true);
-      expect(fs.readFileSync(path.join(copyPath, "passwd"), "utf8")).toBe(
-        "mine\n",
-      );
+      const replaced = await saved();
+      expect(replaced.files.get("passwd")?.mode).toBe("100644");
+      expect(await replaced.read("passwd")).toBe("mine\n");
       expect(fs.readFileSync(path.join(outside, "secret"), "utf8")).toBe(
         "untouched\n",
       );
-
-      // Reading the whole copy never opens the link either.
-      const copy = await manager.openSession({
-        tenantId: TENANT,
-        projectId,
-        sessionId,
-      });
-      try {
-        const files = await copy.readAllFiles();
-        expect(files.passwd).toBe("mine\n");
-        expect(files.evil).toBeUndefined();
-        await expect(copy.readFile("evil/secret")).rejects.toThrow();
-      } finally {
-        await copy.dispose();
-      }
+      // Reading the chat's files never follows the link either.
+      expect(await replaced.read("evil/secret")).toBeNull();
     });
 
     it("refuses a pack that is cut short, damaged, oversized or not a pack", async () => {
@@ -926,7 +970,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       const oversized = await refused(claims, (output) =>
         output.replace(/\t(\d+)\t-\t-\nchunk/, "\t99999999999\t-\t-\nchunk"),
       );
-      expect(oversized).toHaveLength(1);
+      expect(oversized.commands).toHaveLength(1);
       // A manifest the pack does not hold, and an unreadable snapshot line.
       await refused(claims, (output) =>
         output.replace(/\t[0-9a-f]{40}\t(\d+)\t/, `\t${"c".repeat(40)}\t$1\t`),
@@ -934,7 +978,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
       await refused(claims, () => "work-sync\tnot-a-tree\t-\t0\t-\t-\n");
       await refused(claims, () => `work-sync\t${EMPTY_TREE}\t-\t0\n`);
       await refused(claims, () => "");
-      expect(fs.existsSync(path.join(copyPath, "never.txt"))).toBe(false);
+      expect((await saved()).files.has("never.txt")).toBe(false);
     });
 
     it("refuses commits whose trees leave the checkout, enter a Git directory or carry a bad mode", async () => {
@@ -980,8 +1024,10 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
           },
         ],
       ];
+      const before = await saved();
+      const forged: string[] = [];
       for (const objects of hostile) {
-        const commands = await refused([], undefined, {
+        const { commands, head } = await refused([], undefined, {
           branch: "feature/x",
           objects: [
             ...objects,
@@ -992,22 +1038,17 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
           ],
         });
         expect(commands).toHaveLength(1);
+        if (head) forged.push(head);
       }
-      // Nothing of any of them was kept: the copy holds what it held.
-      expect(
-        (await nativeGit(copyPath, ["count-objects", "-v"])).includes(
-          "in-pack: 0",
-        ),
-      ).toBe(true);
-      expect(fs.existsSync(path.join(copyPath, "open.sh"))).toBe(false);
-      expect(
-        fs
-          .readdirSync(path.join(copyPath, ".git", "objects", "pack"))
-          .filter((file) => file.endsWith(".pack")),
-      ).toEqual([]);
+      // Nothing of any of them was kept: the chat's ref holds what it held.
+      const after = await saved();
+      expect(after.checkpoint).toBe(before.checkpoint);
+      expect(after.files.has("open.sh")).toBe(false);
+      expect(forged).toHaveLength(hostile.length);
+      for (const head of forged) expect(await holds(head)).toBe(false);
     });
 
-    it("refuses commits whose history does not reach what the copy holds", async () => {
+    it("refuses commits whose history does not reach what the chat's ref holds", async () => {
       const tree: Forged = { type: "tree", content: () => new Uint8Array() };
       // A parent that never arrived.
       const truncated = save([], undefined, {
@@ -1047,9 +1088,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         expect(
           attempt.commands.filter((command) => command.includes("update-ref")),
         ).toEqual([]);
-        await expect(
-          nativeGit(copyPath, ["cat-file", "-e", attempt.head ?? ""]),
-        ).rejects.toThrow();
+        expect(await holds(attempt.head ?? "")).toBe(false);
       }
     });
 
@@ -1078,13 +1117,13 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
         objects: honest,
       });
       expect(await kept.done).toEqual([]);
-      await nativeGit(copyPath, ["cat-file", "-e", kept.head ?? ""]);
+      expect(await holds(kept.head ?? "")).toBe(true);
     });
   });
 });
 
 /**
- * A session's copy borrows its origin's objects (ADR 0356), so another
+ * A session's repository borrows its origin's objects (ADR 0356), so another
  * chat's checkpoint and a member's draft can be read there by id. Reading
  * is not owning: a save may name as new only what its own pack brings.
  */
@@ -1135,30 +1174,19 @@ describe.each([
           history: "whole",
         });
       // The other chat saves a file of its own.
-      const theirs = await manager.openSession({
-        tenantId: TENANT,
-        projectId,
-        sessionId: otherSession,
-      });
-      await theirs.writeFile("secret.txt", "their secret\n");
-      await theirs.dispose();
-      theirCheckpoint = await manager.checkpointSession({
-        tenantId: TENANT,
-        projectId,
-        sessionId: otherSession,
-        message: "Their work",
-        author: { name: "Work", email: "system@work.software" },
+      const theirs = { tenantId: TENANT, projectId, sessionId: otherSession };
+      theirCheckpoint = await saveSession({
+        manager,
+        args: theirs,
         base,
+        message: "Their work",
+        work: { files: { "secret.txt": "their secret\n" } },
       });
-      const peek = await manager.openSession({
-        tenantId: TENANT,
-        projectId,
-        sessionId: otherSession,
+      theirBlob = await inSession({
+        manager,
+        args: theirs,
+        run: ({ git }) => git(["rev-parse", `${theirCheckpoint}:secret.txt`]),
       });
-      theirBlob = (
-        await nativeGit(peek.repoPath, ["rev-parse", "HEAD:secret.txt"])
-      ).trim();
-      await peek.dispose();
       theirDraft = await remote.withOrigin(
         TENANT,
         projectId,
@@ -1177,14 +1205,6 @@ describe.each([
           });
         },
       );
-      // This chat's copy is refreshed, as before any save: it now reads
-      // whatever its origin holds.
-      await manager.openSession({
-        tenantId: TENANT,
-        projectId,
-        sessionId,
-        refresh: true,
-      });
     }, 60_000);
 
     afterAll(() => {

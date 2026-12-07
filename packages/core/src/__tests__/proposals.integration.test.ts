@@ -7,7 +7,6 @@ import {
   FsRemoteBackend,
   nativeGit,
   ProjectManager,
-  push,
 } from "@catamorphic/git";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -38,6 +37,26 @@ const root: Identity = {
   tenantId: crypto.randomUUID(),
   externalUserId: "root",
 };
+
+/** Checkouts and origin repositories a server could leave behind. */
+const LEFT_BEHIND = /^(catamorphic-checkout-|work-origin-)/;
+const leftBehind = async () =>
+  new Set(
+    (await fs.readdir(os.tmpdir())).filter((entry) => LEFT_BEHIND.test(entry)),
+  );
+
+/**
+ * Run `fn` and return what it left in the temporary folder: a proposal
+ * is written in repositories made for it and removed with it (ADR 0374).
+ */
+async function leavesBehind<T>(
+  fn: () => Promise<T>,
+): Promise<{ result: T; left: string[] }> {
+  const before = await leftBehind();
+  const result = await fn();
+  const after = await leftBehind();
+  return { result, left: [...after].filter((entry) => !before.has(entry)) };
+}
 
 describe("proposal branch names (pure)", () => {
   it("are per member, slugged, stamped", () => {
@@ -73,22 +92,13 @@ describeIf("ProposalsService (ADR 0055)", () => {
     });
     const project = await core.projects.create(root, { name: "brain" });
     projectId = project.id;
-    const repo = await projectManager.openEphemeral({
+    await projectManager.publishFiles({
       tenantId: root.tenantId,
-      projectId: projectId,
+      projectId,
+      files: { "docs/handbook.md": "# Handbook\n\nRefunds take 5 days.\n" },
+      message: "docs",
+      author: { name: "root", email: "root@example.com" },
     });
-    try {
-      await repo.writeFile(
-        "docs/handbook.md",
-        "# Handbook\n\nRefunds take 5 days.\n",
-      );
-      await repo.commit("docs", { name: "root", email: "root@example.com" });
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("expected remote");
-      await push({ dev: repo, remote, tenantId: root.tenantId, projectId });
-    } finally {
-      await repo.dispose();
-    }
   }, 120_000);
 
   afterAll(async () => {
@@ -103,65 +113,57 @@ describeIf("ProposalsService (ADR 0055)", () => {
       externalUserId: "alice",
       scope: [{ kind: "document", projectId, path: "docs/**" }],
     };
-    const result = await core.proposals.propose({
-      identity: alice,
-      projectId,
-      title: "Refunds now take 3 days",
-      body: "Support confirmed the new SLA.",
-      changes: [
-        {
-          path: "docs/handbook.md",
-          content: "# Handbook\n\nRefunds take 3 days.\n",
-        },
-        { path: "docs/faq.md", content: "# FAQ\n" },
-      ],
-    });
+    const { result, left } = await leavesBehind(() =>
+      core.proposals.propose({
+        identity: alice,
+        projectId,
+        title: "Refunds now take 3 days",
+        body: "Support confirmed the new SLA.",
+        changes: [
+          {
+            path: "docs/handbook.md",
+            content: "# Handbook\n\nRefunds take 3 days.\n",
+          },
+          { path: "docs/faq.md", content: "# FAQ\n" },
+        ],
+      }),
+    );
+    // Written with no working tree, and nothing of it is left behind.
+    expect(left).toEqual([]);
     expect(result.branch).toMatch(
       /^work\/proposals\/alice\/refunds-now-take-3-days-/,
     );
     expect(result.pullRequest).toBeUndefined();
 
-    // Read the branch back from the origin through a fresh working copy.
-    const reviewer = await projectManager.openEphemeral({
+    // Read the branch back from the origin.
+    const reviewer = await projectManager.openOrigin({
       tenantId: root.tenantId,
-      projectId: projectId,
+      projectId,
+      refs: [`refs/heads/${result.branch}`, "refs/heads/main"],
     });
     try {
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("expected remote");
-      const { fetchRemote } = await import("@catamorphic/git");
-      await fetchRemote({
-        dev: reviewer,
-        remote,
-        tenantId: root.tenantId,
-        projectId,
-        remoteBranch: result.branch,
-      });
       const files = await reviewer.readFilesAtRef(
-        `refs/work/published/${result.branch}`,
+        `refs/heads/${result.branch}`,
         { prefix: "docs/" },
       );
       expect(files["docs/handbook.md"]).toContain("3 days");
       expect(files["docs/faq.md"]).toBe("# FAQ\n");
       // main is untouched.
-      await fetchRemote({
-        dev: reviewer,
-        remote,
-        tenantId: root.tenantId,
-        projectId,
-        remoteBranch: "main",
-      });
-      const main = await reviewer.readFilesAtRef("refs/work/published/main", {
+      const main = await reviewer.readFilesAtRef("refs/heads/main", {
         prefix: "docs/",
       });
       expect(main["docs/handbook.md"]).toContain("5 days");
       expect(main["docs/faq.md"]).toBeUndefined();
-      const log = await reviewer.log({
-        ref: `refs/work/published/${result.branch}`,
-        maxCount: 1,
-      });
-      expect(log[0]?.author.name).toBe("alice");
-      expect(log[0]?.message).toContain("Proposed by alice via Work");
+      const [name, ...message] = (
+        await nativeGit(reviewer.repoPath, [
+          "log",
+          "-1",
+          "--format=%an%n%B",
+          `refs/heads/${result.branch}`,
+        ])
+      ).split("\n");
+      expect(name).toBe("alice");
+      expect(message.join("\n")).toContain("Proposed by alice via Work");
     } finally {
       await reviewer.dispose();
     }
@@ -172,16 +174,17 @@ describeIf("ProposalsService (ADR 0055)", () => {
     const bare = path.join(repositories, "hosted.git");
     await fs.mkdir(bare, { recursive: true });
     await nativeGit(bare, ["init", "--bare", "-b", "main"]);
-    const published = await projectManager.openEphemeral({
+    const published = await projectManager.openOrigin({
       tenantId: root.tenantId,
       projectId,
+      refs: ["refs/heads/main"],
     });
     try {
       await nativeGit(published.repoPath, [
         "push",
         "--",
         bare,
-        "HEAD:refs/heads/main",
+        "refs/heads/main:refs/heads/main",
       ]);
     } finally {
       await published.dispose();
@@ -237,7 +240,8 @@ describeIf("ProposalsService (ADR 0055)", () => {
         admin: root,
         token: "org-token",
       });
-      const result = await propose();
+      const { result, left } = await leavesBehind(propose);
+      expect(left).toEqual([]);
       expect(result.pullRequest).toEqual({
         url: "https://forge.test/pr/org-token",
         number: 1,
