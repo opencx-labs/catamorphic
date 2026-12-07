@@ -179,9 +179,10 @@ nothing and can change nothing. With several replicas, a transfer is served
 by the replica whose operation waits on it, and a worker's request that
 reaches another replica is relayed to it, still sealed, so a worker may
 know one replica's address alone. Each replica gives the others its
-address: `WORK_REPLICA_URL` (for example `http://10.0.3.7:4700`), by default
-the address it listens on, with its first network address when it listens
-on all of them. Replicas must reach each other there, as they reach their
+address: `WORK_REPLICA_URL` (for example `http://10.0.3.7:4700`), which you
+set whenever there is more than one replica; a single replica needs none.
+Unset, it is guessed from where the replica listens, and logged at
+startup. Replicas must reach each other there, as they reach their
 shared Postgres. Only a holder no replica can reach is answered 421, using
 nothing up, and the worker asks again, up to 120 times, on a new connection
 each time; up to 16 replicas are supported. The balancer must not buffer a
@@ -556,10 +557,13 @@ fresh one with an empty disk at any time.
    server checks the certificate against the host in `DATABASE_URL`, as Node
    does: name the host the certificate was issued for, not its IP address,
    unless the certificate lists that address. All replicas share one public
-   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. Give each
-   replica the address the others reach it on, `WORK_REPLICA_URL` (such as
-   its pod's `http://<pod IP>:4700`), when the address it listens on is not
-   one (ADR 0375). Set
+   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. With more
+   than one replica, give each the address the others reach it on,
+   `WORK_REPLICA_URL` (such as its pod's `http://<pod IP>:4700`; never the
+   public URL, which boot refuses), ADR 0375. Without it a replica guesses
+   from where it listens, which on a host with several networks (a VPN,
+   `docker0`, a CNI bridge) may be one the others cannot reach; each
+   replica logs the address it gives at startup. Set
    `WORK_TRUSTED_PROXIES` to the balancer's (and any CDN's) addresses so
    sign-in limits count each person's address, not the balancer's; the
    limits are shared by every replica

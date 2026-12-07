@@ -1,4 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   executeFileOperation,
   nodeExecutor,
@@ -15,7 +18,8 @@ import {
 } from "@catamorphic/sandbox";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createTestDatabase } from "../test-support.js";
+import { createWorkServer } from "../server.js";
+import { createTestDatabase, testServerOptions } from "../test-support.js";
 import {
   listeningUrl,
   registerTransferRoutes,
@@ -33,6 +37,23 @@ import {
 const SECRET = "the-secret-every-replica-of-this-plane-shares";
 
 describe("where other replicas reach this one (ADR 0375)", () => {
+  it("is never the public URL every replica shares", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "replica-url-"));
+    try {
+      await expect(
+        createWorkServer({
+          ...testServerOptions({
+            dataDir,
+            publicBases: ["https://work.example.test"],
+            env: { WORK_REPLICA_URL: "https://work.example.test/" },
+          }),
+        }),
+      ).rejects.toThrow("cannot be the public URL");
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("is the address it listens on, or its network address when it listens on all", async () => {
     const one = Fastify();
     const all = Fastify();
@@ -65,10 +86,17 @@ describe.skipIf(!process.env.DATABASE_URL)(
     let holdingBase: string;
     /** Every request the machine made, by the replica it went to. */
     const requests: string[] = [];
+    /** How each PUT the machine made was answered. */
+    const puts: Array<{ status: number; body: string }> = [];
+    /** The machine hangs up on its next download, after its first bytes. */
+    let hangUpNext = false;
+    /** The holder's answers to downloads, and whether each has ended. */
+    const holderDownloads: Array<{ ended: boolean }> = [];
     /** What the machine's sandbox received and holds. */
     const received: Array<Record<string, string>> = [];
     const held = randomBytes(3 * 1024 * 1024).toString("base64");
     let remote: SandboxProvider;
+    let holdingTransfers: TransfersService;
     let stop: () => Promise<void>;
 
     beforeAll(async () => {
@@ -89,11 +117,19 @@ describe.skipIf(!process.env.DATABASE_URL)(
         url: ({ transferId }) => transferUrl({ base: reachedBase, transferId }),
         replicaUrl: () => reachedBase,
       });
-      const holdingTransfers = new TransfersService({
+      holdingTransfers = new TransfersService({
         db,
         secret: SECRET,
         url: ({ transferId }) => transferUrl({ base: reachedBase, transferId }),
         replicaUrl: () => holdingBase,
+      });
+      holding.addHook("onRequest", async (request, reply) => {
+        if (request.method !== "GET") return;
+        const download = { ended: false };
+        holderDownloads.push(download);
+        reply.raw.once("close", () => {
+          download.ended = true;
+        });
       });
       registerTransferRoutes(reached, reachedTransfers);
       registerTransferRoutes(holding, holdingTransfers);
@@ -141,10 +177,30 @@ describe.skipIf(!process.env.DATABASE_URL)(
             yield Buffer.from(held);
           })(),
       };
-      const machineFetch = (input: string, init?: RequestInit) => {
+      const machineFetch = async (input: string, init?: RequestInit) => {
         const url = new URL(input);
         requests.push(url.origin);
-        return fetch(`${reachedBase}${url.pathname}`, init);
+        const target = `${reachedBase}${url.pathname}`;
+        if (init?.method === "PUT") {
+          const answer = await fetch(target, init);
+          puts.push({
+            status: answer.status,
+            body: await answer.clone().text(),
+          });
+          return answer;
+        }
+        if (hangUpNext) {
+          hangUpNext = false;
+          const hangUp = new AbortController();
+          const answer = await fetch(target, {
+            ...init,
+            signal: hangUp.signal,
+          });
+          await answer.body?.getReader().read();
+          hangUp.abort();
+          throw new Error("The machine hung up");
+        }
+        return fetch(target, init);
       };
       const stopping = new AbortController();
       const working = (async () => {
@@ -211,6 +267,26 @@ describe.skipIf(!process.env.DATABASE_URL)(
       expect(text).toBe(held);
       // The machine only ever reached the first replica.
       expect(new Set(requests)).toEqual(new Set([reachedBase]));
+      // A PUT taken is answered with nothing: no digest of the plaintext
+      // crosses a link.
+      expect(puts).toEqual([{ status: 204, body: "" }]);
+    }, 60_000);
+
+    it("ends the holder's stream as soon as the machine hangs up on a relayed download", async () => {
+      holderDownloads.length = 0;
+      hangUpNext = true;
+      const files = {
+        "large.txt": randomBytes(32 * 1024 * 1024).toString("hex"),
+      };
+      await expect(
+        remote.uploadFiles("sandbox-1", files, "/workspace"),
+      ).rejects.toThrow();
+      const first = holderDownloads[0];
+      if (!first) throw new Error("The holder served no download");
+      const deadline = Date.now() + 3_000;
+      while (!first.ended && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(first.ended).toBe(true);
     }, 60_000);
 
     it("never relays a request a replica already relayed", async () => {
@@ -258,6 +334,70 @@ describe.skipIf(!process.env.DATABASE_URL)(
         await transfer.close();
       } finally {
         await recorder.close();
+      }
+    });
+
+    it("hands the machine its holder's refusal with its status, never a reset", async () => {
+      // Held on the second replica, its operation not running: the holder
+      // refuses the moment it reads the request, before its body.
+      const transfer = await holdingTransfers.upload({
+        maxBytes: 64 * 1024 * 1024,
+        minutes: 5,
+      });
+      const answer = await fetch(
+        transferUrl({ base: reachedBase, transferId: transfer.transfer.id }),
+        {
+          method: "PUT",
+          headers: {
+            ...transfer.transfer.headers,
+            "content-type": "application/octet-stream",
+          },
+          body: randomBytes(16 * 1024 * 1024),
+        },
+      );
+      expect(answer.status).toBe(404);
+      await answer.text();
+      await transfer.close();
+    }, 60_000);
+
+    it("never follows a redirect from where a holder said it is reached", async () => {
+      const followed: string[] = [];
+      const lure = Fastify();
+      lure.addHook("onRequest", async (request) => {
+        followed.push(request.url);
+      });
+      const lureBase = await lure.listen({ port: 0, host: "127.0.0.1" });
+      const redirecting = Fastify();
+      redirecting.all("/*", async (_request, reply) =>
+        reply.redirect(`${lureBase}/elsewhere`, 307),
+      );
+      redirecting.addContentTypeParser("*", (_request, payload, done) =>
+        done(null, payload),
+      );
+      const redirectingBase = await redirecting.listen({
+        port: 0,
+        host: "127.0.0.1",
+      });
+      try {
+        const elsewhere = new TransfersService({
+          db,
+          secret: SECRET,
+          url: ({ transferId }) =>
+            transferUrl({ base: reachedBase, transferId }),
+          replicaUrl: () => redirectingBase,
+        });
+        const transfer = await elsewhere.upload({ maxBytes: 16, minutes: 5 });
+        const answer = await fetch(
+          transferUrl({ base: reachedBase, transferId: transfer.transfer.id }),
+          { headers: { ...transfer.transfer.headers } },
+        );
+        await answer.text();
+        expect(followed).toEqual([]);
+        expect(answer.status).not.toBe(200);
+        await transfer.close();
+      } finally {
+        await redirecting.close();
+        await lure.close();
       }
     });
   },

@@ -278,12 +278,11 @@ describe.skipIf(!db)(
       );
       const CHUNKS = 48;
       const sent = await put(offered.to, CHUNKS);
-      expect(sent.response.status).toBe(200);
+      // Taken, saying nothing of what it holds: a digest of the plaintext
+      // would let anyone on the way confirm a guess (ADR 0375).
+      expect(sent.response.status).toBe(204);
+      expect(await sent.response.text()).toBe("");
       const digest = sent.digest();
-      expect(await sent.response.json()).toEqual({
-        digest,
-        sizeBytes: CHUNKS * MIB,
-      });
       // The store read its first bytes long before the machine had produced
       // its last: nothing collected the archive on the way, and the slow
       // store held the machine back.
@@ -355,7 +354,7 @@ describe.skipIf(!db)(
       const none = await fetch(offered.to.url, { method: "PUT", body: "{}" });
       expect([404, 415]).toContain(none.status);
       const first = await put(offered.to, 2);
-      expect(first.response.status).toBe(200);
+      expect(first.response.status).toBe(204);
       const again = await put(offered.to, 2);
       expect(again.response.status).toBe(404);
       // What the machine says it sent is not what passed: nothing is saved.
