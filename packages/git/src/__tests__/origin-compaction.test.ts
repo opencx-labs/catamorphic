@@ -1139,6 +1139,44 @@ describe("compacting an origin on this machine's disk", () => {
     await readsWhole(backend, tip);
   });
 
+  it("keeps a root of a repository that names its objects with SHA-256", async () => {
+    const backend = new FsRemoteBackend(path.join(temp, "origins"));
+    const gitdir = path.join(temp, "origins", TENANT, `${PROJECT}.git`);
+    await initManagedRepository({
+      path: gitdir,
+      bare: true,
+      objectFormat: "sha256",
+    });
+    const work = path.join(temp, "sha256-work");
+    await initManagedRepository({ path: work, objectFormat: "sha256" });
+    await fs.writeFile(path.join(work, "a.md"), "a\n");
+    await git(work, ["add", "-A"]);
+    await git(work, [...person, "commit", "--quiet", "-m", "A"]);
+    const commit = await git(work, ["rev-parse", "HEAD"]);
+    expect(commit).toHaveLength(64);
+    // Stored by a chat that is gone; a turn's checkpoint still names it.
+    await git(gitdir, [
+      "fetch",
+      "--quiet",
+      work,
+      `${commit}:refs/sessions/gone`,
+    ]);
+    await git(gitdir, ["update-ref", "-d", "refs/sessions/gone"]);
+    skew += 2 * DAY;
+
+    await compact(backend, { roots: [commit] });
+
+    expect(await git(gitdir, ["cat-file", "-t", commit])).toBe("commit");
+  });
+
+  it("refuses a SHA-256 root in an object store rather than leaving it out", async () => {
+    const { backend } = await project();
+    skew += 2 * DAY;
+    await expect(compact(backend, { roots: ["a".repeat(64)] })).rejects.toThrow(
+      "SHA-256",
+    );
+  });
+
   it("never touches a person's own folder", async () => {
     const repo = await workRepo();
     const kept = await repo.commit({

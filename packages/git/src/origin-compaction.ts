@@ -30,6 +30,19 @@ export const COMPACTION_GRACE_MS = 24 * 60 * 60_000;
 export const RETIRED_PACK_DELAY_MS = 2 * TRANSFER_TIMEOUT_MS;
 
 const OBJECT_ID = /^[0-9a-f]{40}$/;
+/** A commit of a repository that names its objects with SHA-256. */
+const SHA256_ID = /^[0-9a-f]{64}$/;
+
+/**
+ * A root an object-store origin, which holds SHA-1 objects only, cannot
+ * hold: never left out without a word, or what it reaches would go.
+ */
+function refuseSha256(sha: string): void {
+  if (SHA256_ID.test(sha))
+    throw new Error(
+      `A root of this origin names a SHA-256 commit (${sha.slice(0, 12)}), which an object-store origin does not hold; nothing was compacted`,
+    );
+}
 
 /** How long a mark outlives the commit it marks (ADR 0376). */
 export const MARK_OUTLIVES_MS = 7 * 24 * 60 * 60_000;
@@ -190,6 +203,7 @@ export async function compactObjectOrigin(
   for (const key of await store.list(refsPrefix)) {
     const entry = await store.get(key);
     const sha = entry ? new TextDecoder().decode(entry.data).trim() : "";
+    refuseSha256(sha);
     if (OBJECT_ID.test(sha)) named.add(sha);
   }
   for (const kind of ["followed", "history"]) {
@@ -205,8 +219,10 @@ export async function compactObjectOrigin(
       ...manifest.bases,
     ])
       named.add(sha);
-  for (const sha of await rootsOf(input))
+  for (const sha of await rootsOf(input)) {
+    refuseSha256(sha);
     if (OBJECT_ID.test(sha)) named.add(sha);
+  }
   const rootsDigest = createHash("sha256")
     .update([...named].sort().join("\n"))
     .digest("hex");
@@ -529,7 +545,12 @@ export async function compactRepositoryOrigin(
   };
   const bytesBefore = await size();
   const named = [
-    ...new Set((await rootsOf(input)).filter((sha) => OBJECT_ID.test(sha))),
+    // A repository on disk may name its objects with SHA-256.
+    ...new Set(
+      (await rootsOf(input)).filter(
+        (sha) => OBJECT_ID.test(sha) || SHA256_ID.test(sha),
+      ),
+    ),
   ];
   const present: string[] = [];
   if (named.length > 0)
