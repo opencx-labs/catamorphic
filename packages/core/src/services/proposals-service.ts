@@ -257,7 +257,7 @@ export class ProposalsService {
   async propose(input: ProposeInput): Promise<ProposalResult> {
     const { identity, projectId } = input;
     if (!mayPropose(identity, projectId)) throw new AccessDeniedError();
-    // Proposals are built in an ephemeral checkout of the shared origin.
+    // Proposals are written as objects into the shared origin.
     if (!this.projectManager.remoteBackend)
       throw new ProposalsUnsupportedError();
     const project = await this.db
