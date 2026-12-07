@@ -134,8 +134,8 @@ export class OriginCompactionService {
   }
 
   /**
-   * Look for due origins now and every few minutes, one look at a time in
-   * this process. Returns a function that stops looking.
+   * Look for due origins every few minutes, one look at a time in this
+   * process. Returns a function that stops looking.
    */
   start(input: { log?: (line: string) => void; everyMs?: number }): () => void {
     if (!this.available) return () => {};
@@ -164,9 +164,10 @@ export class OriginCompactionService {
           running = false;
         });
     };
+    // The first look waits one interval: a process starting has other
+    // work, and nothing here is urgent.
     const timer = setInterval(look, input.everyMs ?? LOOK_EVERY_MS);
     timer.unref?.();
-    look();
     return () => clearInterval(timer);
   }
 }

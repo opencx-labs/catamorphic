@@ -810,6 +810,35 @@ describe("compacting an origin on this machine's disk", () => {
     ).toEqual([]);
   });
 
+  it("keeps where an arriving history ends, before its ref moves", async () => {
+    const { backend, repo, main } = await fsProject();
+    await repo.commit({ files: { "a.md": "one\n" }, message: "One", on: main });
+    const tip = await repo.commit({
+      files: { "a.md": "two\n" },
+      message: "Two",
+    });
+    // Taken one commit deep: its history ends at it, and the origin lacks
+    // its parent.
+    const snapshot = path.join(temp, "snapshot");
+    await git(temp, [
+      "clone",
+      "--quiet",
+      "--depth",
+      "1",
+      `file://${repo.work}`,
+      snapshot,
+    ]);
+    await save({ backend, work: snapshot, commit: tip });
+
+    await compact(backend);
+    await origin(backend, (o) =>
+      o.updateRef({ ref: "refs/sessions/s", sha: tip }),
+    );
+
+    expect(await origin(backend, (o) => o.isBoundary(tip))).toBe(true);
+    await readsWhole(backend, tip);
+  });
+
   it("never touches a person's own folder", async () => {
     const repo = await workRepo();
     const kept = await repo.commit({

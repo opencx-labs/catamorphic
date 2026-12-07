@@ -530,7 +530,9 @@ export async function compactRepositoryOrigin(
     );
     // A small save arrives as loose objects, which a repack leaves where
     // they are: Git's own prune removes those nothing reaches, past the
-    // same expiry, as `git gc` does after it repacks.
+    // same expiry, as `git gc` does after it repacks. It forgets where a
+    // commit's history ends (its `shallow` line) only with the commit,
+    // so a save in flight keeps both.
     input.signal?.throwIfAborted();
     await nativeGit(gitdir, ["prune", `--expire=@${expire}`], undefined, {
       timeoutMs: TRANSFER_TIMEOUT_MS,
