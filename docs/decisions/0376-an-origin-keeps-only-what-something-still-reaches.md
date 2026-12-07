@@ -65,9 +65,9 @@ checkpoints and every other `refs/work/*`), and the records of `main`'s
 tips (`followed/`, `history/`, ADR 0371) are roots without being named. A
 new kind of ref is a root by being a ref. A pin the project mirror makes
 for a chat (`refs/work/{base,move,previous,compared}/<session>` on each
-replica) is a ref of the origin too, `refs/work/pins/` and the pin's name,
-when the origin holds the pinned commit, and is removed when the chat is
-released at close: the mirror reads such a commit only through the origin
+replica) is a ref of the origin too, `refs/work/pins/<session>/<kind>`
+(one ref per commit compared, `compared/<commit>`), when the origin holds
+the pinned commit; all of a session's go when it is released at close: the mirror reads such a commit only through the origin
 (another chat saved it, say). A commit the mirror fetched from the code
 host is its own. The database's are one query,
 `originRootsInDatabase` (`packages/core/src/services/origin-roots.ts`),
@@ -90,8 +90,9 @@ rather than leave it out.
   `machine_preparations`, `project_sandboxes` (each `commit_sha`);
 - a chat's own, kept while it is open and for 7 days after it closed:
   `agent_sessions.base_commit_sha`, `workspace->commit`,
-  `workspace_move->commit`, `agent_turns.checkpoint_before` and
-  `checkpoint_after`, `workspace_checkouts.commit_sha`. Closing ends a chat
+  `workspace_move->commit`, `agent_turns.checkpoint_before`,
+  `checkpoint_after` and `workspace_before->commit`,
+  `workspace_checkouts.commit_sha`. Closing ends a chat
   (ADR 0173): its ref goes, nothing continues it, a closed chat is not
   forked (the API answers 409), its transcript stays readable as text, and
   what it published is on `main`. A turn's diff in a chat closed longer ago
