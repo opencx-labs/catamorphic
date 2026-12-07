@@ -17,6 +17,7 @@ import type {
   Identity,
   McpToolKindSpec,
   NativeAgentCheckout,
+  OriginCompactionConfig,
   ProjectEventSourceProvider,
   ProjectLifecycleHooks,
   PushNotificationTransport,
@@ -184,6 +185,12 @@ export interface CatamorphicHostConfig {
    * runs forever. Per-tenant windows go through `tenantPolicies`.
    */
   retention?: RetentionConfig;
+  /**
+   * How often each project's origin is compacted to what something still
+   * reaches (ADR 0376). The host starts the loop with
+   * `core.originCompaction.start()`.
+   */
+  originCompaction?: OriginCompactionConfig;
   /**
    * Production runtime sandbox tuning: supervisor concurrency and the idle
    * auto-stop window. Defaults match the previous hardcoded values (4
@@ -423,6 +430,9 @@ export class Catamorphic {
       ...(config.retention === undefined
         ? {}
         : { retention: config.retention }),
+      ...(config.originCompaction === undefined
+        ? {}
+        : { originCompaction: config.originCompaction }),
       ...(config.deploymentRuntime === undefined
         ? {}
         : { deploymentRuntime: config.deploymentRuntime }),
