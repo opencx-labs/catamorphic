@@ -123,16 +123,67 @@ export function prepareMirror(mirrorPath: string): Promise<void> {
   return withMirrorLock(mirrorPath, () => ensureMirror(mirrorPath));
 }
 
+/**
+ * The file that says a mirror's pins are all ones the project's origin
+ * keeps too (ADR 0376): pins made since sessions keep theirs there.
+ */
+const PINS_KEPT_IN_ORIGIN = "work-pins-kept-in-origin";
+
+/**
+ * The pins of a mirror made before the origin kept sessions' pins that
+ * no other root keeps: the base a session moved off, and a commit it
+ * compared (`refs/work/previous/<session>`, `refs/work/compared/<session>`
+ * of core's session workspaces). A session's base and a move it was asked
+ * for are roots in Work's database.
+ */
+const PINS_NOT_KEPT_BEFORE = ["refs/work/previous/", "refs/work/compared/"];
+
 async function ensureMirror(mirrorPath: string): Promise<void> {
   const exists = await fs.access(path.join(mirrorPath, "HEAD")).then(
     () => true,
     () => false,
   );
-  // A mirror made before Work marked its repositories is marked now.
-  if (exists) return markManagedRepository(mirrorPath);
-  // Pinned refs keep what sessions stand on; nothing else is kept, and
-  // nothing is ever pruned.
-  await initManagedRepository({ path: mirrorPath, bare: true });
+  const marker = path.join(mirrorPath, PINS_KEPT_IN_ORIGIN);
+  if (exists) {
+    // A mirror made before Work marked its repositories is marked now.
+    await markManagedRepository(mirrorPath);
+    if (await fs.access(marker).then(() => true, missingIsFalse)) return;
+    // A mirror from before borrows from packs a compaction may have
+    // removed, for pins no root of the origin kept: those go, once, and
+    // are fetched again when a session needs them.
+    const refs = (
+      await nativeGit(mirrorPath, [
+        "for-each-ref",
+        "--format=%(refname)",
+        ...PINS_NOT_KEPT_BEFORE,
+      ])
+    )
+      .split("\n")
+      .filter(Boolean);
+    if (refs.length > 0)
+      await nativeGitStream({
+        cwd: mirrorPath,
+        args: ["update-ref", "--stdin"],
+        input: `${refs.map((ref) => `delete ${ref}`).join("\n")}\n`,
+      });
+  } else {
+    // Pinned refs keep what sessions stand on; nothing else is kept, and
+    // nothing is ever pruned.
+    await initManagedRepository({ path: mirrorPath, bare: true });
+  }
+  await fs.writeFile(marker, "");
+}
+
+/** A file that is not there; any other failure to look is thrown. */
+function missingIsFalse(error: unknown): false {
+  if (
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "ENOENT"
+  )
+    return false;
+  throw error;
 }
 
 /**

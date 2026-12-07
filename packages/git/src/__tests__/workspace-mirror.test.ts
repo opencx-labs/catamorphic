@@ -305,6 +305,53 @@ describe("workspace refs (ADR 0178)", () => {
     expect(await sessionFile({ manager, args, path: "notes.md" })).toBeNull();
   });
 
+  it("drops, once, the pins a mirror made before its origin kept them", async () => {
+    const mirror = path.join(dir, "mirror.git");
+    const fetch = (pin: string) =>
+      fetchIntoMirror({
+        mirrorPath: mirror,
+        url: upstream,
+        ref: "main",
+        pin,
+        history: "whole",
+      });
+    const session = "0b6a7c1e-2f3d-4e5f-8a9b-0c1d2e3f4a5b";
+    const pins = [
+      `refs/work/base/${session}`,
+      `refs/work/move/${session}`,
+      `refs/work/previous/${session}`,
+      `refs/work/compared/${session}`,
+    ];
+    for (const pin of pins) await fetch(pin);
+    const listed = async () =>
+      (
+        await nativeGit(mirror, [
+          "for-each-ref",
+          "--format=%(refname)",
+          "refs/work/",
+        ])
+      )
+        .split("\n")
+        .filter(Boolean)
+        .sort();
+    expect(await listed()).toEqual([...pins].sort());
+    // Made by this version: nothing goes.
+    await fetch("refs/sessions/one");
+    expect(await listed()).toEqual([...pins].sort());
+
+    // A mirror from before: no mark that its pins are kept in the origin.
+    await fs.rm(path.join(mirror, "work-pins-kept-in-origin"));
+    await fetch("refs/sessions/two");
+    expect(await listed()).toEqual(
+      [`refs/work/base/${session}`, `refs/work/move/${session}`].sort(),
+    );
+
+    // Once: a pin made since stays.
+    await fetch(`refs/work/compared/${session}`);
+    await fetch("refs/sessions/three");
+    expect(await listed()).toContain(`refs/work/compared/${session}`);
+  });
+
   it("builds a shallow seed pack a fresh repository can check out", async () => {
     const base = await commit({ "app.ts": "two\n" }, "Base");
     const head = await commit({ "app.ts": "three\n" }, "Session work");
