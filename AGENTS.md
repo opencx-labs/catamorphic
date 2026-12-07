@@ -57,6 +57,7 @@ Concrete implications for any change you make:
 - When adding migrations, API routes, or packages, think first about how a host consumes them (library import, mountable Fastify plugin, schema-scoped migrations, generated client types). See `INTEGRATION.md`.
 - Do not re-introduce a standalone boot, a default tenant, or a default user. Every request carries identity from the host's auth context.
 - When a tradeoff exists between "nice for a demo" vs. "nice for embedding", embedding wins unless the user explicitly says otherwise.
+- A pull request that breaks an operator's or embedder's setup (configuration, deployment, storage, upgrade order, a public library API) adds its entry to `docs/releases/next.md`: what changes and what to do (see `docs/releases/README.md`).
 - Mechanics vs. doctrine (ADR 0049): framework contracts belong in code and the `building-apps`-style mechanics seeds; anything about how work should *look* in a given host must stay replaceable via `projectSeeds` / `standingAgentPrompt`.
 
 ### Contained project capabilities (ADR 0142)
