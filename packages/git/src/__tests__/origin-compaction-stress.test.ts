@@ -189,8 +189,8 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
     );
     return sha;
   };
-  /** A copy of `commit` one commit deep, as a code host's branch is taken. */
-  const snapshotOf = async (head: string) => {
+  /** A copy of `head` one commit deep, as a mirror fetches it. */
+  const takenOf = async (head: string) => {
     await git(work, ["branch", "--force", "taken", head]);
     const snapshot = await fs.mkdtemp(path.join(temp, "snapshot-"));
     await git(temp, [
@@ -203,6 +203,11 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
       `file://${work}`,
       snapshot,
     ]);
+    return snapshot;
+  };
+  /** A review of `head`, taken one commit deep as a code host's branch is. */
+  const snapshotOf = async (head: string) => {
+    const snapshot = await takenOf(head);
     await fs.writeFile(path.join(snapshot, "review.md"), content());
     await git(snapshot, ["add", "-A"]);
     await git(snapshot, [
@@ -293,6 +298,7 @@ async function world(input: { seed: number; now: () => number; temp: string }) {
     start,
     chats,
     commit,
+    takenOf,
     snapshotOf,
     heads,
     roots,
@@ -368,10 +374,17 @@ describe("compacting an object-store origin, over random histories", () => {
           const pause = async (deleting: string | null) => {
             if (compacting.getStore()) await interleave(deleting);
           };
+          /** Work to run just before a key is written, once. */
+          const beforeWrite = new Map<string, () => Promise<void>>();
           const store: ObjectStore = {
             get: (key) => inner.get(key),
             has: (key) => inner.has(key),
             put: async (key, data, opts) => {
+              const before = beforeWrite.get(key);
+              if (before) {
+                beforeWrite.delete(key);
+                await before();
+              }
               await pause(null);
               return inner.put(key, data, opts);
             },
@@ -452,10 +465,11 @@ describe("compacting an object-store origin, over random histories", () => {
           const chatTurn = async (
             on: (typeof replicas)[number],
             contents?: readonly string[],
+            fresh = false,
           ) => {
             const saving = openChats().filter((chat) => !chat.review);
             const chat =
-              saving.length > 0 && w.rng.chance(0.7)
+              !fresh && saving.length > 0 && w.rng.chance(0.7)
                 ? w.rng.pick(saving)
                 : (() => {
                     const created: Chat = {
@@ -638,22 +652,89 @@ describe("compacting an object-store origin, over random histories", () => {
               return `${step} main`;
             }
             if (roll < 86 && openChats().length > 0) {
-              // A chat closes: its ref and its pins go.
               const chat = w.rng.pick(openChats());
-              await on.backend.withOrigin(TENANT, PROJECT, async (origin) => {
-                await origin.deleteRef({ ref: `refs/sessions/${chat.id}` });
-              });
-              await on.manager.dropFromOrigin({
-                tenantId: TENANT,
-                projectId: PROJECT,
-                prefix: `refs/work/pins/${chat.id}/`,
-              });
-              chat.closedAt = now();
-              w.closed(chat);
+              await close(on, chat);
               return `${step} close ${chat.id}`;
             }
             skew += w.rng.between(1, 40) * HOUR;
             return `${step} time`;
+          };
+
+          /** A chat closes: its ref and its pins go. */
+          const close = async (on: (typeof replicas)[number], chat: Chat) => {
+            await on.backend.withOrigin(TENANT, PROJECT, async (origin) => {
+              await origin.deleteRef({ ref: `refs/sessions/${chat.id}` });
+            });
+            await on.manager.dropFromOrigin({
+              tenantId: TENANT,
+              projectId: PROJECT,
+              prefix: `refs/work/pins/${chat.id}/`,
+            });
+            chat.closedAt = now();
+            w.closed(chat);
+          };
+
+          /** A compaction on any replica, with nothing run inside it. */
+          const compactNow = (retireAfterMs: number) =>
+            compacting.run(true, () =>
+              w.rng.pick(replicas).backend.compact({
+                tenantId: TENANT,
+                projectId: PROJECT,
+                roots: async () => w.roots(),
+                graceMs: GRACE,
+                retireAfterMs,
+                now,
+              }),
+            );
+
+          /**
+           * A chat pins, from a mirror that holds it one commit deep, a
+           * commit that only another chat's pin keeps, in a pack; before
+           * its pin is written, that chat closes and a compaction runs to
+           * the end (ADR 0376). The pin must name a commit the origin holds.
+           */
+          const pinAcross = async (step: string): Promise<string> => {
+            const on = w.rng.pick(replicas);
+            const owner = await chatTurn(on, undefined, true);
+            const commit = owner.tip ?? w.start;
+            const pin = async (chat: Chat, by: (typeof replicas)[number]) => {
+              const taken = await w.takenOf(commit);
+              await by.manager.keepInOrigin({
+                tenantId: TENANT,
+                projectId: PROJECT,
+                from: taken,
+                commit,
+                ref: `refs/work/pins/${chat.id}/compared/${commit}`,
+              });
+              await fs.rm(taken, { recursive: true, force: true });
+            };
+            const chat = (): Chat => {
+              const made: Chat = {
+                id: `chat-${w.chats.length}`,
+                tip: null,
+                checkpoints: [],
+                closedAt: null,
+              };
+              w.chats.push(made);
+              return made;
+            };
+            const first = chat();
+            await pin(first, on);
+            await close(on, owner);
+            // Past its lapse and the grace period: the commit is in the
+            // compaction's pack alone, and the first chat's pin keeps it.
+            skew += LAPSE + GRACE + HOUR;
+            await compactNow(0);
+            const second = chat();
+            beforeWrite.set(
+              `${TENANT}/${PROJECT}/refs/work/pins/${second.id}/compared/${commit}`,
+              async () => {
+                await close(w.rng.pick(replicas), first);
+                await compactNow(w.rng.chance(0.5) ? 0 : 4 * HOUR);
+              },
+            );
+            await pin(second, w.rng.pick(replicas));
+            return `${step} pin ${commit.slice(0, 8)} across a compaction`;
           };
 
           const check = async (where: string) => {
@@ -722,7 +803,9 @@ describe("compacting an object-store origin, over random histories", () => {
               interleave = async () => {};
               await check(`after the compaction at step ${step}`);
             } else {
-              const did = await act(`${step}`);
+              const did = w.rng.chance(0.04)
+                ? await pinAcross(`${step}`)
+                : await act(`${step}`);
               // Reading, closing a chat and time passing store nothing:
               // what was read whole is still.
               if (!/ (read|close|time)\b/.test(did))
