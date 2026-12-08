@@ -7,6 +7,7 @@ import {
   FsRemoteBackend,
   nativeGit,
   ProjectManager,
+  prepareScratchRoot,
 } from "@catamorphic/git";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -38,12 +39,25 @@ const root: Identity = {
   externalUserId: "root",
 };
 
-/** Checkouts and origin repositories a server could leave behind. */
-const LEFT_BEHIND = /^(catamorphic-checkout-|work-origin-)/;
+/**
+ * The folder this file's operations make their repositories in (ADR
+ * 0374): its own, so what other test processes make at the same time in
+ * the system's temporary folder is never counted as this file's.
+ */
+let scratch = "";
+
+/**
+ * What a proposal could leave behind: a repository an operation made in
+ * the scratch folder, or a checkout in the system's temporary folder,
+ * which no operation makes any more.
+ */
 const leftBehind = async () =>
-  new Set(
-    (await fs.readdir(os.tmpdir())).filter((entry) => LEFT_BEHIND.test(entry)),
-  );
+  new Set([
+    ...(await fs.readdir(scratch)).filter((entry) => entry.startsWith("work-")),
+    ...(await fs.readdir(os.tmpdir())).filter((entry) =>
+      entry.startsWith("catamorphic-checkout-"),
+    ),
+  ]);
 
 /**
  * Run `fn` and return what it left in the temporary folder: a proposal
@@ -79,6 +93,9 @@ describeIf("ProposalsService (ADR 0055)", () => {
 
   beforeAll(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-proposals-"));
+    scratch = path.join(tmpDir, "scratch");
+    await fs.mkdir(scratch);
+    await prepareScratchRoot({ directory: scratch });
     projectManager = new ProjectManager(
       new FsBackend(path.join(tmpDir, "dev")),
       new FsRemoteBackend(path.join(tmpDir, "origin")),
