@@ -61,11 +61,16 @@ const db = createDatabase({
 });
 
 const MIB = 1024 * 1024;
-/** Each payload: 64 times what one operation may hold. */
-const PAYLOAD_BYTES = 64 * REMOTE_OPERATION_MAX_BYTES;
+/** Each payload: 128 times what one operation may hold. */
+const PAYLOAD_BYTES = 128 * REMOTE_OPERATION_MAX_BYTES;
 /**
  * The most this process's live memory may grow while one payload moves: a
- * quarter of it. A path that held the payload whole, even once, passes it.
+ * quarter of it (32 MiB). A path that held the payload whole, even once,
+ * passes it fourfold. What streams legitimately holds a few parts at once,
+ * on both sides of the transfer (the machine runs in this process too):
+ * 12 to 20 MiB, sampled live after a collection, which a runner's timing
+ * moves by a few MiB. The payload is large enough that the bound stays
+ * well clear of that while still well under one copy.
  */
 const HEAP_BOUND_BYTES = PAYLOAD_BYTES / 4;
 /** The largest row a control message makes, sealed. */
