@@ -7,7 +7,9 @@ import {
   AgentTurnUnsettledError,
   clientExecutor,
   type Identity,
+  inProcessTransferFetch,
   type RegisteredCodingAgent,
+  TransfersService,
 } from "@catamorphic/core";
 import { type DB, DEFAULT_SCHEMA } from "@catamorphic/db";
 import { LocalProcessSandboxProvider } from "@catamorphic/local-process";
@@ -297,6 +299,12 @@ it("an authenticated member executes on this machine and loses execution immedia
     }),
   );
   const agent = new WorkspaceAgent();
+  // Files reach the member's machine on transfers this process serves.
+  const transfers = new TransfersService({
+    db,
+    secret: "transfers-test-secret-of-thirty-two-bytes",
+    url: ({ transferId }) => `http://work.test/api/transfers/${transferId}`,
+  });
   const cat = createCatamorphic({
     hostId: "client-test",
     database: { db },
@@ -307,6 +315,7 @@ it("an authenticated member executes on this machine and loses execution immedia
     },
     environmentProvider: defineStaticEnvironments([]),
     clientExecution: true,
+    transfers,
     codingAgent: agent.agent,
     projectSeeds: () => ({}),
     standingAgentPrompt: false,
@@ -371,6 +380,7 @@ it("an authenticated member executes on this machine and loses execution immedia
     runner = startClientRunner({
       provider,
       keys,
+      fetch: inProcessTransferFetch(transfers),
       transport: {
         renew: () => service.renew({ ...lease, identity }),
         // Like the HTTP transport, a stopping runner cancels its long poll.
@@ -532,6 +542,7 @@ it("an authenticated member executes on this machine and loses execution immedia
     runner = startClientRunner({
       provider,
       keys,
+      fetch: inProcessTransferFetch(transfers),
       transport: {
         renew: () => service.renew({ ...reconnected, identity }),
         poll: ({ pollId, max, signal }) =>

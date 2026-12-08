@@ -102,6 +102,7 @@ current schema. See [ADR 0296](../../docs/decisions/0296-one-oauth-token-endpoin
 | `directories` | Upstream directories (beyond Google Workspace) that keep accounts active or disable them (ADR 0161) |
 | `machines` | Host policy and infrastructure. `plan` returns desired workers from facts about people, machines and waiting work. Idempotent `create`, `destroy` and optional `stop`, `start`, and `describe` act on that plan. Work handles enrollment, placement, draining and loss recovery (ADRs 0349 and 0350). |
 | `projectHooks` | Named code run when a project is created and deleted (ADRs 0046, 0331); each needs a unique `name`. `onProjectCreated` may return `{ secrets }`, kept sealed as the project's shared secrets (for example a `DATABASE_URL` for a schema and role it made on the host's Postgres; see `INTEGRATION.md`). `onProjectDeleted` cleans up; one that throws or answers `{ done: false }` is retried with backoff until done, and never blocks the delete |
+| `originBytes` | An `ObjectStore` for projects' Git objects and pack parts on network Postgres, instead of `WORK_ORIGIN_BUCKET` (ADR 0376); refs stay in Postgres |
 | `projectSeeds` | Changes to the files seeded into new projects |
 | `routes` | Extra routes on the public application |
 
@@ -191,6 +192,13 @@ plus the complete reference manifest dependencies described above. Install a `wo
 machine-local sign-in commands. Supply the exact worker image in your host installer or user-data recipe. Control-plane hooks and credentials
 stay off workers. A workflow launching its own external runner does not need
 this enrollment or image contract.
+
+## Upgrading
+
+Before moving to a new version, read its release notes
+(`desktop-v<version>` on [GitHub Releases](https://github.com/opencx-labs/catamorphic/releases)). A release
+that changes deployment, configuration, storage or the upgrade order of the
+server and its workers says so under **Breaking changes**, with what to do.
 
 ## Compose the use case
 

@@ -1,3 +1,4 @@
+export { type BareFileChange, commitFiles } from "./bare-commit.js";
 export { CheckoutRemoteBackend } from "./checkout-remote-backend.js";
 export { type FileReadOptions, readFileSnapshot } from "./file-reads.js";
 export {
@@ -14,7 +15,12 @@ export {
   ObjectNotFoundError,
   ObjectTooLargeError,
 } from "./git-objects.js";
-export { fetchRemote, PushNotFastForwardError, push } from "./git-sync.js";
+export {
+  fetchRemote,
+  type LocalRepository,
+  PushNotFastForwardError,
+  push,
+} from "./git-sync.js";
 export { InMemoryObjectStore } from "./in-memory-object-store.js";
 export { migrateWorkflowToProject } from "./migrate-workflow.js";
 export {
@@ -54,8 +60,14 @@ export {
   type ObjectRemoteBackendOpts,
   probeConditionalWrites,
 } from "./object-remote-backend.js";
-export type { ObjectStore } from "./object-store.js";
+export type { ObjectStore, StoredEntry } from "./object-store.js";
 export { PreconditionFailedError } from "./object-store.js";
+export {
+  COMPACTION_GRACE_MS,
+  type OriginCompactionInput,
+  type OriginCompactionReport,
+  RETIRED_PACK_DELAY_MS,
+} from "./origin-compaction.js";
 export {
   DraftBusyError,
   type DraftChange,
@@ -82,11 +94,15 @@ export {
   isPersonalFile,
 } from "./personal-files.js";
 export {
+  type BareRepository,
+  CheckpointMovedError,
   CommitNotPublishedError,
   PROGRAM_READER_ID,
   PROJECT_GITIGNORE,
   ProjectManager,
   type PublishedCommit,
+  SESSION_CHECKPOINT_REF,
+  type SessionRepository,
 } from "./project-manager.js";
 export { RefMovedError } from "./ref-moved-error.js";
 export {
@@ -94,8 +110,9 @@ export {
   InvalidRefNameError,
   isValidRefName,
 } from "./ref-names.js";
+export { makeScratch, prepareScratchRoot, scratchRoot } from "./scratch.js";
 export {
-  currentSessionWork,
+  checkpointWork,
   isSessionBranchName,
   parseCheckpointMessage,
   readSessionWork,
@@ -130,6 +147,7 @@ export {
 export {
   type BaseHistory,
   type BaseMoveOutcome,
+  borrowFromMirror,
   buildSeedPack,
   copyFromMirror,
   fetchIntoMirror,
@@ -137,11 +155,8 @@ export {
   mirrorChangedFiles,
   moveCheckoutBase,
   parseWorkspaceRef,
-  SEED_PART_BYTES,
   type SeedPack,
-  type SeedPackPart,
   seedPackInstallScript,
-  seedPackParts,
   shellQuote,
   unpinMirrorRef,
   type WorkspaceBase,

@@ -1,6 +1,5 @@
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { closeObjectReaders } from "./git-objects.js";
 import {
@@ -11,6 +10,7 @@ import {
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { isValidRefName } from "./ref-names.js";
+import { makeScratch } from "./scratch.js";
 import type { GitCredentials, OriginRepo, RemoteBackend } from "./types.js";
 
 const tracer = getTracer("@catamorphic/git");
@@ -113,7 +113,7 @@ export async function remoteServesCommit(opts: {
   commit: string;
 }): Promise<boolean> {
   if (!COMMIT.test(opts.commit)) return false;
-  const probe = await fs.mkdtemp(path.join(tmpdir(), "work-probe-"));
+  const probe = await makeScratch("probe");
   try {
     await initManagedRepository({
       path: probe,
@@ -164,7 +164,7 @@ async function takeSnapshot(opts: {
   branch: string;
   have: string | null;
 }): Promise<string> {
-  const scratch = await fs.mkdtemp(path.join(tmpdir(), "work-follow-"));
+  const scratch = await makeScratch("follow");
   try {
     await initManagedRepository({
       path: scratch,

@@ -18,8 +18,12 @@ export interface NativeGitAuth {
   password: string;
 }
 
-/** The oldest Git every command Work runs is known to work with. */
-const MINIMUM_GIT = [2, 32] as const;
+/**
+ * The oldest Git every command Work runs is known to work with: 2.38 for
+ * `merge-tree --write-tree`, which moves a chat's base on the server
+ * without a working tree (ADR 0374).
+ */
+const MINIMUM_GIT = [2, 38] as const;
 
 /** How long a command that moves a whole history may run. */
 export const TRANSFER_TIMEOUT_MS = 2 * 60 * 60_000;

@@ -1,10 +1,11 @@
 import type { Json } from "@catamorphic/db";
 import {
   type BaseHistory,
-  copyFromMirror,
+  borrowFromMirror,
   fetchIntoMirror,
   type GitCredentials,
   mirrorChangedFiles,
+  nativeGit,
   type ProjectManager,
   unpinMirrorRef,
 } from "@catamorphic/git";
@@ -65,6 +66,46 @@ export function previousPin(sessionId: string): string {
 /** The mirror ref that keeps a commit a session's own was compared with. */
 export function comparedPin(sessionId: string): string {
   return `refs/work/compared/${sessionId}`;
+}
+
+/**
+ * Where a repository that reads a chat's ref keeps each commit brought
+ * for a comparison (ADR 0374): one ref per commit, all under this prefix.
+ */
+export const COMPARED_REFS = "refs/work/compared/";
+
+const SESSION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Where the project's origin keeps a session's pins (ADR 0376). */
+export function originPins(sessionId: string): string {
+  return `refs/work/pins/${sessionId}/`;
+}
+
+/**
+ * The ref of the project's origin that keeps what a session's mirror pin
+ * holds (ADR 0376): `refs/work/pins/<session>/<kind>`, and one ref per
+ * commit compared. The mirror borrows the origin's objects, so a pinned
+ * commit may be one it reads only there; as a ref there, everything it
+ * reaches is a root of every compaction until the session is released.
+ */
+export function originPin(input: {
+  sessionId: string;
+  pin: string;
+  commit: string;
+}): string {
+  if (!input.pin.startsWith("refs/"))
+    throw new Error(`'${input.pin}' is not a ref`);
+  const name = input.pin.slice("refs/".length);
+  const own = name.endsWith(`/${input.sessionId}`)
+    ? name.slice(0, -input.sessionId.length - 1)
+    : name;
+  const kind = own.startsWith("work/") ? own.slice("work/".length) : own;
+  return `${originPins(input.sessionId)}${
+    input.pin === comparedPin(input.sessionId)
+      ? `compared/${input.commit}`
+      : kind
+  }`;
 }
 
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
@@ -213,8 +254,51 @@ export class SessionWorkspaces {
         bindings: readonly ResolvedConnectionBinding[];
         remoteUrl: string;
       }) => Promise<GitCredentials | undefined>;
+      /**
+       * Which of these sessions are not closed. With it, the pins of
+       * closed chats are forgotten from this replica's mirror before it
+       * fetches: their objects may be gone from the origin (ADR 0376).
+       */
+      openSessions?: (input: {
+        sessionIds: readonly string[];
+      }) => Promise<ReadonlySet<string>>;
     },
   ) {}
+
+  /**
+   * Forget the pins of chats that closed from this replica's mirror. A
+   * chat is released on the replica that closed it; another replica's
+   * mirror keeps its pins until this, and a pin whose objects the origin
+   * no longer keeps would break the mirror's next fetch.
+   */
+  private async forgetClosedPins(mirrorPath: string): Promise<void> {
+    const openSessions = this.deps.openSessions;
+    if (!openSessions) return;
+    const refs = await nativeGit(mirrorPath, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/work/base/",
+      "refs/work/move/",
+      "refs/work/previous/",
+      "refs/work/compared/",
+    ]).then(
+      (output) => output.split("\n").filter(Boolean),
+      () => [],
+    );
+    const sessionOf = (ref: string) => {
+      const id = ref.slice(ref.lastIndexOf("/") + 1);
+      return SESSION_ID.test(id) ? id : null;
+    };
+    const sessionIds = [
+      ...new Set(refs.flatMap((ref) => sessionOf(ref) ?? [])),
+    ];
+    if (sessionIds.length === 0) return;
+    const open = await openSessions({ sessionIds });
+    for (const ref of refs) {
+      const id = sessionOf(ref);
+      if (id && !open.has(id)) await unpinMirrorRef({ mirrorPath, pin: ref });
+    }
+  }
 
   /** How much of a base's past this project's copies are given. */
   history(input: {
@@ -288,11 +372,13 @@ export class SessionWorkspaces {
               error,
             ),
           );
+        const mirrorPath = this.mirrorPath({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+        });
+        await this.forgetClosedPins(mirrorPath);
         const { commit } = await fetchIntoMirror({
-          mirrorPath: this.mirrorPath({
-            tenantId: input.identity.tenantId,
-            projectId: input.projectId,
-          }),
+          mirrorPath,
           url: origin.url,
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
@@ -303,6 +389,19 @@ export class SessionWorkspaces {
           history: await this.history({
             tenantId: input.identity.tenantId,
             projectId: input.projectId,
+          }),
+        });
+        // The origin keeps what the pin reaches, as a ref of the session's:
+        // the mirror reads through the origin whatever it already held.
+        await this.deps.projectManager.keepInOrigin({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+          from: mirrorPath,
+          commit,
+          ref: originPin({
+            sessionId: input.sessionId,
+            pin: input.pin,
+            commit,
           }),
         });
         return { ref: input.ref, commit };
@@ -394,11 +493,12 @@ export class SessionWorkspaces {
   }
 
   /**
-   * Make a commit of the project's repository readable in a session's
-   * copy, for a comparison with the session's own (the base of a pull
-   * request, say). A chat on a project that follows a repository holds
-   * the commit it stands on and not the commits around it (ADR 0371), so
-   * one it is asked about is fetched from the code host by its id. Only a
+   * Make a commit of the project's repository readable in a repository
+   * that reads a session's ref (ADR 0374), for a comparison with the
+   * session's own (the base of a pull request, say). A chat on a project
+   * that follows a repository holds the commit it stands on and not the
+   * commits around it (ADR 0371), so one it is asked about is fetched
+   * from the code host by its id. Only a
    * commit the code host serves arrives: an id that names something else
    * the origin holds (another chat's checkpoint) is refused there.
    *
@@ -412,7 +512,7 @@ export class SessionWorkspaces {
     projectId: string;
     sessionId: string;
     commit: string;
-    /** The session's copy on this machine. */
+    /** A repository on this machine that reads the session's ref (ADR 0374). */
     repoPath: string;
     /** The session's owner and its connection bindings, when it has any. */
     member?: {
@@ -441,21 +541,26 @@ export class SessionWorkspaces {
       pin,
       ...(member ? { bindings: member.bindings } : {}),
     });
-    await copyFromMirror({
+    await borrowFromMirror({
       mirrorPath: this.mirrorPath(scope),
       pin,
       repoPath: input.repoPath,
-      into: "refs/work/compared",
+      into: `${COMPARED_REFS}${input.commit}`,
       history: await this.history(scope),
     });
   }
 
-  /** Forget a closed session's pins. */
+  /** Forget a closed session's pins, in the mirror and in the origin. */
   async release(input: {
     tenantId: string;
     projectId: string;
     sessionId: string;
   }): Promise<void> {
+    await this.deps.projectManager.dropFromOrigin({
+      tenantId: input.tenantId,
+      projectId: input.projectId,
+      prefix: originPins(input.sessionId),
+    });
     const mirrorPath = this.deps.projectManager.mirrorPath(input);
     if (!mirrorPath) return;
     await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });

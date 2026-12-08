@@ -17,6 +17,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import {
+  commitFiles,
   FsBackend,
   ObjectRemoteBackend,
   PreconditionFailedError,
@@ -153,19 +154,31 @@ describeIf("ObjectRemoteBackend (integration)", () => {
       new FsBackend(await tmp("s3-devA-")),
       backend,
     );
-    const repoA = await managerA.openEphemeral({
+    const repoA = await managerA.openOrigin({
       tenantId: TENANT,
       projectId: PROJECT,
+      refs: ["refs/heads/main"],
     });
-    await repoA.writeFile("src/feature.ts", "export const feature = 42;\n");
-    await repoA.commit("add feature", AUTHOR);
-    await push({
-      dev: repoA,
-      remote: backend,
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    await repoA.dispose();
+    try {
+      const sha = await commitFiles({
+        repoPath: repoA.repoPath,
+        parent: await repoA.resolveRef("refs/heads/main"),
+        changes: [
+          { path: "src/feature.ts", content: "export const feature = 42;\n" },
+        ],
+        message: "add feature",
+        author: AUTHOR,
+      });
+      await push({
+        dev: repoA,
+        remote: backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        localSha: sha,
+      });
+    } finally {
+      await repoA.dispose();
+    }
 
     const managerB = new ProjectManager(
       new FsBackend(await tmp("s3-devB-")),

@@ -14,6 +14,11 @@ import {
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import { nativeLog } from "./native-project-repo.js";
+import {
+  nothingCompacted,
+  type OriginCompactionInput,
+  type OriginCompactionReport,
+} from "./origin-compaction.js";
 import { assertObjectId, isObjectId, isValidRefName } from "./ref-names.js";
 import type {
   CommitInfo,
@@ -53,6 +58,21 @@ export class CheckoutRemoteBackend implements RemoteBackend {
     return root
       ? fn(new CheckoutOrigin(root))
       : this.shared.withOrigin(tenantId, projectId, fn);
+  }
+
+  /**
+   * A person's own folder is never compacted: its history and objects are
+   * theirs (ADR 0376). Every other project's origin is the shared one's.
+   */
+  async compact(
+    input: OriginCompactionInput & { tenantId: string; projectId: string },
+  ): Promise<OriginCompactionReport> {
+    if (
+      this.shared.compact &&
+      !(await this.roots(input.tenantId, input.projectId))
+    )
+      return this.shared.compact(input);
+    return nothingCompacted();
   }
 }
 

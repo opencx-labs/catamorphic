@@ -1,6 +1,6 @@
 # 0366 — A cache fill's base arrives by Git, and the operations queue refuses what is too large
 
-- **Status:** Proposed (amended by [0372](0372-a-cache-copy-is-made-while-the-machine-is-prepared-for-the-work-that-needs-it.md): a fill runs under the Allocation of the work it is made for; there is no fill Allocation to give back)
+- **Status:** Proposed (amended by [0372](0372-a-cache-copy-is-made-while-the-machine-is-prepared-for-the-work-that-needs-it.md): a fill runs under the Allocation of the work it is made for; there is no fill Allocation to give back; amended by [0375](0375-bulk-bytes-never-travel-the-operations-queue.md): a seed pack is written whole on a transfer URL, and the cap is 1 MiB of control messages)
 - **Date:** 2026-12-03
 - **Amends:** 0187, 0257, 0334, 0344, 0353
 

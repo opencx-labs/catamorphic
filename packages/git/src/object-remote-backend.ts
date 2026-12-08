@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
+import { FallbackObjectStore } from "./fallback-object-store.js";
 import {
   type GitObjectType,
   parseCommit,
@@ -27,6 +29,12 @@ import {
 } from "./native-git.js";
 import { newObjects, ObjectOriginCache } from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
+import {
+  compactObjectOrigin,
+  type OriginCompactionInput,
+  type OriginCompactionReport,
+  reachedFrom,
+} from "./origin-compaction.js";
 import { absentObject, mapLimit } from "./origin-objects.js";
 import { RefMovedError } from "./ref-moved-error.js";
 import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
@@ -119,7 +127,19 @@ export async function probeConditionalWrites(input: {
 }
 
 export interface ObjectRemoteBackendOpts {
+  /**
+   * Refs, pack descriptions and the records of where histories end: small
+   * keys that need compare-and-swap. Git's own bytes are kept here too
+   * unless `bytes` is given.
+   */
   store: ObjectStore;
+  /**
+   * Where Git's bytes go (ADR 0376): single objects and the parts of
+   * packs, in an S3-compatible bucket, say. A key it lacks is read from
+   * `store` as well, where an origin written before this was set keeps
+   * its bytes until {@link ObjectRemoteBackend.moveBytes} moves them.
+   */
+  bytes?: ObjectStore;
   /**
    * Key prefix so multiple catamorphic environments can share a bucket.
    * Project layout: `<keyPrefix><tenantId>/<projectId>/{repo.json,objects/,refs/}`.
@@ -152,12 +172,18 @@ export interface ObjectRemoteBackendOpts {
  */
 export class ObjectRemoteBackend implements RemoteBackend {
   private readonly store: ObjectStore;
+  /** `store` itself, or the bytes store reading `store` when it lacks a key. */
+  private readonly bytes: ObjectStore;
   private readonly keyPrefix: string;
   private draftCheck: Promise<DraftSupport> | undefined;
   private readonly cachePath: string;
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
+    this.bytes =
+      opts.bytes && opts.bytes !== opts.store
+        ? new FallbackObjectStore({ primary: opts.bytes, previous: opts.store })
+        : opts.store;
     this.keyPrefix = opts.keyPrefix ?? "";
     this.cachePath = opts.cachePath;
   }
@@ -170,6 +196,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
   private cache(tenantId: string, projectId: string): ObjectOriginCache {
     return new ObjectOriginCache({
       store: this.store,
+      bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
       directory: () => this.cacheDirectory(tenantId, projectId),
     });
@@ -200,6 +227,8 @@ export class ObjectRemoteBackend implements RemoteBackend {
   }
 
   async deleteRemote(tenantId: string, projectId: string): Promise<void> {
+    if (this.bytes !== this.store)
+      await this.bytes.deletePrefix(`${this.basePath(tenantId, projectId)}/`);
     await this.store.deletePrefix(`${this.basePath(tenantId, projectId)}/`);
     await this.cache(tenantId, projectId).remove();
   }
@@ -236,13 +265,88 @@ export class ObjectRemoteBackend implements RemoteBackend {
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
   ): Promise<T> {
-    return fn(
-      new ObjectOriginRepo({
-        store: this.store,
-        basePath: this.basePath(tenantId, projectId),
-        cache: this.cache(tenantId, projectId),
-      }),
+    const origin = this.origin(tenantId, projectId);
+    try {
+      return await fn(origin);
+    } finally {
+      // Whatever its saves took for stored, their refs have moved by now,
+      // or never will.
+      await origin.release();
+    }
+  }
+
+  private origin(tenantId: string, projectId: string): ObjectOriginRepo {
+    return new ObjectOriginRepo({
+      store: this.store,
+      bytes: this.bytes,
+      basePath: this.basePath(tenantId, projectId),
+      cache: this.cache(tenantId, projectId),
+    });
+  }
+
+  /**
+   * Remove from the project's origin what no root reaches (ADR 0376):
+   * one pack of everything every ref, every record of `main` and every
+   * commit in `roots` reaches is written, the packs it replaces are taken
+   * off the list and removed after a delay, and single objects and marks
+   * older than the grace period go.
+   */
+  async compact(
+    input: OriginCompactionInput & { tenantId: string; projectId: string },
+  ): Promise<OriginCompactionReport> {
+    const { tenantId, projectId, ...rest } = input;
+    return withSpan(
+      {
+        tracer,
+        name: "git.origin.compact",
+        attributes: {
+          "catamorphic.git.origin": "object-store",
+          "catamorphic.project.id": projectId,
+          "catamorphic.tenant.id": tenantId,
+        },
+      },
+      async (span) => {
+        const report = await compactObjectOrigin({
+          ...rest,
+          origin: this.origin(tenantId, projectId),
+          cache: this.cache(tenantId, projectId),
+          store: this.store,
+          bytes: this.bytes,
+          basePath: this.basePath(tenantId, projectId),
+        });
+        span.setAttribute("catamorphic.git.bytes_before", report.bytesBefore);
+        span.setAttribute("catamorphic.git.bytes_after", report.bytesAfter);
+        return report;
+      },
     );
+  }
+
+  /**
+   * Move the project's Git bytes that are still in `store` to the bytes
+   * store (ADR 0376): each single object and pack part is copied, then,
+   * once all are, removed from `store`. Run again, it finds what is left
+   * and moves that; with no bytes store of its own it moves nothing.
+   */
+  async moveBytes(input: {
+    tenantId: string;
+    projectId: string;
+  }): Promise<{ moved: number; bytes: number }> {
+    const bytes = this.bytes;
+    if (!(bytes instanceof FallbackObjectStore)) return { moved: 0, bytes: 0 };
+    const base = this.basePath(input.tenantId, input.projectId);
+    const left = [
+      ...(await this.store.entries(`${base}/objects/`)),
+      ...(await this.store.entries(`${base}/pack-parts/`)),
+    ];
+    let total = 0;
+    await mapLimit(left, WRITE_CONCURRENCY, async (entry) => {
+      const stored = await this.store.get(entry.key);
+      if (!stored) return;
+      await bytes.primary.put(entry.key, stored.data);
+      total += stored.data.byteLength;
+    });
+    for (const entry of left) await this.store.delete(entry.key);
+    return { moved: left.length, bytes: total };
   }
 }
 
@@ -265,18 +369,24 @@ export class ObjectRemoteBackend implements RemoteBackend {
  */
 export class ObjectOriginRepo implements OriginRepo {
   private readonly store: ObjectStore;
+  /** Where single objects are (ADR 0376); `store` unless set apart. */
+  private readonly bytes: ObjectStore;
   private readonly basePath: string;
   private readonly cache: ObjectOriginCache;
   /** Synthetic identifier — this origin has no on-disk git directory. */
   readonly gitdir: string;
+  /** The records of what this origin's saves took for stored (ADR 0376). */
+  private readonly holdings: string[] = [];
 
   constructor(opts: {
     store: ObjectStore;
+    bytes?: ObjectStore;
     basePath: string;
     /** This origin's packs on this machine. */
     cache: ObjectOriginCache;
   }) {
     this.store = opts.store;
+    this.bytes = opts.bytes ?? opts.store;
     this.basePath = opts.basePath;
     this.gitdir = `objectstore://${opts.basePath}`;
     this.cache = opts.cache;
@@ -435,8 +545,7 @@ export class ObjectOriginRepo implements OriginRepo {
       if (object?.type !== "commit") return false;
     }
     await this.cache.materialize(input.descendant);
-    await this.cache.materialize(input.ancestor);
-    return nativeGit(await this.cache.directory(), [
+    return nativeGit(await this.cache.materialize(input.ancestor), [
       "merge-base",
       "--is-ancestor",
       input.ancestor,
@@ -454,7 +563,7 @@ export class ObjectOriginRepo implements OriginRepo {
 
   async hasObject(sha: string): Promise<boolean> {
     if (await this.cache.has(sha)) return true;
-    if (await this.store.has(this.objectKey(sha))) return true;
+    if (await this.bytes.has(this.objectKey(sha))) return true;
     // Not a single object: it may be in a pack this machine lacks, or in
     // one another reader brought while this one looked. Whoever brought
     // it, the cache is asked again.
@@ -473,7 +582,7 @@ export class ObjectOriginRepo implements OriginRepo {
     // A packed object's size is asked before it is read.
     const held = await this.cache.read(sha, maxBytes);
     if (held) return { type: held.type, data: held.data };
-    const entry = await this.store.get(this.objectKey(sha));
+    const entry = await this.bytes.get(this.objectKey(sha));
     if (entry) {
       // A single object arrives whole: the store names no size first.
       if (entry.data.byteLength > maxBytes + 64)
@@ -494,12 +603,11 @@ export class ObjectOriginRepo implements OriginRepo {
     data: Uint8Array;
   }): Promise<string> {
     const { wrapped, sha } = wrapObject(opts);
-    // Objects are immutable and content-addressed; skip the PUT when the
-    // object is already stored, otherwise write unconditionally (an
-    // overwrite is byte-identical by construction).
-    if (!(await this.store.has(this.objectKey(sha)))) {
-      await this.store.put(this.objectKey(sha), wrapped);
-    }
+    // Written even when stored already (an overwrite is byte-identical by
+    // construction): the write makes it new, so a compaction that found
+    // nothing reaching it keeps it for its grace period, until the ref
+    // this write is for moves (ADR 0376).
+    await this.bytes.put(this.objectKey(sha), wrapped);
     return sha;
   }
 
@@ -526,70 +634,145 @@ export class ObjectOriginRepo implements OriginRepo {
         attributes: { "catamorphic.git.origin": "object-store" },
       },
       async (span) => {
-        const held = async (sha: string | null) =>
-          sha !== null &&
-          (await nativeGit(input.repoPath, [
-            "cat-file",
-            "-e",
-            `${sha}^{commit}`,
-          ]).then(
-            () => true,
-            () => false,
-          ));
-        const moving = input.ref ? await this.resolveRef(input.ref) : null;
-        if (moving === input.commit) return;
-        // What the ref already holds is the nearest thing stored; a ref
-        // not stored yet is new work on top of `main`.
-        const main =
-          moving && (await held(moving))
-            ? null
-            : await this.resolveRef("refs/heads/main");
-        const bases = [moving, main].filter(
-          (sha): sha is string => sha !== null,
-        );
-        for (const sha of [...bases])
-          if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
-        // A commit first stored here as a snapshot that arrives now with
-        // its parents stops being one, before anything above it is stored.
-        const { cured, lone } = await this.cureBoundaries({
-          repoPath: input.repoPath,
-          commit: input.commit,
-          bases,
-        }).catch((error: unknown) => {
-          throw new Error(
-            `Could not store the history of ${input.commit.slice(0, 12)}: ${gitErrorText(error)}`,
-          );
-        });
-        if (cured.length + lone.length > 0)
-          span.setAttribute(
-            "catamorphic.git.cured",
-            cured.length + lone.length,
-          );
-        if (main === input.commit) return;
-        const stored = await this.storeRange({
-          repoPath: input.repoPath,
-          commit: input.commit,
-          // A commit just made ordinary is stored with its history: what
-          // stands on it is stored on it, as on any base. One whose mark
-          // was all the store held is not a base: it is stored here.
-          bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
-        });
-        // Stored now with its parents: its lone mark goes last.
-        for (const commit of lone)
-          await this.store.delete(this.cache.boundaryKey(commit));
-        if (stored.objects > 0)
-          span.setAttribute("catamorphic.git.objects", stored.objects);
-        if (stored.packBytes === undefined) return;
-        span.setAttribute("catamorphic.git.pack_bytes", stored.packBytes);
-        if (input.ref === "refs/heads/main")
-          await this.storeProgramSingly(input).catch((error: unknown) =>
-            console.warn(
-              `[catamorphic] Could not store the program of ${input.commit.slice(0, 12)} for reading without its pack`,
-              error,
-            ),
-          );
+        // A cache made before a compaction drops what it removed first
+        // (ADR 0376). What a save takes for stored is decided by the
+        // store's refs and held until its ref moves, never by this cache.
+        await this.cache.renew();
+        await this.receiveOnce({ ...input, span });
       },
     );
+  }
+
+  /**
+   * Whether `commit` may be taken for stored (ADR 0376): a root reaches it.
+   * It is held first, by a record every compaction reads after the refs,
+   * so that a ref that reached it and goes before this save's own ref
+   * moves leaves it kept. The record goes when this origin's `withOrigin`
+   * ends, or, left by a save that stopped, with a compaction a grace
+   * period on.
+   */
+  private async reliedOn(commit: string): Promise<boolean> {
+    const key = `${this.cache.holdingPrefix()}${randomUUID()}`;
+    await this.store.put(key, new TextEncoder().encode(commit));
+    if (await this.rootReaches(commit)) {
+      this.holdings.push(key);
+      return true;
+    }
+    await this.store.delete(key);
+    return false;
+  }
+
+  /** Remove the records of what this origin's saves took for stored. */
+  async release(): Promise<void> {
+    for (const key of this.holdings.splice(0))
+      await this.store
+        .delete(key)
+        .catch((error: unknown) =>
+          console.warn(
+            "[catamorphic] A save's record of what it took for stored stays until a compaction removes it",
+            error,
+          ),
+        );
+  }
+
+  private async receiveOnce(input: {
+    repoPath: string;
+    commit: string;
+    ref?: string;
+    span: { setAttribute(key: string, value: number): unknown };
+  }): Promise<void> {
+    const { span } = input;
+    const held = async (sha: string | null) =>
+      sha !== null &&
+      (await nativeGit(input.repoPath, [
+        "cat-file",
+        "-e",
+        `${sha}^{commit}`,
+      ]).then(
+        () => true,
+        () => false,
+      ));
+    const moving = input.ref ? await this.resolveRef(input.ref) : null;
+    if (moving === input.commit) return;
+    // What the ref already holds is the nearest thing stored; a ref
+    // not stored yet is new work on top of `main`.
+    const main =
+      moving && (await held(moving))
+        ? null
+        : await this.resolveRef("refs/heads/main");
+    const bases = [moving, main].filter((sha): sha is string => sha !== null);
+    for (const sha of [...bases])
+      if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
+    // A commit first stored here as a snapshot that arrives now with
+    // its parents stops being one, before anything above it is stored.
+    const { cured, lone } = await this.cureBoundaries({
+      repoPath: input.repoPath,
+      commit: input.commit,
+      bases,
+    }).catch((error: unknown) => {
+      throw new Error(
+        `Could not store the history of ${input.commit.slice(0, 12)}: ${gitErrorText(error)}`,
+      );
+    });
+    if (cured.length + lone.length > 0)
+      span.setAttribute("catamorphic.git.cured", cured.length + lone.length);
+    if (main === input.commit) return;
+    const stored = await this.storeRange({
+      repoPath: input.repoPath,
+      commit: input.commit,
+      // A commit just made ordinary is stored with its history: what
+      // stands on it is stored on it, as on any base. One whose mark
+      // was all the store held is not a base: it is stored here.
+      bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
+    });
+    // Stored now with its parents: its lone mark goes last.
+    for (const commit of lone)
+      await this.store.delete(this.cache.boundaryKey(commit));
+    if (stored.objects > 0)
+      span.setAttribute("catamorphic.git.objects", stored.objects);
+    if (stored.packBytes === undefined) return;
+    span.setAttribute("catamorphic.git.pack_bytes", stored.packBytes);
+    if (input.ref === "refs/heads/main")
+      await this.storeProgramSingly(input).catch((error: unknown) =>
+        console.warn(
+          `[catamorphic] Could not store the program of ${input.commit.slice(0, 12)} for reading without its pack`,
+          error,
+        ),
+      );
+  }
+
+  /**
+   * Whether a root of the origin reaches `commit`: a ref, `main` or a
+   * commit `main` stood on (ADR 0371). The only history a save takes for
+   * stored without storing it again, since every compaction keeps it (ADR
+   * 0376). A commit the store does not hold is no root's, not even when a
+   * ref names it. Asked of Git in this machine's cache, once for every
+   * root: an ancestry, which no cache can answer wrongly.
+   */
+  private async rootReaches(commit: string): Promise<boolean> {
+    const held = async (sha: string) =>
+      (await this.readObject(sha).catch(absentObject))?.type === "commit";
+    if (!(await held(commit))) return false;
+    if (await this.wasMain(commit)) return true;
+    const tips = new Set<string>();
+    const main = await this.resolveRef("refs/heads/main");
+    if (main) tips.add(main);
+    for (const sha of await this.mainHistories()) tips.add(sha);
+    for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
+      for (const { sha } of await this.listRefs(prefix)) tips.add(sha);
+    if (tips.has(commit)) return true;
+    const gathered: string[] = [];
+    for (const tip of tips) {
+      if (!(await held(tip))) continue;
+      await this.cache.materialize(tip);
+      gathered.push(tip);
+    }
+    if (gathered.length === 0) return false;
+    return reachedFrom({
+      directory: await this.cache.materialize(commit),
+      commit,
+      tips: gathered,
+    });
   }
 
   /**
@@ -700,8 +883,11 @@ export class ObjectOriginRepo implements OriginRepo {
     for (const commit of marked) {
       const of = parents.get(commit);
       if (!of) continue;
-      if (!(await this.hasObject(commit))) {
-        if (!input.bases.includes(commit)) lone.push(commit);
+      // Only a commit a root reaches (a base is a ref's) is taken for
+      // stored (ADR 0376). Any other is stored again, with its parents, by
+      // the arriving range, and its mark goes after.
+      if (!input.bases.includes(commit) && !(await this.reliedOn(commit))) {
+        lone.push(commit);
         continue;
       }
       for (const parent of of)
@@ -787,10 +973,14 @@ export class ObjectOriginRepo implements OriginRepo {
     const held: string[] = [];
     for (const commit of arriving) {
       // A snapshot already stored is held as it was stored: a commit found
-      // in the store is there with everything it reaches.
-      if (await this.isBoundary(commit))
-        ((await this.hasObject(commit)) ? held : recorded).push(commit);
-      else if (await this.hasObject(commit)) held.push(commit);
+      // in the store is there with everything it reaches. Whether it is
+      // stored is asked of the store; a commit stored with its history
+      // (no mark) is asked of the cache, which `receive` keeps current.
+      // Held as it was stored when a root reaches it: every compaction
+      // keeps it. Otherwise stored again, whatever the store or a
+      // replica's cache still holds (ADR 0376); a snapshot's mark is
+      // written again, which keeps it until this save's ref has moved.
+      if (await this.reliedOn(commit)) held.push(commit);
       else {
         await this.store.put(
           this.cache.boundaryKey(commit),
@@ -839,7 +1029,7 @@ export class ObjectOriginRepo implements OriginRepo {
       if (!object)
         throw new Error(`Object ${oid} is missing from the copy being saved`);
       const { wrapped, sha } = wrapObject(object);
-      await this.store.put(this.objectKey(sha), wrapped);
+      await this.bytes.put(this.objectKey(sha), wrapped);
     };
     try {
       await mapLimit(others, WRITE_CONCURRENCY, store);
@@ -874,7 +1064,9 @@ export class ObjectOriginRepo implements OriginRepo {
         },
       },
       async () => {
-        await this.cache.materialize(input.commit);
+        // Borrowed from, or fetched from, the repository it was made
+        // readable in.
+        const directory = await this.cache.materialize(input.commit);
         let listed: Promise<string[]> | undefined;
         const whole = () => {
           listed ??= this.mainHistories();
@@ -884,7 +1076,7 @@ export class ObjectOriginRepo implements OriginRepo {
         if (input.borrow) {
           await borrowObjects({
             repoPath: input.repoPath,
-            objects: await this.cache.objects(),
+            objects: path.join(await fs.realpath(directory), "objects"),
             commits: [input.commit],
             whole,
           });
@@ -901,7 +1093,7 @@ export class ObjectOriginRepo implements OriginRepo {
             "--no-write-fetch-head",
             "--update-shallow",
             "--end-of-options",
-            await this.cache.directory(),
+            directory,
             input.commit,
           ],
           undefined,

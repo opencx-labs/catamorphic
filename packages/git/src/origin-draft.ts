@@ -934,99 +934,110 @@ export async function publishFilesToOrigin(input: {
     ([file, content]) =>
       [normalizePath(file), new TextEncoder().encode(content)] as const,
   );
-  const withOrigin = <T>(fn: (objects: OriginObjects) => Promise<T>) =>
-    input.remote.withOrigin(input.tenantId, input.projectId, (origin) =>
-      fn(new OriginObjects(origin, input.cache)),
-    );
-  const oids = await withOrigin((objects) =>
-    objects.writeBlobs(files.map(([, content]) => content)),
-  );
-  const changes = new Map<string, TreeChange>();
-  files.forEach(([file], index) => {
-    const oid = oids[index];
-    if (oid) changes.set(file, { oid });
-  });
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const result = await withOrigin(
-      async (objects): Promise<DraftPublishResult | null> => {
-        const main = await objects.origin.resolveRef(MAIN);
-        const mainTree = main ? (await objects.commit(main)).tree : null;
-        // Published files follow the project's ignore rules like any write.
-        const rules: IgnoreRules = new Map();
-        const ignored: string[] = [];
-        for (const [file] of changes)
-          if (await objects.isIgnored(mainTree, file, rules))
-            ignored.push(file);
-        if (ignored.length > 0) throw new DraftIgnoredPathError(ignored);
-        let tree: string;
-        if (input.base && main && input.base !== main) {
-          // A base is a commit of the published program, never an id that
-          // would let the caller read anything else.
-          if (
-            !(await isPublishedCommit({
-              origin: objects.origin,
-              commit: input.base,
-              cache: input.cache,
-            }))
-          )
-            throw new InvalidBaseError(input.base);
-          const baseTree = (await objects.commit(input.base)).tree;
-          const merged = await mergeTrees({
-            objects,
-            base: baseTree,
-            ours: await objects.writeTree(baseTree, changes),
-            theirs: mainTree ?? baseTree,
-          });
-          if (merged.status === "conflict")
+  // One origin for the files and the ref that reaches them: on disk a
+  // save holds it from its first write until the ref has moved (ADR 0376).
+  return input.remote.withOrigin(
+    input.tenantId,
+    input.projectId,
+    async (origin) => {
+      const shared = new OriginObjects(origin, input.cache);
+      const withOrigin = <T>(fn: (objects: OriginObjects) => Promise<T>) =>
+        fn(shared);
+      const oids = await withOrigin((objects) =>
+        objects.writeBlobs(files.map(([, content]) => content)),
+      );
+      const changes = new Map<string, TreeChange>();
+      files.forEach(([file], index) => {
+        const oid = oids[index];
+        if (oid) changes.set(file, { oid });
+      });
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const result = await withOrigin(
+          async (objects): Promise<DraftPublishResult | null> => {
+            const main = await objects.origin.resolveRef(MAIN);
+            const mainTree = main ? (await objects.commit(main)).tree : null;
+            // Published files follow the project's ignore rules like any write.
+            const rules: IgnoreRules = new Map();
+            const ignored: string[] = [];
+            for (const [file] of changes)
+              if (await objects.isIgnored(mainTree, file, rules))
+                ignored.push(file);
+            if (ignored.length > 0) throw new DraftIgnoredPathError(ignored);
+            let tree: string;
+            if (input.base && main && input.base !== main) {
+              // A base is a commit of the published program, never an id that
+              // would let the caller read anything else.
+              if (
+                !(await isPublishedCommit({
+                  origin: objects.origin,
+                  commit: input.base,
+                  cache: input.cache,
+                }))
+              )
+                throw new InvalidBaseError(input.base);
+              const baseTree = (await objects.commit(input.base)).tree;
+              const merged = await mergeTrees({
+                objects,
+                base: baseTree,
+                ours: await objects.writeTree(baseTree, changes),
+                theirs: mainTree ?? baseTree,
+              });
+              if (merged.status === "conflict")
+                return {
+                  status: "conflict",
+                  commitSha: input.base,
+                  remoteSha: main,
+                  conflicts: merged.conflicts,
+                };
+              tree = merged.tree;
+            } else {
+              tree = await objects.writeTree(mainTree, changes);
+            }
+            if (tree === mainTree)
+              return {
+                status: "nothing-to-deploy",
+                commitSha: null,
+                remoteSha: main,
+                conflicts: [],
+              };
+            input.guard?.(
+              (await objects.diffTrees(mainTree, tree)).map(
+                (change) => change.path,
+              ),
+            );
+            const sha = await objects.writeCommit({
+              tree,
+              parents: main ? [main] : [],
+              author: input.author,
+              message: input.message,
+            });
+            try {
+              await objects.origin.updateRef({
+                ref: MAIN,
+                sha,
+                expected: main,
+              });
+            } catch (error) {
+              if (error instanceof RefMovedError) return null;
+              throw error;
+            }
             return {
-              status: "conflict",
-              commitSha: input.base,
-              remoteSha: main,
-              conflicts: merged.conflicts,
+              status: "deployed",
+              commitSha: sha,
+              remoteSha: sha,
+              conflicts: [],
             };
-          tree = merged.tree;
-        } else {
-          tree = await objects.writeTree(mainTree, changes);
-        }
-        if (tree === mainTree)
-          return {
-            status: "nothing-to-deploy",
-            commitSha: null,
-            remoteSha: main,
-            conflicts: [],
-          };
-        input.guard?.(
-          (await objects.diffTrees(mainTree, tree)).map(
-            (change) => change.path,
-          ),
-        );
-        const sha = await objects.writeCommit({
-          tree,
-          parents: main ? [main] : [],
-          author: input.author,
-          message: input.message,
-        });
-        try {
-          await objects.origin.updateRef({ ref: MAIN, sha, expected: main });
-        } catch (error) {
+          },
+        ).catch((error: unknown) => {
+          // The origin itself reports a lost race when it publishes the ref.
           if (error instanceof RefMovedError) return null;
           throw error;
-        }
-        return {
-          status: "deployed",
-          commitSha: sha,
-          remoteSha: sha,
-          conflicts: [],
-        };
-      },
-    ).catch((error: unknown) => {
-      // The origin itself reports a lost race when it publishes the ref.
-      if (error instanceof RefMovedError) return null;
-      throw error;
-    });
-    if (result) return result;
-  }
-  throw new DraftBusyError();
+        });
+        if (result) return result;
+      }
+      throw new DraftBusyError();
+    },
+  );
 }
 
 /**

@@ -167,14 +167,21 @@ export {
 } from "@catamorphic/core";
 export type { DB } from "@catamorphic/db";
 export { createDatabase, migrateToLatest } from "@catamorphic/db";
-export type { ProjectPathResolver } from "@catamorphic/git";
+export type {
+  ObjectStore,
+  OriginCompactionReport,
+  ProjectPathResolver,
+} from "@catamorphic/git";
 export {
   assertNativeGit,
+  CheckpointMovedError,
   FsBackend,
   FsRemoteBackend,
   NativeGitUnavailableError,
   ObjectRemoteBackend,
+  PreconditionFailedError,
   ProjectManager,
+  prepareScratchRoot,
 } from "@catamorphic/git";
 export type { PluginResolver } from "@catamorphic/plugins";
 export { LocalPluginResolver } from "@catamorphic/plugins";

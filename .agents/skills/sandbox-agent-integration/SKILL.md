@@ -321,8 +321,9 @@ without exercising the actual CLI.
   deterministic protocol test.
 - Shell polling is `watch_command` (host background work). Session watchers
   (`create_watcher`) cover Project Events and workflow IO. Author temporary
-  watcher source with `ProjectManager.openEphemeral`, never a member's draft (`openDraft`).
-  Dispose checkouts on failure, stop activations on close/archive/expiry, and
+  watcher source with `ProjectManager.openOrigin` and `commitFiles` (a bare
+  repository, no checkout; ADR 0374), never a member's draft (`openDraft`).
+  Dispose that repository on failure, stop activations on close/archive/expiry, and
   abort and join polling before closing the database.
 
 ## Agent context and host capabilities (ADR 0103, 0152)
@@ -344,7 +345,7 @@ remotesPath }` uses `FsBackend`/`FsRemoteBackend` from `@catamorphic/git`;
 `S3ObjectStore` (`@catamorphic/s3`, ADR 0012), `ArtifactsRemoteBackend`
 (`@catamorphic/cloudflare`). Every backend reads and writes repositories with
 the Git program and moves histories as packs (ADR 0356): the host machine
-needs Git 2.32 or newer, and an `ObjectRemoteBackend` requires a `cachePath`
+needs Git 2.38 or newer, and an `ObjectRemoteBackend` requires a `cachePath`
 for the packs of large histories.
 
 Run, session, and subsession HTTP routes are listed in `INTEGRATION.md`.

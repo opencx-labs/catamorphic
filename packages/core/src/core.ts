@@ -115,6 +115,10 @@ import {
   ModelGatewayService,
 } from "./services/model-gateway.js";
 import { NodeRecoveryService } from "./services/node-recovery-service.js";
+import {
+  type OriginCompactionConfig,
+  OriginCompactionService,
+} from "./services/origin-compaction-service.js";
 import { PersonalEnvironmentService } from "./services/personal-environment-service.js";
 import { PlacementWaitsService } from "./services/placement-waits.js";
 import { PluginsService } from "./services/plugins-service.js";
@@ -173,6 +177,7 @@ import { REQUEST_OPENED_EVENT } from "./services/sessions/request-events.js";
 import { ResultChecksService } from "./services/sessions/result-checks.js";
 import { SkillsService } from "./services/skills-service.js";
 import { TenantPoliciesService } from "./services/tenant-policies-service.js";
+import type { TransfersService } from "./services/transfers.js";
 import type {
   McpToolKindSpec,
   TriggerKindRuntime,
@@ -210,6 +215,14 @@ export interface CatamorphicCoreConfig {
    * `retentionDays` (30 by default, as `WORK_VOLUME_RETENTION_DAYS`) is
    * evicted and never mounted again.
    */
+  /**
+   * One-time transfer URLs (ADR 0375): how files, packs and cache archives
+   * stream between this host and remote machines, never through the
+   * operations queue. The host serves `transfers.receive` (PUT) and
+   * `transfers.send` (GET) at the URL it builds. Required for a cache store
+   * and for members' This machine runners.
+   */
+  transfers?: TransfersService;
   caches?: {
     retentionDays?: number;
     /**
@@ -218,12 +231,6 @@ export interface CatamorphicCoreConfig {
      * it fills from nothing. With none, every machine fills its own.
      */
     store?: CacheStore;
-    /**
-     * Where a machine streams one archive to or from: a URL of this host
-     * that serves `cacheArchives.receive` (PUT) and `cacheArchives.send`
-     * (GET). Required with `store`.
-     */
-    transferUrl?: (args: { transferId: string }) => string;
     /**
      * Whether a machine may take a project's own trusted work with no chat
      * key (a cache fill, a preparation), as the host's placement would
@@ -377,6 +384,12 @@ export interface CatamorphicCoreConfig {
    * different window through `tenantPolicies`.
    */
   retention?: RetentionConfig;
+  /**
+   * How often each project's origin is compacted to what something still
+   * reaches, and how long what was written or what a closed chat made is
+   * kept (ADR 0376). The host starts the loop: `originCompaction.start()`.
+   */
+  originCompaction?: OriginCompactionConfig;
   /**
    * Production runtime sandbox tuning. Everything here trades cold-start
    * latency against idle sandbox cost; the defaults match the previous
@@ -556,6 +569,8 @@ export class CatamorphicCore {
   readonly cacheFills: CacheFillsService;
   /** The host's cache store and its transfers (ADR 0360); absent with no store. */
   readonly cacheArchives: CacheArchivesService | undefined;
+  /** One-time transfer URLs (ADR 0375), when the host serves them. */
+  readonly transfers: TransfersService | undefined;
   /** Machines prepared for an Environment before a chat needs them (ADR 0360). */
   readonly machinePreparations: MachinePreparationsService;
   /** Work waiting for a machine (ADR 0258), the demand machine rules read. */
@@ -594,6 +609,8 @@ export class CatamorphicCore {
   readonly publications: PublicationsService;
   readonly tenantPolicies: TenantPoliciesService;
   readonly retention: RetentionService;
+  /** Keeps each project's origin to what something still reaches (ADR 0376). */
+  readonly originCompaction: OriginCompactionService;
   readonly plugins?: PluginsService;
   readonly secrets?: SecretsService;
   /** Members' own logins and files for their own chats (ADR 0184). */
@@ -989,7 +1006,11 @@ export class CatamorphicCore {
     this.placementWaits = new PlacementWaitsService(this.db, this.wakeups);
     this.sessionWaits = new SessionWaitsService(this.db);
     this.clientRunners = config.clientExecution
-      ? new ClientRunnersService(this.db, this.projectEnvironments)
+      ? new ClientRunnersService(
+          this.db,
+          this.projectEnvironments,
+          config.transfers,
+        )
       : undefined;
     const clientRunners = this.clientRunners;
     this.executionEnvironments = new ExecutionEnvironmentsService(
@@ -1018,17 +1039,18 @@ export class CatamorphicCore {
       projectManager: this.projectManager,
     });
     const cacheStore = config.caches?.store;
-    const transferUrl = config.caches?.transferUrl;
-    if (cacheStore && !transferUrl)
+    const transfers = config.transfers;
+    if (cacheStore && !transfers)
       throw new Error(
-        "A cache store needs caches.transferUrl: where machines stream archives to and from this host",
+        "A cache store needs transfers: where machines stream archives to and from this host",
       );
+    this.transfers = transfers;
     this.cacheArchives =
-      cacheStore && transferUrl
+      cacheStore && transfers
         ? new CacheArchivesService({
             db: this.db,
             store: cacheStore,
-            transferUrl,
+            transfers,
           })
         : undefined;
     this.cacheFills = new CacheFillsService({
@@ -1273,6 +1295,17 @@ export class CatamorphicCore {
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
+      openSessions: async ({ sessionIds }) =>
+        new Set(
+          (
+            await this.db
+              .selectFrom("agent_sessions")
+              .select("id")
+              .where("id", "in", [...sessionIds])
+              .where("status", "<>", "closed")
+              .execute()
+          ).map((row) => row.id),
+        ),
     });
     this.deployment = new DeploymentService(
       this.projectManager,
@@ -1301,6 +1334,10 @@ export class CatamorphicCore {
       config.resolveMemberIdentity ??
       ((args) => this.memberships.identityFor(args));
     this.retention = new RetentionService(this.db, config.retention);
+    this.originCompaction = new OriginCompactionService(this.db, {
+      projectManager: this.projectManager,
+      ...(config.originCompaction ? { config: config.originCompaction } : {}),
+    });
     const executionWorker = new ExecutionWorkerService(
       executionJobs,
       this.retention,

@@ -385,9 +385,9 @@ export interface SessionChangedPaths {
   /** More than 2000 paths differ, so `paths` does not name them all. */
   truncated: boolean;
   /**
-   * False when the host's copy of the chat's repository does not hold one
-   * of the two commits: nothing was compared and `paths` is empty, so treat
-   * it as everything may have changed.
+   * False when the chat's repository on the host does not hold one of the
+   * two commits: nothing was compared and `paths` is empty, so treat it as
+   * everything may have changed.
    */
   complete: boolean;
 }

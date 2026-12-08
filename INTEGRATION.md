@@ -147,7 +147,7 @@ const run = await scoped.runs.triggerProduction({
 
 Advanced hosts can inject their own wiring instead: `database: { db }` with a pre-built Kysely instance, `storage: { projectManager }` with custom git backends, or a custom `sandboxProvider`. Every injected sandbox provider is automatically wrapped with OpenTelemetry instrumentation.
 
-**Git is a requirement of the host** (ADR 0356). Every repository Catamorphic keeps on disk (a person's folder, a chat's copy, a bare origin, a mirror) is read and written with the Git program, 2.32 or newer, on the machine that runs the host: histories move as packs, and memory does not grow with a repository. In a repository Catamorphic manages, Git runs with an environment Catamorphic builds: none of the service account's system or global configuration, hooks, filters, signing or credential helpers, and only the https, http and local-path transports; a person's own folder keeps the person's configuration. Call `assertNativeGit()` (exported from `@catamorphic/server-sdk`) at boot to stop with a plain reason when Git is missing or too old; otherwise the first project operation fails with that reason. A copy Catamorphic manages borrows its origin's objects (Git alternates) instead of copying them, so `projectsPath` and the origin's folder must stay on the same machine and be deleted together or not at all.
+**Git is a requirement of the host** (ADRs 0356, 0374). Every repository Catamorphic keeps on disk (a person's folder, a bare origin, a mirror, a bare repository made for one operation) is read and written with the Git program, 2.38 or newer, on the machine that runs the host: histories move as packs, and memory does not grow with a repository. In a repository Catamorphic manages, Git runs with an environment Catamorphic builds: none of the service account's system or global configuration, hooks, filters, signing or credential helpers, and only the https, http and local-path transports; a person's own folder keeps the person's configuration. Call `assertNativeGit()` (exported from `@catamorphic/server-sdk`) at boot to stop with a plain reason when Git is missing or too old; otherwise the first project operation fails with that reason. A repository Catamorphic manages borrows its origin's objects (Git alternates) instead of copying them, so `projectsPath` and the origin's folder must stay on the same machine and be deleted together or not at all. A chat keeps no working tree on the host (ADR 0374): its state is a ref in the project's origin, and a working tree exists only where its agent works.
 
 An origin in an object store (`ObjectRemoteBackend`) keeps single objects for drafts and small saves, and packs for anything larger (a save of more than 512 objects or 16 MiB, such as the one commit of a large repository that attach copies; ADR 0371). It also keeps a mark per commit recorded without its parents (`shallow/<id>`) and a record per commit an attached project's `main` followed (`followed/<id>`), each looked up by id. `cachePath` is required: a folder on each machine where Git reads those packs and copies borrow from them. It is a cache the store refills, but place it where nothing removes files one by one (not the system's temporary folder), and delete it whole or not at all. Nothing is written there until an origin holds a pack or lends its history to a copy. A store whose values are limited in size is fine: a pack is written in 8 MiB parts.
 
@@ -1130,10 +1130,9 @@ host code in the transaction that reserves an Allocation's capacity, under
 its machine's row lock, and an `EnvironmentProvider` is told the
 Environment's name so it can prefer a prepared machine. `caches.machineAdmits`
 says which machines take a project's fills and preparations, so a request
-naming any other is refused as one naming no machine. `caches.store` with
-`caches.transferUrl` gives core a cache store: the host serves
-`core.cacheArchives.receive` (PUT) and `send` (GET) at that URL, as the Work
-server does at `/api/cache-archives/:id`, and archives stream through it.
+naming any other is refused as one naming no machine. `caches.store` gives
+core a cache store; it needs `transfers` (below), through which archives
+stream.
 `sendMessage` on a
 waiting chat throws `AgentTurnUnsettledError` with state `waiting` at once.
 
@@ -1274,8 +1273,9 @@ A workspace's base through the gateway (ADR 0353): with `gatewayUrl` set, a
 new sandbox fetches the commit its chat stands on from
 `/gateway/checkout/:id/*` (public route, Git smart HTTP, fetch only; a bearer
 token core issues for one session and one commit and revokes when the checkout
-command ends). The commit is served from the session's copy, so a project
-without a repository is served from Work's own `main`. An Environment's
+command ends). The commit is served from a bare repository made for the
+request that reads the chat's ref, and only a commit that ref reaches (ADR
+0374), so a project without a repository is served from Work's own `main`. An Environment's
 `checkout.command` replaces the default fetch. Without `gatewayUrl`, or when a
 sandbox cannot reach it, core uploads the base to the sandbox in parts; an
 Environment that names a checkout command needs the gateway. A cache fill's
@@ -1284,11 +1284,21 @@ commit of its published `main`, served from the project's origin, and
 `gatewayUrl` is called with `projectId` alone, since a fill has no session. A
 `gatewayUrl` function must therefore answer without a `sessionId`.
 
-The operations queue carries at most `REMOTE_OPERATION_MAX_BYTES` (24 MiB of
-JSON) in one operation or receipt (ADR 0366). A provider call that would
-queue more is refused with `RemoteOperationTooLargeError`, naming the
-operation's kind and size, and an executor reports a larger result as a
-failed operation in the same words. Send large content in parts.
+The operations queue carries control messages only, at most
+`REMOTE_OPERATION_MAX_BYTES` (1 MiB of JSON) in one operation or receipt
+(ADR 0375). Bulk bytes (a save's pack, a seed pack, uploaded and downloaded
+files, cache archives) move on one-time transfer URLs: give core
+`transfers`, a `TransfersService({ db, url })`, and serve its `receive`
+(PUT) and `send` (GET) at `url({ transferId })`, streaming each request's
+body through, as the Work server does at `/api/transfers/:id` (421 for
+`TransferMisdirectedError`, 404 for `TransferRefusedError`, 413 for
+`TransferTooLargeError`). Pass the same service to remote providers
+(`WorkerNodesService.remoteProvider({ transfers })`). Machines of an
+earlier release cannot take a transfer: upgrade control planes, workers
+and members' runners together. A provider call that would queue more is
+refused with `RemoteOperationTooLargeError`, naming the operation's kind
+and size, and an executor reports a larger result as a failed operation in
+the same words.
 
 Models through the gateway (ADR 0180): a provider whose connection is a model
 key sets `model: { api, baseUrl, headers({ material }) }`
@@ -1410,7 +1420,7 @@ for) and start a new worktree at that commit when the session has none of
 its own. `resolve` returns `{ path, owned }`: `owned` is true only for a
 checkout the host made for that session, and core moves a base only in an
 owned checkout, never in a person's own folder. A session at a ref always
-works in its own session copy, and its DTO reports `workspace: { ref, commit }`.
+stands on its own ref (ADR 0374), and its DTO reports `workspace: { ref, commit }`.
 
 Long-lived API keys and service-account material use service connections, not
 project secrets. A provider's `completeAuthorization` turns the challenge's

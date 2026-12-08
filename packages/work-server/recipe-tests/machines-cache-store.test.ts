@@ -2,16 +2,25 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CacheArchivesService, type CacheStore } from "@catamorphic/core";
+import {
+  CacheArchivesService,
+  type CacheStore,
+  TransfersService,
+} from "@catamorphic/core";
 import { createDatabase, migrateToLatest } from "@catamorphic/db";
+import {
+  openTransfer,
+  sealTransfer,
+  type VolumeTransfer,
+} from "@catamorphic/sandbox";
 import Fastify, { type FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { directoryCacheStore } from "../../registry/src/machines-cache-store/machines-cache-store.js";
 import {
-  cacheArchiveUrl,
-  registerCacheArchiveRoutes,
-} from "../src/workers/cache-archive-routes.js";
+  registerTransferRoutes,
+  transferUrl,
+} from "../src/workers/transfer-routes.js";
 
 /*
  * The `machines-cache-store` recipe (ADR 0360): a cache store in a
@@ -197,13 +206,13 @@ describe.skipIf(!db)(
           }),
       };
       app = Fastify();
-      const service = new CacheArchivesService({
+      const transfers = new TransfersService({
         db,
-        store,
-        transferUrl: ({ transferId }) => cacheArchiveUrl({ base, transferId }),
+        secret: "transfers-test-secret-of-thirty-two-bytes",
+        url: ({ transferId }) => transferUrl({ base, transferId }),
       });
-      archives = service;
-      registerCacheArchiveRoutes(app, service);
+      archives = new CacheArchivesService({ db, store, transfers });
+      registerTransferRoutes(app, transfers);
       base = await app.listen({ host: "127.0.0.1", port: 0 });
     }, 60_000);
 
@@ -222,22 +231,28 @@ describe.skipIf(!db)(
     });
 
     /** A machine's PUT of an archive it reads as it sends. */
-    const put = async (
-      to: { url: string; headers?: Readonly<Record<string, string>> },
-      chunks: number,
-    ) => {
+    const put = async (to: VolumeTransfer, chunks: number) => {
       const hash = createHash("sha256");
       produced = 0;
-      const body = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (produced === chunks) {
-            controller.close();
-            return;
+      // Sealed with the transfer's key, as a machine sends it (ADR 0375).
+      const sealed = sealTransfer({
+        key: to.key,
+        transferId: to.id,
+        direction: "upload",
+        plaintext: (async function* () {
+          while (produced < chunks) {
+            const chunk = Buffer.alloc(MIB, produced % 251);
+            produced += 1;
+            hash.update(chunk);
+            yield chunk;
           }
-          const chunk = Buffer.alloc(MIB, produced % 251);
-          produced += 1;
-          hash.update(chunk);
-          controller.enqueue(chunk);
+        })(),
+      });
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const next = await sealed.next();
+          if (next.done) controller.close();
+          else controller.enqueue(next.value);
         },
       });
       const response = await fetch(to.url, {
@@ -259,16 +274,15 @@ describe.skipIf(!db)(
       });
       if (!offered) throw new Error("not offered");
       expect(offered.to.url).toBe(
-        `${base}/api/cache-archives/${offered.transferId}`,
+        `${base}/api/transfers/${offered.transferId}`,
       );
       const CHUNKS = 48;
       const sent = await put(offered.to, CHUNKS);
-      expect(sent.response.status).toBe(200);
+      // Taken, saying nothing of what it holds: a digest of the plaintext
+      // would let anyone on the way confirm a guess (ADR 0375).
+      expect(sent.response.status).toBe(204);
+      expect(await sent.response.text()).toBe("");
       const digest = sent.digest();
-      expect(await sent.response.json()).toEqual({
-        digest,
-        sizeBytes: CHUNKS * MIB,
-      });
       // The store read its first bytes long before the machine had produced
       // its last: nothing collected the archive on the way, and the slow
       // store held the machine back.
@@ -297,11 +311,20 @@ describe.skipIf(!db)(
       const hash = createHash("sha256");
       let sizeBytes = 0;
       const reader = response.body?.getReader();
-      for (;;) {
-        const next = await reader?.read();
-        if (!next || next.done) break;
-        hash.update(next.value);
-        sizeBytes += next.value.byteLength;
+      for await (const chunk of openTransfer({
+        key: opened.from.key,
+        transferId: opened.from.id,
+        direction: "download",
+        sealed: (async function* () {
+          for (;;) {
+            const next = await reader?.read();
+            if (!next || next.done) return;
+            yield next.value;
+          }
+        })(),
+      })) {
+        hash.update(chunk);
+        sizeBytes += chunk.byteLength;
       }
       const received = { digest: hash.digest("hex"), sizeBytes };
       expect(received).toEqual({ digest, sizeBytes: CHUNKS * MIB });
@@ -324,14 +347,14 @@ describe.skipIf(!db)(
       });
       if (!offered) throw new Error("not offered");
       const wrong = await put(
-        { url: offered.to.url, headers: { authorization: "Bearer nope" } },
+        { ...offered.to, headers: { authorization: "Bearer nope" } },
         1,
       );
       expect(wrong.response.status).toBe(404);
       const none = await fetch(offered.to.url, { method: "PUT", body: "{}" });
       expect([404, 415]).toContain(none.status);
       const first = await put(offered.to, 2);
-      expect(first.response.status).toBe(200);
+      expect(first.response.status).toBe(204);
       const again = await put(offered.to, 2);
       expect(again.response.status).toBe(404);
       // What the machine says it sent is not what passed: nothing is saved.
@@ -414,7 +437,14 @@ describe.skipIf(!db)(
         }
       })().catch(() => true);
       expect(cut).toBe(true);
-      expect(got).toBeLessThanOrEqual(recorded.sizeBytes);
+      // What arrived, sealed: no more than the recorded size, the body's
+      // 33-byte header and each frame's 20 bytes of length and tag (ADR
+      // 0375).
+      expect(got).toBeLessThanOrEqual(
+        33 +
+          recorded.sizeBytes +
+          Math.ceil(recorded.sizeBytes / 65536 + 1) * 20,
+      );
       expect(
         await archives.restored({
           archive: recorded,

@@ -700,8 +700,8 @@ export class CodeHostsService {
         if (!connection) throw new CodeHostNotConnectedError(args.provider);
         const manager = this.deps.projectManager;
         // A local folder pushes its checkout; a server project pushes its
-        // published program from an ephemeral checkout (ADR 0191), so one
-        // with nothing published is refused before anything is created.
+        // published program (ADR 0191) from its origin, so one with nothing
+        // published is refused before anything is created.
         const local = Boolean(
           await manager.localPath({ tenantId: identity.tenantId, projectId }),
         );
@@ -761,11 +761,14 @@ export class CodeHostsService {
           .executeTakeFirst();
         if (!linked.numUpdatedRows)
           throw new ProjectAlreadyLinkedError(projectId);
+        // The origin's `main` is read in a bare repository made for this
+        // push: no files are checked out on a server (ADR 0374).
         const dev = local
           ? await manager.open(identity.tenantId, projectId)
-          : await manager.openEphemeral({
+          : await manager.openOrigin({
               tenantId: identity.tenantId,
               projectId,
+              refs: ["refs/heads/main"],
             });
         try {
           await pushToRemote({

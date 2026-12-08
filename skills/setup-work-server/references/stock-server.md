@@ -13,9 +13,9 @@ For more than one machine, read [Machines: control plane, replicas, and workers]
 One process, zero external services by default: PGlite, bare Git origins,
 and local-process execution under one data directory (`/data` in the image).
 It is **single-tenant only**: local-process execution gives processes the
-host's filesystem and network (ADR 0047). It needs the Git program, 2.32 or
+host's filesystem and network (ADR 0047). It needs the Git program, 2.38 or
 newer, on its machine and stops at startup with a plain reason without it
-(ADR 0356): every repository it keeps is read and written with Git, in packs,
+(ADRs 0356, 0374): every repository it keeps is read and written with Git, in packs,
 so a repository's size is bounded by the disk, not by memory. Attaching a
 repository copies one commit of it, the tip of its default branch, and none
 of its history (ADR 0371): the code host keeps the history. That snapshot is
@@ -56,6 +56,7 @@ Environment variables parsed by `workServerConfigFromEnv` in
 | `DATABASE_URL` | Network Postgres instead of PGlite; then `WORK_SECRET`, `WORK_VAULT_KEY`, `WORK_OPERATOR_SECRET`, and a public URL are required, and the server is a disposable replica (see [replicas](cluster-deployment.md#add-a-control-plane-replica)). |
 | `WORK_SECRET` | Deployment secret for sign-in state. Generated under the data directory when absent (PGlite only). |
 | `WORK_VAULT_KEY`, `WORK_VAULT_PREVIOUS_KEYS` | Credential vault keys (32 bytes, base64); see [secrets and the gateway](secrets-and-gateway.md). |
+| `WORK_ORIGIN_BUCKET` and `WORK_ORIGIN_BUCKET_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_PATH_STYLE` | With `DATABASE_URL`: keep projects' Git objects and packs in this S3-compatible bucket (AWS S3, Cloudflare R2, MinIO; `_PATH_STYLE=on` for MinIO) instead of Postgres. Refs stay in Postgres. Set the same values on every replica; see [origin storage](cluster-deployment.md#origin-storage). A host may pass `hooks.originBytes` instead. |
 | `WORK_GATEWAY_CONFIG` | Connections the gateway brokers (MCP, HTTP APIs, databases, Git hosts, model APIs); see [secrets and the gateway](secrets-and-gateway.md). Guards are host hooks. |
 | `WORK_SANDBOX` and budget variables | `auto` (default), `microsandbox`, `container`, or trusted `local-process`; see the machines reference. |
 | `WORK_IMAGE_BUILDER`, `WORK_SANDBOX_CONTAINERS` | Microsandbox: build project Dockerfiles with `docker` or `podman`; `0` turns off Docker inside sandboxes. See [images, containers, and egress](cluster-deployment.md#images-containers-and-egress). |

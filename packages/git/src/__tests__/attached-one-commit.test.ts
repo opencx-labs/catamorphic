@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { commitFiles } from "../bare-commit.js";
 import { followRemoteBranch, remoteServesCommit } from "../follow.js";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
@@ -25,6 +26,7 @@ import {
 } from "../project-manager.js";
 import type { RemoteBackend } from "../types.js";
 import { type BaseHistory, fetchIntoMirror } from "../workspace-mirror.js";
+import { inSession, saveSession, sessionFile } from "./session-saves.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -75,11 +77,13 @@ function countingStore(): {
         return inner.put(key, data, opts);
       },
       list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
       delete: (key, opts) => {
         if (refused?.(key))
           return Promise.reject(new Error(`The store refused deleting ${key}`));
         return inner.delete(key, opts);
       },
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
       deletePrefix: (prefix) => inner.deletePrefix(prefix),
     },
     puts: () => [...written],
@@ -1159,78 +1163,81 @@ describe.each<Kind>(["filesystem", "object-store"])(
       });
 
       // The agent's work: one commit of its own, and a file not committed.
-      const copy = await manager.openSession(args);
-      await copy.writeFile("src/chat.ts", "export const chat = 1;\n");
-      await git(copy.repoPath, ["add", "-A"]);
-      const tree = await git(copy.repoPath, ["write-tree"]);
-      const own = await git(copy.repoPath, [
-        ...person,
-        "commit-tree",
-        tree,
-        "-p",
+      let own = "";
+      const saved = await saveSession({
+        manager,
+        args,
         base,
-        "-m",
-        "The chat's commit",
-      ]);
-      await copy.writeFile("notes.md", "not committed\n");
-      await copy.dispose();
-      const saved = await manager.checkpointSession({
-        ...args,
         message: "Save the workspace",
         author: AUTHOR,
-        base,
-        work: { head: own, branch: "work/chat" },
+        work: {
+          branch: "work/chat",
+          files: {
+            "src/chat.ts": "export const chat = 1;\n",
+            "notes.md": "not committed\n",
+          },
+          commit: async ({ repoPath, recorded }) => {
+            own = await commitFiles({
+              repoPath,
+              parent: recorded.head,
+              changes: [
+                { path: "src/chat.ts", content: "export const chat = 1;\n" },
+              ],
+              message: "The chat's commit",
+              author: AUTHOR,
+            });
+            return own;
+          },
+        },
       });
 
       // Another replica has nothing on disk: the chat comes back whole.
       const other = fixture.replica();
-      const restored = await other.manager.openSession({
-        ...args,
-        refresh: true,
+      expect(await other.manager.sessionCheckpoint(args)).toBe(saved);
+      expect(
+        await sessionFile({ manager: other.manager, args, path: "notes.md" }),
+      ).toBe("not committed\n");
+      expect(
+        await sessionFile({
+          manager: other.manager,
+          args,
+          path: "src/chat.ts",
+        }),
+      ).toContain("chat = 1");
+      expect((await other.manager.sessionWork({ ...args, base })).head).toBe(
+        own,
+      );
+      // Its history is its own commits, then the snapshot it stands on.
+      await inSession({
+        manager: other.manager,
+        args,
+        run: async ({ git: inChat }) => {
+          expect(
+            await inChat(["rev-list", "--count", own, "--not", base]),
+          ).toBe("1");
+          expect(await inChat(["rev-list", "--count", base])).toBe("1");
+        },
       });
-      try {
-        expect(await restored.resolveRef("HEAD")).toBe(saved);
-        expect(await restored.readFile("notes.md")).toBe("not committed\n");
-        expect(await restored.readFile("src/chat.ts")).toContain("chat = 1");
-        expect((await other.manager.sessionWork({ ...args, base })).head).toBe(
-          own,
-        );
-        // Its history is its own commits, then the snapshot it stands on.
-        expect(
-          await git(restored.repoPath, [
-            "rev-list",
-            "--count",
-            own,
-            "--not",
-            base,
-          ]),
-        ).toBe("1");
-        expect(
-          await git(restored.repoPath, ["rev-list", "--count", base]),
-        ).toBe("1");
-      } finally {
-        await restored.dispose();
-      }
 
       // The code host moves on, twice, and the chat opens a pull request:
       // its commit goes up on top of a base the code host already has. What
       // travels is the chat's commit, not six hundred files.
       await fixture.host.commit("src/theirs.ts", "export const theirs = 1;\n");
       const before = await fixture.host.objects();
-      const opened = await manager.openSession(args);
-      try {
-        expect(
-          await pushOwnBranch({
-            repoPath: opened.repoPath,
-            url: fixture.host.url,
-            ownership: "attached",
-            commit: own,
-            remoteBranch: "work/chat",
-          }),
-        ).toEqual({ outcome: "created", recordOwnership: true });
-      } finally {
-        await opened.dispose();
-      }
+      expect(
+        await inSession({
+          manager,
+          args,
+          run: ({ repoPath }) =>
+            pushOwnBranch({
+              repoPath,
+              url: fixture.host.url,
+              ownership: "attached",
+              commit: own,
+              remoteBranch: "work/chat",
+            }),
+        }),
+      ).toEqual({ outcome: "created", recordOwnership: true });
       expect((await fixture.host.objects()) - before).toBeLessThan(10);
       // On the code host the branch has the repository's whole history.
       expect(
@@ -1267,19 +1274,26 @@ describe.each<Kind>(["filesystem", "object-store"])(
         history: "none",
       });
       expect(moved.status).toBe("moved");
-      const rebased = await manager.openSession(args);
-      try {
-        expect(await rebased.readFile("src/theirs.ts")).toContain("theirs = 1");
-        expect(await rebased.readFile("src/chat.ts")).toContain("chat = 1");
-        expect(await rebased.readFile("notes.md")).toBe("not committed\n");
-        const work = await manager.sessionWork({ ...args, base: next.commit });
-        expect(work.head).toBe(moved.head);
-        expect(
-          await git(rebased.repoPath, ["rev-parse", `${work.head}^`]),
-        ).toBe(next.commit);
-      } finally {
-        await rebased.dispose();
-      }
+      const read = (file: string) => sessionFile({ manager, args, path: file });
+      expect(await read("src/theirs.ts")).toContain("theirs = 1");
+      expect(await read("src/chat.ts")).toContain("chat = 1");
+      expect(await read("notes.md")).toBe("not committed\n");
+      const work = await manager.sessionWork({ ...args, base: next.commit });
+      expect(work.head).toBe(moved.head);
+      expect(work.branch).toBe("work/chat");
+      await inSession({
+        manager,
+        args,
+        run: async ({ git: inChat }) => {
+          expect(await inChat(["rev-parse", `${work.head}^`])).toBe(
+            next.commit,
+          );
+          // The uncommitted file stays uncommitted.
+          expect(
+            await inChat(["ls-tree", "--name-only", work.head]),
+          ).not.toContain("notes.md");
+        },
+      });
 
       // And reset onto a tip later still: its own work is dropped.
       await fixture.host.commit("src/later.ts", "export const later = 1;\n");
@@ -1300,13 +1314,9 @@ describe.each<Kind>(["filesystem", "object-store"])(
           history: "none",
         }),
       ).toEqual({ status: "moved", head: last.commit });
-      const reset = await manager.openSession(args);
-      try {
-        expect(await reset.readFile("src/later.ts")).toContain("later = 1");
-        await expect(reset.readFile("src/chat.ts")).rejects.toThrow();
-      } finally {
-        await reset.dispose();
-      }
+      expect(await read("src/later.ts")).toContain("later = 1");
+      expect(await read("src/chat.ts")).toBeNull();
+      expect(await read("notes.md")).toBeNull();
       // The origin's main never moved by any of this: only following moves it.
       expect(
         await origin(fixture.backend, (repo) =>
@@ -1336,16 +1346,21 @@ describe.each<Kind>(["filesystem", "object-store"])(
         commit: head,
         history: "none",
       });
-      const copy = await fixture.manager.openSession(args);
-      try {
-        expect(await copy.readFile("src/feature.ts")).toBe("feature\n");
-        // One commit of the pull request: its parent, main, is not walked.
-        expect(await git(copy.repoPath, ["rev-list", "--count", head])).toBe(
-          "1",
-        );
-      } finally {
-        await copy.dispose();
-      }
+      expect(
+        await sessionFile({
+          manager: fixture.manager,
+          args,
+          path: "src/feature.ts",
+        }),
+      ).toBe("feature\n");
+      // One commit of the pull request: its parent, main, is not walked.
+      expect(
+        await inSession({
+          manager: fixture.manager,
+          args,
+          run: ({ git: inChat }) => inChat(["rev-list", "--count", head]),
+        }),
+      ).toBe("1");
       // The origin holds the head now (the chat's checkpoint stands on it),
       // as a commit whose history ends there.
       expect(
@@ -1386,17 +1401,25 @@ describe.each<Kind>(["filesystem", "object-store"])(
         commit: main,
         history: "none",
       });
-      const onMain = await other.manager.openSession({
+      const onMain = {
         tenantId: TENANT,
         projectId: PROJECT,
         sessionId: SESSION,
-      });
-      try {
-        expect(await onMain.readFile(".work/project.json")).toBe("{}\n");
-        await expect(onMain.readFile("src/after.ts")).rejects.toThrow();
-      } finally {
-        await onMain.dispose();
-      }
+      };
+      expect(
+        await sessionFile({
+          manager: other.manager,
+          args: onMain,
+          path: ".work/project.json",
+        }),
+      ).toBe("{}\n");
+      expect(
+        await sessionFile({
+          manager: other.manager,
+          args: onMain,
+          path: "src/after.ts",
+        }),
+      ).toBeNull();
     }, 180_000);
 
     it("reads the program by walking to its folder, and no other", async () => {
@@ -1540,21 +1563,21 @@ describe.each<Kind>(["filesystem", "object-store"])(
         commit: started.commit,
         history: "whole",
       });
-      const copy = await fixture.manager.openSession({
-        tenantId: TENANT,
-        projectId: PROJECT,
-        sessionId: OTHER_SESSION,
+      await inSession({
+        manager: fixture.manager,
+        args: {
+          tenantId: TENANT,
+          projectId: PROJECT,
+          sessionId: OTHER_SESSION,
+        },
+        run: async ({ repoPath, git: inChat }) => {
+          expect(await inChat(["rev-list", "--count", started.commit])).toBe(
+            String(commits),
+          );
+          // Its history ends nowhere.
+          expect(await boundaryOf(repoPath)).toEqual([]);
+        },
       });
-      try {
-        expect(
-          await git(copy.repoPath, ["rev-list", "--count", started.commit]),
-        ).toBe(String(commits));
-        await expect(
-          fs.access(path.join(copy.repoPath, ".git", "shallow")),
-        ).rejects.toThrow();
-      } finally {
-        await copy.dispose();
-      }
       // Nothing in the origin was recorded without its parents.
       expect(
         await origin(fixture.backend, async (repo) => ({
@@ -1597,41 +1620,48 @@ describe.each<Kind>(["filesystem", "object-store"])(
         const singly = packs();
         let head = base;
         for (const part of ["one", "two"]) {
-          const copy = await manager.openSession(author);
+          const files: Record<string, string> = {};
           for (let index = 0; index < 300; index++)
-            await copy.writeFile(
-              `${part}/${index % 10}/file-${index}.md`,
-              `${part} ${index}\n`,
-            );
-          await git(copy.repoPath, ["add", "-A"]);
-          head = await git(copy.repoPath, [
-            ...person,
-            "commit-tree",
-            await git(copy.repoPath, ["write-tree"]),
-            "-p",
-            head,
-            "-m",
-            part,
-          ]);
-          await copy.dispose();
-          await manager.checkpointSession({
-            ...author,
+            files[`${part}/${index % 10}/file-${index}.md`] =
+              `${part} ${index}\n`;
+          await saveSession({
+            manager,
+            args: author,
+            base,
             message: "Save the workspace",
             author: AUTHOR,
-            base,
-            work: { head, branch: "work/first" },
+            work: {
+              branch: "work/first",
+              files,
+              commit: async ({ repoPath, recorded }) => {
+                head = await commitFiles({
+                  repoPath,
+                  parent: recorded.head,
+                  changes: Object.entries(files).map(([path, content]) => ({
+                    path,
+                    content,
+                  })),
+                  message: part,
+                  author: AUTHOR,
+                });
+                return head;
+              },
+            },
           });
         }
         expect(packs()).toBe(singly);
-        const pushing = await manager.openSession(author);
-        await pushOwnBranch({
-          repoPath: pushing.repoPath,
-          url: fixture.host.url,
-          ownership: "attached",
-          commit: head,
-          remoteBranch: "work/first",
+        await inSession({
+          manager,
+          args: author,
+          run: ({ repoPath }) =>
+            pushOwnBranch({
+              repoPath,
+              url: fixture.host.url,
+              ownership: "attached",
+              commit: head,
+              remoteBranch: "work/first",
+            }),
         });
-        await pushing.dispose();
 
         // A second chat reviews that pull request: it starts on the head,
         // one commit as far as its copy goes. What the head changes
@@ -1653,14 +1683,13 @@ describe.each<Kind>(["filesystem", "object-store"])(
           commit: head,
           history: "none",
         });
-        const reviewing = await manager.openSession(reviewer);
-        await reviewing.writeFile("review.md", "looks right\n");
-        await reviewing.dispose();
-        const saved = await manager.checkpointSession({
-          ...reviewer,
+        const saved = await saveSession({
+          manager,
+          args: reviewer,
+          base: head,
           message: "Save the review",
           author: AUTHOR,
-          base: head,
+          work: { files: { "review.md": "looks right\n" } },
         });
         // The head kept the history it was stored with, and was not
         // stored a second time without it.
@@ -1671,36 +1700,26 @@ describe.each<Kind>(["filesystem", "object-store"])(
 
         // Another replica, with nothing on disk, opens both chats.
         const other = fixture.replica();
-        const restored = await other.manager.openSession({
-          ...reviewer,
-          refresh: true,
+        expect(await other.manager.sessionCheckpoint(reviewer)).toBe(saved);
+        const read = (file: string) =>
+          sessionFile({ manager: other.manager, args: reviewer, path: file });
+        expect(await read("review.md")).toBe("looks right\n");
+        expect(await read("two/7/file-7.md")).toBe("two 7\n");
+        await inSession({
+          manager: other.manager,
+          args: reviewer,
+          run: ({ git: inChat }) =>
+            inChat(["fsck", "--connectivity-only", "refs/work/checkpoint"]),
         });
-        try {
-          expect(await restored.resolveRef("HEAD")).toBe(saved);
-          expect(await restored.readFile("review.md")).toBe("looks right\n");
-          expect(await restored.readFile("two/7/file-7.md")).toBe("two 7\n");
-          await git(restored.repoPath, ["fsck", "--connectivity-only"]);
-        } finally {
-          await restored.dispose();
-        }
-        const first = await other.manager.openSession({
-          ...author,
-          refresh: true,
-        });
-        try {
-          // The first chat's own commits still reach its base there.
-          expect(
-            await git(first.repoPath, [
-              "rev-list",
-              "--count",
-              head,
-              "--not",
-              base,
-            ]),
-          ).toBe("2");
-        } finally {
-          await first.dispose();
-        }
+        // The first chat's own commits still reach its base there.
+        expect(
+          await inSession({
+            manager: other.manager,
+            args: author,
+            run: ({ git: inChat }) =>
+              inChat(["rev-list", "--count", head, "--not", base]),
+          }),
+        ).toBe("2");
       },
       180_000,
     );
@@ -1768,8 +1787,11 @@ describe("an object-store origin whose save stopped after a mark (ADR 0371)", ()
   it("stores a commit whose mark was all the store held, with its parents, when its author's save brings them", async () => {
     await attach(fixture);
     const author = await authorWithPullRequest(fixture);
-    // A reviewing chat's first save stops once the head's mark is written.
-    fixture.refusePuts((key) => !key.includes("/shallow/"));
+    // A reviewing chat's first save stops once the head's mark is written
+    // (after its record of what it would take for stored).
+    fixture.refusePuts(
+      (key) => !key.includes("/shallow/") && !key.includes("/holding/"),
+    );
     await expect(reviewOn({ fixture, head: author.two })).rejects.toThrow();
     fixture.refusePuts(null);
     expect(

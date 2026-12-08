@@ -17,6 +17,7 @@ import type {
   Identity,
   McpToolKindSpec,
   NativeAgentCheckout,
+  OriginCompactionConfig,
   ProjectEventSourceProvider,
   ProjectLifecycleHooks,
   PushNotificationTransport,
@@ -130,6 +131,12 @@ export interface CatamorphicHostConfig {
   reshapeWaitMinutes?: CatamorphicCoreConfig["reshapeWaitMinutes"];
   /** Environment caches (ADR 0334); see the core option. */
   caches?: CatamorphicCoreConfig["caches"];
+  /**
+   * One-time transfer URLs (ADR 0375): how files, packs and cache archives
+   * stream between this host and remote machines. Serve its `receive` and
+   * `send` at the URL it builds.
+   */
+  transfers?: CatamorphicCoreConfig["transfers"];
   /** Host code run as an Allocation is placed (ADR 0360); see the core option. */
   allocationPlaced?: CatamorphicCoreConfig["allocationPlaced"];
   database: DatabaseConfig;
@@ -184,6 +191,12 @@ export interface CatamorphicHostConfig {
    * runs forever. Per-tenant windows go through `tenantPolicies`.
    */
   retention?: RetentionConfig;
+  /**
+   * How often each project's origin is compacted to what something still
+   * reaches (ADR 0376). The host starts the loop with
+   * `core.originCompaction.start()`.
+   */
+  originCompaction?: OriginCompactionConfig;
   /**
    * Production runtime sandbox tuning: supervisor concurrency and the idle
    * auto-stop window. Defaults match the previous hardcoded values (4
@@ -389,6 +402,7 @@ export class Catamorphic {
         ? { reshapeWaitMinutes: config.reshapeWaitMinutes }
         : {}),
       ...(config.caches ? { caches: config.caches } : {}),
+      ...(config.transfers ? { transfers: config.transfers } : {}),
       ...(config.allocationPlaced
         ? { allocationPlaced: config.allocationPlaced }
         : {}),
@@ -423,6 +437,9 @@ export class Catamorphic {
       ...(config.retention === undefined
         ? {}
         : { retention: config.retention }),
+      ...(config.originCompaction === undefined
+        ? {}
+        : { originCompaction: config.originCompaction }),
       ...(config.deploymentRuntime === undefined
         ? {}
         : { deploymentRuntime: config.deploymentRuntime }),

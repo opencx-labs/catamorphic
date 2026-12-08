@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import {
@@ -7,9 +6,9 @@ import {
   PROJECT_MANIFEST_PATH,
 } from "@catamorphic/workflow/project-layout";
 import { followRemoteBranch, remoteDefaultBranch } from "./follow.js";
-import { FsBackend } from "./fs-backend.js";
+import { FsOriginRepo } from "./fs-remote-backend.js";
 import { closeObjectReaders } from "./git-objects.js";
-import { fetchRemote, push } from "./git-sync.js";
+import { push } from "./git-sync.js";
 import {
   discoverLocalFolder,
   initManagedRepository,
@@ -25,9 +24,13 @@ import {
   publishFilesToOrigin,
 } from "./origin-draft.js";
 import { GitObjectCache, isPublishedCommit } from "./origin-objects.js";
-import { assertObjectId, revisionThenPaths } from "./ref-names.js";
+import { RefMovedError } from "./ref-moved-error.js";
+import { assertObjectId, assertValidRefName, isObjectId } from "./ref-names.js";
+import { makeScratch } from "./scratch.js";
+import { replayCommits } from "./session-base-move.js";
 import {
-  currentSessionWork,
+  checkpointWork,
+  parseCheckpointMessage,
   type SessionWork,
   sessionBranchName,
   writeCheckpoint,
@@ -35,6 +38,7 @@ import {
 import type {
   DraftSupport,
   GitCredentials,
+  OriginRepo,
   ProjectPathResolver,
   ProjectRepo,
   RemoteBackend,
@@ -43,10 +47,9 @@ import type {
 import {
   type BaseHistory,
   type BaseMoveOutcome,
-  copyFromMirror,
-  moveCheckoutBase,
+  borrowFromMirror,
+  emptyMirrorIf,
   prepareMirror,
-  rebaseInProgress,
 } from "./workspace-mirror.js";
 
 /**
@@ -63,22 +66,13 @@ dist/
 
 const tracer = getTracer("@catamorphic/git");
 
-/** Stands in a copy while it is seeded; a copy still holding it is unfinished. */
-const SEEDING_MARKER = ".git/work-seeding";
-
 /**
  * Whether a copy borrows objects from a folder that is gone (an origin's
  * cache that was emptied, a temporary one a restart removed). Such a copy
  * cannot be read; its origin still holds everything it published.
  */
-async function borrowsFromMissing(
-  repoPath: string,
-  layout: "checkout" | "bare" = "checkout",
-): Promise<boolean> {
-  const objects =
-    layout === "bare"
-      ? path.join(repoPath, "objects")
-      : path.join(repoPath, ".git", "objects");
+async function borrowsFromMissing(repoPath: string): Promise<boolean> {
+  const objects = path.join(repoPath, "objects");
   const listed = await fs
     .readFile(path.join(objects, "info", "alternates"), "utf8")
     .catch(() => "");
@@ -105,32 +99,60 @@ const SYSTEM_AUTHOR = {
   email: "system@work.software",
 };
 
+/** Where a chat's repository keeps the chat's checkpoint (ADR 0374). */
+export const SESSION_CHECKPOINT_REF = "refs/work/checkpoint";
+const CHECKPOINT_REF = SESSION_CHECKPOINT_REF;
+/** Where a chat's repository keeps the base it is given. */
+const BASE_REF = "refs/work/base";
+
 /**
- * Materialize the checkpoint as Git objects describe it. Managed copies
- * may have been initialized with symlinks or executable bits disabled.
+ * A chat's ref moved between reading it and publishing on it: another
+ * save, move or rollback of the chat came first. Nothing was published;
+ * what was built is on the ref as it was, and may be built again.
  */
-async function resetSessionCheckout(repoPath: string, commit: string) {
-  assertObjectId(commit);
-  await nativeGit(
-    repoPath,
-    [
-      "-c",
-      "core.symlinks=true",
-      "-c",
-      "core.filemode=true",
-      "-c",
-      "core.autocrlf=false",
-      "reset",
-      "--hard",
-      ...revisionThenPaths(commit),
-    ],
-    undefined,
-    { timeoutMs: CHECKOUT_TIMEOUT_MS },
-  );
+export class CheckpointMovedError extends Error {
+  constructor() {
+    super("The workspace checkpoint changed before it could be published.");
+    this.name = "CheckpointMovedError";
+  }
 }
 
-/** How long writing a large repository's files into a copy may take. */
-const CHECKOUT_TIMEOUT_MS = 30 * 60_000;
+/** What an operation on a chat with no checkpoint yet is told. */
+const NO_CHECKPOINT =
+  "This chat's workspace has no checkpoint yet: it gets one when its workspace is given a base.";
+
+/**
+ * A repository made for one operation on the server (ADR 0374): bare, in
+ * the temporary folder, borrowing what it reads. It is read at commits;
+ * it has no working tree to read.
+ */
+export type BareRepository = Pick<
+  ProjectRepo,
+  | "projectId"
+  | "repoPath"
+  | "resolveRef"
+  | "listFilesAtRef"
+  | "listBlobsAtRef"
+  | "readBlobAtRef"
+  | "readAllFilesAtRef"
+  | "readFilesAtRef"
+  | "dispose"
+>;
+
+/** A chat's state, read for one operation; see {@link ProjectManager.openSessionRepository}. */
+export interface SessionRepository {
+  /** The bare repository, on this machine. */
+  readonly repoPath: string;
+  /** The chat's last checkpoint, or null before its first. */
+  readonly checkpoint: string | null;
+  /** One file's bytes at the checkpoint, or null when it holds none there. */
+  readFile(
+    filePath: string,
+    options?: { maxBytes?: number },
+  ): Promise<Uint8Array | null>;
+  /** Remove it. Safe to call again. */
+  dispose(): Promise<void>;
+}
 
 /** A commit that the project's published `main` does not reach. */
 export class CommitNotPublishedError extends Error {
@@ -156,8 +178,6 @@ export class ProjectManager {
   private draftCheck: Promise<DraftSupport> | undefined;
   /** First-time copy preparations in flight, by tenant, project, and copy. */
   private readonly preparing = new Map<string, Promise<void>>();
-  /** Copies whose base this process is moving right now. */
-  private readonly moving = new Set<string>();
 
   constructor(
     private readonly storage: StorageBackend,
@@ -295,17 +315,16 @@ export class ProjectManager {
   }
 
   /**
-   * Open (creating if needed) this machine's working copy `copyId` of a
-   * project, seeded from the origin's `main` when it is new: a session's
-   * copy, or a member's copy on a host without an origin.
+   * Open (creating if needed) this machine's working copy of a project for
+   * one member, on a host without an origin: the only place its program
+   * lives, so a new copy starts empty.
    */
   private async openCopy(
     tenantId: string,
     projectId: string,
     externalUserId: string,
   ): Promise<ProjectRepo> {
-    // Two first opens of one copy in this process share one preparation,
-    // so neither reads objects the other has not finished writing.
+    // Two first opens of one copy in this process share one preparation.
     const key = JSON.stringify([tenantId, projectId, externalUserId]);
     let pending = this.preparing.get(key);
     if (!pending) {
@@ -320,12 +339,7 @@ export class ProjectManager {
     return this.open(tenantId, projectId, externalUserId);
   }
 
-  /**
-   * Create a copy seeded from the origin's `main` unless a complete one
-   * exists. A marker stands in the copy while it is seeded: a seeding that
-   * failed, or a process that stopped part way, leaves a copy the next open
-   * starts over instead of treating as ready.
-   */
+  /** Create a member's copy unless a whole one exists. */
   private async prepareCopy(args: {
     tenantId: string;
     projectId: string;
@@ -333,92 +347,107 @@ export class ProjectManager {
   }): Promise<void> {
     const { tenantId, projectId, externalUserId } = args;
     if (await this.storage.exists(tenantId, projectId, externalUserId)) {
+      // Only a copy Work made and can make again: never a person's folder.
+      if (await this.localPath({ tenantId, projectId })) return;
       const { repoPath, release } = await this.storage.acquireProject(
         tenantId,
         projectId,
         externalUserId,
       );
       await release();
-      const unfinished = await fs
-        .access(path.join(repoPath, SEEDING_MARKER))
-        .then(
-          () => true,
-          () => false,
-        );
-      if (!unfinished) {
-        // Only a copy Work made and can make again: never a person's folder.
-        if (await this.localPath({ tenantId, projectId })) return;
-        // A folder that holds no repository (its creation or its removal
-        // stopped half way) is no copy: Git there would otherwise have
-        // nothing of its own to act on.
-        const whole = await fs.access(path.join(repoPath, ".git", "HEAD")).then(
-          () => true,
-          () => false,
-        );
-        if (whole && !(await borrowsFromMissing(repoPath))) return;
-      }
+      // A folder that holds no repository (its creation or its removal
+      // stopped half way) is no copy: Git there would otherwise have
+      // nothing of its own to act on.
+      const whole = await fs.access(path.join(repoPath, ".git", "HEAD")).then(
+        () => true,
+        () => false,
+      );
+      if (whole) return;
       await this.storage.deleteCopy(tenantId, projectId, externalUserId);
       // Storage that would not remove it holds it for someone: leave it.
       if (await this.storage.exists(tenantId, projectId, externalUserId))
         return;
     }
-    const repoPath = await this.storage.initProject(tenantId, projectId, {
-      externalUserId,
-    });
-    if (!this.remote) return;
-    const marker = path.join(repoPath, SEEDING_MARKER);
-    await fs.writeFile(marker, "");
-    const { release } = await this.storage.acquireProject(
-      tenantId,
-      projectId,
-      externalUserId,
-    );
-    const repo = new NativeProjectRepo(projectId, repoPath, release, {
-      managed: true,
-    });
-    try {
-      await seedFromOrigin({
-        remote: this.remote,
-        tenantId,
-        projectId,
-        dev: repo,
-      });
-      await fs.rm(marker, { force: true });
-    } catch (error) {
-      await repo.dispose();
-      await this.storage
-        .deleteCopy(tenantId, projectId, externalUserId)
-        .catch(() => {});
-      throw error;
-    }
-    await repo.dispose();
+    await this.storage.initProject(tenantId, projectId, { externalUserId });
   }
 
-  /** An isolated origin snapshot, removed on disposal even with host-mapped projects. */
-  async openEphemeral(args: {
+  /**
+   * A bare repository made for the caller that reads the project's origin
+   * (ADR 0374): each of `refs` the origin holds is a ref of its own by the
+   * same name, and its objects are borrowed where the origin keeps them on
+   * this machine. It holds no working tree and is removed on disposal. A
+   * server reads a project's files at a commit through it, writes new
+   * commits into it as objects, and publishes them with `push`.
+   */
+  async openOrigin(args: {
     tenantId: string;
     projectId: string;
-  }): Promise<ProjectRepo> {
-    if (!this.remote)
-      throw new Error("An ephemeral checkout requires durable project storage");
-    const directory = await fs.mkdtemp(
-      path.join(tmpdir(), "catamorphic-checkout-"),
-    );
-    const cleanup = async () => {
-      // Only this checkout reads the folder: its reader goes with it.
+    refs: readonly string[];
+  }): Promise<BareRepository> {
+    const remote = this.remote;
+    if (!remote)
+      throw new Error(
+        "Reading a project's origin requires durable project storage",
+      );
+    for (const ref of args.refs) assertValidRefName(ref);
+    const { repo } = await this.openBare({
+      projectId: args.projectId,
+      prefix: "origin",
+      within: (fn) => remote.withOrigin(args.tenantId, args.projectId, fn),
+      refs: args.refs.map((ref) => ({ origin: ref, own: ref })),
+    });
+    return repo;
+  }
+
+  /**
+   * A bare repository in the temporary folder that borrows `refs` of the
+   * origin `within` opens, each kept under its `own` name. Its format is
+   * the format of the first commit found, or of the origin's `main`.
+   */
+  private async openBare(args: {
+    projectId: string;
+    prefix: string;
+    within: <T>(fn: (origin: OriginRepo) => Promise<T>) => Promise<T>;
+    refs: ReadonlyArray<{ origin: string; own: string }>;
+  }): Promise<{
+    repo: NativeProjectRepo;
+    found: ReadonlyMap<string, string>;
+  }> {
+    const directory = await makeScratch(args.prefix);
+    const dispose = async () => {
+      // Only this repository reads the folder: its reader goes with it.
       closeObjectReaders(directory);
       await fs.rm(directory, { recursive: true, force: true });
     };
     try {
-      const storage = new FsBackend(directory);
-      const repoPath = await storage.initProject(args.tenantId, args.projectId);
-      const repo = new NativeProjectRepo(args.projectId, repoPath, cleanup, {
-        managed: true,
+      const found = new Map<string, string>();
+      await args.within(async (origin) => {
+        for (const ref of args.refs) {
+          const sha = await origin.resolveRef(ref.origin);
+          if (sha) found.set(ref.own, sha);
+        }
+        const any =
+          [...found.values()][0] ??
+          (await origin.resolveRef("refs/heads/main")) ??
+          undefined;
+        await initManagedRepository({
+          path: directory,
+          bare: true,
+          objectFormat: any?.length === 64 ? "sha256" : "sha1",
+        });
+        for (const sha of new Set(found.values()))
+          await origin.send({ repoPath: directory, commit: sha, borrow: true });
       });
-      await seedFromOrigin({ remote: this.remote, ...args, dev: repo });
-      return repo;
+      for (const [ref, sha] of found)
+        await nativeGit(directory, ["update-ref", ref, sha]);
+      return {
+        repo: new NativeProjectRepo(args.projectId, directory, dispose, {
+          managed: true,
+        }),
+        found,
+      };
     } catch (error) {
-      await cleanup();
+      await dispose();
       throw error;
     }
   }
@@ -427,7 +456,7 @@ export class ProjectManager {
    * A repository made for the caller that reads one commit of the project's
    * published `main` and holds no files (ADR 0366): bare, in the temp
    * folder, borrowing the origin's objects where they are on this machine,
-   * as a session's copy and the project's mirror do, and removed on
+   * as a chat's repository and the project's mirror do, and removed on
    * disposal. A commit is served or packed from it without a working tree
    * ever being checked out. The commit must be published
    * ({@link isPublishedCommit}): the origin also holds other chats'
@@ -443,7 +472,7 @@ export class ProjectManager {
     if (!remote)
       throw new Error("A published commit requires durable project storage");
     assertObjectId(args.commit);
-    const directory = await fs.mkdtemp(path.join(tmpdir(), "work-published-"));
+    const directory = await makeScratch("published");
     const dispose = () => fs.rm(directory, { recursive: true, force: true });
     try {
       await initManagedRepository({
@@ -474,54 +503,146 @@ export class ProjectManager {
     }
   }
 
-  /** A recoverable session checkout; its branch never publishes project policy. */
-  async openSession(args: {
-    tenantId: string;
-    projectId: string;
-    sessionId: string;
-    refresh?: boolean;
-  }): Promise<ProjectRepo> {
-    const userId = `session-${args.sessionId}`;
-    const existed = await this.storage.exists(
-      args.tenantId,
-      args.projectId,
-      userId,
-    );
-    const repo = await this.openCopy(args.tenantId, args.projectId, userId);
+  /**
+   * Where a chat's state is kept (ADR 0374): its ref in the project's
+   * origin, `refs/heads/sessions/<id>`, or on a host without an origin its
+   * ref in the project's own repository, under Work's own namespace there
+   * so a person's folder lists no branch of it.
+   */
+  private sessionRef(sessionId: string): string {
+    const ref = this.remote
+      ? `refs/heads/sessions/${sessionId}`
+      : `refs/work/sessions/${sessionId}`;
+    assertValidRefName(ref);
+    return ref;
+  }
+
+  /** Run `fn` with the repository that keeps a chat's ref, and the ref. */
+  private async withSessionOrigin<T>(
+    args: { tenantId: string; projectId: string; sessionId: string },
+    fn: (origin: OriginRepo, ref: string) => Promise<T>,
+  ): Promise<T> {
+    const ref = this.sessionRef(args.sessionId);
+    if (this.remote)
+      return this.remote.withOrigin(args.tenantId, args.projectId, (origin) =>
+        fn(origin, ref),
+      );
+    const own = await this.open(args.tenantId, args.projectId);
     try {
-      // Whoever is about to change the copy first finds it whole: a base
-      // move that stopped part way is put back on its checkpoint.
-      if (args.refresh) await this.settleInterruptedMove(repo);
-      if (this.remote && (!existed || args.refresh)) {
-        const fetched = await fetchRemote({
-          dev: repo,
-          remote: this.remote,
-          tenantId: args.tenantId,
-          projectId: args.projectId,
-          remoteBranch: `sessions/${args.sessionId}`,
-          borrow: true,
-        });
-        if (fetched.sha && fetched.sha !== (await repo.resolveRef("HEAD"))) {
-          if ((await repo.status()).dirty)
-            throw new Error(
-              "Session has uncheckpointed work on this machine. Recover it before moving the session.",
-            );
-          await resetSessionCheckout(repo.repoPath, fetched.sha);
-        }
-      }
-      return repo;
-    } catch (error) {
-      await repo.dispose();
-      throw error;
+      const gitdir = path.resolve(
+        own.repoPath,
+        (
+          await nativeGit(own.repoPath, ["rev-parse", "--git-common-dir"])
+        ).trim(),
+      );
+      return await fn(new FsOriginRepo(gitdir), ref);
+    } finally {
+      await own.dispose();
     }
   }
 
   /**
-   * Checkpoint a session's copy (ADR 0344): one commit on the session's
-   * ref whose tree is the copy's working tree and whose second parent is
-   * the agent's HEAD, written when files changed or the agent's branch,
-   * HEAD or pushed branch moved. The agent's commits must already be in
-   * the copy. Returns the session's checkpoint, new or not.
+   * A chat's state, read for one operation (ADR 0374): a bare repository
+   * made for the caller in the temporary folder that borrows the objects
+   * of the chat's ref, which it keeps as `refs/work/checkpoint`. It holds
+   * no working tree and is removed on disposal. Nothing about a chat is
+   * kept on this machine between operations: its ref is its state.
+   */
+  async openSessionRepository(args: {
+    tenantId: string;
+    projectId: string;
+    sessionId: string;
+  }): Promise<SessionRepository> {
+    const { repo, found } = await this.openBare({
+      projectId: args.projectId,
+      prefix: "session",
+      within: (fn) => this.withSessionOrigin(args, (origin) => fn(origin)),
+      refs: [{ origin: this.sessionRef(args.sessionId), own: CHECKPOINT_REF }],
+    });
+    const checkpoint = found.get(CHECKPOINT_REF) ?? null;
+    return {
+      repoPath: repo.repoPath,
+      checkpoint,
+      readFile: (filePath, options) =>
+        checkpoint
+          ? repo.readBlobAtRef(checkpoint, filePath, options)
+          : Promise.resolve(null),
+      dispose: () => repo.dispose(),
+    };
+  }
+
+  /** A chat's last checkpoint (ADR 0344), or null before its first. */
+  async sessionCheckpoint(args: {
+    tenantId: string;
+    projectId: string;
+    sessionId: string;
+  }): Promise<string | null> {
+    return this.withSessionOrigin(args, (origin, ref) =>
+      origin.resolveRef(ref),
+    );
+  }
+
+  /**
+   * What a checkpoint of a chat records (ADR 0344), read from the objects
+   * of the chat's origin, or null for a commit that is not a checkpoint.
+   */
+  async readCheckpoint(args: {
+    tenantId: string;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+  }): Promise<SessionWork | null> {
+    if (!isObjectId(args.commit)) return null;
+    return this.withSessionOrigin(args, async (origin) => {
+      const object = await origin
+        .readObject(args.commit, { maxBytes: 1024 * 1024 })
+        .catch(() => null);
+      if (object?.type !== "commit") return null;
+      const text = new TextDecoder().decode(object.data);
+      const split = text.indexOf("\n\n");
+      return split < 0 ? null : parseCheckpointMessage(text.slice(split + 2));
+    });
+  }
+
+  /**
+   * Publish a checkpoint written in `repoPath` as the chat's ref (ADRs
+   * 0344, 0374): the origin takes what it lacks, then the ref moves by
+   * compare-and-swap from `expected`, the checkpoint the new one was made
+   * on (null: the chat had none). A chat saved meanwhile from elsewhere
+   * is never overwritten.
+   */
+  private async publishCheckpoint(args: {
+    tenantId: string;
+    projectId: string;
+    sessionId: string;
+    repoPath: string;
+    head: string;
+    expected: string | null;
+  }): Promise<void> {
+    await this.withSessionOrigin(args, async (origin, ref) => {
+      if (args.head === args.expected) {
+        if ((await origin.resolveRef(ref)) !== args.expected)
+          throw new CheckpointMovedError();
+        return;
+      }
+      await origin.receive({ repoPath: args.repoPath, commit: args.head, ref });
+      await origin
+        .updateRef({ ref, sha: args.head, expected: args.expected })
+        .catch((error: unknown) => {
+          throw error instanceof RefMovedError
+            ? new CheckpointMovedError()
+            : error;
+        });
+    });
+  }
+
+  /**
+   * Checkpoint a chat's work (ADR 0344): one commit on the chat's ref whose
+   * tree is the workspace as `snapshot` built it from a save, and whose
+   * second parent is the agent's HEAD, written when files changed or the
+   * agent's branch, HEAD or pushed branch moved. Built in a bare
+   * repository that borrows the chat's objects (ADR 0374), never in a
+   * working tree. Returns the chat's checkpoint, new or not.
    */
   async checkpointSession(args: {
     tenantId: string;
@@ -535,7 +656,11 @@ export class ProjectManager {
     work?: { head: string; branch: string };
     /** The branch this chat just pushed for a pull request (ADR 0345). */
     pushed?: { branch: string; commit: string };
-    /** Build the sandbox's validated tree while its copy is open. */
+    /**
+     * Build the sandbox's validated tree in the repository at `repoPath`,
+     * which reads the chat's objects. `containLinks` is always false: a
+     * checkpoint's tree is never written into a folder on this machine.
+     */
     snapshot?: (input: {
       repoPath: string;
       recorded: SessionWork & { checkpoint: string };
@@ -544,142 +669,64 @@ export class ProjectManager {
     /** Check the workspace claim just before publishing. */
     held?: () => void | Promise<void>;
   }): Promise<string> {
-    const repo = await this.openSession({ ...args, refresh: true });
+    const session = await this.openSessionRepository(args);
     try {
-      const sha = await this.checkpointCopy({
-        ...args,
-        repo,
-        publish: async (head, previous) => {
-          await args.held?.();
-          await this.publishSession({
-            ...args,
-            repo,
-            head,
-            force: false,
-            ...(args.snapshot ? { expected: previous } : {}),
-          });
-        },
+      const checkpoint = session.checkpoint;
+      if (!checkpoint) throw new Error(NO_CHECKPOINT);
+      const { repoPath } = session;
+      const recorded = await checkpointWork({
+        repoPath,
+        checkpoint,
+        sessionId: args.sessionId,
+        base: args.base,
       });
-      return sha;
+      const snapshot = await args.snapshot?.({
+        repoPath,
+        recorded,
+        containLinks: false,
+      });
+      const saved = snapshot?.work ?? args.work;
+      const pushed = args.pushed ?? recorded.pushed;
+      const work: SessionWork = {
+        head: saved?.head ?? recorded.head,
+        branch: saved?.branch ?? recorded.branch,
+        ...(pushed ? { pushed } : {}),
+      };
+      const previousTree = (
+        await nativeGit(repoPath, ["rev-parse", `${checkpoint}^{tree}`])
+      ).trim();
+      const moved =
+        work.head !== recorded.head ||
+        work.branch !== recorded.branch ||
+        work.pushed?.branch !== recorded.pushed?.branch ||
+        work.pushed?.commit !== recorded.pushed?.commit;
+      const tree = snapshot?.tree ?? previousTree;
+      const head =
+        !moved && tree === previousTree
+          ? checkpoint
+          : await writeCheckpoint({
+              repoPath,
+              tree,
+              previous: checkpoint,
+              message: args.message,
+              author: args.author,
+              work,
+            });
+      await args.held?.();
+      await this.publishCheckpoint({
+        ...args,
+        repoPath,
+        head,
+        expected: checkpoint,
+      });
+      return head;
     } finally {
-      await repo.dispose();
+      await session.dispose();
     }
   }
 
   /**
-   * Put a copy back on its last checkpoint when a base move left it part
-   * way: a rebase still in progress, or HEAD off the session's branch (the
-   * process stopped mid-move, or the move's undo failed). Everything the
-   * copy held was checkpointed before the move began, so nothing is lost;
-   * left as it is, the half-moved files would be saved as the chat's work.
-   */
-  private async settleInterruptedMove(repo: ProjectRepo): Promise<void> {
-    if (!(repo instanceof NativeProjectRepo) || !repo.managed) return;
-    if (this.moving.has(repo.repoPath))
-      throw new Error(
-        "This workspace's base is being moved. Try again when that has finished.",
-      );
-    const gitdir = path.join(repo.repoPath, ".git");
-    const head = (
-      await fs.readFile(path.join(gitdir, "HEAD"), "utf8").catch(() => "")
-    ).trim();
-    if (
-      head === "ref: refs/heads/main" &&
-      !(await rebaseInProgress(repo.repoPath))
-    )
-      return;
-    const checkpoint = (
-      await nativeGit(repo.repoPath, [
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        "refs/heads/main^{commit}",
-      ]).catch(() => "")
-    ).trim();
-    // A copy with no checkpoint yet has nothing a move could have left.
-    if (!checkpoint) return;
-    await nativeGit(repo.repoPath, ["rebase", "--abort"]).catch(() => "");
-    for (const state of ["rebase-merge", "rebase-apply"])
-      await fs.rm(path.join(gitdir, state), { recursive: true, force: true });
-    await nativeGit(repo.repoPath, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-    await resetSessionCheckout(repo.repoPath, checkpoint);
-    await repo.resetWorkingTree();
-  }
-
-  private async checkpointCopy(args: {
-    repo: ProjectRepo;
-    sessionId: string;
-    message: string;
-    author: { name: string; email: string };
-    base: string;
-    work?: { head: string; branch: string };
-    pushed?: { branch: string; commit: string };
-    snapshot?: Parameters<ProjectManager["checkpointSession"]>[0]["snapshot"];
-    publish?: (head: string, previous: string) => Promise<void>;
-  }): Promise<string> {
-    const { repo } = args;
-    // Never a tree a base move left part way.
-    await this.settleInterruptedMove(repo);
-    const recorded = await currentSessionWork({
-      repoPath: repo.repoPath,
-      sessionId: args.sessionId,
-      base: args.base,
-    });
-    const snapshot = await args.snapshot?.({
-      repoPath: repo.repoPath,
-      recorded,
-      containLinks: repo instanceof NativeProjectRepo && !repo.managed,
-    });
-    const saved = snapshot?.work ?? args.work;
-    const pushed = args.pushed ?? recorded.pushed;
-    const work: SessionWork = {
-      head: saved?.head ?? recorded.head,
-      branch: saved?.branch ?? recorded.branch,
-      ...(pushed ? { pushed } : {}),
-    };
-    const previousTree = (
-      await nativeGit(repo.repoPath, [
-        "rev-parse",
-        `${recorded.checkpoint}^{tree}`,
-      ])
-    ).trim();
-    const dirty = !snapshot && (await repo.status()).dirty;
-    const moved =
-      work.head !== recorded.head ||
-      work.branch !== recorded.branch ||
-      work.pushed?.branch !== recorded.pushed?.branch ||
-      work.pushed?.commit !== recorded.pushed?.commit;
-
-    if (
-      !dirty &&
-      !moved &&
-      (!snapshot?.tree || snapshot.tree === previousTree)
-    ) {
-      await args.publish?.(recorded.checkpoint, recorded.checkpoint);
-      return recorded.checkpoint;
-    }
-
-    const tree =
-      snapshot?.tree ??
-      (dirty ? await repo.commit(args.message, args.author) : previousTree);
-    const sha = await writeCheckpoint({
-      repoPath: repo.repoPath,
-      tree,
-      previous: recorded.checkpoint,
-      message: args.message,
-      author: args.author,
-      work,
-    });
-    // Until the origin has accepted the checkpoint, leave the working copy
-    // at its previous state so another replica can repeat the same save.
-    await args.publish?.(sha, recorded.checkpoint);
-    if (snapshot) await resetSessionCheckout(repo.repoPath, sha);
-    else await repo.moveBranch("main", sha);
-    return sha;
-  }
-
-  /**
-   * Where a session's work stands (ADR 0344): its checkpoint, its agent's
+   * Where a chat's work stands (ADR 0344): its checkpoint, its agent's
    * branch and HEAD, and the branch it last pushed.
    */
   async sessionWork(args: {
@@ -688,15 +735,17 @@ export class ProjectManager {
     sessionId: string;
     base: string;
   }): Promise<SessionWork & { checkpoint: string }> {
-    const repo = await this.openSession(args);
+    const session = await this.openSessionRepository(args);
     try {
-      return await currentSessionWork({
-        repoPath: repo.repoPath,
+      if (!session.checkpoint) throw new Error(NO_CHECKPOINT);
+      return await checkpointWork({
+        repoPath: session.repoPath,
+        checkpoint: session.checkpoint,
         sessionId: args.sessionId,
         base: args.base,
       });
     } finally {
-      await repo.dispose();
+      await session.dispose();
     }
   }
 
@@ -725,8 +774,10 @@ export class ProjectManager {
     // A person's own folder never lends its objects.
     if (!mirrorPath || !remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
-    if (await borrowsFromMissing(mirrorPath, "bare"))
-      await fs.rm(mirrorPath, { recursive: true, force: true });
+    await emptyMirrorIf({
+      mirrorPath,
+      gone: () => borrowsFromMissing(mirrorPath),
+    });
     await prepareMirror(mirrorPath);
     await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
       const main = await origin.resolveRef("refs/heads/main");
@@ -740,6 +791,52 @@ export class ProjectManager {
         "refs/work/origin/main",
         main,
       ]);
+    });
+  }
+
+  /**
+   * Keep `commit`, which the repository at `from` on this machine holds (the
+   * project mirror), in the project's origin as `ref` (ADR 0376): what the
+   * origin lacks of it is copied there, and the ref makes everything it
+   * reaches a root of every compaction. A mirror pin reads through the
+   * origin whatever the origin already held when it was fetched (Git
+   * stores no object it can already read, and counts what the mirror's own
+   * refs reach as held), so only a ref in the origin keeps it whole. A
+   * person's own folder is never written to.
+   */
+  async keepInOrigin(args: {
+    tenantId: string;
+    projectId: string;
+    from: string;
+    commit: string;
+    ref: string;
+  }): Promise<void> {
+    const remote = this.remote;
+    if (!remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      if ((await origin.resolveRef(args.ref)) === args.commit) return;
+      await origin.receive({
+        repoPath: args.from,
+        commit: args.commit,
+        ref: args.ref,
+      });
+      await origin.updateRef({ ref: args.ref, sha: args.commit });
+    });
+  }
+
+  /** Remove the refs {@link keepInOrigin} made under `prefix`. */
+  async dropFromOrigin(args: {
+    tenantId: string;
+    projectId: string;
+    prefix: string;
+  }): Promise<void> {
+    const remote = this.remote;
+    if (!remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+      for (const { ref } of await origin.listRefs(args.prefix))
+        await origin.deleteRef({ ref });
     });
   }
 
@@ -772,101 +869,106 @@ export class ProjectManager {
   }
 
   /**
-   * Make sure a session's copy holds its base commit: from the project
-   * mirror where `pin` names it there, else from the project's own `main`.
+   * Make a chat's base readable in its bare repository `repoPath` as
+   * `refs/work/base` (ADR 0374): a commit pinned in the project mirror
+   * (`pin`), borrowed from there, else one of the project's own `main`,
+   * borrowed from its origin. With `history: "none"` the base arrives as
+   * a snapshot (ADR 0371) unless the chat's own history already holds it.
+   * The base must be in the history brought for it, not merely readable:
+   * what is borrowed holds other chats' checkpoints and members' drafts
+   * too (ADR 0356).
    */
   private async bringBase(args: {
     tenantId: string;
     projectId: string;
-    repo: ProjectRepo;
+    sessionId: string;
+    session: SessionRepository;
     pin?: string;
     commit: string;
     history: BaseHistory;
   }): Promise<void> {
-    const { repo } = args;
-    const managed = repo instanceof NativeProjectRepo && repo.managed;
+    assertObjectId(args.commit);
+    const { repoPath } = args.session;
+    const git = (gitArgs: readonly string[]) => nativeGit(repoPath, gitArgs);
+    const missing = () =>
+      new Error(
+        `The workspace's base ${args.commit.slice(0, 12)} is not in the project's history on this host`,
+      );
     if (args.pin) {
       const mirrorPath = this.mirrorPath(args);
       if (!mirrorPath) throw new Error("This host keeps no project mirror");
-      await copyFromMirror({
-        mirrorPath,
-        pin: args.pin,
-        repoPath: repo.repoPath,
-        into: "refs/work/base",
-        history: args.history,
-      });
-    } else if (this.remote && managed) {
-      // The project's own published commit: `main` as it is, or a commit
-      // it stood on (ADR 0371). The origin also holds other chats'
-      // checkpoints and members' drafts, and none of those is a base.
-      const objects = this.objects;
-      await this.remote.withOrigin(
-        args.tenantId,
-        args.projectId,
-        async (origin) => {
-          if (
-            !(await isPublishedCommit({
-              origin,
-              commit: args.commit,
-              cache: objects,
-            }))
-          )
-            throw new Error(
-              `The workspace's base ${args.commit.slice(0, 12)} is not in the project's history on this host`,
-            );
-          await origin.send({
-            repoPath: repo.repoPath,
-            commit: args.commit,
-            borrow: true,
-          });
+      // A commit the chat's own history holds (a chat moving onto a
+      // commit it made) is named as it is: its history stays whole.
+      const pinned = (
+        await nativeGit(mirrorPath, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "--end-of-options",
+          `${args.pin}^{commit}`,
+        ]).catch(() => "")
+      ).trim();
+      const own =
+        isObjectId(pinned) &&
+        args.session.checkpoint !== null &&
+        (await git([
+          "merge-base",
+          "--is-ancestor",
+          pinned,
+          CHECKPOINT_REF,
+        ]).then(
+          () => true,
+          () => false,
+        ));
+      if (own) await git(["update-ref", BASE_REF, pinned]);
+      else
+        await borrowFromMirror({
+          mirrorPath,
+          pin: args.pin,
+          repoPath,
+          into: BASE_REF,
+          history: args.history,
+        }).catch(() => {
+          throw missing();
+        });
+      await git(["merge-base", "--is-ancestor", args.commit, BASE_REF]).catch(
+        () => {
+          throw missing();
         },
       );
       return;
-    } else if (this.remote) {
-      await fetchRemote({
-        dev: repo,
-        remote: this.remote,
-        tenantId: args.tenantId,
-        projectId: args.projectId,
-        remoteBranch: "main",
-      });
-    } else {
-      const main = await this.open(args.tenantId, args.projectId);
-      try {
-        if (path.resolve(main.repoPath) !== path.resolve(repo.repoPath))
-          await nativeGit(repo.repoPath, [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            main.repoPath,
-            "+HEAD:refs/work/base",
-          ]);
-      } finally {
-        await main.dispose();
-      }
     }
-    // The base must be in the history just brought, not merely somewhere
-    // in the copy: a copy Work manages borrows its origin's objects, where
-    // other chats' checkpoints and members' drafts are too (ADR 0356). A
-    // person's own folder borrows nothing, and stands where they put it.
-    const within = args.pin || managed ? "refs/work/base" : undefined;
-    await nativeGit(
-      repo.repoPath,
-      within
-        ? ["merge-base", "--is-ancestor", args.commit, within]
-        : ["cat-file", "-e", `${args.commit}^{commit}`],
-    ).catch(() => {
-      throw new Error(
-        `The workspace's base ${args.commit.slice(0, 12)} is not in the project's history on this host`,
-      );
+    const folder = await this.localPath(args);
+    const objects = this.objects;
+    const commit = args.commit;
+    await this.withSessionOrigin(args, async (origin) => {
+      // The project's own published commit: `main` as it is, or a commit
+      // it stood on (ADR 0371). The origin also holds other chats'
+      // checkpoints and members' drafts, and none of those is a base. A
+      // person's own folder stands where they put it.
+      if (this.remote && !folder) {
+        if (!(await isPublishedCommit({ origin, commit, cache: objects })))
+          throw missing();
+      } else if (!this.remote && !folder) {
+        const head = await origin.resolveRef("HEAD");
+        if (!head) throw missing();
+        await origin.send({ repoPath, commit: head, borrow: true });
+        await git(["merge-base", "--is-ancestor", commit, head]).catch(() => {
+          throw missing();
+        });
+      }
+      await origin.send({ repoPath, commit, borrow: true }).catch(() => {
+        throw missing();
+      });
     });
+    await git(["update-ref", BASE_REF, commit]);
   }
 
   /**
-   * Put a session's copy at its base and publish it as the session's ref
-   * (ADRs 0178, 0344): a commit pinned in the project mirror (`pin`), or
-   * one the project's own origin holds. Whatever the copy held is replaced.
+   * Stand a chat's workspace on its base and publish that as the chat's
+   * ref (ADRs 0178, 0344): a commit pinned in the project mirror (`pin`),
+   * or one the project's own origin holds. Whatever the chat held is
+   * replaced.
    */
   async setSessionBase(args: {
     tenantId: string;
@@ -876,40 +978,39 @@ export class ProjectManager {
     pin?: string;
     commit: string;
     /**
-     * How much of the base's past the copy is given with it (ADR 0371):
+     * How much of the base's past the chat is given with it (ADR 0371):
      * none only for a project that follows a repository on a code host,
      * which the caller knows and this package does not.
      */
     history: BaseHistory;
   }): Promise<void> {
-    const repo = await this.openSession({
-      tenantId: args.tenantId,
-      projectId: args.projectId,
-      sessionId: args.sessionId,
-      refresh: true,
-    });
+    const session = await this.openSessionRepository(args);
     try {
-      await this.bringBase({ ...args, repo });
+      await this.bringBase({ ...args, session });
       const checkpoint = await writeCheckpoint({
-        repoPath: repo.repoPath,
+        repoPath: session.repoPath,
         tree: args.commit,
         previous: args.commit,
         message: "Start the workspace",
         author: SYSTEM_AUTHOR,
         work: { head: args.commit, branch: sessionBranchName(args.sessionId) },
       });
-      await this.publishSession({ ...args, repo, head: checkpoint });
-      await resetSessionCheckout(repo.repoPath, checkpoint);
-      await repo.resetWorkingTree();
+      await this.publishCheckpoint({
+        ...args,
+        repoPath: session.repoPath,
+        head: checkpoint,
+        expected: session.checkpoint,
+      });
     } finally {
-      await repo.dispose();
+      await session.dispose();
     }
   }
 
   /**
-   * Give a session that has saved work but no base one (ADR 0344): its
+   * Give a chat that has saved work but no base one (ADR 0344): its
    * checkpoint becomes one on top of `commit`, with the same files, so its
-   * sandbox comes back standing on the base with that work uncommitted.
+   * sandbox comes back standing on the base with that work uncommitted. A
+   * chat that saved nothing simply starts on it.
    */
   async adoptSessionBase(args: {
     tenantId: string;
@@ -921,23 +1022,17 @@ export class ProjectManager {
     message: string;
     author: { name: string; email: string };
   }): Promise<void> {
-    const repo = await this.openSession({
-      tenantId: args.tenantId,
-      projectId: args.projectId,
-      sessionId: args.sessionId,
-      refresh: true,
-    });
+    const session = await this.openSessionRepository(args);
     try {
-      // Never a tree a base move left part way.
-      await this.settleInterruptedMove(repo);
-      await this.bringBase({ ...args, repo });
-      const previous = await repo.resolveRef("HEAD");
-      const snapshot = (await repo.status()).dirty
-        ? await repo.commit(args.message, args.author)
-        : previous;
+      const previous = session.checkpoint;
+      if (!previous) {
+        await session.dispose();
+        return this.setSessionBase(args);
+      }
+      await this.bringBase({ ...args, session });
       const sha = await writeCheckpoint({
-        repoPath: repo.repoPath,
-        tree: snapshot,
+        repoPath: session.repoPath,
+        tree: previous,
         previous,
         message: args.message,
         author: args.author,
@@ -946,21 +1041,26 @@ export class ProjectManager {
           branch: sessionBranchName(args.sessionId),
         },
       });
-      await repo.moveBranch("main", sha);
-      await this.publishSession({ ...args, repo, head: sha, force: false });
+      await this.publishCheckpoint({
+        ...args,
+        repoPath: session.repoPath,
+        head: sha,
+        expected: previous,
+      });
     } finally {
-      await repo.dispose();
+      await session.dispose();
     }
   }
 
   /**
-   * Move a session's work to a new base pinned in the mirror (ADRs 0178,
-   * 0344). The agent's checkout is rebuilt in the copy, standing on its
-   * HEAD with its saved files as one more commit, and moved as any checkout
-   * is: `reset` discards its commits and changes, `rebase` replays its
-   * commits and then its changes, which come back uncommitted. A rebase
-   * that conflicts leaves the copy as it was. What results is the
-   * session's next checkpoint, on top of the last.
+   * Move a chat's work to a new base pinned in the mirror (ADRs 0178,
+   * 0344, 0374), in a bare repository on this machine: the agent's HEAD
+   * with its saved files as one more commit, moved as a checkout would be.
+   * `reset` discards its commits and changes; `rebase` replays its commits
+   * and then its changes, which come back uncommitted, one merge per
+   * commit (`git merge-tree`). A rebase that conflicts changes nothing and
+   * names the files. What results is the chat's next checkpoint, on top
+   * of the last.
    */
   async moveSessionBase(args: {
     tenantId: string;
@@ -973,100 +1073,80 @@ export class ProjectManager {
     history: BaseHistory;
     author: { name: string; email: string };
   }): Promise<BaseMoveOutcome> {
-    const mirrorPath = this.mirrorPath(args);
-    if (!mirrorPath) throw new Error("This host keeps no project mirror");
-    const repo = await this.openSession({
-      tenantId: args.tenantId,
-      projectId: args.projectId,
-      sessionId: args.sessionId,
-      refresh: true,
-    });
+    for (const id of [args.from, args.to])
+      if (!isObjectId(id))
+        throw new Error("A workspace's base is named by a full commit id");
+    const session = await this.openSessionRepository(args);
+    const { repoPath } = session;
     const git = (gitArgs: readonly string[]) =>
-      nativeGit(repo.repoPath, gitArgs).then((output) => output.trim());
+      nativeGit(repoPath, gitArgs).then((output) => output.trim());
     try {
-      // Whatever the copy holds beyond its last checkpoint is work too.
-      await this.checkpointCopy({
-        repo,
-        sessionId: args.sessionId,
-        message: "Save the workspace before moving its base",
-        author: args.author,
-        base: args.from,
-      });
-      const work = await currentSessionWork({
-        repoPath: repo.repoPath,
+      const checkpoint = session.checkpoint;
+      if (!checkpoint) throw new Error(NO_CHECKPOINT);
+      const work = await checkpointWork({
+        repoPath,
+        checkpoint,
         sessionId: args.sessionId,
         base: args.from,
       });
-      // The agent's uncommitted changes ride along as one commit on its
-      // HEAD, so a rebase replays them and reports their conflicts.
-      const uncommitted =
-        (await git(["rev-parse", `${work.checkpoint}^{tree}`])) !==
-        (await git(["rev-parse", `${work.head}^{tree}`]));
-      const marker = `Work: uncommitted changes ${work.checkpoint}`;
-      const start = uncommitted
-        ? await git([
-            "-c",
-            `user.name=${args.author.name}`,
-            "-c",
-            `user.email=${args.author.email}`,
-            "commit-tree",
-            `${work.checkpoint}^{tree}`,
-            "-p",
-            work.head,
-            "-m",
-            marker,
-          ])
-        : work.head;
-      const stand = async (commit: string) => {
-        await git(["update-ref", "--no-deref", "HEAD", commit]);
-        await git(["reset", "--quiet"]);
-      };
-      this.moving.add(repo.repoPath);
-      let outcome: BaseMoveOutcome;
-      let moved: { tip: string; head: string } | undefined;
-      try {
-        await stand(start);
-        outcome = await moveCheckoutBase({
-          repoPath: repo.repoPath,
-          mirrorPath,
-          pin: args.pin,
+      await this.bringBase({
+        ...args,
+        session,
+        commit: args.to,
+      }).catch(() => {
+        throw new Error(
+          `The workspace's new base ${args.to.slice(0, 12)} is not in what was fetched from the project's remote`,
+        );
+      });
+      let moved: { tip: string; head: string };
+      if (args.update === "reset") moved = { tip: args.to, head: args.to };
+      else {
+        // The agent's uncommitted changes ride along as one commit on its
+        // HEAD, so they are replayed last and their conflicts reported.
+        const uncommitted =
+          (await git(["rev-parse", `${checkpoint}^{tree}`])) !==
+          (await git(["rev-parse", `${work.head}^{tree}`]));
+        const marker = `Work: uncommitted changes ${checkpoint}`;
+        const start = uncommitted
+          ? await git([
+              "-c",
+              `user.name=${args.author.name}`,
+              "-c",
+              `user.email=${args.author.email}`,
+              "commit-tree",
+              `${checkpoint}^{tree}`,
+              "-p",
+              work.head,
+              "-m",
+              marker,
+            ])
+          : work.head;
+        const replayed = await replayCommits({
+          repoPath,
           from: args.from,
           to: args.to,
-          update: args.update,
-          history: args.history,
+          start,
         });
-        if (outcome.status === "moved") {
-          const tip = outcome.head;
-          // The changes' commit is gone when the new base already has them.
-          const carried =
-            uncommitted &&
-            args.update === "rebase" &&
-            (await git(["log", "-1", "--format=%s", tip])) === marker;
-          moved = {
-            tip,
-            head: carried ? await git(["rev-parse", `${tip}^`]) : tip,
+        if (replayed.status === "conflict")
+          return {
+            status: "conflict",
+            head: work.head,
+            files: replayed.files,
           };
-        }
-      } catch (error) {
-        // The move stopped part way (it ran too long, or could not be
-        // undone): the copy goes back to its checkpoint, which holds
-        // everything it had, before anyone reads its files as work.
-        this.moving.delete(repo.repoPath);
-        await this.settleInterruptedMove(repo).catch(() => {});
-        throw error;
-      } finally {
-        this.moving.delete(repo.repoPath);
-      }
-      // Back on the session's checkpoints.
-      await git(["symbolic-ref", "HEAD", "refs/heads/main"]);
-      if (!moved) {
-        await git(["reset", "--quiet"]);
-        return { ...outcome, head: work.head };
+        const { tip } = replayed;
+        // The changes' commit is gone when the new base already has them.
+        const carried =
+          uncommitted &&
+          (await git(["log", "-1", "--format=%s", tip])) === marker;
+        moved = {
+          tip,
+          head: carried ? await git(["rev-parse", `${tip}^`]) : tip,
+        };
       }
       const sha = await writeCheckpoint({
-        repoPath: repo.repoPath,
+        repoPath,
         tree: moved.tip,
-        previous: work.checkpoint,
+        previous: checkpoint,
         message:
           args.update === "reset"
             ? "Reset the workspace to a new base"
@@ -1078,42 +1158,22 @@ export class ProjectManager {
           ...(work.pushed ? { pushed: work.pushed } : {}),
         },
       });
-      await repo.moveBranch("main", sha);
-      await git(["reset", "--quiet"]);
-      await this.publishSession({ ...args, repo, head: sha, force: false });
+      await this.publishCheckpoint({
+        ...args,
+        repoPath,
+        head: sha,
+        expected: checkpoint,
+      });
       return { status: "moved", head: moved.head };
     } finally {
-      await repo.dispose();
+      await session.dispose();
     }
   }
 
-  private async publishSession(args: {
-    tenantId: string;
-    projectId: string;
-    sessionId: string;
-    repo: ProjectRepo;
-    head: string;
-    /** False for a checkpoint on top of the last; default true. */
-    force?: boolean;
-    expected?: string;
-  }): Promise<void> {
-    if (!this.remote) return;
-    await push({
-      dev: args.repo,
-      remote: this.remote,
-      tenantId: args.tenantId,
-      projectId: args.projectId,
-      remoteBranch: `sessions/${args.sessionId}`,
-      localSha: args.head,
-      force: args.force ?? true,
-      ...(args.expected ? { expected: args.expected } : {}),
-    });
-  }
-
   /**
-   * Put a session's copy back at one of its own commits, discarding what
-   * came after (a rollback, ADR 0197), and publish it as the session's
-   * branch so its next sandbox is seeded from there.
+   * Put a chat back at one of its own checkpoints, discarding what came
+   * after (a rollback, ADR 0197): its ref moves there, so its next sandbox
+   * is seeded from there.
    */
   async resetSession(args: {
     tenantId: string;
@@ -1121,25 +1181,24 @@ export class ProjectManager {
     sessionId: string;
     commit: string;
   }): Promise<void> {
-    const repo = await this.openSession({
-      tenantId: args.tenantId,
-      projectId: args.projectId,
-      sessionId: args.sessionId,
-      refresh: true,
+    assertObjectId(args.commit);
+    await this.withSessionOrigin(args, async (origin, ref) => {
+      const current = await origin.resolveRef(ref);
+      if (current === args.commit) return;
+      const object = await origin
+        .readObject(args.commit, { maxBytes: 1024 * 1024 })
+        .catch(() => null);
+      if (object?.type !== "commit")
+        throw new Error(
+          `This chat cannot go back to ${args.commit.slice(0, 12)}: the project does not hold it`,
+        );
+      await origin.updateRef({ ref, sha: args.commit, expected: current });
     });
-    try {
-      await this.publishSession({ ...args, repo, head: args.commit });
-      await resetSessionCheckout(repo.repoPath, args.commit);
-      await repo.resetWorkingTree();
-    } finally {
-      await repo.dispose();
-    }
   }
 
   /**
-   * Forget a closed session's workspace: its `sessions/<id>` branch on the
-   * origin and its `session-<id>` copy on this machine. Commits already
-   * reachable elsewhere stay; missing pieces are no-ops.
+   * Forget a closed chat's workspace: its ref (ADR 0374). Commits already
+   * reachable elsewhere stay. Missing pieces are no-ops.
    */
   async deleteSession(args: {
     tenantId: string;
@@ -1147,17 +1206,24 @@ export class ProjectManager {
     sessionId: string;
   }): Promise<void> {
     if (
-      this.remote &&
+      !this.remote ||
       (await this.remote.exists(args.tenantId, args.projectId))
     )
-      await this.remote.withOrigin(args.tenantId, args.projectId, (origin) =>
-        origin.deleteRef({ ref: `refs/heads/sessions/${args.sessionId}` }),
-      );
-    await this.storage.deleteCopy(
-      args.tenantId,
-      args.projectId,
-      `session-${args.sessionId}`,
-    );
+      await this.withSessionOrigin(args, (origin, ref) =>
+        origin.deleteRef({ ref }),
+      ).catch((error: unknown) => {
+        // A project whose own repository is gone has no ref to forget.
+        if (this.remote) throw error;
+      });
+  }
+
+  /**
+   * Remove the copies an earlier version of Work kept for chats on this
+   * machine (`dev/session-<id>`, ADR 0374): a chat is a ref now, and
+   * nothing reads them. A host calls it once at boot. Returns how many.
+   */
+  async removeSessionCopies(): Promise<number> {
+    return (await this.storage.removeSessionCopies?.()) ?? 0;
   }
 
   async localPath(input: {
@@ -1372,34 +1438,4 @@ export class ProjectManager {
   get remoteBackend(): RemoteBackend | undefined {
     return this.remote;
   }
-}
-
-async function seedFromOrigin(opts: {
-  remote: RemoteBackend;
-  tenantId: string;
-  projectId: string;
-  dev: ProjectRepo;
-}): Promise<void> {
-  // The copy borrows its origin's objects where they are on this machine,
-  // so a copy of a large history costs its files, not its history.
-  const fetched = await fetchRemote({
-    dev: opts.dev,
-    remote: opts.remote,
-    tenantId: opts.tenantId,
-    projectId: opts.projectId,
-    remoteBranch: "main",
-    borrow: true,
-  });
-  if (!fetched.sha) return;
-  await nativeGit(opts.dev.repoPath, [
-    "update-ref",
-    "refs/heads/main",
-    fetched.sha,
-  ]);
-  await nativeGit(
-    opts.dev.repoPath,
-    ["reset", "--quiet", "--hard", "refs/heads/main"],
-    undefined,
-    { timeoutMs: CHECKOUT_TIMEOUT_MS },
-  );
 }

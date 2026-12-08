@@ -1,6 +1,6 @@
 # 0187 — Remote executors ride out transient failures on one operation queue
 
-- **Status:** Accepted (sessions are worker epochs by 0192; agent runners by [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md); amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): one operation or receipt holds at most 24 MiB)
+- **Status:** Accepted (sessions are worker epochs by 0192; agent runners by [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md); amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): one operation or receipt holds at most 24 MiB; amended by [0375](0375-bulk-bytes-never-travel-the-operations-queue.md): at most 1 MiB, and bulk bytes travel on transfer URLs)
 - **Date:** 2026-09-29
 - **Refines:** 0098 (This machine runners), 0164 (enrolled workers)
 

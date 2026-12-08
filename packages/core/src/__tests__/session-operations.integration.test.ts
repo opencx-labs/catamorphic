@@ -36,6 +36,7 @@ import {
 } from "../services/session-state.js";
 import type { ChangedPaths } from "../services/sessions/changed-paths.js";
 import { requestFromRow } from "../services/sessions/session-rows.js";
+import { saveSession } from "./session-refs.js";
 import { testEnvironmentProvider } from "./test-environment.js";
 
 /*
@@ -693,20 +694,37 @@ describe("session operations", () => {
       "changedPaths",
     );
     const chat = await settle(await start("compare two commits"));
-    // The copy of the chat's repository this host keeps, two commits on.
-    const copy = await projectManager.openSession({
+    // The chat's ref, two saves on.
+    const args = {
       tenantId: identity.tenantId,
       projectId,
       sessionId: chat.sessionId,
+    };
+    const base = await projectManager.mainCommit(args);
+    if (!(await projectManager.sessionCheckpoint(args)))
+      await projectManager.setSessionBase({
+        ...args,
+        commit: base,
+        history: "whole",
+      });
+    const from = await saveSession({
+      manager: projectManager,
+      args,
+      base,
+      message: "First",
+      work: {
+        files: { "bun.lock": "lock 1\n", "src/keep.ts": "export {};\n" },
+      },
     });
-    const author = { name: "Tester", email: "tester@work.example" };
-    await copy.writeFile("bun.lock", "lock 1\n");
-    await copy.writeFile("src/keep.ts", "export {};\n");
-    const from = await copy.commit("First", author);
-    await copy.writeFile("bun.lock", "lock 2\n");
-    await copy.writeFile("docs/my notes.md", "notes\n");
-    const to = await copy.commit("Second", author);
-    await copy.dispose();
+    const to = await saveSession({
+      manager: projectManager,
+      args,
+      base,
+      message: "Second",
+      work: {
+        files: { "bun.lock": "lock 2\n", "docs/my notes.md": "notes\n" },
+      },
+    });
 
     const differs = {
       paths: ["bun.lock", "docs/my notes.md"],
@@ -727,11 +745,32 @@ describe("session operations", () => {
         to: from,
       }),
     ).toEqual({ paths: [], truncated: false, complete: true });
-    // A commit this copy does not hold: nothing was compared.
+    // A commit the chat's ref does not reach: nothing was compared.
     expect(
       await run<ChangedPaths>("session_changed_paths", {
         ...compare,
         from: "0123456789abcdef0123456789abcdef01234567",
+      }),
+    ).toEqual({ paths: [], truncated: false, complete: false });
+    // Another chat's checkpoint is in the same origin, and readable through
+    // what the chat's repository borrows: it is not this chat's to compare.
+    const other = { ...args, sessionId: randomUUID() };
+    await projectManager.setSessionBase({
+      ...other,
+      commit: base,
+      history: "whole",
+    });
+    const theirs = await saveSession({
+      manager: projectManager,
+      args: other,
+      base,
+      message: "Theirs",
+      work: { files: { "private.md": "theirs\n" } },
+    });
+    expect(
+      await run<ChangedPaths>("session_changed_paths", {
+        ...compare,
+        to: theirs,
       }),
     ).toEqual({ paths: [], truncated: false, complete: false });
     // A commit is named by its full id, never a ref.
@@ -742,7 +781,7 @@ describe("session operations", () => {
         ),
       ).toMatchObject({ code: "invalid_input" });
 
-    // A subsession that shares the chat's workspace reads the same copy
+    // A subsession that shares the chat's workspace reads the same ref
     // (ADR 0322): it has none of its own.
     const sharing = await settle(await start("works in the first chat's"));
     await db

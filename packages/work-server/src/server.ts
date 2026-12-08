@@ -13,6 +13,7 @@ import {
   type ModelRequestRewrite,
   projectPrincipalIdentity,
   startEventDispatcher,
+  TransfersService,
   tokenScopesOf,
   WorkerNodesService,
   withTokenScopes,
@@ -52,9 +53,11 @@ import {
   machineEventProjects,
   machineProjectEvent,
   ObjectRemoteBackend,
+  type ObjectStore,
   PostgresObjectStore,
   PROJECT_TRIGGER_KINDS,
   ProjectManager,
+  prepareScratchRoot,
   SESSION_TRIGGER_KINDS,
   schedule,
   webhook,
@@ -109,6 +112,7 @@ import type {
   PersonFacts,
 } from "./machines/contract.js";
 import { WorkMachines, workMachineWorld } from "./machines/work-machines.js";
+import { originBytesStore, registerOriginSetup } from "./origin-storage.js";
 import { registerConnectionSetup } from "./setup/connections.js";
 import { registerGithubAppSetup } from "./setup/github-app.js";
 import {
@@ -132,15 +136,16 @@ import {
 import { registerShareRoutes } from "./shares/share-routes.js";
 import { shareTools } from "./shares/share-tools.js";
 import { WorkSharesService } from "./shares/shares-service.js";
-import {
-  cacheArchiveUrl,
-  registerCacheArchiveRoutes,
-} from "./workers/cache-archive-routes.js";
 import { RUNNING_TIME_FILE, startDiskCare } from "./workers/disk-care.js";
 import { HarnessSignIns } from "./workers/harness-sign-ins.js";
 import { registerMemberMachineRoutes } from "./workers/member-machine-routes.js";
 import { MemberMachines } from "./workers/member-machines.js";
 import { signInCapabilities } from "./workers/sign-ins.js";
+import {
+  listeningUrl,
+  registerTransferRoutes,
+  transferUrl,
+} from "./workers/transfer-routes.js";
 import { startVolumePruning } from "./workers/volume-pruning.js";
 import {
   WORKER_NODE_PREFIX,
@@ -240,6 +245,16 @@ export interface WorkServerHooks {
    * size at a time. With no store, every machine fills its own.
    */
   cacheStore?: CacheStore;
+  /**
+   * Where projects' Git bytes go on a server with network Postgres (ADR
+   * 0376): single objects and the parts of packs, which are most of an
+   * origin's size. Refs, pack descriptions and the records of where
+   * histories end stay in Postgres, which compares and swaps them. It
+   * overrides `config.originBucket`. With neither, Postgres keeps the
+   * bytes too. Bytes written before it was set are read from Postgres
+   * until the operator moves them (`POST /_work/operator/origins/move-bytes`).
+   */
+  originBytes?: ObjectStore;
   /** Mount additional host routes on the public application. */
   routes?: (args: {
     app: FastifyInstance;
@@ -315,11 +330,26 @@ async function createWorkServerInner(
   const log = options.log ?? (() => {});
   const data = config.dataDir;
   const publicBase = config.publicBases[0] ?? "http://127.0.0.1:4700";
+  // A replica's own address, for the others to relay transfers to (ADR
+  // 0375): never the address every replica shares behind a balancer.
+  if (
+    config.replicaUrl &&
+    config.publicBases.some(
+      (base) => base.replace(/\/+$/, "") === config.replicaUrl,
+    )
+  )
+    throw new Error(
+      "WORK_REPLICA_URL is this replica's own address, which the other replicas reach it on; it cannot be the public URL every replica shares",
+    );
   // Every project is kept with the Git program (ADR 0356): a server
   // without one, or with one too old, says so now instead of failing its
   // first project.
   const git = await assertNativeGit();
   log(`Git ${git.version}`);
+  // Every operation's temporary repositories and files go on the data
+  // disk, never in a temporary folder that may be memory, and what a
+  // stopped process left there goes now (ADR 0374).
+  await prepareScratchRoot({ directory: path.join(data, "tmp") });
   // Config is data, validated by the schemas the image's files use; only
   // the image's environment layer reads files for it (ADR 0183).
   const workAuthConfig = parseWorkAuthConfig(config.auth ?? {});
@@ -480,6 +510,19 @@ async function createWorkServerInner(
   const objectStore = config.databaseUrl
     ? new PostgresObjectStore(ownDb)
     : undefined;
+  const originBytes = await originBytesStore({ config, hooks, objectStore });
+  // Every replica's origins: refs and records in Postgres, Git's bytes in
+  // the bucket when one is set (ADR 0376).
+  const origins = objectStore
+    ? new ObjectRemoteBackend({
+        store: objectStore,
+        ...(originBytes ? { bytes: originBytes } : {}),
+        keyPrefix: "origins/",
+        // Large histories are stored as packs; this replica reads
+        // them here, beside the copies that borrow from them.
+        cachePath: path.join(data, "projects", ".origins"),
+      })
+    : undefined;
   // The credential vault key is its own secret (ADR 0162): never derived
   // from the sign-in secret, and supplied by a key service through a hook
   // when the deployment has one.
@@ -559,10 +602,28 @@ async function createWorkServerInner(
   // Something happened to a machine (ADR 0349): delivered once the core
   // is up, to the projects it is for and to the host's own listener.
   let machineEvent: (event: MachineEvent) => Promise<void> = async () => {};
+  // Bytes sized by a repository, a file set or a build stream between this
+  // server and its machines on one-time URLs, never through the operations
+  // queue (ADR 0375).
+  const transfers = new TransfersService({
+    db: ownDb,
+    url: ({ transferId }) => transferUrl({ base: publicBase, transferId }),
+    // Every replica derives each transfer's key from the secret they share,
+    // kept apart from its other uses by its own derivation (ADR 0375).
+    secret: createHash("sha256")
+      .update("work-transfers\0")
+      .update(authSecret)
+      .digest("base64url"),
+    // A transfer this replica holds dies with its node's lease.
+    node: nodeId,
+    // And is relayed here when a machine's request reaches another replica.
+    replicaUrl: () => config.replicaUrl ?? listeningUrl(app.server),
+  });
   // Enrolled remote workers (ADR 0164). Each worker owns its node lease
   // (ADR 0192), so any replica serves its calls and runs its agents.
   const workers = new WorkWorkerRegistry({
     db: ownDb,
+    transfers,
     nodes: new WorkerNodesService(ownDb),
     tenantId: SERVER_TENANT_ID,
     authorityId: hostId,
@@ -599,6 +660,7 @@ async function createWorkServerInner(
     ownSignIns: singleServerSignIns,
     disk: () => diskCare.latest(),
     sandboxProvider,
+    transfers,
     placement: { workers: () => workers.placements() },
     roomFreed: () => roomFreed(),
     machinesOnDemand: Boolean(hooks.machines),
@@ -700,6 +762,8 @@ async function createWorkServerInner(
     memberIdForEmail: ({ email }) =>
       verifiedUserIdForEmail({ auth: workAuth, email }),
     workerNode: machine.lease,
+    // Files, packs and archives stream on one-time URLs (ADR 0375).
+    transfers,
     // A cache copy nobody mounted is evicted when its volume would be
     // pruned (ADR 0334).
     caches: {
@@ -711,13 +775,7 @@ async function createWorkServerInner(
       machineAdmits: ({ projectId, machine }) =>
         workers.machines.admitsProjectWork({ nodeId: machine, projectId }),
       // Machines stream archives to and from this server (ADR 0360).
-      ...(hooks.cacheStore
-        ? {
-            store: hooks.cacheStore,
-            transferUrl: ({ transferId }) =>
-              cacheArchiveUrl({ base: publicBase, transferId }),
-          }
-        : {}),
+      ...(hooks.cacheStore ? { store: hooks.cacheStore } : {}),
     },
     // A spare is handed to the first chat key placed on it, under its
     // machine's lock (ADR 0360).
@@ -736,17 +794,11 @@ async function createWorkServerInner(
     },
     clientExecution: true,
     database: databaseConfig,
-    storage: objectStore
+    storage: origins
       ? {
           projectManager: new ProjectManager(
             new FsBackend(path.join(data, "projects")),
-            new ObjectRemoteBackend({
-              store: objectStore,
-              keyPrefix: "origins/",
-              // Large histories are stored as packs; this replica reads
-              // them here, beside the copies that borrow from them.
-              cachePath: path.join(data, "projects", ".origins"),
-            }),
+            origins,
           ),
         }
       : {
@@ -833,6 +885,16 @@ async function createWorkServerInner(
   });
   disposers.push(() => catamorphic.close());
   await catamorphic.migrate();
+  // Copies an earlier version kept for chats are nobody's now (ADR 0374):
+  // removed in the background, so a large one never holds up the boot.
+  void catamorphic.core.projectManager.removeSessionCopies().then(
+    (removed) => {
+      if (removed > 0)
+        log(`Removed ${removed} chat copies an earlier version kept`);
+    },
+    (error: unknown) =>
+      log(`Could not remove the chat copies an earlier version kept: ${error}`),
+  );
   // Members draft in the project origin (ADR 0191); an origin that cannot
   // keep drafts safely stops the boot instead of failing a member later.
   const drafts = await catamorphic.core.projectManager.draftSupport();
@@ -880,6 +942,10 @@ async function createWorkServerInner(
   });
   disposers.push(() => worker.stop());
   const core = catamorphic.core;
+  // Each project's origin keeps only what something still reaches (ADR
+  // 0376): every replica looks, and one compacts each origin a day.
+  const stopCompaction = core.originCompaction.start({ log });
+  disposers.push(async () => stopCompaction());
   workerConnected = () => core.wakeups.notify("agent");
   workRetired = () => core.wakeups.notify("agent");
   roomFreed = () => core.wakeups.notify("capacity");
@@ -1395,7 +1461,18 @@ async function createWorkServerInner(
     done(null, payload);
   });
   registerWorkerRoutes(app, workers);
-  if (core.cacheArchives) registerCacheArchiveRoutes(app, core.cacheArchives);
+  registerTransferRoutes(app, transfers);
+  // Where the other replicas relay this replica's transfers (ADR 0375),
+  // said once it listens: a guessed address on a machine with several
+  // networks may be one they cannot reach.
+  app.addHook("onListen", async () => {
+    const own = config.replicaUrl ?? listeningUrl(app.server);
+    log(
+      own
+        ? `Other replicas relay this replica's transfers to ${own}${config.replicaUrl ? "" : " (guessed from where it listens: set WORK_REPLICA_URL when there is more than one replica)"}`
+        : "This replica has no address other replicas reach it on; set WORK_REPLICA_URL when there is more than one replica",
+    );
+  });
   // Machines: the operator on the loopback listener, and organization
   // administrators through the API (ADR 0205).
   const machineManagement = {
@@ -1526,6 +1603,19 @@ async function createWorkServerInner(
     app: operatorApp,
     operatorSecret,
     ...machineManagement,
+  });
+  registerOriginSetup({
+    app: operatorApp,
+    operatorSecret,
+    compaction: () => core.originCompaction,
+    projects: async ({ projectId }) => {
+      let query = core.db
+        .selectFrom("projects")
+        .select(["id as projectId", "tenant_id as tenantId"]);
+      if (projectId) query = query.where("id", "=", projectId);
+      return query.execute();
+    },
+    origins,
   });
   registerConnectionSetup({
     app: operatorApp,

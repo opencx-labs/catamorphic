@@ -19,6 +19,7 @@ import {
   RemoteOperationQueue,
 } from "./remote-operations.js";
 import { toJson } from "./run-coordinator.js";
+import type { TransfersService } from "./transfers.js";
 import {
   capacityFits,
   diskFits,
@@ -446,8 +447,12 @@ export class WorkerNodesService {
     label: string;
     /** What the node advertised its sandboxes can be given (ADR 0334). */
     capabilities?: readonly string[];
+    /** How files reach the node (ADR 0375). */
+    transfers?: TransfersService;
   }): SandboxProvider {
-    return new RemoteOperationQueue(this.db).provider({
+    return new RemoteOperationQueue(this.db, {
+      ...(args.transfers ? { transfers: args.transfers } : {}),
+    }).provider({
       ...(args.capabilities ? { capabilities: args.capabilities } : {}),
       executor: nodeExecutor(args.nodeId),
       leaseToken: () => this.liveToken({ nodeId: args.nodeId }),

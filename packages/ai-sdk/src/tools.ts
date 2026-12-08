@@ -21,6 +21,17 @@ import { z } from "zod";
 import { type ShellProvider, type ShellState, shellTools } from "./shell.js";
 
 const MAX_TOOL_OUTPUT_LENGTH = 100_000;
+/**
+ * The most of a file `read` asks its sandbox for: what it keeps, at four
+ * bytes a character at worst, and a little to say there was more. A file
+ * of any size is never read whole to keep its start (ADR 0375).
+ */
+const READ_MAX_BYTES = MAX_TOOL_OUTPUT_LENGTH * 4 + 4;
+/**
+ * The largest file `edit` changes: it reads and writes it whole. A larger
+ * one is changed with a command, which never brings it out of the sandbox.
+ */
+const EDIT_MAX_BYTES = 8 * 1024 * 1024;
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 const WEBFETCH_MAX_BYTES = 5 * 1024 * 1024;
 const WEBFETCH_TIMEOUT_MS = 30_000;
@@ -187,6 +198,8 @@ export function workspaceTools(context: WorkspaceToolContext): ToolSetWithMeta {
           await context.provider.downloadFile(
             context.sandboxId,
             resolveReadablePath(filePath),
+            // A log a server is writing is read as it was.
+            { maxBytes: READ_MAX_BYTES, growing: true },
           ),
         ),
     }),
@@ -222,10 +235,17 @@ export function workspaceTools(context: WorkspaceToolContext): ToolSetWithMeta {
             context.workingDirectory,
             filePath,
           );
+          // One byte past the most it edits says the file is larger: it is
+          // never written back from a part of it.
           const content = await context.provider.downloadFile(
             context.sandboxId,
             absolutePath,
+            { maxBytes: EDIT_MAX_BYTES + 1 },
           );
+          if (Buffer.byteLength(content, "utf8") > EDIT_MAX_BYTES)
+            throw new Error(
+              `${filePath} is larger than ${EDIT_MAX_BYTES} bytes: change it with a command (sed, or a script) instead`,
+            );
           const first = content.indexOf(oldText);
           if (first === -1) throw new Error(`Text not found in ${filePath}`);
           if (content.indexOf(oldText, first + oldText.length) !== -1)

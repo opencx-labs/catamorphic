@@ -9,7 +9,7 @@ import {
   probeContainerSupport,
 } from "@catamorphic/container";
 import {
-  currentSessionWork,
+  checkpointWork,
   FsBackend,
   FsRemoteBackend,
   ProjectManager,
@@ -17,6 +17,7 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { seedSandboxRepository } from "../services/sandbox-git.js";
 import { saveSessionWorkspace } from "../services/sandbox-sync.js";
+import { blobBytes, inSession, treeEntries } from "./session-refs.js";
 
 // Real containers, as packages/container's own tests: WORK_TEST_CONTAINER=1
 // with a Docker daemon (packages/container/scripts/test-in-docker.sh
@@ -121,7 +122,7 @@ describe.skipIf(!enabled)(
     }, 5 * MINUTES);
 
     it(
-      "round-trips a branch, its commits and uncommitted work through a session's copy",
+      "round-trips a branch, its commits and uncommitted work through a session's ref",
       async () => {
         const created = await manager.create(TENANT, PROJECT, {
           initialFiles: {
@@ -142,27 +143,31 @@ describe.skipIf(!enabled)(
           commit: base,
           history: "whole",
         });
-        const copy = await manager.openSession(session);
-        const copyPath = copy.repoPath;
-        await copy.dispose();
-        const seed = async (sandboxId: string) => {
-          const work = await currentSessionWork({
-            repoPath: copyPath,
-            sessionId: SESSION,
-            base,
+        const seed = (sandboxId: string) =>
+          inSession({
+            manager,
+            args: session,
+            run: async ({ repoPath, checkpoint }) => {
+              if (!checkpoint) throw new Error("The session has no checkpoint");
+              const work = await checkpointWork({
+                repoPath,
+                checkpoint,
+                sessionId: SESSION,
+                base,
+              });
+              await seedSandboxRepository({
+                provider,
+                sandboxId,
+                projectDir,
+                repoPath,
+                checkpoint: work.checkpoint,
+                head: work.head,
+                base,
+                branch: work.branch,
+                originUrl: null,
+              });
+            },
           });
-          await seedSandboxRepository({
-            provider,
-            sandboxId,
-            projectDir,
-            sessionCopyPath: copyPath,
-            checkpoint: work.checkpoint,
-            head: work.head,
-            base,
-            branch: work.branch,
-            originUrl: null,
-          });
-        };
         const save = (sandboxProviderId: string) =>
           saveSessionWorkspace({
             provider,
@@ -201,29 +206,44 @@ describe.skipIf(!enabled)(
           ].sort(),
         );
 
-        // The control plane's copy holds the sandbox's bytes, bit for bit.
-        for (const file of [...FILES, "run.sh"]) {
-          const digest = createHash("sha256")
-            .update(fs.readFileSync(path.join(copyPath, file)))
-            .digest("hex");
-          expect(before, file).toContain(`${digest}  ${file}`);
-        }
-        expect(fs.statSync(path.join(copyPath, "all-bytes.bin")).size).toBe(
-          256,
-        );
-        expect(fs.lstatSync(path.join(copyPath, "run.sh")).mode & 0o100).toBe(
-          0o100,
-        );
-        expect(fs.readlinkSync(path.join(copyPath, "link-to-readme"))).toBe(
-          "README.md",
-        );
-        expect(fs.existsSync(path.join(copyPath, "old.txt"))).toBe(false);
-        expect(fs.existsSync(path.join(copyPath, "cache-dir"))).toBe(false);
-        expect(fs.existsSync(path.join(copyPath, "node_modules"))).toBe(false);
+        // The chat's checkpoint holds the sandbox's bytes, bit for bit.
+        await inSession({
+          manager,
+          args: session,
+          run: async ({ repoPath, checkpoint }) => {
+            expect(checkpoint).toBe(saved.checkpoint);
+            const entries = await treeEntries({
+              repoPath,
+              commit: saved.checkpoint,
+            });
+            const blob = (file: string) =>
+              blobBytes({ repoPath, oid: entries.get(file)?.oid ?? "" });
+            for (const file of [...FILES, "run.sh"]) {
+              const digest = createHash("sha256")
+                .update(await blob(file))
+                .digest("hex");
+              expect(before, file).toContain(`${digest}  ${file}`);
+            }
+            expect((await blob("all-bytes.bin")).length).toBe(256);
+            expect(entries.get("run.sh")?.mode).toBe("100755");
+            expect(entries.get("link-to-readme")?.mode).toBe("120000");
+            expect((await blob("link-to-readme")).toString("utf8")).toBe(
+              "README.md",
+            );
+            expect(entries.has("old.txt")).toBe(false);
+            expect(
+              [...entries.keys()].filter(
+                (file) =>
+                  file.startsWith("cache-dir/") ||
+                  file.startsWith("node_modules/"),
+              ),
+            ).toEqual([]);
+          },
+        });
 
         await provider.destroySandbox(first);
 
-        // A fresh sandbox, seeded from the copy, repeats every fact: the
+        // A fresh sandbox, seeded from the chat's ref, repeats every fact: the
         // files, the branch and its commits.
         const second = (await provider.createSandbox({})).id;
         sandboxes.push(second);

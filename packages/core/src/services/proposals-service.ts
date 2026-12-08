@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { DB } from "@catamorphic/db";
-import { isPersonalFile, type ProjectManager, push } from "@catamorphic/git";
+import {
+  commitFiles,
+  isPersonalFile,
+  type ProjectManager,
+  push,
+} from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
 import { MANAGED_BRANCH_PREFIX } from "@catamorphic/workflow/project-layout";
 import type { Kysely } from "kysely";
@@ -252,7 +257,7 @@ export class ProposalsService {
   async propose(input: ProposeInput): Promise<ProposalResult> {
     const { identity, projectId } = input;
     if (!mayPropose(identity, projectId)) throw new AccessDeniedError();
-    // Proposals are built in an ephemeral checkout of the shared origin.
+    // Proposals are written as objects into the shared origin.
     if (!this.projectManager.remoteBackend)
       throw new ProposalsUnsupportedError();
     const project = await this.db
@@ -308,22 +313,16 @@ export class ProposalsService {
     const remote = this.projectManager.remoteBackend;
     const branch = `${proposalBranch(title, identity.externalUserId, new Date())}-${randomUUID().slice(0, 8)}`;
     if (!remote) throw new ProposalsUnsupportedError();
-    // Each proposal is built in its own ephemeral checkout of the program
-    // as shared: origin main (the internal origin, kept converged with the
-    // code host by remote sync).
-    const dev = await this.projectManager.openEphemeral({
+    // Each proposal is a commit on the program as shared: origin main (the
+    // internal origin, kept converged with the code host by remote sync),
+    // written as objects in a bare repository made for it (ADR 0374).
+    const dev = await this.projectManager.openOrigin({
       tenantId: identity.tenantId,
       projectId,
+      refs: ["refs/heads/main"],
     });
     try {
-      await dev.createBranch(branch);
-      for (const change of args.changes) {
-        if (change.delete) {
-          await dev.deleteFile(change.path).catch(() => {});
-        } else {
-          await dev.writeFile(change.path, change.content ?? "");
-        }
-      }
+      const main = await dev.resolveRef("refs/heads/main").catch(() => null);
       const message = [
         title,
         "",
@@ -334,10 +333,16 @@ export class ProposalsService {
         .join("\n")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
-      const commit = await dev.commit(
+      const commit = await commitFiles({
+        repoPath: dev.repoPath,
+        parent: main,
+        changes: args.changes.map((change) => ({
+          path: change.path,
+          content: change.delete ? null : (change.content ?? ""),
+        })),
         message,
-        authorFor(identity.externalUserId),
-      );
+        author: authorFor(identity.externalUserId),
+      });
 
       // Land the branch: on the linked code host when the organization's
       // service connection can, as a chat's pull request does (ADR 0345),

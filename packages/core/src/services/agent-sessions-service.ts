@@ -59,11 +59,11 @@ import {
   storedJson,
 } from "@catamorphic/db";
 import {
-  currentSessionWork,
+  CheckpointMovedError,
+  checkpointWork,
   moveCheckoutBase,
   nativeGit,
   type ProjectManager,
-  readSessionWork,
 } from "@catamorphic/git";
 import { getTracer, markSpanError, withSpan } from "@catamorphic/otel";
 import type { PluginResolver } from "@catamorphic/plugins";
@@ -3035,7 +3035,7 @@ export class AgentSessionsService {
 
   /**
    * Open or update the pull request for a server chat's branch (ADR 0345):
-   * save its sandbox now, so the session's copy holds the agent's latest
+   * save its sandbox now, so the session's ref holds the agent's latest
    * commits; push its HEAD as the chat's own `work/` branch; open the pull
    * request, or return the one already open; and record it on the chat.
    * What is not committed stays in the workspace and is named in the
@@ -3088,14 +3088,20 @@ export class AgentSessionsService {
           });
         }
       }
-      const copy = await this.projectManager.openSession({
+      const copy = await this.projectManager.openSessionRepository({
         tenantId: identity.tenantId,
         projectId,
         sessionId: copyId,
       });
       try {
-        const work = await currentSessionWork({
+        // A chat that never saved has no commit of its own.
+        if (!copy.checkpoint)
+          throw new NothingToProposeError(
+            "This chat's branch has no commit of its own yet, so there is nothing to open a pull request for.",
+          );
+        const work = await checkpointWork({
           repoPath: copy.repoPath,
+          checkpoint: copy.checkpoint,
           sessionId: copyId,
           base: base.commit,
         });
@@ -5859,6 +5865,9 @@ export class AgentSessionsService {
         404,
       );
     const target = turnFromRow(targetRow);
+    // The base the chat stood on when the turn began (ADR 0374), which a
+    // rollback to it puts back with its checkpoint.
+    const targetBase = parseWorkspaceBase(targetRow.workspace_before);
     if (target.status === "rolled_back")
       throw new SessionCommandRejectedError(
         "already_rolled_back",
@@ -5872,7 +5881,7 @@ export class AgentSessionsService {
       .where("status", "!=", "rolled_back")
       .orderBy("ordinal")
       .execute();
-    return { target, later };
+    return { target, targetBase, later };
   }
 
   /**
@@ -5884,7 +5893,10 @@ export class AgentSessionsService {
     session: SessionRow;
     turnId: string;
   }): Promise<{ undo: string[] }> {
-    const { target, later } = await this.rollbackPlan(this.db, input);
+    const { target, targetBase, later } = await this.rollbackPlan(
+      this.db,
+      input,
+    );
     const last = later.at(-1);
     const restore = target.checkpoint.before;
     if (restore) {
@@ -5892,6 +5904,7 @@ export class AgentSessionsService {
         identity: input.identity,
         session: input.session,
         commit: restore,
+        base: targetBase,
         // A last turn that changed nothing recorded no checkpoint: the
         // workspace is still where that turn started.
         expectedHead:
@@ -6066,6 +6079,11 @@ export class AgentSessionsService {
     identity: Identity;
     session: SessionRow;
     commit: string;
+    /**
+     * The base the chat stood on at `commit`, when its turn recorded one
+     * (ADR 0374): a base moved since goes back with the checkpoint.
+     */
+    base?: SessionWorkspaceBase | null;
     expectedHead: string | null;
   }): Promise<"restored" | string> {
     // Files several sessions work on are no one's to rewind (ADR 0322).
@@ -6116,6 +6134,18 @@ export class AgentSessionsService {
       sessionId: input.session.id,
       commit: input.commit,
     });
+    // The checkpoint and the base it stands on go back together: the base
+    // a later move gave the chat is not one its ref reaches now.
+    const current = parseWorkspaceBase(input.session.workspace);
+    if (
+      input.base &&
+      (current?.commit !== input.base.commit || current.ref !== input.base.ref)
+    )
+      await this.db
+        .updateTable("agent_sessions")
+        .set({ workspace: workspaceJson(input.base) })
+        .where("id", "=", input.session.id)
+        .execute();
     if (input.session.allocation_id) {
       await this.executionAllocations.release({
         identity: input.identity,
@@ -6660,25 +6690,16 @@ export class AgentSessionsService {
     // a move (ADR 0322).
     const base = await this.workspaceBaseOf(row).catch(() => null);
     if (!base || checkpoint === base.commit) return undefined;
-    try {
-      const copy = await this.projectManager.openSession({
+    // What the checkpoint records, read from the chat's origin (ADR 0374).
+    const work = await this.projectManager
+      .readCheckpoint({
         tenantId: row.tenant_id,
         projectId: row.project_id,
         sessionId: workspaceCopyId(row),
-      });
-      try {
-        const work = await readSessionWork({
-          repoPath: copy.repoPath,
-          commit: checkpoint,
-        });
-        return work ? { checkpoint, head: work.head } : undefined;
-      } finally {
-        await copy.dispose();
-      }
-    } catch {
-      // A checkout Work keeps no copy of (a folder on a person's computer).
-      return undefined;
-    }
+        commit: checkpoint,
+      })
+      .catch(() => null);
+    return work ? { checkpoint, head: work.head } : undefined;
   }
 
   /**
@@ -8069,6 +8090,20 @@ export class AgentSessionsService {
       agent,
       workspace,
     }).catch(() => null);
+    // The base the chat stands on as the turn begins, kept with the
+    // checkpoint it begins on (ADR 0374): a rollback to this turn puts
+    // both back. Recorded once, as the checkpoint is.
+    const standsOn =
+      agent.topology !== "native" && !session.workspace_session_id
+        ? parseWorkspaceBase(session.workspace)
+        : null;
+    if (checkpointBefore && standsOn && input.turn.checkpoint.before === null)
+      await this.db
+        .updateTable("agent_turns")
+        .set({ workspace_before: workspaceJson(standsOn) })
+        .where("id", "=", input.turn.id)
+        .where("workspace_before", "is", null)
+        .execute();
     // The runner's own and its harness's state: beside it, so in the
     // sandbox's session folder for a sandboxed runner and in host storage
     // for one in this process, never in the checkout it works in. (A
@@ -8223,8 +8258,8 @@ export class AgentSessionsService {
   /**
    * The workspace's current commit: what a rollback of this turn restores,
    * and what its results are about (ADR 0323). A shared subsession reads
-   * its workspace session's copy (ADR 0322): it keeps none of its own, and
-   * one opened under its own id would be a new clone of the project's main.
+   * its workspace session's ref (ADRs 0322, 0374): it keeps none of its
+   * own.
    */
   private async workspaceHead(input: {
     identity: Identity;
@@ -8238,16 +8273,11 @@ export class AgentSessionsService {
           workingDirectory: input.workspace.workingDirectory,
         })) ?? null
       );
-    const copy = await this.projectManager.openSession({
+    return this.projectManager.sessionCheckpoint({
       tenantId: input.identity.tenantId,
       projectId: input.session.project_id,
       sessionId: workspaceCopyId(input.session),
     });
-    try {
-      return await copy.resolveRef("HEAD");
-    } finally {
-      await copy.dispose();
-    }
   }
 
   /**
@@ -9287,10 +9317,11 @@ export class AgentSessionsService {
   }
 
   /**
-   * Move the workspace to the base a delivery asked for (ADR 0178), in the
-   * session's copy (sandbox agents) or in the checkout the agent works in
-   * (native agents). Only a checkout the session owns moves: a person's own
-   * folder is never reset or rebased. Returns what the agent is told.
+   * Move the workspace to the base a delivery asked for (ADR 0178), on the
+   * session's ref (sandbox agents, ADR 0374) or in the checkout the agent
+   * works in (native agents). Only a checkout the session owns moves: a
+   * person's own folder is never reset or rebased. Returns what the agent
+   * is told.
    */
   private async applyWorkspaceMove(input: {
     identity: Identity;
@@ -9365,7 +9396,7 @@ export class AgentSessionsService {
           update,
           history,
         })
-      : await this.projectManager.moveSessionBase({
+      : await this.moveSessionBase({
           tenantId: identity.tenantId,
           projectId,
           sessionId: session.id,
@@ -9411,6 +9442,20 @@ export class AgentSessionsService {
             })
             .catch((): "unknown" => "unknown")
         : null,
+    });
+  }
+
+  /**
+   * Move a chat's base on its ref (ADR 0374), once more when a save of the
+   * chat from elsewhere moved the ref while the move was built: the second
+   * builds on that save, and a second loss is the turn's to report.
+   */
+  private async moveSessionBase(
+    args: Parameters<ProjectManager["moveSessionBase"]>[0],
+  ): ReturnType<ProjectManager["moveSessionBase"]> {
+    return this.projectManager.moveSessionBase(args).catch((error: unknown) => {
+      if (!(error instanceof CheckpointMovedError)) throw error;
+      return this.projectManager.moveSessionBase(args);
     });
   }
 
@@ -9481,16 +9526,23 @@ export class AgentSessionsService {
       sessionId: copyId,
       checkout: input.checkout,
     });
-    const copy = await this.projectManager.openSession({
+    // The session's ref, read in a bare repository that borrows its
+    // objects (ADR 0374): no working tree of it is kept on this machine.
+    const copy = await this.projectManager.openSessionRepository({
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
       sessionId: copyId,
     });
     try {
+      if (!copy.checkpoint)
+        throw new Error(
+          "This chat's workspace has no checkpoint yet: it gets one when its workspace is given a base.",
+        );
       // The agent's branch, its commits and its uncommitted changes, as
       // the session's checkpoint keeps them (ADR 0344).
-      const work = await currentSessionWork({
+      const work = await checkpointWork({
         repoPath: copy.repoPath,
+        checkpoint: copy.checkpoint,
         sessionId: copyId,
         base: base.commit,
       });
@@ -9498,7 +9550,7 @@ export class AgentSessionsService {
         provider: input.provider,
         sandboxId: input.sandboxProviderId,
         projectDir: this.projectDir(input.provider),
-        sessionCopyPath: copy.repoPath,
+        repoPath: copy.repoPath,
         checkpoint: work.checkpoint,
         head: work.head,
         base: base.commit,
@@ -10690,8 +10742,8 @@ export class AgentSessionsService {
     signal: AbortSignal;
   }): Promise<{ note?: string; settled: boolean }> {
     const { identity, projectId, session, provider } = input;
-    // The workspace session's copy holds the base (ADR 0322): a shared
-    // subsession whose turn makes the workspace has none of its own.
+    // The workspace session's ref holds the base (ADRs 0322, 0374): a
+    // shared subsession whose turn makes the workspace has none of its own.
     const copyId = workspaceCopyId(session);
     // Fetched while the sandbox still reaches only the gateway, with a
     // token that ends before its network widens (ADR 0353); uploaded where
@@ -10713,7 +10765,7 @@ export class AgentSessionsService {
         projectDir: this.projectDir(provider),
         ...(input.runtime.checkout ? { checkout: input.runtime.checkout } : {}),
         holding: () =>
-          this.projectManager.openSession({
+          this.projectManager.openSessionRepository({
             tenantId: identity.tenantId,
             projectId,
             sessionId: copyId,
@@ -12763,6 +12815,8 @@ export class AgentSessionsService {
             .executeTakeFirst();
           if (existing) return this.get(identity, projectId, existing.id);
         }
+        // A closed chat is never forked (its base is kept only a week,
+        // ADR 0376): creating the fork refuses a closed parent.
         const history = await readFullSnapshot({ db: this.db, sessionId });
         if (
           input.messageId &&
@@ -15616,7 +15670,7 @@ export class AgentSessionsService {
    * Save a chat's workspace to its session branch under this host's
    * maintenance claim (ADR 0192): before idle release gives it back, and
    * before its machine stops it (ADR 0361). Saved where the chat's turns
-   * save: its session's copy, with its agent's branch and commits,
+   * save: its session's ref, with its agent's branch and commits,
    * checkpointed as a turn checkpoints it. A save that fails keeps the
    * workspace.
    */
@@ -16315,8 +16369,7 @@ export class AgentSessionsService {
   /**
    * What a closed chat still holds outside its row: its connection grants,
    * its native checkout (ADR 0215), and on hosts that keep session
-   * workspaces, the `sessions/<id>` branch and `session-<id>` copy. Safe
-   * to repeat.
+   * workspaces, the `sessions/<id>` branch (ADR 0374). Safe to repeat.
    */
   private async releaseClosedResources(input: {
     identity: Identity;
@@ -16346,7 +16399,7 @@ export class AgentSessionsService {
       projectId: input.projectId,
       sessionId: session.id,
     });
-    // A chat's copy and its ref go with it; what it pushed stays (ADR 0191).
+    // A chat's ref goes with it; what it pushed stays (ADR 0191).
     if (
       (this.workerNode || parseWorkspaceBase(session.workspace)) &&
       !session.workspace_session_id
@@ -18167,7 +18220,7 @@ export class AgentSessionsService {
 
   /**
    * Ensure the session's sandbox exists. It holds no project file yet: its
-   * checkout is seeded from the session's copy before the turn
+   * checkout is seeded from the session's ref before the turn
    * (prepareSandboxGit), with real history back to the workspace's base
    * (ADR 0344).
    */

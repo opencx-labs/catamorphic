@@ -167,16 +167,34 @@ hold only the operation's kind and ciphertext that only the worker's private
 key opens. Even the ciphertext is dropped once the operation has run.
 Results are not sealed; they enter the chat's record anyway.
 
-One operation, or one result, holds at most 24 MiB (ADR 0366). The queue is
-rows in Postgres, so nothing sized by a repository travels in it: a
-workspace's base is fetched with Git, a cache archive streams through its
-own transfer, and what must be uploaded goes in parts of 4 MiB. Anything
-larger is refused where it is asked for, with an error naming the kind of
-operation and its size. A command that ran is never failed for what it
-printed: output past the limit comes back trimmed to its end, with a first
-line saying how much was left out. What still travels whole is a preview's
-request or response (16 MiB at most), a member's personal files (12.5 MiB at
-most), a deployment's workspace files and an app build's source files.
+The queue carries control messages only: one operation, or one result,
+holds at most 1 MiB (ADR 0375). The queue is rows in Postgres, so nothing
+sized by a repository or a file set travels in it: a workspace's base is
+fetched with Git, and a save's pack, a restore's seed pack, uploaded and
+downloaded files and cache archives each stream through a one-time transfer
+at `/api/transfers/<transfer>`, which the worker makes itself. Keep that
+route reachable from every worker. Its body is sealed with a key only the
+operation carries, so a plain-HTTP link (a LAN or `.local` address) shows
+nothing and can change nothing. With several replicas, a transfer is served
+by the replica whose operation waits on it, and a worker's request that
+reaches another replica is relayed to it, still sealed, so a worker may
+know one replica's address alone. Each replica gives the others its
+address: `WORK_REPLICA_URL` (for example `http://10.0.3.7:4700`), which you
+set whenever there is more than one replica; a single replica needs none.
+Unset, it is guessed from where the replica listens, and logged at
+startup. Replicas must reach each other there, as they reach their
+shared Postgres. Only a holder no replica can reach is answered 421, using
+nothing up, and the worker asks again, up to 120 times, on a new connection
+each time; up to 16 replicas are supported. The balancer must not buffer a
+transfer's body: a buffered upload
+travels whole before the 421 that sends it back. A transfer whose replica
+is gone is refused at once, and the operation that needed it fails; the
+next save or restore starts clean. Anything larger than a control message is
+refused where it is asked for, with an error naming the kind of operation
+and its size. A command that ran is never failed for what it printed:
+output past the limit comes back trimmed to its end, with a first line
+saying how much was left out. A control plane and its workers must be the
+same release: a worker of an earlier one is answered 426.
 
 A worker replaces its credential and key pair every 30 days on its own. To
 ask for a rotation now, for example after a credential may have leaked, call
@@ -441,7 +459,7 @@ the size and secret checks a filled cache passes. Otherwise the machine
 fills, as with no store. Only a trusted fill's cache is ever saved.
 
 Cache archives pass through the control plane: the machine streams to
-`/api/cache-archives/<transfer>` and the server streams to your store, a
+`/api/transfers/<transfer>` and the server streams to your store, a
 chunk at a time, holding no transaction while bytes move. Size the server's
 network for one archive per save and one per restore, each up to the cache's
 `sizeMb` (16 GiB for the review pack), and keep that route reachable from
@@ -519,15 +537,19 @@ fresh one with an empty disk at any time.
    never its history (ADR 0371), so size the disk for the files of one
    commit of the largest repository plus its chats' files; a snapshot is
    downloaded again, from Postgres, the first time an empty replica needs
-   it for a chat; the project's program (`.work/`) is read without it. Postgres holds the same: budget one commit's files per attached
-   repository, plus what changes with each merge to its default branch. A
-   project attached before this version still holds its whole history
-   until the repository is attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow
+   it for a chat; the project's program (`.work/`) is read without it. Postgres (or the
+   [origin bucket](#origin-storage)) holds the same: budget one commit's
+   files per attached repository, plus what changes with each merge to its
+   default branch and what open chats wrote. What no ref, chat or record
+   still reaches is removed once a day (ADR 0376). A project attached
+   before ADR 0371 still holds its whole history until the repository is
+   attached again as a new project. Delete `projects` as a whole or not at all: chats' copies borrow
    from the cache beside them. Never
    share one data directory between two running replicas: a replica removes
    the sandboxes it finds there when it starts.
 2. Supply the deployment's `DATABASE_URL`, `WORK_SECRET`, `WORK_VAULT_KEY`,
-   `WORK_OPERATOR_SECRET`, `WORK_PUBLIC_URL`, sign-in configuration
+   `WORK_OPERATOR_SECRET`, `WORK_PUBLIC_URL`, the origin bucket's
+   `WORK_ORIGIN_BUCKET*` variables when it has one, sign-in configuration
    (`WORK_AUTH_CONFIG`), and gateway configuration (`WORK_GATEWAY_CONFIG`)
    through the secret mechanism. Boot refuses a Postgres deployment without
    `WORK_OPERATOR_SECRET`, since every replica must answer the same operator
@@ -535,7 +557,13 @@ fresh one with an empty disk at any time.
    server checks the certificate against the host in `DATABASE_URL`, as Node
    does: name the host the certificate was issued for, not its IP address,
    unless the certificate lists that address. All replicas share one public
-   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. Set
+   HTTPS origin behind the load balancer; set `WORK_MDNS=off`. With more
+   than one replica, give each the address the others reach it on,
+   `WORK_REPLICA_URL` (such as its pod's `http://<pod IP>:4700`; never the
+   public URL, which boot refuses), ADR 0375. Without it a replica guesses
+   from where it listens, which on a host with several networks (a VPN,
+   `docker0`, a CNI bridge) may be one the others cannot reach; each
+   replica logs the address it gives at startup. Set
    `WORK_TRUSTED_PROXIES` to the balancer's (and any CDN's) addresses so
    sign-in limits count each person's address, not the balancer's; the
    limits are shared by every replica
@@ -560,7 +588,12 @@ fresh one with an empty disk at any time.
    answers any worker call (ADR 0187). A worker retries a failed call, such as
    a 502 or a replica restarting, without ending its session or interrupting
    its agents. Set the balancer's idle timeout above 30 seconds (a poll waits
-   up to 20) and allow 64 MiB request bodies. A worker owns its lease (ADR
+   up to 20). For `/api/transfers/*` (ADR 0375), allow request bodies as
+   large as the largest transfer (a save's pack reaches 1.5 GiB, a cache
+   archive its cache's size), turn request and response buffering off (nginx
+   buffers by default: `proxy_request_buffering off;` and
+   `proxy_buffering off;`), and use no session affinity, so a worker's
+   retries reach every replica. A worker owns its lease (ADR
    0192): its own calls renew it, and any replica runs its agents. Stopping a
    replica affects only the turns that replica was running: a stopping
    replica hands those on workers to the next replica and lets the others
@@ -604,10 +637,44 @@ lost replica's. A disabled single server keeps running, answers 503 on
 again. A disabled worker keeps its sessions: they do not silently move to a
 different machine.
 
+## Origin storage
+
+A project's origin is its refs and its Git objects. On network Postgres both
+live in Postgres unless the deployment names a bucket for the objects
+(ADR 0376):
+
+- `WORK_ORIGIN_BUCKET`, `WORK_ORIGIN_BUCKET_ACCESS_KEY_ID` and
+  `WORK_ORIGIN_BUCKET_SECRET_ACCESS_KEY`, with
+  `WORK_ORIGIN_BUCKET_ENDPOINT` for anything but AWS S3
+  (`https://<account>.r2.cloudflarestorage.com` for R2),
+  `WORK_ORIGIN_BUCKET_REGION` (default `auto`) and
+  `WORK_ORIGIN_BUCKET_PATH_STYLE=on` for MinIO. Single objects and pack
+  parts go to the bucket under `origins/`; refs, pack descriptions and
+  history records stay in Postgres, which compares and swaps them. Boot
+  writes, reads and removes one object there and refuses to start when the
+  bucket refuses. An embedding host passes `hooks.originBytes` instead.
+- Every replica must have the same bucket settings: the first boot records
+  where the deployment's Git bytes are, and a replica with another bucket,
+  or with none where the deployment has one, refuses to start. To start
+  using a bucket on a running deployment: stop every replica, set the
+  variables on all of them, start them, then move what Postgres already
+  holds with
+  `POST /_work/operator/origins/move-bytes` (body `{}` for every project, or
+  `{ "projectId": "…" }` for one). It copies, then removes, and is safe to
+  repeat; until it has run, objects Postgres still holds are read from
+  there.
+- Each origin is compacted once a day by one replica: what no ref, open (or
+  recently closed) chat, deployment, run, enablement or other record reaches
+  and that is older than a day is removed, and a replica with an empty disk
+  installs one pack. `POST /_work/operator/origins/compact` with
+  `{ "projectId": "…" }` compacts one now and answers its sizes before and
+  after.
+
 ## Shared state and recovery
 
 Network Postgres holds core state, Better Auth in its own schema, worker leases,
-permission requests, runner jobs, project origin objects, members' program
+permission requests, runner jobs, project origin refs and (without an
+[origin bucket](#origin-storage)) objects, members' program
 drafts (refs in each project's origin, ADR 0191), deployment/app bundles,
 and encrypted vault records. A member's draft is the same on every replica,
 so any replica answers any `program_*` call, and replacing a replica loses
@@ -1267,10 +1334,10 @@ caches (ADR 0208):
   "session"` never asks for a new sandbox, and without a setup network
   `in: "setup"` runs in place. To decide,
   `host["catamorphic.sessions"].changedPaths({ sessionId, from, to })`
-  answers `{ paths, truncated, complete }` from the session's copy on the
+  answers `{ paths, truncated, complete }` from the chat's ref on the
   control plane: at most 2000 paths, and `complete: false` with no paths
-  when the copy lacks a commit, to be read as "everything may have
-  changed". A workflow compares `previous.commit` with `workspace.commit`
+  when the chat's history does not hold a commit, to be read as
+  "everything may have changed". A workflow compares `previous.commit` with `workspace.commit`
   and asks only when a lockfile changed. The `session-workflows` skill and
   the `pull-request-reviews` pack's skill each hold a worked example.
 - This changed what a push costs. Where a workflow listens, a push no

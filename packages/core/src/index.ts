@@ -207,9 +207,7 @@ export {
 export {
   type CacheArchiveKey,
   CacheArchivesService,
-  CacheArchiveTooLargeError,
   type CacheStore,
-  CacheTransferRefusedError,
   cacheArchiveLimitBytes,
   type SavedCacheArchive,
 } from "./services/cache-store.js";
@@ -477,12 +475,17 @@ export {
   httpUpstreamTarget,
   type LiveHttpGrant,
 } from "./services/http-gateway.js";
+export { inProcessTransferFetch } from "./services/in-process-transfer-fetch.js";
 export {
   MACHINE_PREPARATION_ATTEMPTS,
   MACHINE_PREPARATION_REFRESH_HOURS,
   type MachinePreparationState,
   MachinePreparationsService,
 } from "./services/machine-preparations.js";
+export {
+  executeFileOperation,
+  type TransferFetch,
+} from "./services/machine-transfers.js";
 export {
   type GrantMembershipInput,
   type Membership,
@@ -519,6 +522,15 @@ export {
   retireAllocationWork,
   retireNodeWork,
 } from "./services/node-recovery-service.js";
+export {
+  ORIGIN_COMPACTION_INTERVAL_MS,
+  type OriginCompactionConfig,
+  OriginCompactionService,
+} from "./services/origin-compaction-service.js";
+export {
+  CLOSED_CHAT_RETENTION_MS,
+  originRootsInDatabase,
+} from "./services/origin-roots.js";
 export {
   gitignoreLiteral,
   personalExcludeBlock,
@@ -670,6 +682,8 @@ export {
   ExecutorKeyMissingError,
   ExecutorNotConnectedError,
   executorKey,
+  FILE_DOWNLOAD_MAX_BYTES,
+  FileTooLargeError,
   fitCommandResult,
   forgetExecutorKey,
   isCommandResult,
@@ -678,6 +692,7 @@ export {
   OperationWakeups,
   openRemoteOperation,
   REMOTE_OPERATION_MAX_BYTES,
+  REMOTE_PROCESS_CHUNK_BYTES,
   RETIRED_KEY_RETENTION_MS,
   type RemoteExecutorLease,
   RemoteExecutorLeaseLostError,
@@ -1008,6 +1023,15 @@ export {
   type TenantRateLimitOverride,
   type UpsertTenantExecutionPolicyInput,
 } from "./services/tenant-policies-service.js";
+export {
+  type ArchiveEnds,
+  type HeldDownload,
+  type HeldUpload,
+  type TransferDirection,
+  TransferMisdirectedError,
+  TransferRefusedError,
+  TransfersService,
+} from "./services/transfers.js";
 export {
   renderTriggerTypesModule,
   TRIGGER_TYPES_SOURCE_PATH,

@@ -368,7 +368,8 @@ describe("CodeHostsService", () => {
         cachePath: originCache(),
       }),
     );
-    // An ephemeral checkout pushes over HTTP, as it would to a code host.
+    // A bare repository that reads the origin pushes over HTTP, as it would
+    // to a code host: nothing is checked out (ADR 0374).
     const bare = await bareRepository("server-published", {});
     const http = await gitHttpServer(path.join(temp, "remotes"));
     const cloneUrl = `${http.url}/server-published.git`;

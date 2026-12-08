@@ -6,7 +6,6 @@ import {
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   addBoundary,
@@ -23,6 +22,7 @@ import {
 } from "./native-git.js";
 import type { DraftChange } from "./origin-draft.js";
 import { isPersonalFile } from "./personal-files.js";
+import { makeScratch } from "./scratch.js";
 
 /**
  * Saving a sandbox's workspace (ADRs 0343, 0344). The sandbox packs the
@@ -225,7 +225,7 @@ export function assertSavedTree(input: {
  * Refuse a commit a save names without bringing it, unless the session's
  * own history already holds it: it must be `known` (the workspace's base,
  * its last saved head) or an ancestor of one. That it exists in the
- * session's copy is not enough: the copy borrows its origin's objects
+ * chat's repository is not enough: it borrows its origin's objects
  * (ADR 0356), where other chats' checkpoints and members' drafts are too.
  */
 export async function assertHeldCommit(input: {
@@ -267,7 +267,7 @@ export class ReceivedPack {
     /**
      * The ids of the objects the pack itself brought, listed before the
      * repository borrowed anything. A save may name only these as new: an
-     * id that merely exists in what is borrowed (the session's copy, and
+     * id that merely exists in what is borrowed (the chat's repository, and
      * through it everything its origin holds) proves nothing about whose
      * it is.
      */
@@ -283,11 +283,13 @@ export class ReceivedPack {
     chunks: AsyncIterable<Uint8Array>;
     /**
      * A repository on this machine whose objects the pack's commits may
-     * build on (the session's copy): read through, never written.
+     * build on (the chat's repository): read through, never written.
      */
     borrow?: string;
+    /** The most the pack may be: Git reads no further. */
+    maxBytes?: number;
   }): Promise<ReceivedPack> {
-    const directory = await fs.mkdtemp(path.join(tmpdir(), "work-save-"));
+    const directory = await makeScratch("save");
     try {
       await initManagedRepository({
         path: directory,
@@ -296,7 +298,11 @@ export class ReceivedPack {
       });
       // The pack is self-contained: it is indexed, and what it brought
       // listed, before this repository can see any other object.
-      await indexPack({ directory, chunks: input.chunks });
+      await indexPack({
+        directory,
+        chunks: input.chunks,
+        ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+      });
       const own = new Set<string>();
       for await (const line of nativeGitLines({
         cwd: directory,
@@ -687,11 +693,22 @@ export class ReceivedPack {
 async function indexPack(input: {
   directory: string;
   chunks: AsyncIterable<Uint8Array>;
+  maxBytes?: number;
 }): Promise<void> {
   const child = spawn(
     "git",
-    // Git checks every object's form as it indexes, not only its checksum.
-    ["-C", input.directory, "index-pack", "--stdin", "--fsck-objects"],
+    // Git checks every object's form as it indexes, not only its checksum,
+    // and reads no more than the most a save may send.
+    [
+      "-C",
+      input.directory,
+      "index-pack",
+      "--stdin",
+      "--fsck-objects",
+      ...(input.maxBytes !== undefined
+        ? [`--max-input-size=${Math.floor(input.maxBytes)}`]
+        : []),
+    ],
     {
       env: await nativeGitEnvironment({ cwd: input.directory }),
       stdio: ["pipe", "ignore", "pipe"],
@@ -709,7 +726,11 @@ async function indexPack(input: {
   });
   try {
     for await (const chunk of input.chunks) {
-      if (child.exitCode !== null || child.stdin.destroyed) break;
+      // Git that ended in success before the stream did is read to the
+      // end anyway: whoever sends the stream checks its length and digest
+      // only once it ended (ADR 0375). One that failed is not waited on.
+      if (child.exitCode !== null && child.exitCode !== 0) break;
+      if (child.exitCode !== null || child.stdin.destroyed) continue;
       if (!child.stdin.write(chunk))
         await new Promise<void>((resolve) => {
           const done = () => {

@@ -1,12 +1,13 @@
 import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  addBoundary,
   boundaryFileBeside,
   readBoundary,
   withBoundaryFile,
 } from "./history-boundary.js";
 import {
+  borrowObjects,
   gitErrorText,
   initManagedRepository,
   learnBorrowedBoundary,
@@ -18,6 +19,7 @@ import {
   wasStopped,
 } from "./native-git.js";
 import { revisionThenPaths } from "./ref-names.js";
+import { makeScratch } from "./scratch.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -100,6 +102,20 @@ async function withMirrorLock<T>(
 }
 
 /**
+ * Empty the mirror when `gone` says its lender is gone, under the mirror's
+ * lock, so no fetch or pin in this process is under way while it goes.
+ */
+export async function emptyMirrorIf(input: {
+  mirrorPath: string;
+  gone: () => Promise<boolean>;
+}): Promise<void> {
+  await withMirrorLock(input.mirrorPath, async () => {
+    if (await input.gone())
+      await fs.rm(input.mirrorPath, { recursive: true, force: true });
+  });
+}
+
+/**
  * Make the mirror when it is missing. Callers that then write into it do so
  * under {@link withMirrorLock}.
  */
@@ -107,16 +123,67 @@ export function prepareMirror(mirrorPath: string): Promise<void> {
   return withMirrorLock(mirrorPath, () => ensureMirror(mirrorPath));
 }
 
+/**
+ * The file that says a mirror's pins are all ones the project's origin
+ * keeps too (ADR 0376): pins made since sessions keep theirs there.
+ */
+const PINS_KEPT_IN_ORIGIN = "work-pins-kept-in-origin";
+
+/**
+ * The pins of a mirror made before the origin kept sessions' pins that
+ * no other root keeps: the base a session moved off, and a commit it
+ * compared (`refs/work/previous/<session>`, `refs/work/compared/<session>`
+ * of core's session workspaces). A session's base and a move it was asked
+ * for are roots in Work's database.
+ */
+const PINS_NOT_KEPT_BEFORE = ["refs/work/previous/", "refs/work/compared/"];
+
 async function ensureMirror(mirrorPath: string): Promise<void> {
   const exists = await fs.access(path.join(mirrorPath, "HEAD")).then(
     () => true,
     () => false,
   );
-  // A mirror made before Work marked its repositories is marked now.
-  if (exists) return markManagedRepository(mirrorPath);
-  // Pinned refs keep what sessions stand on; nothing else is kept, and
-  // nothing is ever pruned.
-  await initManagedRepository({ path: mirrorPath, bare: true });
+  const marker = path.join(mirrorPath, PINS_KEPT_IN_ORIGIN);
+  if (exists) {
+    // A mirror made before Work marked its repositories is marked now.
+    await markManagedRepository(mirrorPath);
+    if (await fs.access(marker).then(() => true, missingIsFalse)) return;
+    // A mirror from before borrows from packs a compaction may have
+    // removed, for pins no root of the origin kept: those go, once, and
+    // are fetched again when a session needs them.
+    const refs = (
+      await nativeGit(mirrorPath, [
+        "for-each-ref",
+        "--format=%(refname)",
+        ...PINS_NOT_KEPT_BEFORE,
+      ])
+    )
+      .split("\n")
+      .filter(Boolean);
+    if (refs.length > 0)
+      await nativeGitStream({
+        cwd: mirrorPath,
+        args: ["update-ref", "--stdin"],
+        input: `${refs.map((ref) => `delete ${ref}`).join("\n")}\n`,
+      });
+  } else {
+    // Pinned refs keep what sessions stand on; nothing else is kept, and
+    // nothing is ever pruned.
+    await initManagedRepository({ path: mirrorPath, bare: true });
+  }
+  await fs.writeFile(marker, "");
+}
+
+/** A file that is not there; any other failure to look is thrown. */
+function missingIsFalse(error: unknown): false {
+  if (
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "ENOENT"
+  )
+    return false;
+  throw error;
 }
 
 /**
@@ -181,7 +248,7 @@ export async function fetchIntoMirror(opts: {
         () => false,
       ));
     if (readable) {
-      const probe = await fs.mkdtemp(path.join(tmpdir(), "work-probe-"));
+      const probe = await makeScratch("probe");
       try {
         await initManagedRepository({
           path: probe,
@@ -389,6 +456,53 @@ export async function copyFromMirror(opts: {
   });
 }
 
+/**
+ * Let the repository at `repoPath` read a commit pinned in the mirror
+ * without copying it (ADR 0374): it borrows the mirror's objects, keeps the
+ * commit under `into`, and is told where its history ends. With `history:
+ * "none"` the commit is a snapshot there (ADR 0371), as a fetch of depth
+ * one would leave it. For a bare repository made for one operation, which
+ * is gone before the mirror could be emptied. Returns the commit.
+ */
+export async function borrowFromMirror(opts: {
+  mirrorPath: string;
+  pin: string;
+  repoPath: string;
+  into: string;
+  history: BaseHistory;
+}): Promise<string> {
+  assertPinRef(opts.pin);
+  assertPinRef(opts.into);
+  const commit = (
+    await nativeGit(opts.mirrorPath, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      `${opts.pin}^{commit}`,
+    ]).catch(() => "")
+  ).trim();
+  if (!COMMIT.test(commit))
+    throw new Error(`The project mirror holds nothing at ${opts.pin}`);
+  await borrowObjects({
+    repoPath: opts.repoPath,
+    objects: await objectsDirectory(opts.mirrorPath),
+    commits: opts.history === "none" ? [] : [commit],
+  });
+  if (opts.history === "none")
+    await addBoundary({
+      file: boundaryFileBeside(await objectsDirectory(opts.repoPath)),
+      commits: [commit],
+    });
+  await nativeGit(opts.repoPath, [
+    "update-ref",
+    "--end-of-options",
+    opts.into,
+    commit,
+  ]);
+  return commit;
+}
+
 /** How a base move ended (ADR 0178). */
 export type BaseMoveOutcome =
   | { status: "moved"; head: string }
@@ -519,8 +633,8 @@ export async function rebaseInProgress(repoPath: string): Promise<boolean> {
 }
 
 /**
- * A seed pack as it stands on this machine's disk: built once, read one
- * part at a time, and removed by {@link SeedPack.dispose}. Nothing sized by
+ * A seed pack as it stands on this machine's disk: built once, streamed
+ * from its file, and removed by {@link SeedPack.dispose}. Nothing sized by
  * the repository is ever held in this process's memory.
  */
 export interface SeedPack {
@@ -530,19 +644,10 @@ export interface SeedPack {
   bytes: number;
   /** The commits a receiver must record as shallow. */
   shallow: string[];
-  /**
-   * The pack as the files to upload beside each other: see
-   * {@link seedPackParts}. Each pull reads and encodes one part.
-   */
-  parts(opts: { name: string }): AsyncGenerator<SeedPackPart>;
+  /** The packfile on this machine's disk, until it is disposed. */
+  file: string;
   /** Remove the pack from disk. Safe to call again. */
   dispose(): Promise<void>;
-}
-
-/** One uploaded file of a seed pack: base64, whole groups. */
-export interface SeedPackPart {
-  name: string;
-  content: string;
 }
 
 /**
@@ -578,7 +683,7 @@ export async function buildSeedPack(opts: {
   );
   if (/[\n"]/.test(objects))
     throw new Error("The repository's path cannot be packed from");
-  const folder = await fs.mkdtemp(path.join(tmpdir(), "work-seed-"));
+  const folder = await makeScratch("seed");
   const dispose = () => fs.rm(folder, { recursive: true, force: true });
   try {
     // A repository of its own that borrows the copy's objects and ends
@@ -632,7 +737,7 @@ export async function buildSeedPack(opts: {
       objects: await packObjectCount(file),
       bytes: (await fs.stat(file)).size,
       shallow: [opts.base],
-      parts: ({ name }) => seedPackParts({ file, name }),
+      file,
       dispose,
     };
   } catch (error) {
@@ -654,64 +759,10 @@ async function packObjectCount(file: string): Promise<number> {
 }
 
 /**
- * The bytes of a seed pack one uploaded part holds: a multiple of three,
- * so every part is whole base64 groups and the parts decode joined, and
- * small enough that a part's operation stays far under what the operations
- * queue carries (4 MiB of text; the queue's own cap is
- * `REMOTE_OPERATION_MAX_BYTES`).
- */
-export const SEED_PART_BYTES = 3 * 1024 * 1024;
-
-/** Digits in a part's number: parts sort by name whatever their count. */
-const SEED_PART_DIGITS = 6;
-
-/**
- * A seed pack file as the files to upload beside each other: base64, in
- * parts named `<name>.000000`, `<name>.000001`, and so on, which
- * {@link seedPackInstallScript} reads back in order. One file per upload
- * keeps every operation small whatever the pack's size. A part is read
- * from the file and encoded only when it is asked for, into one buffer
- * that every part shares, so this process holds one part at a time however
- * large the pack is (ADR 0366). An empty file has no parts.
- */
-export async function* seedPackParts(opts: {
-  file: string;
-  name: string;
-}): AsyncGenerator<SeedPackPart> {
-  const handle = await fs.open(opts.file, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(SEED_PART_BYTES);
-    for (let index = 0; ; index++) {
-      // A read may answer less than was asked: a part is filled, or the
-      // file has ended.
-      let filled = 0;
-      while (filled < SEED_PART_BYTES) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          filled,
-          SEED_PART_BYTES - filled,
-          null,
-        );
-        if (bytesRead === 0) break;
-        filled += bytesRead;
-      }
-      if (filled === 0) return;
-      yield {
-        name: `${opts.name}.${String(index).padStart(SEED_PART_DIGITS, "0")}`,
-        content: buffer.toString("base64", 0, filled),
-      };
-      if (filled < SEED_PART_BYTES) return;
-    }
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * Shell that installs a seed pack uploaded as base64 parts
- * (`<packFile>.000000`, ...; see {@link seedPackParts}) into the repository
- * in the current directory and records `shallow` commits. It leaves refs
- * and the working tree to the caller.
+ * Shell that installs a seed pack written whole at `packFile` (ADR 0375)
+ * into the repository in the current directory, removes the file, and
+ * records `shallow` commits. It leaves refs and the working tree to the
+ * caller.
  */
 export function seedPackInstallScript(opts: {
   packFile: string;
@@ -721,12 +772,10 @@ export function seedPackInstallScript(opts: {
     if (!COMMIT.test(commit)) throw new Error("Invalid shallow commit");
   }
   const gitDir = `"$(git rev-parse --git-dir)"`;
-  const parts = `${shellQuote(opts.packFile)}.${"[0-9]".repeat(SEED_PART_DIGITS)}`;
+  const pack = shellQuote(opts.packFile);
   return [
-    // Parts sort by name, and each is whole base64 groups, so they decode
-    // as one stream.
-    `cat ${parts} | base64 -d | git index-pack --stdin --fix-thin >/dev/null`,
-    `rm -f ${parts}`,
+    `git index-pack --stdin --fix-thin < ${pack} >/dev/null`,
+    `rm -f ${pack}`,
     ...(opts.shallow.length > 0
       ? [
           `touch ${gitDir}/shallow`,

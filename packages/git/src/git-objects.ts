@@ -354,8 +354,12 @@ export async function writeWrappedObject(input: {
 }): Promise<void> {
   const directory = path.join(input.objects, input.sha.slice(0, 2));
   const target = path.join(directory, input.sha.slice(2));
+  // One already here is made new, as Git does: whoever writes it now may
+  // depend on it, and a compaction keeps what was written within its
+  // grace period (ADR 0376).
+  const now = new Date();
   if (
-    await fs.access(target).then(
+    await fs.utimes(target, now, now).then(
       () => true,
       () => false,
     )

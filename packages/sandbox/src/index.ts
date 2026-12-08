@@ -263,6 +263,17 @@ export {
   sandboxingRefusal,
 } from "./sandbox-environment.js";
 export {
+  countedStream,
+  fileDigest,
+  fileSetStream,
+  RUNNER_FILE_TRANSFERS,
+  readFileSet,
+  readSandboxFile,
+  TransferTooLargeError,
+  transferUrlAt,
+  writeSandboxFile,
+} from "./sandbox-files.js";
+export {
   ALLOCATION_CREATE_LABEL,
   ALLOCATION_LABEL,
   allocationCreateLabel,
@@ -308,6 +319,12 @@ export type {
   SupervisorProcessHandle,
 } from "./stdio-deployment-runtime.js";
 export { StdioDeploymentRuntimeProvider } from "./stdio-deployment-runtime.js";
+export {
+  openTransfer,
+  sealTransfer,
+  TransferSealError,
+  transferKey,
+} from "./transfer-sealing.js";
 export type {
   AgentErrorKind,
   AgentQuestion,
@@ -338,6 +355,7 @@ export type {
   RuntimeStepEntry,
   RuntimeTerminalResult,
   SandboxDiskProvider,
+  SandboxFileAt,
   SandboxFileOpts,
   SandboxHandle,
   SandboxManager,

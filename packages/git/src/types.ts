@@ -1,4 +1,8 @@
 import type { FileReadOptions } from "./file-reads.js";
+import type {
+  OriginCompactionInput,
+  OriginCompactionReport,
+} from "./origin-compaction.js";
 export interface CommitInfo {
   sha: string;
   message: string;
@@ -45,8 +49,9 @@ export interface StorageBackend {
   ): Promise<string>;
   deleteProject(tenantId: string, projectId: string): Promise<void>;
   /**
-   * Remove one user's internal working copy (a session's `session-<id>`
-   * copy). A copy that is a user-visible project folder is never removed.
+   * Remove one member's internal working copy (on a host without an
+   * origin). A copy that is a user-visible project folder is never
+   * removed.
    * Missing is a no-op.
    */
   deleteCopy(
@@ -59,6 +64,11 @@ export interface StorageBackend {
     projectId: string,
     externalUserId?: string,
   ): Promise<boolean>;
+  /**
+   * Remove every chat's copy an earlier version of Work kept on this
+   * machine (`session-<id>`); see ProjectManager.removeSessionCopies.
+   */
+  removeSessionCopies?(): Promise<number>;
   /**
    * Where this host keeps its bare mirror of the project's linked remote
    * (ADR 0178): a cache sessions are seeded from. Backends without local
@@ -246,6 +256,17 @@ export interface RemoteBackend {
    * refs no sandbox credential can read. Absent means it can.
    */
   draftSupport?(): Promise<DraftSupport>;
+  /**
+   * Remove from the project's origin what no root reaches (ADR 0376).
+   * Every ref and every record of `main` is a root; `roots` adds the
+   * commits Work recorded elsewhere. What was written within the grace
+   * period is kept whatever reaches it, so a write in flight is never
+   * lost; readers on other replicas finish what they began. Backends
+   * that cannot do this (a person's own folder as an origin) omit it.
+   */
+  compact?(
+    input: OriginCompactionInput & { tenantId: string; projectId: string },
+  ): Promise<OriginCompactionReport>;
 }
 
 export type DraftSupport =

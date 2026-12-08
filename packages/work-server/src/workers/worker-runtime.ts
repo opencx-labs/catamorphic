@@ -8,6 +8,7 @@ import {
   MACHINE_CAPABILITIES,
   offeredCapabilities,
   type SandboxProvider,
+  transferUrlAt,
 } from "@catamorphic/sandbox";
 import {
   type ClientRunnerTransport,
@@ -66,6 +67,11 @@ export interface WorkWorkerOptions {
    */
   rotationRetryMs?: number;
   /**
+   * How long this worker waits to ask again when its control plane is of
+   * an earlier release; 15 seconds by default. Tests shorten it.
+   */
+  olderControlPlaneRetryMs?: number;
+  /**
    * How long a key rotated away from stays usable for operations sealed to
    * it before the rotation; `RETIRED_KEY_RETENTION_MS` by default. Tests
    * shorten it.
@@ -80,6 +86,12 @@ const SIGN_IN_SCAN_MS = 5_000;
 /** How long a worker the control plane cannot drive waits to ask again. */
 const UPGRADE_RETRY_MS = 5 * 60_000;
 /**
+ * How long a worker newer than its control plane waits to ask again: the
+ * control plane is the side being updated, during a rolling upgrade
+ * usually, and is soon of this worker's release (ADR 0375).
+ */
+const OLDER_CONTROL_PLANE_RETRY_MS = 15_000;
+/**
  * The longest a worker waits before it asks the control plane again (ADR
  * 0367). Its turns cannot be held until it is connected, and their agents'
  * tool calls wait meanwhile against their clients' limit: a control plane
@@ -89,13 +101,13 @@ const RECONNECT_MAX_MS = 5_000;
 
 /**
  * How long each call may take. A poll waits up to 20 seconds on the control
- * plane; a receipt may carry up to 64 MiB.
+ * plane; a receipt carries at most 1 MiB (ADR 0375).
  */
 const CALL_TIMEOUT_MS = {
   connect: 60_000,
   poll: 45_000,
   renew: 30_000,
-  complete: 300_000,
+  complete: 60_000,
   rotate: 30_000,
 } as const;
 
@@ -346,8 +358,7 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
       }
       throw new WorkerRevokedError();
     }
-    if (response.status === 426)
-      throw new WorkerUpgradeRequiredError(upgradeAnswer({ answer, protocol }));
+    if (response.status === 426) throw upgradeRequired({ answer, protocol });
     if (response.status === 403) throw new WorkerRefusedError(reason);
     if (
       response.status === 409 &&
@@ -562,6 +573,9 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
     const runner = startClientRunner({
       provider,
       transport,
+      // Files stream on their one-time URLs (ADR 0375), to the control
+      // plane this worker reaches.
+      fetch: (url, init) => baseFetch(transferUrlAt({ url, base }), init),
       keys: {
         executor: nodeExecutor(nodeId),
         privateKeys,
@@ -639,7 +653,12 @@ export async function startWorkWorker(options: WorkWorkerOptions): Promise<{
           // The control plane cannot drive this worker; asking every few
           // seconds would not change that.
           log(error.message);
-          await pause(UPGRADE_RETRY_MS);
+          await pause(
+            error.controlPlaneOlder
+              ? (options.olderControlPlaneRetryMs ??
+                  OLDER_CONTROL_PLANE_RETRY_MS)
+              : UPGRADE_RETRY_MS,
+          );
           continue;
         }
         if (error instanceof WorkerSupersededError) {
@@ -792,9 +811,7 @@ async function loadOrEnroll(args: {
   });
   const body: unknown = await response.json().catch(() => ({}));
   if (response.status === 426)
-    throw new WorkerUpgradeRequiredError(
-      upgradeAnswer({ answer: body, protocol: args.protocol }),
-    );
+    throw upgradeRequired({ answer: body, protocol: args.protocol });
   const credential =
     typeof body === "object" &&
     body !== null &&
@@ -819,6 +836,25 @@ async function loadOrEnroll(args: {
   return { credential, privateKey: keys.privateKey };
 }
 
+/** The control plane's 426: which side to update, in words and in fact. */
+function upgradeRequired(input: {
+  answer: unknown;
+  protocol: number;
+}): WorkerUpgradeRequiredError {
+  const serverProtocol =
+    typeof input.answer === "object" &&
+    input.answer !== null &&
+    "serverProtocol" in input.answer &&
+    typeof input.answer.serverProtocol === "number"
+      ? input.answer.serverProtocol
+      : undefined;
+  return new WorkerUpgradeRequiredError({
+    message: upgradeAnswer(input),
+    controlPlaneOlder:
+      serverProtocol !== undefined && input.protocol > serverProtocol,
+  });
+}
+
 /** The control plane's 426: which side to update, in words. */
 function upgradeAnswer(input: { answer: unknown; protocol: number }): string {
   const { answer } = input;
@@ -841,9 +877,13 @@ function upgradeAnswer(input: { answer: unknown; protocol: number }): string {
  * one of them must be updated.
  */
 export class WorkerUpgradeRequiredError extends RunnerSessionEndedError {
-  constructor(message: string) {
-    super(message);
+  /** The control plane is of an earlier release than this worker. */
+  readonly controlPlaneOlder: boolean;
+
+  constructor(args: { message: string; controlPlaneOlder: boolean }) {
+    super(args.message);
     this.name = "WorkerUpgradeRequiredError";
+    this.controlPlaneOlder = args.controlPlaneOlder;
   }
 }
 

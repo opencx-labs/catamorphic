@@ -6,13 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { DB } from "@catamorphic/db";
 import { migrateToLatest } from "@catamorphic/db";
-import {
-  FsBackend,
-  FsRemoteBackend,
-  fetchRemote,
-  ProjectManager,
-  push,
-} from "@catamorphic/git";
+import { FsBackend, FsRemoteBackend, ProjectManager } from "@catamorphic/git";
 import { resolveWorkflowPackageFallback } from "@catamorphic/sandbox";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
@@ -297,36 +291,20 @@ describe("temporary watchers", () => {
   });
 
   it("requires the selected workflow to be exported by the supplied source", async () => {
-    const repo = await projectManager.openEphemeral({
-      tenantId: tenantId,
-      projectId: projectId,
-    });
-    try {
-      await repo.writeFile(
-        ".work/workflows/src/existing.ts",
-        `
+    await projectManager.publishFiles({
+      tenantId,
+      projectId,
+      files: {
+        ".work/workflows/src/existing.ts": `
         import { defineWorkflow, trigger } from "@catamorphic/workflow";
         export const existingWorkflow = defineWorkflow(({ defineBoundary }) => ({
           triggers: [trigger("issue.changed")],
           steps: [defineBoundary({ run: async ({ input }) => input })],
         }));`,
-      );
-      await repo.commit("Existing shared workflow", {
-        name: "Test",
-        email: "test@example.com",
-      });
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("Missing test origin");
-      await push({
-        dev: repo,
-        remote,
-        tenantId,
-        projectId,
-        remoteBranch: "main",
-      });
-    } finally {
-      await repo.dispose();
-    }
+      },
+      message: "Existing shared workflow",
+      author: { name: "Test", email: "test@example.com" },
+    });
     await expect(
       watchers.create({
         identity,
@@ -393,20 +371,15 @@ describe("temporary watchers", () => {
       new RegExp(`^work/artifacts/${watcher.id}-[0-9a-f-]{36}$`),
     );
     expect(watcher.commitSha).toMatch(/^[0-9a-f]{40}$/);
-    const repo = await projectManager.openEphemeral({
-      tenantId: tenantId,
-      projectId: projectId,
+    const repo = await projectManager.openOrigin({
+      tenantId,
+      projectId,
+      refs: [`refs/heads/${watcher.remoteBranch}`, "refs/heads/main"],
     });
     try {
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("Missing test origin");
-      await fetchRemote({
-        dev: repo,
-        remote,
-        tenantId,
-        projectId,
-        remoteBranch: watcher.remoteBranch,
-      });
+      expect(await repo.resolveRef(`refs/heads/${watcher.remoteBranch}`)).toBe(
+        watcher.commitSha,
+      );
       const files = await repo.readAllFilesAtRef(watcher.commitSha);
       const payload = await resolveWorkflowPackageFallback({
         packageJson: files[".work/workflows/package.json"],
@@ -437,8 +410,10 @@ describe("temporary watchers", () => {
         { cwd: runtimeDir, timeout: 10_000 },
       );
       expect(result.stdout.trim()).toBe("object");
-      expect(await repo.listFiles()).not.toContain("package.json");
-      expect(await repo.listFiles()).not.toContain(watcher.sourcePath);
+      // The project's main holds neither: the watcher is the artifact's.
+      const main = await repo.listFilesAtRef("refs/heads/main");
+      expect(main).not.toContain("package.json");
+      expect(main).not.toContain(watcher.sourcePath);
     } finally {
       await repo.dispose();
     }

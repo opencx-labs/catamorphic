@@ -243,6 +243,22 @@ export function instrumentSandboxProvider(
         () => narrowEgress(args),
       );
 
+  // A file's bytes stream through unwrapped (ADR 0375): the span covers
+  // the call, not the stream a caller may hold long after.
+  const readFile = provider.readFile?.bind(provider);
+  if (readFile) instrumented.readFile = (at) => readFile(at);
+  const writeFile = provider.writeFile?.bind(provider);
+  if (writeFile)
+    instrumented.writeFile = (at) =>
+      withSpan(
+        {
+          tracer,
+          name: "sandbox.write_file",
+          attributes: { ...base, "catamorphic.sandbox.id": at.sandboxId },
+        },
+        () => writeFile(at),
+      );
+
   const saveVolume = provider.saveVolume?.bind(provider);
   if (saveVolume)
     instrumented.saveVolume = (args) =>
