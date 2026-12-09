@@ -1,6 +1,10 @@
 import { generateKeyPairSync } from "node:crypto";
 import type { CodeHostCredential } from "@catamorphic/core";
 import { describe, expect, it } from "vitest";
+import {
+  enforceGithubPermissions,
+  PRODUCTION_PERMISSIONS,
+} from "./__tests__/github-permissions.js";
 import { githubCodeHost } from "./github-code-host.js";
 import { defineGithubConnectionProvider } from "./github-connection-provider.js";
 
@@ -11,6 +15,7 @@ const { privateKey } = generateKeyPairSync("rsa", {
 });
 const NOW = 1_750_000_000_000;
 const REMOTE = "https://github.com/octo/hello.git";
+const HEAD = "b".repeat(40);
 
 interface Call {
   method: string;
@@ -96,6 +101,34 @@ function fakeGithub() {
           changed_files: 1,
           comments: 0,
           review_comments: 2,
+        });
+      // An open pull request whose head has one check run and one status.
+      case "GET /repos/octo/hello/pulls/9":
+        return Response.json({
+          number: 9,
+          title: "Checks",
+          html_url: "https://github.com/octo/hello/pull/9",
+          user: { login: "mona" },
+          head: { ref: "work/checks", sha: HEAD },
+          base: { ref: "main" },
+          draft: false,
+          updated_at: "2026-09-27T00:00:00Z",
+          state: "open",
+          additions: 1,
+          deletions: 0,
+          changed_files: 1,
+          comments: 0,
+          review_comments: 0,
+        });
+      case `GET /repos/octo/hello/commits/${HEAD}/check-runs`:
+        return Response.json({
+          total_count: 1,
+          check_runs: [{ status: "completed", conclusion: "success" }],
+        });
+      case `GET /repos/octo/hello/commits/${HEAD}/status`:
+        return Response.json({
+          state: "success",
+          statuses: [{ state: "success" }],
         });
       case "GET /installation/repositories":
         return Response.json({ repositories: [repo("hello")] });
@@ -195,6 +228,65 @@ describe("githubCodeHost", () => {
         remoteUrl: "https://github.com/someone/else.git",
       }),
     ).rejects.toThrow("outside the GitHub App installation");
+  });
+
+  it("reads an App's pull request checks with what each read needs, and says what it could not read", async () => {
+    const read = async (installation: Readonly<Record<string, string>>) => {
+      const github = fakeGithub();
+      const provider = defineGithubConnectionProvider({
+        fetch: enforceGithubPermissions({ fetch: github.fetch, installation }),
+        now: () => NOW,
+      });
+      const app = credential(
+        await provider.authorizeApp({
+          appId: "123",
+          privateKey,
+          owner: "octo",
+        }),
+        "tenant_service",
+      );
+      const status = await githubCodeHost(provider).pullRequestStatus?.({
+        credential: app,
+        url: "https://github.com/octo/hello/pull/9",
+      });
+      const minted = github.calls
+        .filter((call) => call.path === "/app/installations/77/access_tokens")
+        .map((call) => JSON.stringify(call.body));
+      return { status, minted };
+    };
+
+    // Check runs need checks and commit statuses need statuses: GitHub
+    // refuses both to a token holding pull_requests alone.
+    const full = await read(PRODUCTION_PERMISSIONS);
+    expect(full.status).toMatchObject({ number: 9, state: "open" });
+    expect(full.status?.checks).toEqual({
+      state: "success",
+      passed: 2,
+      failed: 0,
+      pending: 0,
+    });
+    expect(full.minted.sort()).toEqual(
+      [{ pull_requests: "read" }, { checks: "read" }, { statuses: "read" }]
+        .map((permissions) =>
+          JSON.stringify({ repositories: ["hello"], permissions }),
+        )
+        .sort(),
+    );
+
+    // An installation without statuses: what it read counts, and the
+    // checks say they are not known to pass.
+    const withoutStatuses = Object.fromEntries(
+      Object.entries(PRODUCTION_PERMISSIONS).filter(
+        ([name]) => name !== "statuses",
+      ),
+    );
+    expect((await read(withoutStatuses)).status?.checks).toEqual({
+      state: "unknown",
+      passed: 1,
+      failed: 0,
+      pending: 0,
+      unread: ["commit statuses"],
+    });
   });
 
   it("acts as the member with their own token", async () => {
