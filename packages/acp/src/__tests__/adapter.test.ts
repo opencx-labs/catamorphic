@@ -1062,6 +1062,14 @@ describe("ACP adapter", () => {
       { TEST_AGENT_LOAD: "hermes", TEST_AGENT_LIST: "1" },
     ],
     ["refuses the load as not found, its store new", {}],
+    [
+      "refuses the load as not found, its list too long to tell",
+      { TEST_AGENT_LIST: "paged" },
+    ],
+    [
+      "refuses the load as not found, its list failing",
+      { TEST_AGENT_LIST: "throw" },
+    ],
     ["no longer reopens sessions", { TEST_AGENT_NO_LOAD: "1" }],
   ])(
     "goes on in a new session handed the conversation when the agent %s",

@@ -1238,7 +1238,8 @@ function namesSessionMissing(input: {
  * sessions is judged by its list: gone only when it does not list the
  * session, asked once more after {@link RELIST_MS} for an error that does
  * not say the session is missing (OpenCode answers a lost session with an
- * internal error), and never when its list is too long to tell or fails.
+ * internal error). A list too long to tell, or failing, leaves it to the
+ * error's own words, as for an agent that cannot list.
  * One that cannot list is gone only when its error names the session as
  * missing ({@link namesSessionMissing}; a plain thrown error reaches here
  * as "Internal error", its words in the error's data).
@@ -1256,13 +1257,16 @@ async function sessionGone(input: {
     error,
     sessionId: input.sessionId,
   });
-  if (!input.listing) return namesAbsence;
-  const unlisted = async () =>
-    (await input.listing?.().catch(() => "unknown")) === "unlisted";
-  if (!(await unlisted())) return false;
+  const { listing } = input;
+  if (!listing) return namesAbsence;
+  // A list that cannot tell (too long, or failing) leaves the error's own
+  // words to decide.
+  const listed = () => listing().catch((): "unknown" => "unknown");
+  const first = await listed();
+  if (first !== "unlisted") return first === "unknown" && namesAbsence;
   if (namesAbsence) return true;
   await new Promise((resolve) => setTimeout(resolve, RELIST_MS));
-  return unlisted();
+  return (await listed()) === "unlisted";
 }
 
 function toJson(value: unknown): JsonValue {

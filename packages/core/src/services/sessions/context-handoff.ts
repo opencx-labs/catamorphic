@@ -38,13 +38,15 @@ export interface ContextHandoff {
 
 /**
  * What a new thread in place of a lost one is handed (ADR 0379): the
- * whole conversation before the turn, as a fresh thread is. Built when the
- * harness asks for the new thread's input, and again, alike, to record it
- * once the new thread is open: never for a turn whose thread reopens.
+ * whole conversation before the turn, as a fresh thread is. Built only
+ * when the harness asks for the new thread's input; never for a turn
+ * whose thread reopens.
  */
 export function newThreadHandoff(input: {
   db: Kysely<DB> | Transaction<DB>;
   turn: { id: string; sessionId: string; ordinal: number };
+  /** The turn's inputs the attempt's start carried: none steered in since. */
+  inputs: ReadonlySet<string>;
 }): Promise<ContextHandoff | null> {
   return buildContextHandoff({
     db: input.db,
@@ -52,8 +54,64 @@ export function newThreadHandoff(input: {
     fromOrdinal: 1,
     toOrdinal: input.turn.ordinal - 1,
     strategy: "full",
-    currentTurn: { id: input.turn.id, ordinal: input.turn.ordinal },
+    currentTurn: {
+      id: input.turn.id,
+      ordinal: input.turn.ordinal,
+      inputs: input.inputs,
+    },
   });
+}
+
+/**
+ * A new thread's handoff as an attempt stored it
+ * (`agent_turn_attempts.replacement_handoff`, ADR 0379): `{ handoff }`,
+ * null when nothing came before; undefined when none is stored or it is
+ * not one.
+ */
+export function storedHandoff(
+  value: unknown,
+): { handoff: ContextHandoff | null } | undefined {
+  if (typeof value !== "object" || value === null || !("handoff" in value))
+    return undefined;
+  const handoff: unknown = value.handoff;
+  if (handoff === null) return { handoff: null };
+  if (
+    typeof handoff !== "object" ||
+    handoff === null ||
+    !("strategy" in handoff) ||
+    !("text" in handoff) ||
+    !("coveredTurnOrdinals" in handoff) ||
+    !("fromProviderThreadIds" in handoff)
+  )
+    return undefined;
+  const { strategy, text, coveredTurnOrdinals, fromProviderThreadIds } =
+    handoff;
+  if (
+    (strategy !== "delta" && strategy !== "full") ||
+    typeof text !== "string" ||
+    typeof coveredTurnOrdinals !== "object" ||
+    coveredTurnOrdinals === null ||
+    !("from" in coveredTurnOrdinals) ||
+    !("to" in coveredTurnOrdinals) ||
+    typeof coveredTurnOrdinals.from !== "number" ||
+    typeof coveredTurnOrdinals.to !== "number" ||
+    !Array.isArray(fromProviderThreadIds) ||
+    !fromProviderThreadIds.every((id) => typeof id === "string")
+  )
+    return undefined;
+  return {
+    handoff: {
+      strategy,
+      text,
+      coveredTurnOrdinals: {
+        from: coveredTurnOrdinals.from,
+        to: coveredTurnOrdinals.to,
+      },
+      fromProviderThreadIds: fromProviderThreadIds.filter(
+        (id): id is string => typeof id === "string",
+      ),
+    },
+  };
 }
 
 /**
@@ -77,9 +135,14 @@ export async function buildContextHandoff(input: {
   budgetChars?: number;
   /**
    * The turn the hand-off is for: results an earlier attempt of it
-   * submitted are shown apart, and its own request among the open ones.
+   * submitted are shown apart, and its own request among the open ones:
+   * only `inputs` of its requests, when set.
    */
-  currentTurn?: { id: string; ordinal: number };
+  currentTurn?: {
+    id: string;
+    ordinal: number;
+    inputs?: ReadonlySet<string>;
+  };
 }): Promise<ContextHandoff | null> {
   if (input.toOrdinal < input.fromOrdinal)
     return input.currentTurn
@@ -254,8 +317,11 @@ async function keptSections(input: {
   sessionId: string;
   /** The covered turns' ordinals by id. */
   ordinals: ReadonlyMap<string, number>;
-  /** The turn the hand-off is for, when it may have run attempts already. */
-  current?: { id: string; ordinal: number };
+  /**
+   * The turn the hand-off is for, when it may have run attempts already;
+   * only `inputs` of its requests are named, when set.
+   */
+  current?: { id: string; ordinal: number; inputs?: ReadonlySet<string> };
   budget: number;
 }): Promise<string> {
   const { db, sessionId, ordinals, current } = input;
@@ -381,7 +447,13 @@ async function keptSections(input: {
   /** Newest first. */
   const requests = requestRows
     .map((row) => itemFromRow(row))
-    .filter(isInputItem);
+    .filter(isInputItem)
+    .filter(
+      (item) =>
+        !current?.inputs ||
+        item.turnId !== current.id ||
+        current.inputs.has(item.id),
+    );
   const turnLabel = (turnId: string | null) =>
     turnId && current && turnId === current.id
       ? `turn ${current.ordinal} (this turn)`

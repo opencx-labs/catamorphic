@@ -1496,8 +1496,8 @@ describe("session log", () => {
       sessionId,
       "[[forgot]] third words",
     );
-    // Built when asked for, and alike to record it: never otherwise.
-    expect(newThreadHandoff).toHaveBeenCalledTimes(2);
+    // Built once, when asked for, and kept to record it: never otherwise.
+    expect(newThreadHandoff).toHaveBeenCalledTimes(1);
     // A new thread, handed what came before, then asked.
     const said = reply?.kind === "assistant_message" ? reply.text : "";
     expect(said).toContain("This conversation started before you joined it");
@@ -1545,6 +1545,16 @@ describe("session log", () => {
         coveredTurnOrdinals: { from: 1, to: 2 },
       }),
     );
+    // What is recorded is what the agent was told.
+    const recorded = items.find((item) => item.kind === "context_handoff");
+    const flat = (text: string) =>
+      text
+        .replace(/\[\[[^\]]+\]\]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    expect(flat(said)).toContain(
+      flat(recorded?.kind === "context_handoff" ? recorded.text : "missing"),
+    );
     // The next turn resumes the new thread, which has seen everything.
     const fourth = await sessions.sendMessage(
       identity,
@@ -1564,6 +1574,60 @@ describe("session log", () => {
           item.kind === "context_handoff",
       ),
     ).toBe(false);
+  });
+
+  it("tells a new thread a message steered in after the attempt started once", async () => {
+    const project = await projects.create(identity, { name: "Steered" });
+    const session = await sessions.create(identity, project.id, {
+      agentId: "echo",
+    });
+    const projectId = project.id;
+    const sessionId = session.id;
+    await sessions.sendMessage(identity, projectId, sessionId, "first words");
+    // It takes a while to begin, and takes steered input in at its next
+    // step: a message steered in meanwhile is the attempt's, not its start's.
+    await sessions.command(identity, projectId, sessionId, {
+      type: "send",
+      commandId: randomUUID(),
+      text: "[[slow-start 1500]] [[defer-steers]] [[forgot]] second words",
+    });
+    await vi.waitFor(
+      async () =>
+        expect(
+          orderedTurns(await folded(projectId, sessionId))[1]?.status,
+        ).toBe("running"),
+      { timeout: 10_000 },
+    );
+    await sessions.command(identity, projectId, sessionId, {
+      type: "send",
+      commandId: randomUUID(),
+      text: "and also this",
+      dispatch: "steer",
+    });
+    await vi.waitFor(
+      async () =>
+        expect(
+          orderedTurns(await folded(projectId, sessionId)).map(
+            (turn) => turn.status,
+          ),
+        ).toEqual(["completed", "completed"]),
+      { timeout: 20_000 },
+    );
+    const state = await folded(projectId, sessionId);
+    const second = orderedTurns(state)[1];
+    const said = state.items
+      .flatMap((item) =>
+        item.turnId === second?.id && item.kind === "assistant_message"
+          ? [item.text]
+          : [],
+      )
+      .join("\n");
+    // Replaced in that attempt, and the steered words reached it once.
+    expect(said).toContain("This conversation started before you joined it");
+    expect(said.split("and also this")).toHaveLength(2);
+    expect(
+      (await attemptsOfTurn(second?.id ?? "")).map(({ status }) => status),
+    ).toEqual(["completed"]);
   });
 
   it("records no new thread when the harness cannot open one: the turn fails in one attempt, and the next is handed everything", async () => {

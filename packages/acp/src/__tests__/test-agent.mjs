@@ -29,7 +29,8 @@
 // naming the session among them),
 // `model` throws a plain "model not found", and `crash` exits mid-load.
 // TEST_AGENT_LIST=1 offers `session/list`; `paged` lists, a page at a time
-// without end, sessions of others only. TEST_AGENT_NEW=fail cannot open a
+// without end, sessions of others only; `throw` fails to list.
+// TEST_AGENT_NEW=fail cannot open a
 // new session. With
 // TEST_AGENT_STUBBORN=1 it ignores a cancel and SIGTERM alike, and starts a
 // process of its own (`sleeper` in its state). It notes a cancel it heard
@@ -260,6 +261,8 @@ const handlers = (() => {
       // Noted, so a test can tell the adapter asked.
       const state = read();
       write({ ...state, listed: (state.listed ?? 0) + 1 });
+      if (process.env.TEST_AGENT_LIST === "throw")
+        throw acp.RequestError.internalError(undefined, "list unavailable");
       if (process.env.TEST_AGENT_LIST === "paged") {
         const page = Number(cursor ?? 0);
         return {

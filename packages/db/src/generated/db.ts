@@ -227,6 +227,7 @@ export interface AgentTurnAttempts {
   provider_started_at: Timestamp | null;
   provider_thread_id: string | null;
   reason: string;
+  replacement_handoff: Json | null;
   runner: Json | null;
   session_id: string;
   stall_after_seconds: number | null;

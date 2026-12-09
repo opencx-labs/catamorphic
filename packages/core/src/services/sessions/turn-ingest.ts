@@ -20,7 +20,7 @@ import type {
 } from "@catamorphic/agent-protocol/runner";
 import type { DB } from "@catamorphic/db";
 import type { Transaction } from "kysely";
-import { newThreadHandoff } from "./context-handoff.js";
+import { storedHandoff } from "./context-handoff.js";
 import type { SecretMaskBatch, StreamKey } from "./secret-mask.js";
 import { itemFromRow, requestFromRow } from "./session-rows.js";
 
@@ -233,10 +233,21 @@ export async function ingestHarnessEvents(input: {
           })
         )
           break;
+        // What the harness was told, kept as it was answered: a thread
+        // nobody was told of is not recorded.
+        const kept = storedHandoff(
+          (
+            await trx
+              .selectFrom("agent_turn_attempts")
+              .select("replacement_handoff")
+              .where("id", "=", attemptId)
+              .executeTakeFirst()
+          )?.replacement_handoff,
+        );
+        if (!kept) break;
+        const { handoff } = kept;
         const lost = thread;
         const reason = mask ? mask.text(event.reason) : event.reason;
-        // What the harness was told, built as its answer was.
-        const handoff = await newThreadHandoff({ db: trx, turn });
         thread = {
           id: newThreadId(attemptId),
           sessionId: state.sessionId,

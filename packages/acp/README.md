@@ -19,8 +19,8 @@ session is there), else `session/resume`; a session the agent no longer has
 is reported gone (`thread.lost`, ADR 0245); the adapter asks Work for a new
 session's input (`thread.replace`: the whole conversation, then the turn),
 opens one, reports `thread.replaced`, and the same attempt goes on (ADR
-0379). "Gone" means absent: a session the agent no longer lists, or, for one
-that cannot list, an error naming the session missing. A crash, a sign-in, a session the agent
+0379). "Gone" means absent: a session the agent no longer lists, or, where
+it cannot list or its list cannot tell, an error naming the session missing. A crash, a sign-in, a session the agent
 still lists or a passing error fails the turn and leaves the session to the
 next one.
 A turn ends once the agent's process has exited, so a session it saves on

@@ -57,7 +57,12 @@ import {
   RemoteSandboxUnknownError,
 } from "../remote-operations.js";
 import { AttemptPhases, phasesEnded, phasesStarted } from "./attempt-phases.js";
-import { buildContextHandoff, newThreadHandoff } from "./context-handoff.js";
+import {
+  buildContextHandoff,
+  type ContextHandoff,
+  newThreadHandoff,
+  storedHandoff,
+} from "./context-handoff.js";
 import { NativeStateStore } from "./native-state.js";
 import {
   type RequestEventSession,
@@ -1680,6 +1685,11 @@ export class TurnEngine {
     reason: AttemptReason;
     inputItem: Item | null;
     riders: InputItem[];
+    /**
+     * Only these of the turn's other inputs, when set: what an attempt's
+     * start carried (a new thread's input in its place, ADR 0379).
+     */
+    carried?: ReadonlySet<string>;
     handoff: string | null;
     /** What a turn with no input of its own (a continuation) is told. */
     continuation: string;
@@ -1706,7 +1716,8 @@ export class TurnEngine {
         .execute()
     )
       .map((row) => itemFromRow(row))
-      .filter(isInputItem);
+      .filter(isInputItem)
+      .filter((item) => !input.carried || input.carried.has(item.id));
     const earlier = (
       await this.deps.db
         .selectFrom("agent_turn_attempts")
@@ -3338,7 +3349,7 @@ export class TurnEngine {
         } else if (call.kind === "native_state.subpaths") {
           result = await this.native.subpaths({ threadId });
         } else if (call.kind === "thread.replace") {
-          result = await this.replacementInput(ctx.attempt.id);
+          result = await this.replacementInput(local, ctx.attempt.id);
         } else if (refusal) {
           error = refusal;
         } else {
@@ -3388,15 +3399,18 @@ export class TurnEngine {
 
   /**
    * The input a new thread takes in place of the attempt's lost one (ADR
-   * 0379), built only now that it is asked for: the turn's input as a new
-   * thread takes it, after the whole conversation. Null when the attempt
-   * may not be replaced (its thread was not reported gone, the turn began,
-   * or it was replaced once already). Read from Postgres alone, so the
-   * next holder answers it alike after a takeover. Its item and
-   * attachments are the attempt's own: it carries what the resumed input
-   * did, and, on a restart, the turn's earlier input too.
+   * 0379), built only now that it is asked for: the turn's input as the
+   * attempt's start carried it, after the whole conversation. Null when the
+   * attempt may not be replaced (its thread was not reported gone, the turn
+   * began, or it was replaced once already). The handoff is stored the
+   * first time it is asked for, first write wins: an ask answered again
+   * after a takeover, and the record made once the new thread is open,
+   * carry exactly what was sent. Inputs steered in since the start stay out:
+   * the harness took them in already, or a restart carries them. Its item
+   * and attachments are the attempt's own.
    */
   private async replacementInput(
+    local: LocalTurn,
     attemptId: string,
   ): Promise<{ text: string } | null> {
     const { db } = this.deps;
@@ -3412,6 +3426,22 @@ export class TurnEngine {
     if (!replaceable({ attempt, thread, started: runner.started === true }))
       return null;
     const turn = await this.loadTurn(attempt.turnId);
+    // Of the turn's inputs, only what the start carried.
+    const carried = new Set(runner.consumed);
+    const stored =
+      storedHandoff(row.replacement_handoff) ??
+      (await this.storeReplacementHandoff(local, {
+        attemptId,
+        handoff: await newThreadHandoff({
+          db,
+          turn,
+          inputs: new Set([
+            ...carried,
+            ...(turn.inputItemId ? [turn.inputItemId] : []),
+          ]),
+        }),
+      }));
+    if (!stored) return null;
     const inputItem = turn.inputItemId
       ? await db
           .selectFrom("agent_items")
@@ -3419,23 +3449,50 @@ export class TurnEngine {
           .where("id", "=", turn.inputItemId)
           .executeTakeFirst()
       : undefined;
-    const handoff = await newThreadHandoff({ db, turn });
-    // Inputs that joined the turn (riders included) are the turn's own by
-    // now, and a new thread holds none of it.
+    // What joined the turn before it started (riders included) is the
+    // turn's own by now: the start carried it, and a new thread holds none.
     const { input } = await this.attemptInput({
       turn,
       attempt,
       reason: attempt.reason,
       inputItem: inputItem ? itemFromRow(inputItem) : null,
       riders: [],
+      carried,
       continuation: runner.replacement.continuation,
       handoff:
-        [handoff?.text, ...runner.replacement.notes]
+        [stored.handoff?.text, ...runner.replacement.notes]
           .filter(Boolean)
           .join("\n\n") || null,
       continuing: false,
     });
     return input ? { text: input.text } : null;
+  }
+
+  /**
+   * Keep a new thread's handoff with its attempt, unless one is kept
+   * already (ADR 0379): the kept one, whichever wrote it.
+   */
+  private async storeReplacementHandoff(
+    local: LocalTurn,
+    input: { attemptId: string; handoff: ContextHandoff | null },
+  ): Promise<{ handoff: ContextHandoff | null } | undefined> {
+    return this.deps.db.transaction().execute(async (trx) => {
+      await this.assertOwned(local, trx);
+      await trx
+        .updateTable("agent_turn_attempts")
+        .set({
+          replacement_handoff: sql<Json>`${jsonbText({ handoff: input.handoff })}::jsonb`,
+        })
+        .where("id", "=", input.attemptId)
+        .where("replacement_handoff", "is", null)
+        .execute();
+      const kept = await trx
+        .selectFrom("agent_turn_attempts")
+        .select("replacement_handoff")
+        .where("id", "=", input.attemptId)
+        .executeTakeFirst();
+      return storedHandoff(kept?.replacement_handoff);
+    });
   }
 
   /**
