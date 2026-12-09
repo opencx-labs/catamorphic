@@ -379,15 +379,7 @@ export class GithubApi {
       },
       ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
-    if (!response.ok) {
-      const body = (await response.json().catch(() => ({}))) as {
-        message?: string;
-      };
-      throw new GithubApiError(
-        response.status,
-        body.message ?? `GitHub API returned ${response.status}`,
-      );
-    }
+    if (!response.ok) throw await GithubApiError.fromResponse({ response });
     return (await response.json()) as T;
   }
 
@@ -415,15 +407,7 @@ export class GithubApi {
         "X-GitHub-Api-Version": "2022-11-28",
       },
     });
-    if (!response.ok) {
-      const body = (await response.json().catch(() => ({}))) as {
-        message?: string;
-      };
-      throw new GithubApiError(
-        response.status,
-        body.message ?? `GitHub API returned ${response.status}`,
-      );
-    }
+    if (!response.ok) throw await GithubApiError.fromResponse({ response });
   }
 
   /**
@@ -455,9 +439,11 @@ export class GithubApi {
       message?: string;
     };
     if (!response.ok) {
+      const accepted = response.headers.get("x-accepted-github-permissions");
       throw new GithubApiError(
         response.status,
         body.message ?? `GitHub GraphQL returned ${response.status}`,
+        accepted ? { acceptedPermissions: accepted.trim() } : undefined,
       );
     }
     if (body.errors?.length) {

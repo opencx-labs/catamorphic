@@ -328,15 +328,7 @@ export class GithubAppAuth {
       },
       ...(args.body !== undefined ? { body: JSON.stringify(args.body) } : {}),
     });
-    if (!response.ok) {
-      const body = (await response.json().catch(() => ({}))) as {
-        message?: string;
-      };
-      throw new GithubApiError(
-        response.status,
-        body.message ?? `GitHub API returned ${response.status}`,
-      );
-    }
+    if (!response.ok) throw await GithubApiError.fromResponse({ response });
     return (await response.json()) as T;
   }
 

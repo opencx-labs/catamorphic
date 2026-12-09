@@ -483,7 +483,16 @@ describe("conversation comments", () => {
         const status = statuses.shift() ?? 500;
         return status === 204
           ? new Response(null, { status })
-          : Response.json({ message: "Resource not accessible" }, { status });
+          : Response.json(
+              { message: "Resource not accessible" },
+              {
+                status,
+                headers: {
+                  "x-accepted-github-permissions":
+                    "issues=write; pull_requests=write",
+                },
+              },
+            );
       }) as typeof fetch,
     });
     await expect(
@@ -494,6 +503,8 @@ describe("conversation comments", () => {
     ).rejects.toMatchObject({
       status: 403,
       message: "Resource not accessible",
+      // What the endpoint accepts says which permission the token lacked.
+      acceptedPermissions: "issues=write; pull_requests=write",
     });
     await expect(
       api.deleteIssueComment({ fullName: "../x", commentId: 31 }),

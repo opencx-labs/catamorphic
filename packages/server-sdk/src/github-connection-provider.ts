@@ -6,6 +6,7 @@ import {
   type ConnectionAuthorizationResult,
   type ConnectionGitRemotes,
   type ConnectionProvider,
+  ConnectionUpstreamError,
 } from "@catamorphic/core";
 import type { Json } from "@catamorphic/db";
 import {
@@ -395,27 +396,34 @@ export const GITHUB_CONNECTION_ACTIONS: readonly string[] = [
   ...TYPED_ACTIONS,
 ];
 
-/** Installation token permissions each typed action needs, and no more. */
-const TYPED_PERMISSIONS: Record<TypedAction, GithubPermissions | undefined> = {
+/**
+ * Installation token permissions each typed action needs, and no more.
+ * `by-call` actions need what the call addresses: {@link
+ * defineGithubConnectionProvider}'s `permissionsFor` reads it first.
+ *
+ * GitHub serves a pull request's conversation (its comments, and the issue
+ * it is) under `/issues/`, and asks the `pull_requests` permission there;
+ * `issues` reaches only issues. So every action on a conversation comment,
+ * by number or by comment id, learns which the conversation is.
+ */
+const TYPED_PERMISSIONS: Record<TypedAction, GithubPermissions | "by-call"> = {
   pull_request_files: { pull_requests: "read" },
   create_review: { pull_requests: "write" },
   create_check_run: { checks: "write" },
   update_check_run: { checks: "write" },
-  complete_check_runs: { checks: "write" },
-  // Comments on pull requests need pull_requests, on issues need issues:
-  // issueCommentPermissions reads which the number is.
-  issue_comment: undefined,
+  // A pull request's commits are read with pull_requests.
+  complete_check_runs: "by-call",
+  issue_comment: "by-call",
   review_threads: { pull_requests: "read" },
   check_runs: { checks: "read" },
   resolve_review_thread: { pull_requests: "write" },
   update_pull_request: { pull_requests: "write" },
   list_reviews: { pull_requests: "read" },
-  issue_comments: undefined,
+  issue_comments: "by-call",
   dismiss_review: { pull_requests: "write" },
   reply_to_review_comment: { pull_requests: "write" },
-  // Editing or deleting a pull request's conversation comment: Issues.
-  update_issue_comment: { issues: "write" },
-  delete_issue_comment: { issues: "write" },
+  update_issue_comment: "by-call",
+  delete_issue_comment: "by-call",
 };
 
 const DESCRIPTIONS: Record<TypedAction, string> = {
@@ -726,12 +734,29 @@ export function defineGithubConnectionProvider(
       async (span) => {
         const installationId = await installationIdFor(credential);
         span.setAttribute("catamorphic.github.installation.id", installationId);
-        const minted = await appAuth.installationToken({
-          app: credential,
-          installationId,
-          ...(args.repository ? { repositories: [args.repository.name] } : {}),
-          ...(args.permissions ? { permissions: args.permissions } : {}),
-        });
+        const minted = await appAuth
+          .installationToken({
+            app: credential,
+            installationId,
+            ...(args.repository
+              ? { repositories: [args.repository.name] }
+              : {}),
+            ...(args.permissions ? { permissions: args.permissions } : {}),
+          })
+          .catch((error: unknown) => {
+            // GitHub mints nothing the installation does not grant: say
+            // what was asked, so an owner knows what to grant.
+            if (
+              error instanceof GithubApiError &&
+              error.status === 422 &&
+              args.permissions
+            )
+              throw new GithubApiError(
+                422,
+                `${error.message} (asked for ${permissionList(args.permissions)})`,
+              );
+            throw error;
+          });
         return minted.token;
       },
     );
@@ -747,53 +772,124 @@ export function defineGithubConnectionProvider(
   };
 
   /**
-   * A conversation comment needs only pull_requests on a pull request and
-   * issues on an issue; reading which it is takes a read-only token.
+   * A client for the reads that decide a call's permissions: an App's token
+   * carries every permission of its installation at read level, so it reads
+   * an issue and a pull request alike; a member's is their own.
    */
-  const issueCommentPermissions = async (args: {
-    access: "read" | "write";
+  const readerApi = async (args: {
     credential: Material;
     repository: { owner: string; name: string };
-    number: number;
     signal?: AbortSignal;
-  }): Promise<GithubPermissions | undefined> => {
-    if (args.credential.kind !== "app") return undefined;
-    const reader = await tokenFor({
-      credential: args.credential,
-      repository: args.repository,
-      permissions: await readPermissionsFor(args.credential),
-    });
-    const kind = await new GithubApi(reader, {
-      fetch: doFetch,
-      baseUrl: apiBaseUrl,
-      signal: AbortSignal.any([
-        AbortSignal.timeout(timeoutMs),
-        ...(args.signal ? [args.signal] : []),
-      ]),
-    }).issueKind({
+  }): Promise<GithubApi> =>
+    new GithubApi(
+      await tokenFor({
+        credential: args.credential,
+        repository: args.repository,
+        ...(args.credential.kind === "app"
+          ? { permissions: await readPermissionsFor(args.credential) }
+          : {}),
+      }),
+      {
+        fetch: doFetch,
+        baseUrl: apiBaseUrl,
+        signal: AbortSignal.any([
+          AbortSignal.timeout(timeoutMs),
+          ...(args.signal ? [args.signal] : []),
+        ]),
+      },
+    );
+
+  /**
+   * A conversation is a pull request's or an issue's: it needs pull_requests
+   * on a pull request and issues on an issue, at the access asked.
+   */
+  const conversationPermissions = async (args: {
+    api: GithubApi;
+    access: "read" | "write";
+    repository: { owner: string; name: string };
+    number: number;
+  }): Promise<GithubPermissions> =>
+    (await args.api.issueKind({
       fullName: `${args.repository.owner}/${args.repository.name}`,
       number: args.number,
-    });
-    return kind === "pull_request"
+    })) === "pull_request"
       ? { pull_requests: args.access }
       : { issues: args.access };
-  };
 
-  /** Refuse a conversation comment this connection did not write. */
-  const requireOwnIssueComment = async (args: {
-    api: GithubApi;
+  /**
+   * Refuse a conversation comment this connection did not write, and say
+   * what changing it needs: the comment names its conversation, and the
+   * conversation's kind decides (see {@link TYPED_PERMISSIONS}).
+   */
+  const ownIssueCommentPermissions = async (args: {
     credential: Material;
-    input: { repository: string; commentId: number };
-  }): Promise<void> => {
+    repository: { owner: string; name: string };
+    commentId: number;
+    signal?: AbortSignal;
+  }): Promise<GithubPermissions | undefined> => {
+    const api = await readerApi(args);
     const own = await ownAuthor(args.credential);
-    const comment = await args.api.issueComment({
-      fullName: args.input.repository,
-      commentId: args.input.commentId,
+    const comment = await api.issueComment({
+      fullName: `${args.repository.owner}/${args.repository.name}`,
+      commentId: args.commentId,
     });
     if (!own(comment.author))
       throw new ConnectionActionRefusedError(
-        `Comment ${args.input.commentId} is ${comment.author?.login ?? "someone else"}'s; this connection changes only its own comments`,
+        `Comment ${args.commentId} is ${comment.author?.login ?? "someone else"}'s; this connection changes only its own comments`,
       );
+    // A member's own token carries everything the person may do.
+    if (args.credential.kind !== "app") return undefined;
+    if (comment.number === null)
+      throw new ConnectionActionRefusedError(
+        `GitHub did not say which issue or pull request comment ${args.commentId} is on, so it is left unchanged`,
+      );
+    return conversationPermissions({
+      api,
+      access: "write",
+      repository: args.repository,
+      number: comment.number,
+    });
+  };
+
+  /**
+   * The installation token permissions one typed call needs (see
+   * {@link TYPED_PERMISSIONS}); undefined for a member, whose own token is
+   * used as it is.
+   */
+  const permissionsFor = async (args: {
+    credential: Material;
+    action: TypedAction;
+    input: Json;
+    repository: { owner: string; name: string };
+    signal?: AbortSignal;
+  }): Promise<GithubPermissions | undefined> => {
+    const fixed = TYPED_PERMISSIONS[args.action];
+    if (fixed !== "by-call") return fixed;
+    switch (args.action) {
+      case "complete_check_runs":
+        return TypedSchemas.complete_check_runs.parse(args.input).pullRequest
+          ? { checks: "write", pull_requests: "read" }
+          : { checks: "write" };
+      case "issue_comment":
+      case "issue_comments": {
+        if (args.credential.kind !== "app") return undefined;
+        return conversationPermissions({
+          api: await readerApi(args),
+          access: args.action === "issue_comments" ? "read" : "write",
+          repository: args.repository,
+          number: TypedSchemas[args.action].parse(args.input).number,
+        });
+      }
+      case "update_issue_comment":
+      case "delete_issue_comment":
+        return ownIssueCommentPermissions({
+          credential: args.credential,
+          repository: args.repository,
+          commentId: TypedSchemas[args.action].parse(args.input).commentId,
+          ...(args.signal ? { signal: args.signal } : {}),
+        });
+    }
+    throw new Error(`GitHub action '${args.action}' names no permissions`);
   };
 
   const invokeTyped = async (args: {
@@ -808,30 +904,27 @@ export function defineGithubConnectionProvider(
     const repositoryField = repositoryOf(args.input);
     const [owner = "", name = ""] = repositoryField.split("/");
     requireRepository({ owner, name }, args.repositories);
-    const permissions =
-      args.action === "issue_comment" || args.action === "issue_comments"
-        ? await issueCommentPermissions({
-            access: args.action === "issue_comments" ? "read" : "write",
-            credential: args.credential,
-            repository: { owner, name },
-            number: TypedSchemas[args.action].parse(args.input).number,
-            signal: args.signal,
-          })
-        : TYPED_PERMISSIONS[args.action];
-    const token = await tokenFor({
-      credential: args.credential,
-      repository: { owner, name },
-      permissions,
-    });
-    const api = new GithubApi(token, {
-      fetch: doFetch,
-      baseUrl: apiBaseUrl,
-      signal: AbortSignal.any([
-        AbortSignal.timeout(timeoutMs),
-        ...(args.signal ? [args.signal] : []),
-      ]),
-    });
     try {
+      const permissions = await permissionsFor({
+        credential: args.credential,
+        action: args.action,
+        input: args.input,
+        repository: { owner, name },
+        ...(args.signal ? { signal: args.signal } : {}),
+      });
+      const token = await tokenFor({
+        credential: args.credential,
+        repository: { owner, name },
+        ...(permissions ? { permissions } : {}),
+      });
+      const api = new GithubApi(token, {
+        fetch: doFetch,
+        baseUrl: apiBaseUrl,
+        signal: AbortSignal.any([
+          AbortSignal.timeout(timeoutMs),
+          ...(args.signal ? [args.signal] : []),
+        ]),
+      });
       switch (args.action) {
         case "pull_request_files": {
           const input = TypedSchemas.pull_request_files.parse(args.input);
@@ -1207,12 +1300,8 @@ export function defineGithubConnectionProvider(
           return { id: reply.id, url: reply.url };
         }
         case "update_issue_comment": {
+          // permissionsFor checked the comment is this connection's own.
           const input = TypedSchemas.update_issue_comment.parse(args.input);
-          await requireOwnIssueComment({
-            api,
-            credential: args.credential,
-            input,
-          });
           const updated = await api.updateIssueComment({
             fullName: input.repository,
             commentId: input.commentId,
@@ -1221,12 +1310,8 @@ export function defineGithubConnectionProvider(
           return { id: updated.id, url: updated.url };
         }
         case "delete_issue_comment": {
+          // permissionsFor checked the comment is this connection's own.
           const input = TypedSchemas.delete_issue_comment.parse(args.input);
-          await requireOwnIssueComment({
-            api,
-            credential: args.credential,
-            input,
-          });
           await api.deleteIssueComment({
             fullName: input.repository,
             commentId: input.commentId,
@@ -1301,11 +1386,13 @@ export function defineGithubConnectionProvider(
     // A read GitHub failed to serve is not an answer: throwing lets the
     // caller (a workflow step's retry, an agent) ask again. Other statuses,
     // and every write's, come back as data.
-    if (reads && response.status >= 500)
+    if (reads && response.status >= 500) {
+      const message = jsonField(response.body, "message");
       throw new GithubApiError(
         response.status,
-        `GitHub answered ${response.status} reading ${input.path}`,
+        `${typeof message === "string" && message ? message : "no message"} (reading ${input.path})`,
       );
+    }
     return response;
   };
 
@@ -1546,27 +1633,31 @@ export function defineGithubConnectionProvider(
         );
       }
       const credential = decodeMaterial(material);
-      if (isRestAction(action)) {
-        return toJson(
-          await invokeRest({
-            credential,
-            method: action,
-            input,
-            repositories,
-            signal,
-          }),
-        );
-      }
-      if (isTypedAction(action)) {
-        return toJson(
-          await invokeTyped({
-            credential,
-            action,
-            input,
-            repositories,
-            signal,
-          }),
-        );
+      try {
+        if (isRestAction(action)) {
+          return toJson(
+            await invokeRest({
+              credential,
+              method: action,
+              input,
+              repositories,
+              signal,
+            }),
+          );
+        }
+        if (isTypedAction(action)) {
+          return toJson(
+            await invokeTyped({
+              credential,
+              action,
+              input,
+              repositories,
+              signal,
+            }),
+          );
+        }
+      } catch (error) {
+        throw upstreamFailure(error);
       }
       throw new Error(`Unknown GitHub action '${action}'`);
     },
@@ -1652,6 +1743,41 @@ export function defineGithubConnectionProvider(
         ),
     },
   };
+}
+
+/** The longest GitHub message a failure's reason carries. */
+const MAX_REASON_CHARS = 500;
+
+/**
+ * GitHub's failed answer as a {@link ConnectionUpstreamError} the caller and
+ * the connection audit can read (ADR 0377): the status, GitHub's own
+ * `message`, and the permissions the endpoint accepts. A token, a request
+ * body, or any other header never enters it. Other errors pass unchanged.
+ */
+function upstreamFailure(error: unknown): unknown {
+  if (!(error instanceof GithubApiError)) return error;
+  const message = error.message
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_REASON_CHARS);
+  // GraphQL answers 200 with errors, which its message already names.
+  const said =
+    error.status === 200
+      ? message
+      : `GitHub answered ${error.status}: ${message}`;
+  return new ConnectionUpstreamError({
+    reason: error.acceptedPermissions
+      ? `${said} (accepted permissions: ${error.acceptedPermissions})`
+      : said,
+    status: error.status,
+  });
+}
+
+/** Permissions as GitHub's headers write them: `issues=write; pull_requests=read`. */
+function permissionList(permissions: GithubPermissions): string {
+  return Object.entries(permissions)
+    .map(([name, level]) => `${name}=${level}`)
+    .join("; ");
 }
 
 function isRestAction(value: string): value is RestAction {

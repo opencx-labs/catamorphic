@@ -325,13 +325,51 @@ export class GithubAuthError extends Error {
   }
 }
 
+/**
+ * GitHub answered a request with a failure, or a request was invalid before
+ * it was sent. `message` is GitHub's own `message` when it gave one.
+ * `acceptedPermissions` is GitHub's `x-accepted-github-permissions` header:
+ * the App permissions the endpoint accepts, such as
+ * `issues=write; pull_requests=write`. Neither ever holds a token.
+ */
 export class GithubApiError extends Error {
+  readonly acceptedPermissions: string | undefined;
+
   constructor(
     readonly status: number,
     message: string,
+    options?: { acceptedPermissions?: string },
   ) {
     super(message);
     this.name = "GithubApiError";
+    this.acceptedPermissions = options?.acceptedPermissions;
+  }
+
+  /**
+   * The error a failed response stands for: its status, GitHub's `message`
+   * (or `fallback`), and the permissions the endpoint accepts. Reads the body.
+   */
+  static async fromResponse(args: {
+    response: Response;
+    fallback?: string;
+  }): Promise<GithubApiError> {
+    const body: unknown = await args.response.json().catch(() => undefined);
+    const message =
+      typeof body === "object" &&
+      body !== null &&
+      "message" in body &&
+      typeof body.message === "string" &&
+      body.message.length > 0
+        ? body.message
+        : (args.fallback ?? `GitHub API returned ${args.response.status}`);
+    const accepted = args.response.headers
+      .get("x-accepted-github-permissions")
+      ?.trim();
+    return new GithubApiError(
+      args.response.status,
+      message,
+      accepted ? { acceptedPermissions: accepted } : undefined,
+    );
   }
 }
 

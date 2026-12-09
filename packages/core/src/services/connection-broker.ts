@@ -14,8 +14,10 @@ import {
   type ConnectionModelEndpoint,
   type ConnectionProvider,
   type ConnectionProviderRegistry,
+  ConnectionUpstreamError,
   type GitRemoteCredentials,
   isConnectionAuthorizationExpiredError,
+  isConnectionUpstreamError,
 } from "./connection-providers.js";
 import {
   isHttpMethodCapability,
@@ -322,6 +324,16 @@ export class ConnectionBroker {
       });
       return result;
     } catch (cause) {
+      // An upstream failure's reason is safe by its contract (ADR 0377), so
+      // the audit says why the call failed; any other failure stays opaque.
+      const upstream = isConnectionUpstreamError(cause)
+        ? {
+            reason: cause.message,
+            ...(typeof cause.status === "number"
+              ? { status: cause.status }
+              : {}),
+          }
+        : undefined;
       await this.connections.audit({
         identity: args.identity,
         projectId: allocation.projectId,
@@ -331,7 +343,9 @@ export class ConnectionBroker {
         outcome: "error",
         action: args.action,
         argumentsDigest: digest,
-        metadata: review.metadata,
+        metadata: upstream
+          ? { ...jsonObject(review.metadata), upstream }
+          : review.metadata,
       });
       if (
         cause instanceof ConnectionUnavailableError ||
@@ -368,6 +382,11 @@ export class ConnectionBroker {
         cause instanceof ConnectionActionRefusedError
       )
         throw cause;
+      if (upstream)
+        throw new ConnectionUpstreamError({
+          reason: upstream.reason,
+          ...(upstream.status !== undefined ? { status: upstream.status } : {}),
+        });
       throw new Error("Connection action failed");
     }
   }
