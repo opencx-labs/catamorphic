@@ -382,3 +382,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0375](0375-bulk-bytes-never-travel-the-operations-queue.md) | Bulk bytes never travel the operations queue | Accepted (amends 0187, 0207, 0343, 0360, 0366) |
 | [0376](0376-an-origin-keeps-only-what-something-still-reaches.md) | An origin keeps only what something still reaches, and a networked server keeps Git bytes in object storage | Proposed (amends 0012, 0356, 0371) |
 | [0377](0377-a-connection-call-says-why-its-upstream-failed.md) | A connection call says why its upstream failed | Accepted (refines 0162, 0175) |
+| [0378](0378-a-closing-chat-runs-nothing-more.md) | A closing chat runs nothing more | Accepted (amends 0173, 0193) |
