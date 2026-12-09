@@ -192,13 +192,13 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
       await origin.receive({ repoPath: host.work, commit: host.main });
       await origin.updateRef({ ref: "refs/heads/main", sha: host.main });
     });
-    const open = new Set([SESSION]);
+    const closed = new Set<string>();
     const workspaces = new SessionWorkspaces({
       projectManager: manager,
       origin: async () => ({ url: `file://${host.url}`, branch: "main" }),
       history: async () => "whole",
-      openSessions: async ({ sessionIds }) =>
-        new Set(sessionIds.filter((id) => open.has(id))),
+      closedSessions: async ({ sessionIds }) =>
+        new Set(sessionIds.filter((id) => closed.has(id))),
     });
     await workspaces.fetch({
       identity,
@@ -210,9 +210,8 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
     const mirror = manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT });
     if (!mirror) throw new Error("No mirror");
     // The chat closed on another replica: this mirror still pins for it.
-    open.delete(SESSION);
+    closed.add(SESSION);
     const other = "1b2c3d4e-5f60-7890-abcd-ef0123456789";
-    open.add(other);
 
     await workspaces.fetch({
       identity,

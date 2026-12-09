@@ -1,4 +1,4 @@
-import type { Json } from "@catamorphic/db";
+import type { DB, Json } from "@catamorphic/db";
 import {
   type BaseHistory,
   borrowFromMirror,
@@ -10,6 +10,7 @@ import {
   unpinMirrorRef,
 } from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
+import type { Kysely } from "kysely";
 import { z } from "zod";
 import type { Identity } from "../identity.js";
 import type { ResolvedConnectionBinding } from "./connection-types.js";
@@ -106,6 +107,26 @@ export function originPin(input: {
       ? `compared/${input.commit}`
       : kind
   }`;
+}
+
+/**
+ * Which of `sessionIds` the database records as closed: the chats whose
+ * pins a replica forgets from its mirror (ADR 0376). A chat with no record
+ * is not one of them. It is being started: it has pinned its base and is
+ * about to stand on it, and is recorded only after that.
+ */
+export async function closedSessions(input: {
+  db: Kysely<DB>;
+  sessionIds: readonly string[];
+}): Promise<ReadonlySet<string>> {
+  if (input.sessionIds.length === 0) return new Set();
+  const rows = await input.db
+    .selectFrom("agent_sessions")
+    .select("id")
+    .where("id", "in", [...input.sessionIds])
+    .where("status", "=", "closed")
+    .execute();
+  return new Set(rows.map((row) => row.id));
 }
 
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
@@ -255,11 +276,12 @@ export class SessionWorkspaces {
         remoteUrl: string;
       }) => Promise<GitCredentials | undefined>;
       /**
-       * Which of these sessions are not closed. With it, the pins of
-       * closed chats are forgotten from this replica's mirror before it
-       * fetches: their objects may be gone from the origin (ADR 0376).
+       * Which of these sessions are recorded as closed
+       * ({@link closedSessions}). With it, their pins are forgotten from
+       * this replica's mirror before it fetches: their objects may be gone
+       * from the origin (ADR 0376).
        */
-      openSessions?: (input: {
+      closedSessions?: (input: {
         sessionIds: readonly string[];
       }) => Promise<ReadonlySet<string>>;
     },
@@ -269,11 +291,13 @@ export class SessionWorkspaces {
    * Forget the pins of chats that closed from this replica's mirror. A
    * chat is released on the replica that closed it; another replica's
    * mirror keeps its pins until this, and a pin whose objects the origin
-   * no longer keeps would break the mirror's next fetch.
+   * no longer keeps would break the mirror's next fetch. Only a chat
+   * recorded as closed loses its pins: one being started has pinned its
+   * base and stands on it before it is recorded at all.
    */
   private async forgetClosedPins(mirrorPath: string): Promise<void> {
-    const openSessions = this.deps.openSessions;
-    if (!openSessions) return;
+    const closedOf = this.deps.closedSessions;
+    if (!closedOf) return;
     const refs = await nativeGit(mirrorPath, [
       "for-each-ref",
       "--format=%(refname)",
@@ -293,10 +317,10 @@ export class SessionWorkspaces {
       ...new Set(refs.flatMap((ref) => sessionOf(ref) ?? [])),
     ];
     if (sessionIds.length === 0) return;
-    const open = await openSessions({ sessionIds });
+    const closed = await closedOf({ sessionIds });
     for (const ref of refs) {
       const id = sessionOf(ref);
-      if (id && !open.has(id)) await unpinMirrorRef({ mirrorPath, pin: ref });
+      if (id && closed.has(id)) await unpinMirrorRef({ mirrorPath, pin: ref });
     }
   }
 
