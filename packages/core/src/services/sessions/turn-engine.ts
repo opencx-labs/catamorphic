@@ -106,7 +106,12 @@ import {
   type UnaskedEnding,
   unaskedEnding,
 } from "./turn-endings.js";
-import { derivedId, ingestHarnessEvents, replaceable } from "./turn-ingest.js";
+import {
+  derivedId,
+  ingestHarnessEvents,
+  replaceable,
+  replacementStopped,
+} from "./turn-ingest.js";
 import type { ClaimedTurn, TurnCommandKind, TurnQueue } from "./turn-queue.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -3402,7 +3407,8 @@ export class TurnEngine {
    * 0379), built only now that it is asked for: the turn's input as the
    * attempt's start carried it, after the whole conversation. Null when the
    * attempt may not be replaced (its thread was not reported gone, the turn
-   * began, or it was replaced once already). The handoff is stored the
+   * began, it was replaced once already, or the turn was asked to stop or
+   * its chat closed, ADR 0378). The handoff is stored the
    * first time it is asked for, first write wins: an ask answered again
    * after a takeover, and the record made once the new thread is open,
    * carry exactly what was sent. Inputs steered in since the start stay out:
@@ -3423,7 +3429,10 @@ export class TurnEngine {
     if (!row?.provider_thread_id || !runner?.replacement) return null;
     const attempt = attemptFromRow(row);
     const thread = await this.loadThread(row.provider_thread_id);
-    if (!replaceable({ attempt, thread, started: runner.started === true }))
+    if (
+      !replaceable({ attempt, thread, started: runner.started === true }) ||
+      (await replacementStopped({ db, turnId: attempt.turnId }))
+    )
       return null;
     const turn = await this.loadTurn(attempt.turnId);
     // Of the turn's inputs, only what the start carried.
@@ -4083,6 +4092,11 @@ export class TurnEngine {
       attempt: Attempt;
       status: "completed" | "failed" | "interrupted";
       error?: TurnError | null;
+      /**
+       * What the attempt met, kept on its record when the turn ends for
+       * another reason (a stop asked of it): never the turn's error.
+       */
+      attemptError?: TurnError;
       outcome: TurnOutcome;
       checkpointAfter: string | null;
       ending?: UnaskedEnding;
@@ -4222,7 +4236,7 @@ export class TurnEngine {
                   ? "interrupted"
                   : "failed",
             completedAt: now,
-            error: input.error ?? null,
+            error: input.error ?? input.attemptError ?? null,
             ending: attemptEnding ?? null,
           },
         });
@@ -4869,15 +4883,33 @@ export class TurnEngine {
           completedAt: null,
         };
     if (local.channel) await this.stopRunner(local, local.channel);
+    const failure = this.deps.host.failureOf?.(error) ?? {
+      message: error instanceof Error ? error.message : String(error),
+    };
+    // A turn asked to stop ends stopped, as it would have once its
+    // preparation finished: what its preparation could no longer get (a
+    // model grant is never issued to a stopping turn) is not its failure.
+    // Its attempt keeps the error, so a setup that broke meanwhile shows.
+    if (turn.cancellationRequested) {
+      await this.settle(local, {
+        identity,
+        session,
+        turn,
+        attempt,
+        status: "interrupted",
+        attemptError: failure,
+        outcome: turn.outcome ?? { changedFiles: [] },
+        checkpointAfter: null,
+      });
+      return;
+    }
     await this.settle(local, {
       identity,
       session,
       turn,
       attempt,
       status: "failed",
-      error: this.deps.host.failureOf?.(error) ?? {
-        message: error instanceof Error ? error.message : String(error),
-      },
+      error: failure,
       outcome: turn.outcome ?? { changedFiles: [] },
       checkpointAfter: null,
     });

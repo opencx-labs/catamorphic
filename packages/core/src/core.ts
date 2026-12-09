@@ -172,7 +172,10 @@ import { SessionPreviewsService } from "./services/session-previews-service.js";
 import { SessionSyncService } from "./services/session-sync-service.js";
 import { SessionTerminalsService } from "./services/session-terminals-service.js";
 import { SessionWaitsService } from "./services/session-waits-service.js";
-import { SessionWorkspaces } from "./services/session-workspaces.js";
+import {
+  recordedSessions,
+  SessionWorkspaces,
+} from "./services/session-workspaces.js";
 import { REQUEST_OPENED_EVENT } from "./services/sessions/request-events.js";
 import { ResultChecksService } from "./services/sessions/result-checks.js";
 import { SkillsService } from "./services/skills-service.js";
@@ -1295,17 +1298,8 @@ export class CatamorphicCore {
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
-      openSessions: async ({ sessionIds }) =>
-        new Set(
-          (
-            await this.db
-              .selectFrom("agent_sessions")
-              .select("id")
-              .where("id", "in", [...sessionIds])
-              .where("status", "<>", "closed")
-              .execute()
-          ).map((row) => row.id),
-        ),
+      recordedSessions: ({ sessionIds }) =>
+        recordedSessions({ db: this.db, sessionIds }),
     });
     this.deployment = new DeploymentService(
       this.projectManager,

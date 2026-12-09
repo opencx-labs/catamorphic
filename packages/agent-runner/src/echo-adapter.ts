@@ -61,6 +61,8 @@ const CAPABILITIES: HarnessCapabilities = {
  *   sandbox was replaced does: it says so, asks Work for a new thread's
  *   input and goes on in a new thread told it (ADR 0379), or fails when
  *   refused; `[[forgot unopened]]` fails to open the new thread once told;
+ *   `[[forgot after <ms>]]` asks only that long after saying so (sooner
+ *   when interrupted);
  *   `[[forgot late]]` finds it gone only after the turn began
  *
  * Its native state is the list of turns it saw, stored with Work, so a
@@ -119,6 +121,8 @@ export class EchoAdapter implements HarnessAdapter {
       const lose = async () => {
         const reason = "Its earlier session is gone.";
         host.emit({ type: "thread.lost", reason });
+        const after = forgot?.match(/^forgot after (\d+)$/)?.[1];
+        if (after) await sleep(Number(after));
         return { reason, told: await host.replaceThread() };
       };
       if (resuming && forgot && forgot !== "forgot late") {

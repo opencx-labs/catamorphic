@@ -80,15 +80,26 @@ export interface GithubPullRequestStatus {
   changedFiles: number;
   /** Conversation and review comments together. */
   comments: number;
-  /** Absent when the head has no checks, or they could not be read. */
+  /**
+   * Absent when the head has no checks. `unknown` when nothing read failed
+   * or is running but some kind could not be read: `unread` names it.
+   */
   checks?: {
-    state: "pending" | "success" | "failure";
+    state: "pending" | "success" | "failure" | "unknown";
     passed: number;
     failed: number;
     pending: number;
+    /** Kinds of checks that could not be read, which the counts leave out. */
+    unread?: GithubChecksKind[];
   };
   updatedAt: string;
 }
+
+/**
+ * The kinds of checks on a commit, each read with its own permission by an
+ * App: check runs with checks, commit statuses with statuses.
+ */
+export type GithubChecksKind = "check runs" | "commit statuses";
 
 export interface GithubPullRequest {
   body?: string;
@@ -325,13 +336,55 @@ export class GithubAuthError extends Error {
   }
 }
 
+/**
+ * GitHub answered a request with a failure, or a request was invalid before
+ * it was sent. `message` is GitHub's own `message` when it gave one.
+ * `acceptedPermissions` is GitHub's `x-accepted-github-permissions` header:
+ * the App permissions the endpoint accepts, such as
+ * `issues=write; pull_requests=write`. `requestedPermissions` is what an
+ * installation token request asked for, in the same form, when GitHub
+ * refused to mint it. None of them ever holds a token.
+ */
 export class GithubApiError extends Error {
+  readonly acceptedPermissions: string | undefined;
+  readonly requestedPermissions: string | undefined;
+
   constructor(
     readonly status: number,
     message: string,
+    options?: { acceptedPermissions?: string; requestedPermissions?: string },
   ) {
     super(message);
     this.name = "GithubApiError";
+    this.acceptedPermissions = options?.acceptedPermissions;
+    this.requestedPermissions = options?.requestedPermissions;
+  }
+
+  /**
+   * The error a failed response stands for: its status, GitHub's `message`
+   * (or `fallback`), and the permissions the endpoint accepts. Reads the body.
+   */
+  static async fromResponse(args: {
+    response: Response;
+    fallback?: string;
+  }): Promise<GithubApiError> {
+    const body: unknown = await args.response.json().catch(() => undefined);
+    const message =
+      typeof body === "object" &&
+      body !== null &&
+      "message" in body &&
+      typeof body.message === "string" &&
+      body.message.length > 0
+        ? body.message
+        : (args.fallback ?? `GitHub API returned ${args.response.status}`);
+    const accepted = args.response.headers
+      .get("x-accepted-github-permissions")
+      ?.trim();
+    return new GithubApiError(
+      args.response.status,
+      message,
+      accepted ? { acceptedPermissions: accepted } : undefined,
+    );
   }
 }
 

@@ -1,6 +1,6 @@
 # 0173 — Keyed chats: project keys, close, idle release, and their own placement
 
-- **Status:** Accepted; idle release runs on any replica under a claim (0192); a chat whose machine is lost is admitted again by itself ([0348](0348-every-lost-machine-recovers.md)); it saves the agent's branch and commits with the files ([0344](0344-every-server-chat-stands-on-a-branch.md))
+- **Status:** Accepted; idle release runs on any replica under a claim (0192); a chat whose machine is lost is admitted again by itself ([0348](0348-every-lost-machine-recovers.md)); it saves the agent's branch and commits with the files ([0344](0344-every-server-chat-stands-on-a-branch.md)); a closing chat is closed at once and runs nothing more ([0378](0378-a-closing-chat-runs-nothing-more.md))
 - **Date:** 2026-09-27
 - **Refines:** 0100, 0156, 0167
 
@@ -36,7 +36,9 @@ queued work, interrupts running work, stops watchers, releases the workspace
 Allocation (the node destroys the sandbox), revokes connection grants, deletes
 the `sessions/<id>` branch and the `session-<id>` copy, and frees the key. The
 transcript stays readable. A later delivery for the key starts a new chat.
-Work delivered while running turns stop is cancelled with the closing.
+The chat is closed from the moment its turns are asked to stop: nothing
+starts or queues in it after that, and a subsession's late result is kept
+to read (0378).
 Closing a key with no open chat, or a chat already closed, is a no-op
 (`{ closed: false }`); retrying a close that stopped partway finishes it.
 

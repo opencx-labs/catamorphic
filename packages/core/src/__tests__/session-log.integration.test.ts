@@ -11,6 +11,10 @@ import {
   type SessionEvent,
   type SessionStreamMessage,
   sessionStateFromSnapshot,
+  type Turn,
+  type TurnEnding,
+  type TurnError,
+  type TurnStatus,
 } from "@catamorphic/agent-protocol";
 import type {
   HarnessAdapter,
@@ -1628,6 +1632,53 @@ describe("session log", () => {
     expect(
       (await attemptsOfTurn(second?.id ?? "")).map(({ status }) => status),
     ).toEqual(["completed"]);
+  });
+
+  it("never replaces a lost thread on a chat being closed (ADR 0378)", async () => {
+    const project = await projects.create(identity, { name: "Closing" });
+    const session = await sessions.create(identity, project.id, {
+      agentId: "echo",
+    });
+    const projectId = project.id;
+    const sessionId = session.id;
+    await sessions.sendMessage(identity, projectId, sessionId, "first words");
+    newThreadHandoff.mockClear();
+    // It says its thread is gone, and asks for a new one only a while later.
+    await sessions.command(identity, projectId, sessionId, {
+      type: "send",
+      commandId: randomUUID(),
+      text: "[[forgot after 5000]] again",
+    });
+    await vi.waitFor(
+      async () =>
+        expect(
+          (await threadsOf(sessionId)).map((thread) => thread.status),
+        ).toEqual(["unavailable"]),
+      { timeout: 10_000 },
+    );
+    // Closed meanwhile: the stop it asks wakes the agent, which asks.
+    await sessions.close(identity, projectId, sessionId);
+    const state = await folded(projectId, sessionId);
+    const second = orderedTurns(state)[1];
+    expect(["interrupted", "failed"]).toContain(second?.status);
+    const attempts = await attemptsOfTurn(second?.id ?? "");
+    expect(attempts.map(({ error }) => error)).toEqual([
+      expect.objectContaining({
+        message: "The echo agent couldn't reopen its earlier session.",
+      }),
+    ]);
+    // No new thread on a closed chat, nor a handoff built for one.
+    expect(newThreadHandoff).not.toHaveBeenCalled();
+    expect((await threadsOf(sessionId)).map((thread) => thread.status)).toEqual(
+      ["unavailable"],
+    );
+    expect(
+      state.items.some(
+        (item) =>
+          item.turnId === second?.id &&
+          (item.kind === "notice" || item.kind === "context_handoff"),
+      ),
+    ).toBe(false);
   });
 
   it("records no new thread when the harness cannot open one: the turn fails in one attempt, and the next is handed everything", async () => {
@@ -3561,5 +3612,172 @@ describe("session log", () => {
     expect(folded.attempts).toEqual(projected.attempts);
     expect(folded.requests).toEqual(projected.requests);
     expect(folded.providerThreads).toEqual(projected.providerThreads);
+  });
+
+  // -------------------------------------------------------------------------
+  // A closed chat runs nothing more (ADR 0378)
+
+  /** A turn of `sessionId` as a writer would put it in the log. */
+  function turnOf(input: {
+    sessionId: string;
+    ordinal: number;
+    status: TurnStatus;
+    error?: TurnError | null;
+    cancellationRequested?: boolean;
+    ending?: TurnEnding | null;
+  }): Turn {
+    const now = new Date().toISOString();
+    return {
+      id: randomUUID(),
+      sessionId: input.sessionId,
+      ordinal: input.ordinal,
+      status: input.status,
+      inputItemId: null,
+      dispatch: "queue",
+      priority: 0,
+      activity: null,
+      activityAt: null,
+      providerRetry: null,
+      attemptCount: 0,
+      activeAttemptId: null,
+      providerThreadId: null,
+      retryAt: null,
+      cancellationRequested: input.cancellationRequested ?? false,
+      error: input.error ?? null,
+      ending: input.ending ?? null,
+      outcome: null,
+      checkpoint: { before: null, after: null },
+      continuationOf: null,
+      createdAt: now,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: now,
+    };
+  }
+  const closing: SessionEvent = {
+    type: "session.changed",
+    session: { status: "closed" },
+  };
+  const write = (sessionId: string, events: SessionEvent[]) =>
+    db
+      .transaction()
+      .execute((trx) => new SessionLog(db).append(trx, { sessionId, events }));
+  const turnRows = (sessionId: string) =>
+    db
+      .selectFrom("agent_turns")
+      .select(["id", "status", "error", "ending"])
+      .where("session_id", "=", sessionId)
+      .orderBy("ordinal")
+      .execute();
+
+  it("writes a turn that would wait to run in a closed chat as cancelled, closed in the same batch too", async () => {
+    const { sessionId } = await chat("Closed log");
+    // Closed by the batch that queues it: the turn after the closing never waits.
+    const queued = turnOf({ sessionId, ordinal: 1, status: "queued" });
+    await write(sessionId, [closing, { type: "turn.changed", turn: queued }]);
+    // Closed before: a held turn neither.
+    const held = turnOf({ sessionId, ordinal: 2, status: "held" });
+    await write(sessionId, [{ type: "turn.changed", turn: held }]);
+    const chatClosed = {
+      status: "cancelled",
+      error: { message: "Chat closed" },
+    };
+    expect(await turnRows(sessionId)).toMatchObject([
+      { id: queued.id, ...chatClosed },
+      { id: held.id, ...chatClosed },
+    ]);
+    // The log holds what the projection holds.
+    expect(
+      await db
+        .selectFrom("agent_session_events")
+        .select("payload")
+        .where("session_id", "=", sessionId)
+        .where("type", "=", "turn.changed")
+        .orderBy("sequence")
+        .execute(),
+    ).toMatchObject([
+      { payload: { turn: chatClosed } },
+      { payload: { turn: chatClosed } },
+    ]);
+  });
+
+  it("keeps a closed chat's settled turn as it ended, and settles a started one with its stop", async () => {
+    const { sessionId } = await chat("Closed turns");
+    const failed = turnOf({
+      sessionId,
+      ordinal: 1,
+      status: "failed",
+      error: { message: "Credentials revoked" },
+    });
+    const stop = {
+      cause: "stopped",
+      by: "builder",
+      through: "closing",
+    } as const;
+    const started = turnOf({
+      sessionId,
+      ordinal: 2,
+      status: "preparing",
+      cancellationRequested: true,
+      ending: stop,
+    });
+    await write(sessionId, [
+      { type: "turn.changed", turn: failed },
+      { type: "turn.changed", turn: started },
+      closing,
+    ]);
+    // A retry that raced the close, and a stopping process handing its
+    // turn back to wait: neither waits in a closed chat.
+    await write(sessionId, [
+      {
+        type: "turn.changed",
+        turn: { ...failed, status: "queued", error: null },
+      },
+      {
+        type: "turn.changed",
+        turn: {
+          ...started,
+          status: "queued",
+          cancellationRequested: false,
+          ending: null,
+        },
+      },
+    ]);
+    expect(await turnRows(sessionId)).toMatchObject([
+      {
+        id: failed.id,
+        status: "failed",
+        error: { message: "Credentials revoked" },
+      },
+      { id: started.id, status: "interrupted", ending: stop },
+    ]);
+  });
+
+  it("takes a mirror's waiting turn into a closed copy as cancelled", async () => {
+    const { sessionId } = await chat("Closed mirror");
+    await write(sessionId, [closing]);
+    const queued = turnOf({ sessionId, ordinal: 1, status: "queued" });
+    await db.transaction().execute(async (trx) => {
+      const { event_sequence } = await trx
+        .selectFrom("agent_sessions")
+        .select("event_sequence")
+        .where("id", "=", sessionId)
+        .executeTakeFirstOrThrow();
+      await new SessionLog(db).replicate(trx, {
+        sessionId,
+        events: [
+          {
+            sessionId,
+            sequence: Number(event_sequence) + 1,
+            at: new Date().toISOString(),
+            commandId: null,
+            event: { type: "turn.changed", turn: queued },
+          },
+        ],
+      });
+    });
+    expect(await turnRows(sessionId)).toMatchObject([
+      { id: queued.id, status: "cancelled", error: { message: "Chat closed" } },
+    ]);
   });
 });

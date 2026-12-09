@@ -30,8 +30,10 @@ remote workers and on member runners, and a takeover answers a pending call
 again.
 
 **Core answers null unless the attempt may be replaced:** its own thread
-was reported gone, the turn has not begun (no `turn.started`), and it was
-not replaced already. The harness then ends the attempt as before, and the
+was reported gone, the turn has not begun (no `turn.started`), it was not
+replaced already, and the turn was not asked to stop nor its chat closed
+(ADR 0378). A stop or close that lands after the answer wins too: nothing
+is recorded. The harness then ends the attempt as before, and the
 next turn starts a new thread handed the conversation. A thread lost after
 the turn began is never replaced, so items of two native threads never mix.
 

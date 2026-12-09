@@ -19,7 +19,7 @@ import type {
   ItemDraft,
 } from "@catamorphic/agent-protocol/runner";
 import type { DB } from "@catamorphic/db";
-import type { Transaction } from "kysely";
+import type { Kysely, Transaction } from "kysely";
 import { storedHandoff } from "./context-handoff.js";
 import type { SecretMaskBatch, StreamKey } from "./secret-mask.js";
 import { itemFromRow, requestFromRow } from "./session-rows.js";
@@ -55,6 +55,25 @@ const THREAD_LOST_NOTICE = "thread_lost";
 /** The provider thread an attempt opens in place of a lost one (ADR 0379). */
 export function newThreadId(attemptId: string): string {
   return derivedId(attemptId, "new-thread");
+}
+
+/**
+ * Whether the turn was asked to stop, or its chat is closed or closing
+ * (ADR 0378): then no new thread takes a lost one's place (ADR 0379).
+ */
+export async function replacementStopped(input: {
+  db: Kysely<DB> | Transaction<DB>;
+  turnId: string;
+}): Promise<boolean> {
+  const row = await input.db
+    .selectFrom("agent_turns as turn")
+    .innerJoin("agent_sessions as session", "session.id", "turn.session_id")
+    .select(["turn.cancellation_requested_at", "session.status"])
+    .where("turn.id", "=", input.turnId)
+    .executeTakeFirst();
+  return (
+    !row || row.cancellation_requested_at !== null || row.status === "closed"
+  );
 }
 
 /**
@@ -233,6 +252,8 @@ export async function ingestHarnessEvents(input: {
           })
         )
           break;
+        // A stop asked meanwhile, or a close, wins: the turn ends as it does.
+        if (await replacementStopped({ db: trx, turnId: turn.id })) break;
         // What the harness was told, kept as it was answered: a thread
         // nobody was told of is not recorded.
         const kept = storedHandoff(

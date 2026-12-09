@@ -1,4 +1,4 @@
-import type { Json } from "@catamorphic/db";
+import type { DB, Json } from "@catamorphic/db";
 import {
   type BaseHistory,
   borrowFromMirror,
@@ -10,6 +10,7 @@ import {
   unpinMirrorRef,
 } from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
+import type { Kysely } from "kysely";
 import { z } from "zod";
 import type { Identity } from "../identity.js";
 import type { ResolvedConnectionBinding } from "./connection-types.js";
@@ -106,6 +107,26 @@ export function originPin(input: {
       ? `compared/${input.commit}`
       : kind
   }`;
+}
+
+/**
+ * Which of `sessionIds` the database records, and whether each is closed:
+ * what a replica reads before it forgets pins from its mirror (ADR 0376).
+ * A session missing from the result has no record.
+ */
+export async function recordedSessions(input: {
+  db: Kysely<DB>;
+  sessionIds: readonly string[];
+}): Promise<ReadonlyMap<string, "open" | "closed">> {
+  if (input.sessionIds.length === 0) return new Map();
+  const rows = await input.db
+    .selectFrom("agent_sessions")
+    .select(["id", "status"])
+    .where("id", "in", [...input.sessionIds])
+    .execute();
+  return new Map(
+    rows.map((row) => [row.id, row.status === "closed" ? "closed" : "open"]),
+  );
 }
 
 export function parseWorkspaceRequest(value: unknown): SessionWorkspaceRequest {
@@ -255,25 +276,60 @@ export class SessionWorkspaces {
         remoteUrl: string;
       }) => Promise<GitCredentials | undefined>;
       /**
-       * Which of these sessions are not closed. With it, the pins of
-       * closed chats are forgotten from this replica's mirror before it
-       * fetches: their objects may be gone from the origin (ADR 0376).
+       * Which of these sessions are recorded, and whether each is closed
+       * ({@link recordedSessions}). With it, this replica's mirror
+       * forgets, before it fetches, the pins of chats that closed and of
+       * chats with no record that no start here holds: their objects may
+       * be gone from the origin (ADR 0376).
        */
-      openSessions?: (input: {
+      recordedSessions?: (input: {
         sessionIds: readonly string[];
-      }) => Promise<ReadonlySet<string>>;
+      }) => Promise<ReadonlyMap<string, "open" | "closed">>;
     },
   ) {}
 
   /**
-   * Forget the pins of chats that closed from this replica's mirror. A
-   * chat is released on the replica that closed it; another replica's
-   * mirror keeps its pins until this, and a pin whose objects the origin
-   * no longer keeps would break the mirror's next fetch.
+   * Replica memory (a): the chats this replica is starting, from before
+   * their base is fetched until their record commits or their start ends
+   * without one (a request it serves). Only a start pins in this
+   * replica's mirror for a chat with no record, and the mirror is this
+   * replica's alone; a restart ends the starts and empties this.
+   */
+  private readonly starting = new Set<string>();
+
+  /**
+   * Hold the pins a chat being started makes in this replica's mirror until
+   * {@link endStart}: before its record commits, it is neither open nor
+   * closed to anyone who reads the database. This process's starts are all
+   * the starts this mirror has only because each process has a mirror of
+   * its own (`ProjectManager.mirrorPath`, on its own disk): if processes
+   * ever shared one, another's start would hold nothing here, and its
+   * fresh pins would be forgotten again before it stood on them.
+   */
+  beginStart(input: { sessionId: string }): void {
+    this.starting.add(input.sessionId);
+  }
+
+  /**
+   * The start of a chat ended: its record committed, which keeps its pins
+   * from now on, or the start gave back what it pinned.
+   */
+  endStart(input: { sessionId: string }): void {
+    this.starting.delete(input.sessionId);
+  }
+
+  /**
+   * Forget from this replica's mirror the pins of chats that closed, and of
+   * chats with no record that no start here holds. A chat is released on
+   * the replica that closed it; another replica's mirror keeps its pins
+   * until this, as it keeps those of a start that stopped with its process,
+   * and a pin whose objects the origin no longer keeps would break the
+   * mirror's next fetch. A chat pins its base before it is recorded: its
+   * start holds the pins until then, and its record after.
    */
   private async forgetClosedPins(mirrorPath: string): Promise<void> {
-    const openSessions = this.deps.openSessions;
-    if (!openSessions) return;
+    const recordsOf = this.deps.recordedSessions;
+    if (!recordsOf) return;
     const refs = await nativeGit(mirrorPath, [
       "for-each-ref",
       "--format=%(refname)",
@@ -293,10 +349,16 @@ export class SessionWorkspaces {
       ...new Set(refs.flatMap((ref) => sessionOf(ref) ?? [])),
     ];
     if (sessionIds.length === 0) return;
-    const open = await openSessions({ sessionIds });
+    // The starts held now, read before the records: a start that ends
+    // after this has a committed record by then, or gave its pins back.
+    const starting = new Set(this.starting);
+    const records = await recordsOf({ sessionIds });
     for (const ref of refs) {
       const id = sessionOf(ref);
-      if (id && !open.has(id)) await unpinMirrorRef({ mirrorPath, pin: ref });
+      if (!id) continue;
+      const record = records.get(id);
+      if (record === "closed" || (!record && !starting.has(id)))
+        await unpinMirrorRef({ mirrorPath, pin: ref });
     }
   }
 
@@ -392,18 +454,26 @@ export class SessionWorkspaces {
           }),
         });
         // The origin keeps what the pin reaches, as a ref of the session's:
-        // the mirror reads through the origin whatever it already held.
-        await this.deps.projectManager.keepInOrigin({
-          tenantId: input.identity.tenantId,
-          projectId: input.projectId,
-          from: mirrorPath,
-          commit,
-          ref: originPin({
-            sessionId: input.sessionId,
-            pin: input.pin,
+        // the mirror reads through the origin whatever it already held. A
+        // pin the origin could not keep goes: it may name objects only the
+        // origin held, which nothing then keeps, and would break this
+        // mirror's next fetch once they are gone.
+        await this.deps.projectManager
+          .keepInOrigin({
+            tenantId: input.identity.tenantId,
+            projectId: input.projectId,
+            from: mirrorPath,
             commit,
-          }),
-        });
+            ref: originPin({
+              sessionId: input.sessionId,
+              pin: input.pin,
+              commit,
+            }),
+          })
+          .catch(async (error: unknown) => {
+            await unpinMirrorRef({ mirrorPath, pin: input.pin });
+            throw error;
+          });
         return { ref: input.ref, commit };
       },
     );
