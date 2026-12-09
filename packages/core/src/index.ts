@@ -296,7 +296,9 @@ export {
   type ConnectionModelEndpoint,
   type ConnectionProvider,
   ConnectionProviderRegistry,
+  ConnectionUpstreamError,
   type GitRemoteCredentials,
+  isConnectionUpstreamError,
   type ModelApi,
 } from "./services/connection-providers.js";
 export {

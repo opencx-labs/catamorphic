@@ -5,6 +5,7 @@ import type {
 } from "@catamorphic/core";
 import {
   GithubApi,
+  type GithubChecksKind,
   type GithubPermissions,
   type GithubRepo,
   pullRequestFromUrl,
@@ -84,10 +85,22 @@ export function githubCodeHost(provider: GithubConnectionProvider): CodeHost {
       const { client } = await api({
         credential,
         fullName: pull.fullName,
-        // Checks and statuses come with what the installation may read.
         permissions: read,
       });
-      return client.pullRequestStatus(pull);
+      // Each kind of check is read with its own permission, so one the
+      // installation lacks (GitHub mints no token for it) is named unread
+      // while the rest are counted.
+      return client.pullRequestStatus({
+        ...pull,
+        checksReader: async (kind) =>
+          (
+            await api({
+              credential,
+              fullName: pull.fullName,
+              permissions: CHECKS_PERMISSIONS[kind],
+            })
+          ).client,
+      });
     },
 
     pullRequestDiscussion: async ({ credential, remoteUrl, number }) => {
@@ -184,6 +197,12 @@ export function githubCodeHost(provider: GithubConnectionProvider): CodeHost {
     },
   };
 }
+
+/** What an App's token reads each kind of a commit's checks with. */
+const CHECKS_PERMISSIONS: Record<GithubChecksKind, GithubPermissions> = {
+  "check runs": { checks: "read" },
+  "commit statuses": { statuses: "read" },
+};
 
 function repositoryFromFullName(fullName: string): {
   owner: string;

@@ -52,6 +52,7 @@ export {
   type GithubCheckRun,
   type GithubCheckRunAnnotation,
   type GithubCheckRunFields,
+  type GithubChecksKind,
   type GithubComment,
   GithubGraphqlError,
   type GithubInstallation,
