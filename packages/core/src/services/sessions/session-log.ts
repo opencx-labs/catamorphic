@@ -11,12 +11,13 @@ import {
   type SessionFields,
   type SessionSnapshot,
   type StoredSessionEvent,
+  type Turn,
   type TurnStatus,
 } from "@catamorphic/agent-protocol";
 import type { DB, Json } from "@catamorphic/db";
 import { type Kysely, sql, type Transaction } from "kysely";
 import type { WorkTopic, WorkWakeups } from "../work-wakeups.js";
-import { endingFromColumn } from "./session-rows.js";
+import { endingFromColumn, turnFromRow } from "./session-rows.js";
 
 type Executor = Kysely<DB> | Transaction<DB>;
 
@@ -95,14 +96,19 @@ export class SessionLog {
    * Take the session row's lock now, before reading what an append will be
    * computed from: everything that changes a session locks it first, so
    * what is read under the lock is current until the transaction ends.
+   * Returns whether the chat is closed, as it stands under the lock.
    */
-  async lock(trx: Transaction<DB>, sessionId: string): Promise<void> {
-    await trx
+  async lock(
+    trx: Transaction<DB>,
+    sessionId: string,
+  ): Promise<{ closed: boolean }> {
+    const row = await trx
       .selectFrom("agent_sessions")
-      .select("id")
+      .select("status")
       .where("id", "=", sessionId)
       .forUpdate()
       .executeTakeFirstOrThrow();
+    return { closed: row.status === "closed" };
   }
 
   /**
@@ -130,8 +136,8 @@ export class SessionLog {
     },
   ): Promise<StoredSessionEvent[]> {
     if (input.events.length === 0) return [];
-    await this.lock(trx, input.sessionId);
-    const events = await currentTurns(trx, input);
+    const { closed } = await this.lock(trx, input.sessionId);
+    const events = await currentTurns(trx, { ...input, closed });
     if (events.length === 0) return [];
     return this.appendLocked(trx, { ...input, events });
   }
@@ -194,7 +200,7 @@ export class SessionLog {
   ): Promise<number> {
     const current = await trx
       .selectFrom("agent_sessions")
-      .select("event_sequence")
+      .select(["event_sequence", "status"])
       .where("id", "=", input.sessionId)
       .forUpdate()
       .executeTakeFirstOrThrow();
@@ -213,6 +219,7 @@ export class SessionLog {
     const own = await ownEvents(trx, {
       sessionId: input.sessionId,
       events: fresh.map((event) => event.event),
+      closed: current.status === "closed",
     });
     await trx
       .updateTable("agent_sessions")
@@ -257,9 +264,11 @@ export class SessionLog {
         (request): SessionEvent => ({ type: "request.changed", request }),
       ),
     ];
+    const { closed } = await this.lock(trx, input.sessionId);
     for (const event of await ownEvents(trx, {
       sessionId: input.sessionId,
       events,
+      closed,
     }))
       await project(trx, {
         sessionId: input.sessionId,
@@ -1012,19 +1021,59 @@ const COPIED_SESSION_FIELDS = new Set([
 /** Where a turn waits to run: a closed chat's log never puts one there. */
 const WAITING_TURN_STATUSES: readonly TurnStatus[] = ["queued", "held"];
 
+const isActive = (status: string) =>
+  (ACTIVE_TURN_STATUSES as readonly string[]).includes(status);
+const isSettled = (status: string) =>
+  (SETTLED_TURN_STATUSES as readonly string[]).includes(status);
+
+/**
+ * A turn change as a closed chat takes it (ADR 0378): nothing waits to run
+ * there. A new turn that would wait is cancelled, as close cancels a queued
+ * turn, its input kept; a settled turn is not brought back (`undefined`:
+ * the change is not made); a started turn is settled interrupted, with the
+ * stop that was asked of it. Any other change is taken as it is.
+ */
+function closedChatTurn(
+  turn: Turn,
+  row: { status: string; ending: Json | null } | undefined,
+): Turn | undefined {
+  if (!WAITING_TURN_STATUSES.includes(turn.status)) return turn;
+  if (row && isSettled(row.status)) return undefined;
+  const ended = {
+    ...turn,
+    activity: null,
+    activityAt: null,
+    providerRetry: null,
+    retryAt: null,
+    cancellationRequested: false,
+    completedAt: turn.updatedAt,
+  };
+  if (row && isActive(row.status))
+    return {
+      ...ended,
+      status: "interrupted",
+      ending: endingFromColumn(row.ending) ?? turn.ending,
+    };
+  return { ...ended, status: "cancelled", error: { message: "Chat closed" } };
+}
+
 /**
  * Turn changes as they apply to the turns and the chat as they stand, read
  * under the session lock: a writer that read a turn before it settled
  * never puts it back to work, and one that read it before a stop never
- * withdraws it. A closed chat runs nothing more (ADR 0378): a turn that
- * would wait to run in it, whoever writes it (a delivery, a steered
- * message carried over, a continuation, a retry), is cancelled as close
- * cancels a queued turn, its input kept. The log then folds into exactly
- * what the projection holds.
+ * withdraws it. In a closed chat nothing waits to run (see
+ * {@link closedChatTurn}), whoever writes it: a delivery, a steered
+ * message carried over, a continuation, a retry. The log then folds into
+ * exactly what the projection holds.
  */
 async function currentTurns(
   trx: Transaction<DB>,
-  input: { sessionId: string; events: readonly SessionEvent[] },
+  input: {
+    sessionId: string;
+    events: readonly SessionEvent[];
+    /** The chat as it stands under the lock. */
+    closed: boolean;
+  },
 ): Promise<SessionEvent[]> {
   const ids = input.events.flatMap((event) =>
     event.type === "turn.changed" ? [event.turn.id] : [],
@@ -1036,43 +1085,24 @@ async function currentTurns(
     .where("session_id", "=", input.sessionId)
     .where("id", "in", ids)
     .execute();
-  const session = await trx
-    .selectFrom("agent_sessions")
-    .select("status")
-    .where("id", "=", input.sessionId)
-    .executeTakeFirst();
   const current = new Map(rows.map((row) => [row.id, row]));
-  const active = (status: string) =>
-    (ACTIVE_TURN_STATUSES as readonly string[]).includes(status);
-  let closed = session?.status === "closed";
+  let closed = input.closed;
   return input.events.flatMap((event): SessionEvent[] => {
     // The chat as it stands at this event: one closed in the same batch is
     // closed for the events after it.
     if (event.type === "session.changed" && event.session.status)
       closed = event.session.status === "closed";
     if (event.type !== "turn.changed") return [event];
-    if (closed && WAITING_TURN_STATUSES.includes(event.turn.status))
-      return [
-        {
-          ...event,
-          turn: {
-            ...event.turn,
-            status: "cancelled",
-            retryAt: null,
-            error: { message: "Chat closed" },
-            completedAt: event.turn.updatedAt,
-          },
-        },
-      ];
     const row = current.get(event.turn.id);
+    if (closed) {
+      const taken = closedChatTurn(event.turn, row);
+      if (!taken) return [];
+      if (taken !== event.turn) return [{ ...event, turn: taken }];
+    }
     if (!row) return [event];
+    if (isSettled(row.status) && isActive(event.turn.status)) return [];
     if (
-      (SETTLED_TURN_STATUSES as readonly string[]).includes(row.status) &&
-      active(event.turn.status)
-    )
-      return [];
-    if (
-      active(event.turn.status) &&
+      isActive(event.turn.status) &&
       !event.turn.cancellationRequested &&
       row.cancellation_requested_at !== null
     )
@@ -1100,7 +1130,12 @@ async function currentTurns(
  */
 async function ownEvents(
   trx: Transaction<DB>,
-  input: { sessionId: string; events: readonly SessionEvent[] },
+  input: {
+    sessionId: string;
+    events: readonly SessionEvent[];
+    /** This copy is closed: another copy's turns wait to run in it no more. */
+    closed: boolean;
+  },
 ): Promise<SessionEvent[]> {
   const ids = {
     turns: new Set<string>(),
@@ -1188,5 +1223,25 @@ async function ownEvents(
         .executeTakeFirst()) !== undefined)
   )
     throw foreign();
-  return own;
+  if (!input.closed || ids.turns.size === 0) return own;
+  // A closed copy takes another copy's turns as a closed chat does (ADR
+  // 0378). Each event keeps its sequence: a change not made restates the
+  // turn as it stands.
+  const rows = new Map(
+    (
+      await trx
+        .selectFrom("agent_turns")
+        .selectAll()
+        .where("session_id", "=", input.sessionId)
+        .where("id", "in", [...ids.turns])
+        .execute()
+    ).map((row) => [row.id, row]),
+  );
+  return own.map((event): SessionEvent => {
+    if (event.type !== "turn.changed") return event;
+    const row = rows.get(event.turn.id);
+    const taken = closedChatTurn(event.turn, row);
+    if (taken) return { ...event, turn: taken };
+    return row ? { ...event, turn: turnFromRow(row) } : event;
+  });
 }

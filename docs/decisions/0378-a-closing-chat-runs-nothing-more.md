@@ -31,11 +31,17 @@ back once none runs (ADR 0193).
 **A closed chat's log queues no turn.** The session log is the only writer
 of turns. Under the session lock it already applies turn changes to the
 turns as they stand (`currentTurns`); it now applies them to the chat as it
-stands too: in a closed chat, a turn change that would leave a turn
-`queued` or `held` is written `cancelled` ("Chat closed"), exactly as close
-cancels a queued turn, its input kept. This covers every writer at once: a
-steered message carried into a turn of its own, a continuation, a rerun or
-retry, a mailbox import that raced the close, and any future one.
+stands too, a chat closed earlier in the same batch included. In a closed
+chat, a turn change that would leave a turn `queued` or `held` is taken as
+follows: a new turn is written `cancelled` ("Chat closed"), exactly as close
+cancels a queued turn, its input kept; a settled turn is not brought back
+(the change is not made, so it keeps its error and ending); a started turn
+is settled `interrupted`, with the stop asked of it. This covers every
+writer of the log at once: a steered message carried into a turn of its
+own, a continuation, a rerun or retry, a mailbox import that raced the
+close, and any future one. Another copy's events (a mirror's push or base)
+are taken the same way into a closed copy, each keeping its sequence: a
+change not made restates the turn as it stands.
 
 **What reaches a closed chat.** A message (a person's, an agent's, a
 workflow's `deliver` by session id) is refused with `session_closed`, as
@@ -44,11 +50,23 @@ notification, Work's report about a task the chat started (a subsession's
 result), is kept on the closed chat as a record with no turn, steer or
 attention, so the subsession's delegation settles instead of retrying
 forever and the result stays readable. A person's `retry` of a closed
-chat's turn is refused.
+chat's turn is refused, checked again under the chat's lock.
+
+**A closed subsession ends its delegation.** A subsession closed before it
+reported a result reports none: once nothing of it runs, the delegation
+sweep ends its delegation (`interrupted`), so its parent no longer waits on
+it, and an open parent is told it was closed.
 
 **A turn asked to stop ends stopped.** A turn whose preparation fails after
 its stop was requested settles `interrupted`, its ending the stop that was
-asked for, not the failure of what the stop withdrew.
+asked for, not the failure of what the stop withdrew; its attempt keeps
+that error, so a setup that broke meanwhile still shows. A closed chat's
+turn whose process died settles `interrupted` with the stop asked of it
+when one was (ADR 0357), and `host_stopped` otherwise. That settling runs
+whenever the chat is finished closing, under its `close:<id>` claim: by a
+drain that finds the chat closed as well as by the sweep, which a drain
+releasing the chat's Allocation first used to leave with a turn `running`
+for good.
 
 Considered: a separate `closing` status (a new state for every reader of
 status, where `closed` with resources still held already exists since ADR
@@ -61,5 +79,5 @@ caller (the bug was a caller nobody had thought of).
 Nothing a close stops can start or leave work in the chat, whatever settles
 while its turns stop. A preparation still runs to its end after a stop
 (stopping it early is separate work); it no longer ends with a misleading
-error. Turns left `queued` on closed chats before this change stay as they
-are.
+error. A legacy turn left `queued` on a closed chat is cancelled by the
+next change written to it; none is swept.

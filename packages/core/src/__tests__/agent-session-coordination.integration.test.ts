@@ -29,6 +29,7 @@ import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Identity } from "../identity.js";
 import {
+  AgentSessionClosedError,
   AgentSessionsService,
   AgentTurnInProgressError,
 } from "../services/agent-sessions-service.js";
@@ -2318,8 +2319,87 @@ describe("agent session coordination", () => {
           }),
         { timeout: 10_000 },
       );
+      // Its attempt keeps what its preparation met, so a broken setup shows.
+      expect(
+        (await snapshot(chat.id, project.id)).attempts.map(
+          (attempt) => attempt.error?.message,
+        ),
+      ).toEqual([
+        "This agent reaches its model through the gateway, and this chat has no model connection",
+      ]);
     } finally {
       preparing.delete(chat.id);
+    }
+  });
+
+  it("refuses to retry a closed chat's failed turn, which keeps its error", async () => {
+    const project = await projects.create(identity, {
+      name: "Retry a closed chat",
+    });
+    const chat = await sessions.create(identity, project.id);
+    await send(project.id, chat.id, "Permanent delegated failure");
+    await vi.waitFor(
+      async () =>
+        expect((await turnsOf(chat.id, project.id))[0]?.status).toBe("failed"),
+      { timeout: 10_000 },
+    );
+    const [failed] = await turnsOf(chat.id, project.id);
+    await sessions.close(identity, project.id, chat.id);
+    await expect(
+      sessions.command(identity, project.id, chat.id, {
+        type: "retry",
+        commandId: randomUUID(),
+        turnId: failed?.id ?? "",
+      }),
+    ).rejects.toBeInstanceOf(AgentSessionClosedError);
+    expect(await turnsOf(chat.id, project.id)).toMatchObject([
+      { status: "failed", error: { message: "Credentials revoked" } },
+    ]);
+  });
+
+  it("ends a subsession's delegation when it is closed, and tells its parent", async () => {
+    const project = await projects.create(identity, {
+      name: "Closed subsession",
+    });
+    const parent = await sessions.create(identity, project.id);
+    const child = await sessions.createSubsession(
+      identity,
+      project.id,
+      parent.id,
+      { task: "Prepare the Globex renewal deck" },
+    );
+    await provider.slowStarted;
+    // Closing the child stops its work: no result will come.
+    await sessions.close(identity, project.id, child.session.id);
+    const worker = sessions.startWorker({
+      resolveIdentity: async () => identity,
+      pollIntervalMs: 20,
+    });
+    try {
+      await vi.waitFor(
+        async () => {
+          expect(
+            (await sessions.listSubsessions(identity, project.id, parent.id))[0]
+              ?.status,
+          ).toBe("interrupted");
+          expect(
+            (await snapshot(parent.id, project.id)).items.filter(
+              (item) =>
+                item.kind === "task_notification" &&
+                item.task.type === "subsession" &&
+                item.task.id === child.session.id,
+            ),
+          ).toMatchObject([
+            {
+              task: { status: "stopped" },
+              summary: expect.stringContaining("was closed"),
+            },
+          ]);
+        },
+        { timeout: 10_000 },
+      );
+    } finally {
+      await worker.stop();
     }
   });
 

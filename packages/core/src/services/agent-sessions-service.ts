@@ -395,6 +395,7 @@ import {
 } from "./sessions/session-results.js";
 import {
   attemptFromRow,
+  endingFromColumn,
   importedSessionFromRow,
   itemFromRow,
   providerThreadFromRow,
@@ -4515,6 +4516,8 @@ export class AgentSessionsService {
                 commandId,
               });
             case "retry":
+              // Rechecked under the lock: a close may have committed since.
+              this.assertAcceptsInput(locked);
               return this.retryIn(trx, {
                 session: locked,
                 turnId: command.turnId,
@@ -16166,6 +16169,62 @@ export class AgentSessionsService {
     }
   }
 
+  /**
+   * Settle a closed chat's turns whose process died while they ran (their
+   * lease lapsed): nothing runs a closed chat's turns again, so each ends
+   * interrupted here, with the stop asked of it (ADR 0357), or else as Work
+   * stopping it. Run under the chat's `close:<id>` claim.
+   */
+  private async settleAbandonedTurns(sessionId: string): Promise<void> {
+    await this.db.transaction().execute(async (trx) => {
+      const abandoned = await trx
+        .selectFrom("agent_turns")
+        .selectAll()
+        .where("session_id", "=", sessionId)
+        .where("status", "in", [...ACTIVE_TURN_STATUSES])
+        .where("lease_expires_at", "<=", sql<Date>`now()`)
+        .where(({ exists, selectFrom }) =>
+          exists(
+            selectFrom("agent_sessions")
+              .select("agent_sessions.id")
+              .where("agent_sessions.id", "=", sessionId)
+              .where("agent_sessions.status", "=", "closed"),
+          ),
+        )
+        .execute();
+      const now = new Date().toISOString();
+      if (abandoned.length === 0) return;
+      await this.log.append(trx, {
+        sessionId,
+        events: abandoned.map((turnRow): SessionEvent => {
+          // A stop asked of it stands as why it ended (ADR 0357), the
+          // close's among them; else nobody stopped it: Work did.
+          const asked = turnRow.cancellation_requested_at
+            ? endingFromColumn(turnRow.ending)
+            : null;
+          return {
+            type: "turn.changed",
+            turn: {
+              ...turnFromRow(turnRow),
+              status: "interrupted",
+              activity: null,
+              activityAt: null,
+              cancellationRequested: false,
+              ending: asked ?? { cause: "host_stopped" },
+              error: asked
+                ? null
+                : { message: cutShortMessage({ cause: "host_stopped" }) },
+              completedAt: now,
+              updatedAt: now,
+            },
+          };
+        }),
+      });
+      for (const turnRow of abandoned)
+        await this.queue.release(trx, { turnId: turnRow.id });
+    });
+  }
+
   private async finishClosingClaimed(input: {
     identity: Identity;
     projectId: string;
@@ -16173,6 +16232,8 @@ export class AgentSessionsService {
     signal: AbortSignal;
   }): Promise<void> {
     const { identity, projectId, sessionId, signal } = input;
+    // Its turn's process died: the turn settles as interrupted first.
+    await this.settleAbandonedTurns(sessionId);
     // A workspace stays while any session working in it runs a turn: its
     // shared subsessions too (ADR 0322).
     const inWorkspace = [
@@ -16249,7 +16310,8 @@ export class AgentSessionsService {
    * Finish closing chats whose last turn ran in a process that died before
    * it could (ADR 0193): closed, still holding an active Allocation, and no
    * live turn. A sweep claim per chat checks each once a minute; the
-   * finishing itself runs under the chat's `close:<id>` claim.
+   * finishing itself runs under the chat's `close:<id>` claim, and settles
+   * the turns that process left first.
    */
   private async finishAbandonedClosings(input: { limit?: number } = {}) {
     const rows = await this.db
@@ -16293,41 +16355,6 @@ export class AgentSessionsService {
         scope: [],
       };
       try {
-        // Its turn's process died: the turn settles as interrupted first.
-        await this.db.transaction().execute(async (trx) => {
-          const abandoned = await trx
-            .selectFrom("agent_turns")
-            .selectAll()
-            .where("session_id", "=", row.id)
-            .where("status", "in", [...ACTIVE_TURN_STATUSES])
-            .where("lease_expires_at", "<=", sql<Date>`now()`)
-            .execute();
-          const now = new Date().toISOString();
-          if (abandoned.length === 0) return;
-          await this.log.append(trx, {
-            sessionId: row.id,
-            events: abandoned.map(
-              (turnRow): SessionEvent => ({
-                type: "turn.changed",
-                turn: {
-                  ...turnFromRow(turnRow),
-                  status: "interrupted",
-                  activity: null,
-                  activityAt: null,
-                  // Nobody stopped it: Work did, while it ran (ADR 0357).
-                  ending: { cause: "host_stopped" },
-                  error: {
-                    message: cutShortMessage({ cause: "host_stopped" }),
-                  },
-                  completedAt: now,
-                  updatedAt: now,
-                },
-              }),
-            ),
-          });
-          for (const turnRow of abandoned)
-            await this.queue.release(trx, { turnId: turnRow.id });
-        });
         // A chat another process is finishing is left to it: the sweep
         // never waits.
         await this.finishClosing({
@@ -18722,6 +18749,63 @@ export class AgentSessionsService {
     );
   }
 
+  /**
+   * A subsession closed before it reported (ADR 0378): its delegation ends,
+   * so its parent waits on it no more, and the parent hears that no result
+   * will come, unless it was closed with it.
+   */
+  private async endClosedDelegation(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+  }): Promise<void> {
+    const delegation = await this.db
+      .selectFrom("agent_delegations")
+      .innerJoin(
+        "agent_sessions as parent",
+        "parent.id",
+        "agent_delegations.source_session_id",
+      )
+      .select([
+        "agent_delegations.id",
+        "agent_delegations.source_session_id",
+        "parent.status as parent_status",
+      ])
+      .where("agent_delegations.target_session_id", "=", input.sessionId)
+      .where("agent_delegations.status", "=", "running")
+      .executeTakeFirst();
+    if (!delegation) return;
+    // Told before the delegation ends: a failed telling is tried again on
+    // the next sweep, and its key keeps it to once.
+    if (delegation.parent_status === "active") {
+      const title = await this.subsessionTitle(input.sessionId);
+      await this.notify(
+        input.identity,
+        input.projectId,
+        delegation.source_session_id,
+        {
+          task: {
+            type: "subsession",
+            id: input.sessionId,
+            title,
+            status: "stopped",
+          },
+          summary: `${title} was closed`,
+          detail:
+            "Its chat was closed before it finished, so it will not report a result. Read its chat to see where it stopped.",
+          source: { kind: "session", sessionId: input.sessionId },
+          idempotencyKey: `delegation:${delegation.id}:closed`,
+        },
+      );
+    }
+    await this.db
+      .updateTable("agent_delegations")
+      .set({ status: "interrupted", completed_at: new Date() })
+      .where("id", "=", delegation.id)
+      .where("status", "=", "running")
+      .execute();
+  }
+
   private async reconcileDelegations(
     resolveIdentity: (args: {
       tenantId: string;
@@ -18741,6 +18825,7 @@ export class AgentSessionsService {
         "agent_delegations.project_id",
         "agent_sessions.id",
         "agent_sessions.external_user_id",
+        "agent_sessions.status",
       ])
       .where("agent_delegations.status", "=", "running")
       .where("agent_sessions.authority_host_id", "=", this.hostId)
@@ -18756,23 +18841,36 @@ export class AgentSessionsService {
           .orderBy("ordinal", "desc")
           .limit(1)
           .executeTakeFirst();
-        if (!latest) continue;
-        const turn = turnFromRow(latest);
+        const turn = latest ? turnFromRow(latest) : undefined;
         const status: AgentTurnSettledEvent["status"] | null =
-          turn.status === "waiting"
+          turn?.status === "waiting"
             ? "awaiting_input"
-            : turn.status === "completed"
+            : turn?.status === "completed"
               ? "completed"
-              : turn.status === "failed"
+              : turn?.status === "failed"
                 ? "failed"
                 : null;
-        if (!status) continue;
+        // A closed child that left no result reports none (ADR 0378):
+        // once nothing of it runs, its delegation ends.
+        const closedWithout =
+          !status &&
+          child.status === "closed" &&
+          (!turn || !isActiveTurnStatus(turn.status));
+        if (!status && !closedWithout) continue;
         const identity = await resolveIdentity({
           tenantId: child.tenant_id,
           projectId: child.project_id,
           externalUserId: child.external_user_id,
         });
         if (!identity) continue;
+        if (!status || !turn) {
+          await this.endClosedDelegation({
+            identity,
+            projectId: child.project_id,
+            sessionId: child.id,
+          });
+          continue;
+        }
         const reply = await readReply({ db: this.db, turn });
         await this.settleDelegation({
           identity,

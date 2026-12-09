@@ -4103,6 +4103,11 @@ export class TurnEngine {
       attempt: Attempt;
       status: "completed" | "failed" | "interrupted";
       error?: TurnError | null;
+      /**
+       * What the attempt met, kept on its record when the turn ends for
+       * another reason (a stop asked of it): never the turn's error.
+       */
+      attemptError?: TurnError;
       outcome: TurnOutcome;
       checkpointAfter: string | null;
       ending?: UnaskedEnding;
@@ -4242,7 +4247,7 @@ export class TurnEngine {
                   ? "interrupted"
                   : "failed",
             completedAt: now,
-            error: input.error ?? null,
+            error: input.error ?? input.attemptError ?? null,
             ending: attemptEnding ?? null,
           },
         });
@@ -4889,9 +4894,13 @@ export class TurnEngine {
           completedAt: null,
         };
     if (local.channel) await this.stopRunner(local, local.channel);
+    const failure = this.deps.host.failureOf?.(error) ?? {
+      message: error instanceof Error ? error.message : String(error),
+    };
     // A turn asked to stop ends stopped, as it would have once its
     // preparation finished: what its preparation could no longer get (a
     // model grant is never issued to a stopping turn) is not its failure.
+    // Its attempt keeps the error, so a setup that broke meanwhile shows.
     if (turn.cancellationRequested) {
       await this.settle(local, {
         identity,
@@ -4899,6 +4908,7 @@ export class TurnEngine {
         turn,
         attempt,
         status: "interrupted",
+        attemptError: failure,
         outcome: turn.outcome ?? { changedFiles: [] },
         checkpointAfter: null,
       });
@@ -4910,9 +4920,7 @@ export class TurnEngine {
       turn,
       attempt,
       status: "failed",
-      error: this.deps.host.failureOf?.(error) ?? {
-        message: error instanceof Error ? error.message : String(error),
-      },
+      error: failure,
       outcome: turn.outcome ?? { changedFiles: [] },
       checkpointAfter: null,
     });
