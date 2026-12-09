@@ -704,7 +704,25 @@ interface SessionPresentation {
 interface PreparedSessionCreate {
   visibility: Exclude<SessionVisibility, "archived">;
   insert(transaction: Transaction<DB>): Promise<SessionRow>;
+  /**
+   * Called once the transaction `insert` ran in ended, or creation stopped
+   * before it ran (ADR 0376). Until then the pins the start made in this
+   * replica's mirror are held for it. A start whose chat was certainly not
+   * recorded gives back what it pinned and the ref its base published: its
+   * own, so it races with no other chat.
+   */
+  settle(input: { outcome: CommitOutcome }): Promise<void>;
 }
+
+/**
+ * How the transaction that would record a prepared chat ended. `unknown`:
+ * its COMMIT failed, which a dropped connection reports even when the
+ * server committed. `not committed`: it never began, or its work threw.
+ */
+type CommitOutcome = "committed" | "not committed" | "unknown";
+
+/** What a creation that pins nothing settles. */
+const NOTHING_TO_SETTLE = async () => {};
 
 export interface AgentSession {
   /** Authorized immediate children, populated by paged navigation queries. */
@@ -8658,13 +8676,19 @@ export class AgentSessionsService {
       allowFurtherDelegation?: boolean;
       /** Run in the harness's read-only mode (a subsession, ADR 0271). */
       readOnly?: boolean;
-      transaction?: Transaction<DB>;
-      prepared?: PreparedSessionCreate;
+      /**
+       * Record a chat the caller prepared, in the caller's transaction: the
+       * caller settles it once that transaction ends.
+       */
+      within?: {
+        transaction: Transaction<DB>;
+        prepared: PreparedSessionCreate;
+      };
       workspace?: SessionWorkspaceRequest;
     },
   ): Promise<AgentSession> {
     assertTokenScope(identity, "sessions:run");
-    if (input.sourceActionId && !input.transaction) {
+    if (input.sourceActionId && !input.within) {
       const existing = await this.db
         .selectFrom("agent_sessions")
         .select("id")
@@ -8674,7 +8698,7 @@ export class AgentSessionsService {
       if (existing) return this.get(identity, projectId, existing.id);
     }
     const prepared =
-      input.prepared ??
+      input.within?.prepared ??
       (await this.prepareSessionCreate(identity, projectId, input));
     const insert = async (transaction: Transaction<DB>) => {
       if (input.origin)
@@ -8684,15 +8708,99 @@ export class AgentSessionsService {
       input.signal?.throwIfAborted();
       return prepared.insert(transaction);
     };
-    const row = input.transaction
-      ? await insert(input.transaction)
-      : await this.db.transaction().execute(insert);
+    const row = input.within
+      ? await insert(input.within.transaction)
+      : await this.settled(prepared, insert);
     this.chatsChanged();
 
     return mapSession(row, false, this.hostId, this.authorityLeaseMs, {
       visibility: prepared.visibility,
       archivedAt: null,
     });
+  }
+
+  /**
+   * Run `work` in the transaction that records a prepared chat, and settle
+   * the chat's start by how it ended. Only a transaction whose work
+   * finished can have committed: an error after that is its COMMIT's, and
+   * leaves the outcome unknown.
+   */
+  private async settled<T>(
+    prepared: PreparedSessionCreate | undefined,
+    work: (transaction: Transaction<DB>) => Promise<T>,
+  ): Promise<T> {
+    const ran = { finished: false };
+    const result = await this.db
+      .transaction()
+      .execute(async (transaction) => {
+        const value = await work(transaction);
+        ran.finished = true;
+        return value;
+      })
+      .catch(async (error: unknown) => {
+        await prepared?.settle({
+          outcome: ran.finished ? "unknown" : "not committed",
+        });
+        throw error;
+      });
+    await prepared?.settle({ outcome: "committed" });
+    return result;
+  }
+
+  /**
+   * The start of a chat this replica creates (ADR 0376): the pins it makes
+   * in the project mirror are held for it from now until it settles. One
+   * certainly not recorded gives back its pins and the ref its base
+   * published. One whose commit's outcome is unknown keeps them: recorded,
+   * its record keeps them; if not, the mirror forgets its pins at the next
+   * fetch, and what stays in the origin is only kept too long.
+   */
+  private sessionStart(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+  }): {
+    published(): void;
+    inserted(): void;
+    settle(input: { outcome: CommitOutcome }): Promise<void>;
+  } {
+    const { sessionId } = input;
+    const workspaces = this.workspaces;
+    workspaces?.beginStart({ sessionId });
+    const state = { published: false, inserted: false, settled: false };
+    const where = {
+      tenantId: input.identity.tenantId,
+      projectId: input.projectId,
+      sessionId,
+    };
+    const warn = (what: string) => (error: unknown) =>
+      console.warn(
+        `[catamorphic] A chat that was not created (${sessionId}) could not give back ${what}`,
+        error,
+      );
+    return {
+      published: () => {
+        state.published = true;
+      },
+      inserted: () => {
+        state.inserted = true;
+      },
+      settle: async ({ outcome }) => {
+        if (state.settled) return;
+        state.settled = true;
+        try {
+          if (outcome === "unknown") return;
+          if (outcome === "committed" && state.inserted) return;
+          await workspaces?.release(where).catch(warn("its pins"));
+          if (state.published)
+            await this.projectManager
+              .deleteSession(where)
+              .catch(warn("its ref"));
+        } finally {
+          workspaces?.endStart({ sessionId });
+        }
+      },
+    };
   }
 
   private async prepareSessionCreate(
@@ -8813,6 +8921,7 @@ export class AgentSessionsService {
               workspace_session_id: shared.id,
             },
           }),
+        settle: NOTHING_TO_SETTLE,
       };
     }
     // With no machine free, a chat in an Environment that lets work wait
@@ -8859,59 +8968,69 @@ export class AgentSessionsService {
     // of the project's repository; else the project's own main. It is
     // published as the session's ref before the first turn seeds its
     // sandbox from it. A chat in a person's folder stands where they do.
+    // Its start holds what it pins until it is recorded (ADR 0376).
+    const start = this.sessionStart({ identity, projectId, sessionId });
     let workspaceNote: string | undefined;
-    const workspace: SessionWorkspaceBase | null = input.workspace
-      ? await this.requireWorkspaces().fetch({
-          identity,
-          projectId,
-          sessionId,
-          ref: input.workspace.ref,
-          pin: basePin(sessionId),
-          bindings: connections,
-        })
-      : input.startAt
-        ? input.startAt.source === "origin"
-          ? // The project's own commit: nothing to pin in the mirror.
-            input.startAt
-          : {
-              // The commit is in the mirror already: pinned, never fetched.
-              ...(await this.requireWorkspaces().fetch({
+    const standOnBase = async (): Promise<SessionWorkspaceBase | null> => {
+      const workspace: SessionWorkspaceBase | null = input.workspace
+        ? await this.requireWorkspaces().fetch({
+            identity,
+            projectId,
+            sessionId,
+            ref: input.workspace.ref,
+            pin: basePin(sessionId),
+            bindings: connections,
+          })
+        : input.startAt
+          ? input.startAt.source === "origin"
+            ? // The project's own commit: nothing to pin in the mirror.
+              input.startAt
+            : {
+                // The commit is in the mirror already: pinned, never fetched.
+                ...(await this.requireWorkspaces().fetch({
+                  identity,
+                  projectId,
+                  sessionId,
+                  ref: input.startAt.commit,
+                  pin: basePin(sessionId),
+                  bindings: connections,
+                })),
+                ref: input.startAt.ref,
+              }
+          : agent.topology !== "native"
+            ? await this.defaultWorkspaceBase({
                 identity,
                 projectId,
                 sessionId,
-                ref: input.startAt.commit,
-                pin: basePin(sessionId),
                 bindings: connections,
-              })),
-              ref: input.startAt.ref,
-            }
-        : agent.topology !== "native"
-          ? await this.defaultWorkspaceBase({
-              identity,
-              projectId,
-              sessionId,
-              bindings: connections,
-            }).then(({ base, notice }) => {
-              workspaceNote = notice;
-              return base;
-            })
-          : null;
-    input.signal?.throwIfAborted();
-    if (workspace && agent.topology !== "native")
-      await this.projectManager.setSessionBase({
-        tenantId: identity.tenantId,
-        projectId,
-        sessionId,
-        ...(workspace.source === "origin" ? {} : { pin: basePin(sessionId) }),
-        commit: workspace.commit,
-        history: await baseHistoryOf({
-          db: this.db,
-          projectManager: this.projectManager,
+              }).then(({ base, notice }) => {
+                workspaceNote = notice;
+                return base;
+              })
+            : null;
+      input.signal?.throwIfAborted();
+      if (workspace && agent.topology !== "native") {
+        start.published();
+        await this.projectManager.setSessionBase({
           tenantId: identity.tenantId,
           projectId,
-        }),
-      });
-
+          sessionId,
+          ...(workspace.source === "origin" ? {} : { pin: basePin(sessionId) }),
+          commit: workspace.commit,
+          history: await baseHistoryOf({
+            db: this.db,
+            projectManager: this.projectManager,
+            tenantId: identity.tenantId,
+            projectId,
+          }),
+        });
+      }
+      return workspace;
+    };
+    const workspace = await standOnBase().catch(async (error: unknown) => {
+      await start.settle({ outcome: "not committed" });
+      throw error;
+    });
     const visibility = input.visibility ?? "promoted";
     return {
       visibility,
@@ -8957,7 +9076,7 @@ export class AgentSessionsService {
             transaction,
           });
         input.signal?.throwIfAborted();
-        return this.insertSession(transaction, {
+        const row = await this.insertSession(transaction, {
           identity,
           projectId,
           sessionId,
@@ -8980,7 +9099,10 @@ export class AgentSessionsService {
             workspace_session_id: null,
           },
         });
+        start.inserted();
+        return row;
       },
+      settle: start.settle,
     };
   }
 
@@ -12513,7 +12635,7 @@ export class AgentSessionsService {
               ...(title ? { title } : {}),
               visibility: "promoted",
             });
-        return this.db.transaction().execute(async (trx) => {
+        return this.settled(prepared, async (trx) => {
           // A native session Work's own chat holds is that chat's: a thread
           // that reported it, or a new Claude Code thread, whose native id
           // Work chose (its own id) before the harness said a word. Only
@@ -12574,12 +12696,18 @@ export class AgentSessionsService {
               .limit(1)
               .executeTakeFirst();
             if (continued)
-              return { outcome: "taken_over" as const, sessionId: existing.id };
+              return {
+                outcome: "taken_over" as const,
+                sessionId: existing.id,
+              };
             if (
               importedSessionFromRow(existing.imported)?.contentSha256 ===
               input.contentSha256
             )
-              return { outcome: "unchanged" as const, sessionId: existing.id };
+              return {
+                outcome: "unchanged" as const,
+                sessionId: existing.id,
+              };
           }
           if (!existing && !prepared)
             return { outcome: "unchanged" as const, sessionId: null };
@@ -12865,11 +12993,10 @@ export class AgentSessionsService {
           projectId,
           forkInput,
         );
-        const row = await this.db.transaction().execute(async (trx) => {
+        const row = await this.settled(prepared, async (trx) => {
           const created = await this.createInner(identity, projectId, {
             ...forkInput,
-            prepared,
-            transaction: trx,
+            within: { transaction: trx, prepared },
           });
           const forkId = created.id;
           const copy = copySettledHistory({
@@ -13236,11 +13363,6 @@ export class AgentSessionsService {
       ...(sharedWorkspace ? { sharedWorkspace } : {}),
       ...(startAt ? { startAt } : {}),
     };
-    const preparedChild = await this.prepareSessionCreate(
-      identity,
-      projectId,
-      childInput,
-    );
     const origin = input.origin ?? {
       author: {
         kind: "agent" as const,
@@ -13259,7 +13381,13 @@ export class AgentSessionsService {
       contextMode === "inherit"
         ? await readFullSnapshot({ db: this.db, sessionId: sourceSessionId })
         : null;
-    const created = await this.db.transaction().execute(async (transaction) => {
+    // Prepared last: what it pins is held for it until it commits.
+    const preparedChild = await this.prepareSessionCreate(
+      identity,
+      projectId,
+      childInput,
+    );
+    const created = await this.settled(preparedChild, async (transaction) => {
       await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...origin.author, causation: origin.causation ?? [] })}, true)`.execute(
         transaction,
       );
@@ -13293,8 +13421,7 @@ export class AgentSessionsService {
       input.signal?.throwIfAborted();
       const child = await this.createInner(identity, projectId, {
         ...childInput,
-        prepared: preparedChild,
-        transaction,
+        within: { transaction, prepared: preparedChild },
       });
       if (inherited) {
         const copy = copySettledHistory({

@@ -12,6 +12,7 @@ import {
 } from "@catamorphic/git";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  basePin,
   comparedPin,
   originPin,
   originPins,
@@ -192,13 +193,18 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
       await origin.receive({ repoPath: host.work, commit: host.main });
       await origin.updateRef({ ref: "refs/heads/main", sha: host.main });
     });
-    const open = new Set([SESSION]);
+    const records = new Map<string, "open" | "closed">([[SESSION, "open"]]);
     const workspaces = new SessionWorkspaces({
       projectManager: manager,
       origin: async () => ({ url: `file://${host.url}`, branch: "main" }),
       history: async () => "whole",
-      openSessions: async ({ sessionIds }) =>
-        new Set(sessionIds.filter((id) => open.has(id))),
+      recordedSessions: async ({ sessionIds }) =>
+        new Map(
+          sessionIds.flatMap((id) => {
+            const record = records.get(id);
+            return record ? [[id, record] as const] : [];
+          }),
+        ),
     });
     await workspaces.fetch({
       identity,
@@ -210,9 +216,9 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
     const mirror = manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT });
     if (!mirror) throw new Error("No mirror");
     // The chat closed on another replica: this mirror still pins for it.
-    open.delete(SESSION);
+    records.set(SESSION, "closed");
     const other = "1b2c3d4e-5f60-7890-abcd-ef0123456789";
-    open.add(other);
+    records.set(other, "open");
 
     await workspaces.fetch({
       identity,
@@ -222,6 +228,95 @@ describe("a session's pins in the project mirror (ADR 0376)", () => {
       pin: comparedPin(other),
     });
 
+    expect(git(mirror, ["for-each-ref", "--format=%(refname)"])).not.toContain(
+      SESSION,
+    );
+  });
+
+  it("of a chat with no record are kept while a start here holds them, and forgotten after", async () => {
+    const host = await hostWithPullRequest();
+    const remote = new FsRemoteBackend(path.join(temp, "origins"));
+    const manager = new ProjectManager(
+      new FsBackend(path.join(temp, "projects")),
+      remote,
+    );
+    await remote.initRemote(TENANT, PROJECT);
+    await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+      await origin.receive({ repoPath: host.work, commit: host.main });
+      await origin.updateRef({ ref: "refs/heads/main", sha: host.main });
+    });
+    // No chat has a record: each is being started, or its start stopped.
+    const workspaces = new SessionWorkspaces({
+      projectManager: manager,
+      origin: async () => ({ url: `file://${host.url}`, branch: "main" }),
+      history: async () => "whole",
+      recordedSessions: async () => new Map(),
+    });
+    const mirror = manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT });
+    if (!mirror) throw new Error("No mirror");
+    const pinned = () =>
+      git(mirror, ["for-each-ref", "--format=%(refname)", "refs/work/base/"])
+        .split("\n")
+        .filter(Boolean);
+    const fetchFor = (sessionId: string) =>
+      workspaces.fetch({
+        identity,
+        projectId: PROJECT,
+        sessionId,
+        ref: "pr",
+        pin: basePin(sessionId),
+      });
+    workspaces.beginStart({ sessionId: SESSION });
+    await fetchFor(SESSION);
+
+    const other = "1b2c3d4e-5f60-7890-abcd-ef0123456789";
+    await fetchFor(other);
+    expect(pinned()).toContain(basePin(SESSION));
+
+    // Its start ended with no record, as one that failed or stopped.
+    workspaces.endStart({ sessionId: SESSION });
+    const third = "2c3d4e5f-6071-8901-bcde-f01234567890";
+    workspaces.beginStart({ sessionId: third });
+    await fetchFor(third);
+    expect(pinned()).toEqual([basePin(third)]);
+  });
+
+  it("is not left in the mirror when the origin could not keep it", async () => {
+    const host = await hostWithPullRequest();
+    const remote = new FsRemoteBackend(path.join(temp, "origins"));
+    /** An origin whose store refuses the session's ref. */
+    class Refusing extends ProjectManager {
+      override async keepInOrigin(): Promise<void> {
+        throw new Error("The store is unavailable");
+      }
+    }
+    const manager = new Refusing(
+      new FsBackend(path.join(temp, "projects")),
+      remote,
+    );
+    await remote.initRemote(TENANT, PROJECT);
+    await remote.withOrigin(TENANT, PROJECT, async (origin) => {
+      await origin.receive({ repoPath: host.work, commit: host.main });
+      await origin.updateRef({ ref: "refs/heads/main", sha: host.main });
+    });
+    const workspaces = new SessionWorkspaces({
+      projectManager: manager,
+      origin: async () => ({ url: `file://${host.url}`, branch: "main" }),
+      history: async () => "whole",
+    });
+
+    await expect(
+      workspaces.fetch({
+        identity,
+        projectId: PROJECT,
+        sessionId: SESSION,
+        ref: "pr",
+        pin: basePin(SESSION),
+      }),
+    ).rejects.toThrow("The store is unavailable");
+
+    const mirror = manager.mirrorPath({ tenantId: TENANT, projectId: PROJECT });
+    if (!mirror) throw new Error("No mirror");
     expect(git(mirror, ["for-each-ref", "--format=%(refname)"])).not.toContain(
       SESSION,
     );
