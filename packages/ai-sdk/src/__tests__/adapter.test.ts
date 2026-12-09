@@ -797,6 +797,7 @@ describe("ai-sdk adapter: steering and interrupts", () => {
         authorize: async () => ({ allowed: true }),
         request: async () => ({ kind: "question", answers: [] }),
         now: () => Math.round(performance.now()),
+        replaceThread: async () => null,
         nativeState: {
           append: async () => {},
           load: async () => null,

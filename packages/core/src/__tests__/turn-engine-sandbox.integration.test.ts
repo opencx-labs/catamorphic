@@ -691,6 +691,176 @@ describe("the turn engine over sandbox runners", () => {
     expect(await attemptsOf(sessionId)).toHaveLength(1);
   }, 60_000);
 
+  /** A chat whose first turn ran, and whose second finds its thread gone. */
+  async function forgetful(): Promise<{ sessionId: string }> {
+    const { sessionId } = await chat("first words");
+    expect(await replica("first-turn").runNext({ sessionId })).toBe(true);
+    await fixture.queueTurn({ sessionId, text: "[[forgot]] second words" });
+    return { sessionId };
+  }
+
+  const latestTurnOf = (sessionId: string) =>
+    db
+      .selectFrom("agent_turns")
+      .selectAll()
+      .where("session_id", "=", sessionId)
+      .orderBy("ordinal", "desc")
+      .executeTakeFirstOrThrow();
+
+  /** The new thread is the turn's, said and handed over, in one attempt. */
+  async function replacedInOneAttempt(sessionId: string) {
+    const turn = await latestTurnOf(sessionId);
+    expect(turn.status).toBe("completed");
+    expect(
+      (await attemptsOf(sessionId)).map(({ reason, status }) => ({
+        reason,
+        status,
+      })),
+    ).toEqual([
+      { reason: "initial", status: "completed" },
+      { reason: "initial", status: "completed" },
+    ]);
+    const threads = await db
+      .selectFrom("agent_provider_threads")
+      .select(["id", "status"])
+      .where("session_id", "=", sessionId)
+      .orderBy("created_at")
+      .execute();
+    expect(threads.map((thread) => thread.status)).toEqual([
+      "unavailable",
+      "active",
+    ]);
+    expect(turn.provider_thread_id).toBe(threads[1]?.id);
+    const kinds = (
+      await db
+        .selectFrom("agent_items")
+        .select("payload")
+        .where("turn_id", "=", turn.id)
+        .execute()
+    ).map((row) => itemFromRow(row).kind);
+    // Once each, whoever recorded them.
+    expect(kinds.filter((kind) => kind === "notice")).toHaveLength(1);
+    expect(kinds.filter((kind) => kind === "context_handoff")).toHaveLength(1);
+    const said = (await replies(sessionId)).at(-1) ?? "";
+    expect(said).toContain("This conversation started before you joined it");
+    expect(said).toContain("Person: first words");
+    expect(said).toMatch(/---\s*second words$/);
+  }
+
+  it("answers on the next holder a new thread's input its agent asked for while nobody held the turn (ADR 0379)", async () => {
+    const { sessionId } = await forgetful();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The holder never reads its runner: it stops before it could.
+    const a = replica("stops-before-answering", {
+      prepare: async (input) => {
+        const prepared = await host.prepare(input);
+        return {
+          ...prepared,
+          launch: async () => {
+            const channel = await prepared.launch();
+            return {
+              ...channel,
+              read: async (readInput) => {
+                await held;
+                return channel.read(readInput);
+              },
+            };
+          },
+        };
+      },
+    });
+    const working = a.runNext({ sessionId });
+    await until(
+      async () => (await attemptsOf(sessionId))[1]?.runner != null,
+      "the runner to start",
+    );
+    const location = runnerLocation((await attemptsOf(sessionId))[1]?.runner);
+    if (location.kind !== "sandbox_process") throw new Error("not a sandbox");
+    await until(async () => {
+      const output = await provider.processes.readProcessOutput({
+        sandboxId: location.sandboxId,
+        processId: location.processId,
+        cursor: 0,
+      });
+      return output.chunk.includes('"kind":"thread.replace"');
+    }, "the agent to ask for a new thread's input");
+    const turn = await latestTurnOf(sessionId);
+    await fixture.queue.handBack({
+      turnId: turn.id,
+      leaseToken: turn.lease_token ?? "",
+    });
+    release();
+    await working;
+    expect((await latestTurnOf(sessionId)).status).toBe("running");
+    // The next holder answers it from the chat alone, and records it.
+    expect(await replica("takes-over").runNext({ sessionId })).toBe(true);
+    await replacedInOneAttempt(sessionId);
+  }, 60_000);
+
+  it("records on the next holder a new thread its agent opened as the turn changed hands (ADR 0379)", async () => {
+    const { sessionId } = await forgetful();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let opened = () => {};
+    const seen = new Promise<void>((resolve) => {
+      opened = resolve;
+    });
+    // The holder answers the call, then stops reading where the agent says
+    // it opened the new thread.
+    const a = replica("stops-after-answering", {
+      prepare: async (input) => {
+        const prepared = await host.prepare(input);
+        return {
+          ...prepared,
+          launch: async () => {
+            const channel = await prepared.launch();
+            return {
+              ...channel,
+              read: async (readInput) => {
+                const read = await channel.read(readInput);
+                if (
+                  read.frames.some(
+                    (frame) =>
+                      frame.type === "event" &&
+                      frame.event.type === "thread.replaced",
+                  )
+                ) {
+                  opened();
+                  await held;
+                }
+                return read;
+              },
+            };
+          },
+        };
+      },
+    });
+    const working = a.runNext({ sessionId });
+    await seen;
+    const turn = await latestTurnOf(sessionId);
+    await fixture.queue.handBack({
+      turnId: turn.id,
+      leaseToken: turn.lease_token ?? "",
+    });
+    release();
+    await working;
+    // Nothing recorded yet: the holder that answered never confirmed it.
+    expect(
+      await db
+        .selectFrom("agent_provider_threads")
+        .select("status")
+        .where("session_id", "=", sessionId)
+        .execute(),
+    ).toEqual([{ status: "unavailable" }]);
+    expect(await replica("records").runNext({ sessionId })).toBe(true);
+    await replacedInOneAttempt(sessionId);
+  }, 60_000);
+
   it("serves a turn until its call in flight is answered, and only then hands it back (ADR 0367)", async () => {
     // Its agent calls a tool, then works until it hears "proceed".
     const { sessionId } = await chat(

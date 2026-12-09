@@ -25,8 +25,13 @@
 // `plain` throws a plain error ("Invalid session identifier", as Gemini CLI
 // does), `auth` asks for a sign-in, `busy` errs with a passing internal
 // error, `opencode` answers a session it lacks with an internal error, as
-// OpenCode does, and `crash` exits mid-load. TEST_AGENT_LIST=1 offers
-// `session/list`. With
+// OpenCode does, `bad-cwd` refuses the folder it is given (invalid params,
+// naming the session among them),
+// `model` throws a plain "model not found", and `crash` exits mid-load.
+// TEST_AGENT_LIST=1 offers `session/list`; `paged` lists, a page at a time
+// without end, sessions of others only; `throw` fails to list.
+// TEST_AGENT_NEW=fail cannot open a
+// new session. With
 // TEST_AGENT_STUBBORN=1 it ignores a cancel and SIGTERM alike, and starts a
 // process of its own (`sleeper` in its state). It notes a cancel it heard
 // as `cancelled` in its state. With TEST_AGENT_PROVIDERS=1 it takes its
@@ -149,7 +154,7 @@ const handlers = (() => {
         promptCapabilities: { image: true },
         sessionCapabilities: {
           ...(process.env.TEST_AGENT_RESUME === "1" ? { resume: {} } : {}),
-          ...(process.env.TEST_AGENT_LIST === "1" ? { list: {} } : {}),
+          ...(process.env.TEST_AGENT_LIST ? { list: {} } : {}),
         },
         ...(process.env.TEST_AGENT_PROVIDERS ? { providers: {} } : {}),
       },
@@ -197,6 +202,8 @@ const handlers = (() => {
     },
     authenticate: async () => {},
     newSession: async ({ cwd, mcpServers }) => {
+      if (process.env.TEST_AGENT_NEW === "fail")
+        throw acp.RequestError.internalError(undefined, "no room for another");
       const state = read();
       const sessionId = `session-${Object.keys(state.sessions).length + 1}`;
       state.sessions[sessionId] = { cwd, mcpServers, prompts: [] };
@@ -225,6 +232,12 @@ const handlers = (() => {
       if (failing === "plain")
         throw new Error(`Invalid session identifier: ${sessionId}`);
       if (failing === "hermes-flaky") return null;
+      if (failing === "bad-cwd")
+        throw acp.RequestError.invalidParams(
+          { sessionId, cwd },
+          "cwd must be an absolute path",
+        );
+      if (failing === "model") throw new Error("model not found: deepseek/v9");
       const state = read();
       const session = state.sessions[sessionId];
       if (!session && failing === "opencode")
@@ -244,10 +257,19 @@ const handlers = (() => {
       await usage(sessionId, session.prompts.length);
       return {};
     },
-    listSessions: async () => {
+    listSessions: async ({ cursor }) => {
       // Noted, so a test can tell the adapter asked.
       const state = read();
       write({ ...state, listed: (state.listed ?? 0) + 1 });
+      if (process.env.TEST_AGENT_LIST === "throw")
+        throw acp.RequestError.internalError(undefined, "list unavailable");
+      if (process.env.TEST_AGENT_LIST === "paged") {
+        const page = Number(cursor ?? 0);
+        return {
+          sessions: [{ sessionId: `other-${page}`, cwd: "/elsewhere" }],
+          nextCursor: String(page + 1),
+        };
+      }
       return {
         sessions: Object.entries(state.sessions).map(
           ([sessionId, session]) => ({

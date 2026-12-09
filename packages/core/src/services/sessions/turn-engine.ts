@@ -57,7 +57,12 @@ import {
   RemoteSandboxUnknownError,
 } from "../remote-operations.js";
 import { AttemptPhases, phasesEnded, phasesStarted } from "./attempt-phases.js";
-import { buildContextHandoff } from "./context-handoff.js";
+import {
+  buildContextHandoff,
+  type ContextHandoff,
+  newThreadHandoff,
+  storedHandoff,
+} from "./context-handoff.js";
 import { NativeStateStore } from "./native-state.js";
 import {
   type RequestEventSession,
@@ -101,7 +106,12 @@ import {
   type UnaskedEnding,
   unaskedEnding,
 } from "./turn-endings.js";
-import { derivedId, ingestHarnessEvents } from "./turn-ingest.js";
+import {
+  derivedId,
+  ingestHarnessEvents,
+  replaceable,
+  replacementStopped,
+} from "./turn-ingest.js";
 import type { ClaimedTurn, TurnCommandKind, TurnQueue } from "./turn-queue.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -149,6 +159,13 @@ export interface RunnerState {
    */
   groups?: number[];
   interruptSentAt: string | null;
+  /**
+   * What a new thread in place of a lost one is told besides the
+   * conversation and the turn's input (ADR 0379): the notes before the
+   * input, and what a turn with no input of its own says. Kept for a
+   * resumed thread, so the input is built only if it is replaced.
+   */
+  replacement?: { notes: string[]; continuation: string };
 }
 
 /** A host tool's answer, and whether the call's side effects are certain. */
@@ -488,8 +505,6 @@ const TAKEN_OVER_TOOL =
   "The machine running this turn stopped while this tool ran. It may or may not have completed: check its effects before trying again.";
 /** What a tool call answers once its attempt ended. */
 const ENDED_TOOL = "This turn already ended, so the tool did not run.";
-/** The notice a turn whose thread was lost gets as it starts over (ADR 0245). */
-const THREAD_LOST_NOTICE = "thread_lost";
 /** The notice a restarted attempt leaves (ADR 0333). */
 const RESTARTED_NOTICE = "turn_restarted";
 /**
@@ -1430,25 +1445,27 @@ export class TurnEngine {
       reason === "initial" && !turn.continuationOf
         ? await this.cutShortBefore(turn)
         : undefined;
+    // What a new thread is told before the input: a restart on one starts
+    // the turn's input over, told why.
+    const notes = (continuing: boolean) =>
+      [
+        reason === "restart" && !continuing
+          ? restartedPrompt(restartReason ?? "asked")
+          : null,
+        cutShort ? cutShortNote(cutShort) : null,
+        ...(prepared.notes ?? []),
+      ].filter((note): note is string => Boolean(note));
+    const continuation = continuationPrompt(continued);
     const { input, steered, read } = await this.attemptInput({
       turn,
       attempt,
       reason,
       inputItem: inputItem ? itemFromRow(inputItem) : null,
       riders,
-      continuation: continuationPrompt(continued),
+      continuation,
       handoff:
-        [
-          binding.handoff,
-          // A restart on a new thread starts the turn's input over, told why.
-          reason === "restart" && !continuing
-            ? restartedPrompt(restartReason ?? "asked")
-            : null,
-          cutShort ? cutShortNote(cutShort) : null,
-          ...(prepared.notes ?? []),
-        ]
-          .filter(Boolean)
-          .join("\n\n") || null,
+        [binding.handoff, ...notes(continuing)].filter(Boolean).join("\n\n") ||
+        null,
       continuing,
       ...(restartReason ? { restartReason } : {}),
     });
@@ -1492,6 +1509,9 @@ export class TurnEngine {
       ...(prepared.ownerOnly ? { ownerOnly: true } : {}),
       ...(prepared.ownerOnly && prepared.ownerOnlyBecause
         ? { ownerOnlyBecause: prepared.ownerOnlyBecause }
+        : {}),
+      ...(continuing
+        ? { replacement: { notes: notes(false), continuation } }
         : {}),
     };
     const running: Turn = {
@@ -1670,6 +1690,11 @@ export class TurnEngine {
     reason: AttemptReason;
     inputItem: Item | null;
     riders: InputItem[];
+    /**
+     * Only these of the turn's other inputs, when set: what an attempt's
+     * start carried (a new thread's input in its place, ADR 0379).
+     */
+    carried?: ReadonlySet<string>;
     handoff: string | null;
     /** What a turn with no input of its own (a continuation) is told. */
     continuation: string;
@@ -1696,7 +1721,8 @@ export class TurnEngine {
         .execute()
     )
       .map((row) => itemFromRow(row))
-      .filter(isInputItem);
+      .filter(isInputItem)
+      .filter((item) => !input.carried || input.carried.has(item.id));
     const earlier = (
       await this.deps.db
         .selectFrom("agent_turn_attempts")
@@ -2148,8 +2174,6 @@ export class TurnEngine {
           process?: { exitCode?: number; signal?: string };
         }
       | undefined;
-    /** Why the harness reported its thread gone, if it did (ADR 0245). */
-    let threadLost: string | undefined;
     let interruptAt = runner.interruptSentAt
       ? Date.parse(runner.interruptSentAt)
       : null;
@@ -2297,7 +2321,6 @@ export class TurnEngine {
         thread = outcome.thread;
         runner = outcome.runner;
         if (outcome.completion) completion = outcome.completion;
-        if (outcome.threadLost !== undefined) threadLost = outcome.threadLost;
         if (outcome.appended.length > 0)
           await this.sendResults(
             local,
@@ -2332,17 +2355,6 @@ export class TurnEngine {
         }
       }
       if (completion) {
-        const rebound = await this.rebindLostThread(local, {
-          ...ctx,
-          turn,
-          attempt,
-          thread,
-          runner,
-          completion,
-          channel,
-          threadLost,
-        });
-        if (rebound) return rebound;
         if (
           completion.status === "interrupted" &&
           (runner.restartWith.length > 0 ||
@@ -2463,130 +2475,6 @@ export class TurnEngine {
         };
       }
     }
-  }
-
-  /**
-   * The thread this attempt was to resume is gone (ADR 0245): when its
-   * harness said so and failed before beginning the turn, the turn runs
-   * once more, on a new thread that is handed the conversation, instead of
-   * failing every turn after. Once per turn: a thread lost again fails it.
-   * The failed attempt keeps its error; a notice says why the agent starts
-   * over. A person's stop meanwhile ends the turn.
-   */
-  private async rebindLostThread(
-    local: LocalTurn,
-    ctx: {
-      identity: Identity;
-      session: SessionRow;
-      turn: Turn;
-      attempt: Attempt;
-      thread: ProviderThread;
-      runner: RunnerState;
-      completion: {
-        status: "completed" | "failed" | "interrupted";
-        error?: TurnError;
-      };
-      channel: RunnerChannel;
-      threadLost: string | undefined;
-    },
-  ): Promise<
-    | { kind: "restart"; turn: Turn }
-    | { kind: "aborted"; channel: RunnerChannel }
-    | undefined
-  > {
-    const { db, log } = this.deps;
-    const { turn, attempt } = ctx;
-    if (
-      ctx.completion.status !== "failed" ||
-      ctx.thread.status !== "unavailable" ||
-      ctx.runner.started ||
-      local.abort.signal.aborted ||
-      this.stops(local)
-    )
-      return undefined;
-    // A thread lost again on the new thread fails the turn: never a loop.
-    const rebound = await db
-      .selectFrom("agent_items")
-      .select("id")
-      .where("turn_id", "=", turn.id)
-      .where("kind", "=", "notice")
-      .where(sql<string>`payload->>'code'`, "=", THREAD_LOST_NOTICE)
-      .limit(1)
-      .executeTakeFirst();
-    if (rebound) return undefined;
-    const now = new Date().toISOString();
-    const failed: Attempt = {
-      ...attempt,
-      status: "failed",
-      completedAt: now,
-      ...(ctx.completion.error ? { error: ctx.completion.error } : {}),
-    };
-    const preparing: Turn = {
-      ...turn,
-      status: "preparing",
-      activity: "Handing the agent the conversation",
-      activityAt: now,
-      updatedAt: now,
-    };
-    let stopped = false;
-    await db.transaction().execute(async (trx) => {
-      await this.assertOwned(local, trx);
-      await log.lock(trx, turn.sessionId);
-      const current = await trx
-        .selectFrom("agent_turns")
-        .select("cancellation_requested_at")
-        .where("id", "=", turn.id)
-        .executeTakeFirstOrThrow();
-      if (current.cancellation_requested_at !== null) {
-        stopped = true;
-        return;
-      }
-      await this.dropCarriedCommands(trx, turn.id);
-      await log.append(trx, {
-        sessionId: turn.sessionId,
-        events: [
-          { type: "attempt.changed", attempt: failed },
-          {
-            type: "item.added",
-            item: {
-              id: derivedId(attempt.id, "thread-lost"),
-              sessionId: turn.sessionId,
-              turnId: turn.id,
-              attemptId: attempt.id,
-              parentItemId: null,
-              position: 0,
-              status: "completed",
-              nativeRef: null,
-              createdAt: now,
-              updatedAt: now,
-              startedAt: now,
-              endedAt: now,
-              kind: "notice",
-              code: THREAD_LOST_NOTICE,
-              text: "The agent couldn't reopen its earlier session, so it starts a new one, caught up on the chat so far.",
-              data: {
-                providerThreadId: ctx.thread.id,
-                ...(ctx.threadLost ? { reason: ctx.threadLost } : {}),
-              },
-            },
-          },
-          { type: "turn.changed", turn: preparing },
-        ],
-      });
-    });
-    if (stopped) return undefined;
-    // The failed harness winds down first, storing what it wrote.
-    await this.drainRunner(
-      local,
-      { ...ctx, turn: preparing, attempt: failed },
-      ctx.channel,
-      ctx.runner.cursor,
-    );
-    if (local.abort.signal.aborted)
-      return { kind: "aborted", channel: ctx.channel };
-    local.results.clear();
-    local.resultsFirstSentAt.clear();
-    return { kind: "restart", turn: preparing };
   }
 
   /**
@@ -2947,8 +2835,6 @@ export class TurnEngine {
     /** Appends stored with these frames: their results are due now. */
     appended: string[];
     refusedSteers: string[];
-    /** The harness's words for why its thread is gone (ADR 0245). */
-    threadLost?: string;
     completion?: {
       status: "completed" | "failed" | "interrupted";
       error?: TurnError;
@@ -3047,6 +2933,7 @@ export class TurnEngine {
           attempt: input.attempt,
           thread: input.thread,
           agentId: input.agentId,
+          started: input.runner.started === true,
         },
         events,
         now: new Date(),
@@ -3337,9 +3224,6 @@ export class TurnEngine {
         calls,
         appended,
         refusedSteers: restartSteers,
-        ...(ingested.threadLost !== undefined
-          ? { threadLost: ingested.threadLost }
-          : {}),
         ...(ingested.completed ? { completion: ingested.completed } : {}),
       };
     });
@@ -3469,6 +3353,8 @@ export class TurnEngine {
             })) ?? null;
         } else if (call.kind === "native_state.subpaths") {
           result = await this.native.subpaths({ threadId });
+        } else if (call.kind === "thread.replace") {
+          result = await this.replacementInput(local, ctx.attempt.id);
         } else if (refusal) {
           error = refusal;
         } else {
@@ -3514,6 +3400,108 @@ export class TurnEngine {
     ]);
     const failed = settled.find((outcome) => outcome.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
+  }
+
+  /**
+   * The input a new thread takes in place of the attempt's lost one (ADR
+   * 0379), built only now that it is asked for: the turn's input as the
+   * attempt's start carried it, after the whole conversation. Null when the
+   * attempt may not be replaced (its thread was not reported gone, the turn
+   * began, it was replaced once already, or the turn was asked to stop or
+   * its chat closed, ADR 0378). The handoff is stored the
+   * first time it is asked for, first write wins: an ask answered again
+   * after a takeover, and the record made once the new thread is open,
+   * carry exactly what was sent. Inputs steered in since the start stay out:
+   * the harness took them in already, or a restart carries them. Its item
+   * and attachments are the attempt's own.
+   */
+  private async replacementInput(
+    local: LocalTurn,
+    attemptId: string,
+  ): Promise<{ text: string } | null> {
+    const { db } = this.deps;
+    const row = await db
+      .selectFrom("agent_turn_attempts")
+      .selectAll()
+      .where("id", "=", attemptId)
+      .executeTakeFirst();
+    const runner = row?.runner as unknown as RunnerState | null;
+    if (!row?.provider_thread_id || !runner?.replacement) return null;
+    const attempt = attemptFromRow(row);
+    const thread = await this.loadThread(row.provider_thread_id);
+    if (
+      !replaceable({ attempt, thread, started: runner.started === true }) ||
+      (await replacementStopped({ db, turnId: attempt.turnId }))
+    )
+      return null;
+    const turn = await this.loadTurn(attempt.turnId);
+    // Of the turn's inputs, only what the start carried.
+    const carried = new Set(runner.consumed);
+    const stored =
+      storedHandoff(row.replacement_handoff) ??
+      (await this.storeReplacementHandoff(local, {
+        attemptId,
+        handoff: await newThreadHandoff({
+          db,
+          turn,
+          inputs: new Set([
+            ...carried,
+            ...(turn.inputItemId ? [turn.inputItemId] : []),
+          ]),
+        }),
+      }));
+    if (!stored) return null;
+    const inputItem = turn.inputItemId
+      ? await db
+          .selectFrom("agent_items")
+          .select("payload")
+          .where("id", "=", turn.inputItemId)
+          .executeTakeFirst()
+      : undefined;
+    // What joined the turn before it started (riders included) is the
+    // turn's own by now: the start carried it, and a new thread holds none.
+    const { input } = await this.attemptInput({
+      turn,
+      attempt,
+      reason: attempt.reason,
+      inputItem: inputItem ? itemFromRow(inputItem) : null,
+      riders: [],
+      carried,
+      continuation: runner.replacement.continuation,
+      handoff:
+        [stored.handoff?.text, ...runner.replacement.notes]
+          .filter(Boolean)
+          .join("\n\n") || null,
+      continuing: false,
+    });
+    return input ? { text: input.text } : null;
+  }
+
+  /**
+   * Keep a new thread's handoff with its attempt, unless one is kept
+   * already (ADR 0379): the kept one, whichever wrote it.
+   */
+  private async storeReplacementHandoff(
+    local: LocalTurn,
+    input: { attemptId: string; handoff: ContextHandoff | null },
+  ): Promise<{ handoff: ContextHandoff | null } | undefined> {
+    return this.deps.db.transaction().execute(async (trx) => {
+      await this.assertOwned(local, trx);
+      await trx
+        .updateTable("agent_turn_attempts")
+        .set({
+          replacement_handoff: sql<Json>`${jsonbText({ handoff: input.handoff })}::jsonb`,
+        })
+        .where("id", "=", input.attemptId)
+        .where("replacement_handoff", "is", null)
+        .execute();
+      const kept = await trx
+        .selectFrom("agent_turn_attempts")
+        .select("replacement_handoff")
+        .where("id", "=", input.attemptId)
+        .executeTakeFirst();
+      return storedHandoff(kept?.replacement_handoff);
+    });
   }
 
   /**
@@ -3628,6 +3616,7 @@ export class TurnEngine {
     if (
       call.kind === "tool" ||
       call.kind === "native_state.append" ||
+      call.kind === "thread.replace" ||
       !call.thread
     )
       return own;

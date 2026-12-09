@@ -22,6 +22,7 @@ function recordingHost(): { host: AttemptHost; events: HarnessEvent[] } {
     request: async () => {
       throw new Error("No requests here");
     },
+    replaceThread: async () => null,
     nativeState: {
       append: async () => {},
       load: async () => null,

@@ -187,6 +187,7 @@ describe("PGlite migrations", () => {
       "113_uncertain_create_attempts.sql",
       "114_turn_workspace_before.sql",
       "115_transfers.sql",
+      "116_attempt_replacement_handoff.sql",
     ]);
 
     const rerun = await migrateToLatest({ db });
@@ -281,6 +282,7 @@ describe("PGlite migrations", () => {
         "113_uncertain_create_attempts.sql",
         "114_turn_workspace_before.sql",
         "115_transfers.sql",
+        "116_attempt_replacement_handoff.sql",
       ]);
       const columns = await sql<{ count: number }>`
         SELECT COUNT(*)::int AS count

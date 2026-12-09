@@ -177,7 +177,10 @@ export async function driveAttempt(input: {
           reply(null);
         } else if (call.kind === "native_state.load")
           reply(store.load(call.thread ?? ownThread, call.subpath));
-        else reply(store.subpaths(call.thread ?? ownThread));
+        else if (call.kind === "native_state.subpaths")
+          reply(store.subpaths(call.thread ?? ownThread));
+        // Codex never loses its thread: nothing to replace.
+        else reply(null);
       }
     }
   }

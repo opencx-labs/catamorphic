@@ -49,7 +49,8 @@ export class ScriptedNativeState {
   }
 
   call(attempt: AttemptStart, call: HostCall): JsonValue {
-    if (call.kind === "tool") throw new Error("Not a native state call");
+    if (call.kind === "tool" || call.kind === "thread.replace")
+      throw new Error("Not a native state call");
     const thread = this.threadOf(attempt, call.thread);
     const paths = this.threads.get(thread) ?? new Map<string, JsonValue[]>();
     this.threads.set(thread, paths);

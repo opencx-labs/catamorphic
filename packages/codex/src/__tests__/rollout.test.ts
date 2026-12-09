@@ -14,6 +14,7 @@ function storingHost(appends: JsonValue[][]): AttemptHost {
     callTool: unused,
     authorize: unused,
     request: unused,
+    replaceThread: async () => null,
     nativeState: {
       append: async ({ entries }) => {
         appends.push(entries);
