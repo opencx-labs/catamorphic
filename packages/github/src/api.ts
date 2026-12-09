@@ -4,6 +4,7 @@ import {
   GithubApiError,
   type GithubCheckRun,
   type GithubCheckRunFields,
+  type GithubChecksKind,
   type GithubComment,
   GithubGraphqlError,
   type GithubPullRequest,
@@ -1139,13 +1140,21 @@ export class GithubApi {
   /**
    * Where a pull request stands: open, draft, merged or closed, how much it
    * changes, how many comments it has and what its head's checks say. A
-   * token that cannot read checks still reads the rest.
+   * token that cannot read some of the checks still reads the rest, and the
+   * checks name what was not read (`unread`), so they never pass unseen.
    */
   async pullRequestStatus(input: {
     fullName: string;
     number: number;
     /** Anonymous chip reads reserve their smaller rate limit for status. */
     includeChecks?: boolean;
+    /**
+     * The client that reads one kind of the head's checks, when it needs
+     * other permissions than the pull request does: an App's token reads
+     * check runs with checks and commit statuses with statuses. Default:
+     * this client. A reader that fails leaves its kind unread.
+     */
+    checksReader?: (kind: GithubChecksKind) => Promise<GithubApi>;
   }): Promise<GithubPullRequestStatus> {
     if (
       !/^[\w.-]+\/[\w.-]+$/.test(input.fullName) ||
@@ -1158,9 +1167,11 @@ export class GithubApi {
     );
     const checks =
       input.includeChecks !== false && pr.state === "open" && pr.head.sha
-        ? await this.checksOf(input.fullName, pr.head.sha).catch(
-            () => undefined,
-          )
+        ? await this.checksOf({
+            fullName: input.fullName,
+            sha: pr.head.sha,
+            reader: input.checksReader ?? (async () => this),
+          })
         : undefined;
     return {
       number: pr.number,
@@ -1187,21 +1198,43 @@ export class GithubApi {
     };
   }
 
-  /** Check runs and commit statuses on one commit, counted together. */
-  private async checksOf(
-    fullName: string,
-    sha: string,
-  ): Promise<GithubPullRequestStatus["checks"]> {
+  /**
+   * Check runs and commit statuses on one commit, counted together. A kind
+   * GitHub would not serve (a refusal, a token it would not mint, a failed
+   * answer) is named in `unread`, and checks that only passed as far as they
+   * were read are `unknown`, never `success`.
+   */
+  private async checksOf(args: {
+    fullName: string;
+    sha: string;
+    reader: (kind: GithubChecksKind) => Promise<GithubApi>;
+  }): Promise<GithubPullRequestStatus["checks"]> {
+    const read = async <T>(
+      kind: GithubChecksKind,
+      path: string,
+    ): Promise<T | undefined> => {
+      try {
+        return await (await args.reader(kind)).request<T>(path);
+      } catch (error) {
+        if (error instanceof GithubApiError) return undefined;
+        throw error;
+      }
+    };
     const [runs, status] = await Promise.all([
-      this.request<{ check_runs: RawCheckRun[] }>(
-        `/repos/${fullName}/commits/${sha}/check-runs?per_page=100`,
+      read<{ check_runs: RawCheckRun[] }>(
+        "check runs",
+        `/repos/${args.fullName}/commits/${args.sha}/check-runs?per_page=100`,
       ),
-      this.request<RawCommitStatus>(
-        `/repos/${fullName}/commits/${sha}/status`,
-      ).catch(() => undefined),
+      read<RawCommitStatus>(
+        "commit statuses",
+        `/repos/${args.fullName}/commits/${args.sha}/status`,
+      ),
     ]);
+    const unread: GithubChecksKind[] = [];
+    if (!runs) unread.push("check runs");
+    if (!status) unread.push("commit statuses");
     const counts = { passed: 0, failed: 0, pending: 0 };
-    for (const run of runs.check_runs) {
+    for (const run of runs?.check_runs ?? []) {
       if (run.status !== "completed") counts.pending += 1;
       else if (run.conclusion && FAILED_CONCLUSIONS.has(run.conclusion))
         counts.failed += 1;
@@ -1212,15 +1245,22 @@ export class GithubApi {
       else if (entry.state === "success") counts.passed += 1;
       else counts.failed += 1;
     }
-    if (counts.passed + counts.failed + counts.pending === 0) return undefined;
+    if (
+      unread.length === 0 &&
+      counts.passed + counts.failed + counts.pending === 0
+    )
+      return undefined;
     return {
       state:
         counts.failed > 0
           ? "failure"
           : counts.pending > 0
             ? "pending"
-            : "success",
+            : unread.length > 0
+              ? "unknown"
+              : "success",
       ...counts,
+      ...(unread.length > 0 ? { unread } : {}),
     };
   }
 

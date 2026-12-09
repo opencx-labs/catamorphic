@@ -2,6 +2,10 @@ import { generateKeyPairSync } from "node:crypto";
 import { ConnectionUpstreamError } from "@catamorphic/core";
 import { describe, expect, it } from "vitest";
 import {
+  enforceGithubPermissions,
+  PRODUCTION_PERMISSIONS,
+} from "./__tests__/github-permissions.js";
+import {
   defineGithubConnectionProvider,
   GITHUB_CONNECTION_ACTIONS,
 } from "./github-connection-provider.js";
@@ -1726,142 +1730,29 @@ describe("GitHub connections: the actions a review poster needs", () => {
   });
 });
 
-/** What the production App holds: pull_requests, issues and checks. */
-const PRODUCTION_PERMISSIONS = {
-  contents: "write",
-  pull_requests: "write",
-  issues: "write",
-  checks: "write",
-  metadata: "read",
-};
-
 /**
- * A GitHub stand-in that enforces GitHub's permission rules on installation
- * tokens, as the App's own tokens showed them: it mints only what the
- * installation grants (422 otherwise), a conversation under `/issues/`
- * needs pull_requests on a pull request and issues on an issue, a pull
- * request's commits need pull_requests, and check runs need checks. A
- * refusal is GitHub's 403 with `x-accepted-github-permissions`.
+ * The review stand-in under GitHub's permission rules (see
+ * {@link enforceGithubPermissions}): pull requests 7 and 42, issue 8, and
+ * comments 31 and 32 on pull request 7 and 33 on issue 8.
  */
 function permissionedGithub(args: {
-  installation?: Record<string, string>;
+  installation?: Readonly<Record<string, string>>;
   routes?: Record<string, (body: unknown, url: URL) => Response>;
 }) {
-  const installation: Record<string, string> =
-    args.installation ?? PRODUCTION_PERMISSIONS;
-  const installed = () =>
-    Response.json({
-      id: 77,
-      account: { login: "octo", id: 1, type: "Organization" },
-      repository_selection: "all",
-      permissions: installation,
-      events: [],
-      app_slug: "work",
-      suspended_at: null,
-    });
-  const inner = fakeGithub({
-    ...REVIEW_ROUTES,
-    "GET /orgs/octo/installation": installed,
-    "GET /app/installations/77": installed,
-    ...args.routes,
-  });
-  /** Pull requests among the conversations; every other number is an issue. */
-  const pulls = new Set([7, 42]);
-  /** The conversation each comment is on. */
-  const commentOn = new Map([
-    [31, 7],
-    [32, 7],
-    [33, 8],
-  ]);
-  const granted = new Map<string, Record<string, string>>();
-  const rank = (level: string | undefined) =>
-    level === "write" || level === "admin" ? 2 : level === "read" ? 1 : 0;
-  const forbidden = (accepted: string) =>
-    Response.json(
-      {
-        message: "Resource not accessible by integration",
-        documentation_url: "https://docs.github.com/rest",
-      },
-      {
-        status: 403,
-        headers: { "x-accepted-github-permissions": accepted },
-      },
-    );
-  /** What an endpoint needs, or undefined when the stand-in leaves it open. */
-  const needs = (method: string, path: string) => {
-    const level = method === "GET" ? "read" : "write";
-    const conversation = (number: number) => ({
-      permission: pulls.has(number) ? "pull_requests" : "issues",
-      level,
-      accepted: `issues=${level}; pull_requests=${level}`,
-    });
-    const comment = /^\/repos\/octo\/hello\/issues\/comments\/(\d+)$/.exec(
-      path,
-    );
-    if (comment) {
-      const number = commentOn.get(Number(comment[1]));
-      return number === undefined ? undefined : conversation(number);
-    }
-    const issue = /^\/repos\/octo\/hello\/issues\/(\d+)(?:\/comments)?$/.exec(
-      path,
-    );
-    if (issue) return conversation(Number(issue[1]));
-    if (/^\/repos\/octo\/hello\/pulls\//.test(path))
-      return {
-        permission: "pull_requests",
-        level,
-        accepted: `pull_requests=${level}`,
-      };
-    if (
-      /^\/repos\/octo\/hello\/(?:check-runs|commits\/\w+\/check-runs)/.test(
-        path,
-      )
-    )
-      return { permission: "checks", level, accepted: `checks=${level}` };
-    return undefined;
+  const inner = fakeGithub({ ...REVIEW_ROUTES, ...args.routes });
+  return {
+    calls: inner.calls,
+    fetch: enforceGithubPermissions({
+      fetch: inner.fetch,
+      installation: args.installation ?? PRODUCTION_PERMISSIONS,
+      pulls: new Set([7, 42]),
+      commentOn: new Map([
+        [31, 7],
+        [32, 7],
+        [33, 8],
+      ]),
+    }),
   };
-  const fetchImpl = async (input: unknown, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const method = init?.method ?? "GET";
-    if (
-      method === "POST" &&
-      url.pathname === "/app/installations/77/access_tokens"
-    ) {
-      const asked: Record<string, string> =
-        JSON.parse(String(init?.body ?? "{}")).permissions ?? installation;
-      if (
-        Object.entries(asked).some(
-          ([name, level]) => rank(installation[name]) < rank(level),
-        )
-      )
-        return Response.json(
-          {
-            message:
-              "The permissions requested are not granted to this installation.",
-          },
-          { status: 422 },
-        );
-      const response = await inner.fetch(input, init);
-      const minted: { token: string } = JSON.parse(
-        await response.clone().text(),
-      );
-      granted.set(minted.token, asked);
-      return response;
-    }
-    const token = new Headers(init?.headers)
-      .get("authorization")
-      ?.replace(/^Bearer /, "");
-    const permissions = token ? granted.get(token) : undefined;
-    const need = needs(method, url.pathname);
-    if (
-      permissions &&
-      need &&
-      rank(permissions[need.permission]) < rank(need.level)
-    )
-      return forbidden(need.accepted);
-    return inner.fetch(input, init);
-  };
-  return { calls: inner.calls, fetch: fetchImpl };
 }
 
 describe("GitHub connections: the permissions GitHub asks of each action", () => {

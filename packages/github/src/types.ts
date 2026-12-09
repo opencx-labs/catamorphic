@@ -80,15 +80,26 @@ export interface GithubPullRequestStatus {
   changedFiles: number;
   /** Conversation and review comments together. */
   comments: number;
-  /** Absent when the head has no checks, or they could not be read. */
+  /**
+   * Absent when the head has no checks. `unknown` when nothing read failed
+   * or is running but some kind could not be read: `unread` names it.
+   */
   checks?: {
-    state: "pending" | "success" | "failure";
+    state: "pending" | "success" | "failure" | "unknown";
     passed: number;
     failed: number;
     pending: number;
+    /** Kinds of checks that could not be read, which the counts leave out. */
+    unread?: GithubChecksKind[];
   };
   updatedAt: string;
 }
+
+/**
+ * The kinds of checks on a commit, each read with its own permission by an
+ * App: check runs with checks, commit statuses with statuses.
+ */
+export type GithubChecksKind = "check runs" | "commit statuses";
 
 export interface GithubPullRequest {
   body?: string;

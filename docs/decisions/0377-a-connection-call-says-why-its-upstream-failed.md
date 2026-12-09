@@ -1,6 +1,6 @@
 # 0377 — A connection call says why its upstream failed
 
-- **Status:** Proposed (refines 0162, 0175)
+- **Status:** Accepted (refines 0162, 0175)
 - **Date:** 2026-12-09
 
 ## Context
@@ -43,6 +43,15 @@ its conversation, and mint `pull_requests` or `issues` write accordingly.
 `complete_check_runs` with a pull request also asks `pull_requests: read` for
 the pull request's commits.
 
+**A pull request's checks say what could not be read.** A pull request
+status read with an App's token asked only `pull_requests: read`. It then read
+check runs (which need `checks`) and commit statuses (which need `statuses`),
+and the refusal was swallowed, so checks vanished as if there were none. Each
+kind is now read with a token asking only its own permission. A kind GitHub
+refuses, or mints no token for because the installation lacks it, is named in
+the status's `checks.unread`. Checks that passed only as far as they were
+read are `unknown`, never `success`; the chip draws them as unknown.
+
 Considered: reusing `ConnectionActionRefusedError`. It means the provider
 declined the request as asked and tells the caller how to narrow it (ADR
 0163); an upstream answer is neither. Considered: minting a token with both
@@ -56,4 +65,7 @@ Workflows, agents and the audit see why an upstream call failed, and a
 missing App permission names itself. Every provider that adopts the error
 must keep its reason free of secrets; providers that throw anything else
 stay opaque. Editing or deleting a conversation comment costs two reads
-before the write.
+before the write, and an App's pull request status mints up to three tokens,
+which the installation token cache then reuses. A token GitHub refuses
+to mint is not cached, so an installation without `statuses` is asked again
+on each status read.

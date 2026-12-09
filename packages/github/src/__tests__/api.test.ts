@@ -264,7 +264,7 @@ describe("pullRequestStatus", () => {
     });
   });
 
-  it("says merged, closed and draft, and leaves out checks it cannot read", async () => {
+  it("says merged, closed and draft, and names the checks it cannot read", async () => {
     const read = (pr: Record<string, unknown>) =>
       new GithubApi("tok", {
         fetch: fetchRouting({ "/repos/octo/hello/pulls/12": pr }),
@@ -275,7 +275,73 @@ describe("pullRequestStatus", () => {
     expect((await read(PR({ state: "closed" }))).state).toBe("closed");
     const draft = await read(PR({ draft: true }));
     expect(draft.state).toBe("draft");
-    expect(draft.checks).toBeUndefined();
+    // GitHub served neither kind: the checks are unknown, not absent.
+    expect(draft.checks).toEqual({
+      state: "unknown",
+      passed: 0,
+      failed: 0,
+      pending: 0,
+      unread: ["check runs", "commit statuses"],
+    });
+  });
+
+  it("reads each kind of check with its reader, and a refused kind is unread", async () => {
+    const paths: Array<[string, string]> = [];
+    const client = (name: string, refuse = false) =>
+      new GithubApi(name, {
+        fetch: (async (url: unknown) => {
+          const path = new URL(String(url)).pathname;
+          paths.push([name, path]);
+          if (refuse)
+            return Response.json(
+              { message: "Resource not accessible by integration" },
+              { status: 403 },
+            );
+          if (path.endsWith("/check-runs"))
+            return Response.json({
+              check_runs: [{ status: "completed", conclusion: "success" }],
+            });
+          if (path.endsWith("/status"))
+            return Response.json({ state: "success", statuses: [] });
+          return Response.json(PR());
+        }) as typeof fetch,
+      });
+    const status = await client("pulls").pullRequestStatus({
+      fullName: "octo/hello",
+      number: 12,
+      checksReader: async (kind) =>
+        kind === "check runs" ? client("checks") : client("statuses", true),
+    });
+    expect(paths.sort()).toEqual([
+      ["checks", "/repos/octo/hello/commits/abc/check-runs"],
+      ["pulls", "/repos/octo/hello/pulls/12"],
+      ["statuses", "/repos/octo/hello/commits/abc/status"],
+    ]);
+    // One run passed, but statuses were refused: not known to pass.
+    expect(status.checks).toEqual({
+      state: "unknown",
+      passed: 1,
+      failed: 0,
+      pending: 0,
+      unread: ["commit statuses"],
+    });
+    // A reader GitHub would not mint a token for leaves its kind unread too.
+    const unminted = await client("pulls").pullRequestStatus({
+      fullName: "octo/hello",
+      number: 12,
+      checksReader: async (kind) => {
+        if (kind === "commit statuses")
+          throw new GithubApiError(
+            422,
+            "The permissions requested are not granted to this installation.",
+          );
+        return client("checks");
+      },
+    });
+    expect(unminted.checks).toMatchObject({
+      state: "unknown",
+      unread: ["commit statuses"],
+    });
   });
 
   it("counts a failed check over pending ones", async () => {
@@ -294,11 +360,13 @@ describe("pullRequestStatus", () => {
       fullName: "octo/hello",
       number: 12,
     });
+    // A known failure is a failure, whatever could not be read.
     expect(status.checks).toEqual({
       state: "failure",
       passed: 0,
       failed: 1,
       pending: 1,
+      unread: ["commit statuses"],
     });
   });
 });

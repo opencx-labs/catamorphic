@@ -1,0 +1,154 @@
+type Fetch = (input: unknown, init?: RequestInit) => Promise<Response>;
+
+/** The App installation the stand-in serves: `octo`'s, id 77, slug `work`. */
+export const STAND_IN_INSTALLATION_ID = 77;
+
+/** What the production App holds. */
+export const PRODUCTION_PERMISSIONS: Readonly<Record<string, string>> = {
+  contents: "write",
+  pull_requests: "write",
+  issues: "write",
+  checks: "write",
+  statuses: "read",
+  metadata: "read",
+};
+
+/**
+ * Wrap a fake GitHub in GitHub's permission rules for installation tokens,
+ * as the App's own tokens showed them. It answers the installation with
+ * `installation` as its permissions, and mints only what those grant (422
+ * otherwise, as GitHub does). Each token minted then reaches only:
+ *
+ * - a conversation under `/issues/` (the issue, its comments, a comment by
+ *   id) with pull_requests on a pull request and issues on an issue;
+ * - `/pulls/...` with pull_requests;
+ * - check runs and suites with checks;
+ * - commit statuses with statuses.
+ *
+ * A refusal is GitHub's 403 with `x-accepted-github-permissions`. Paths the
+ * rules do not name pass to the wrapped fake, as do tokens it did not mint.
+ */
+export function enforceGithubPermissions(args: {
+  fetch: Fetch;
+  installation: Readonly<Record<string, string>>;
+  /** Pull request numbers; every other conversation is an issue. */
+  pulls?: ReadonlySet<number>;
+  /** The conversation each conversation comment is on, by comment id. */
+  commentOn?: ReadonlyMap<number, number>;
+}): Fetch {
+  const pulls = args.pulls ?? new Set<number>();
+  const commentOn = args.commentOn ?? new Map<number, number>();
+  const granted = new Map<string, Record<string, string>>();
+  const installed = () =>
+    Response.json({
+      id: STAND_IN_INSTALLATION_ID,
+      account: { login: "octo", id: 1, type: "Organization" },
+      repository_selection: "all",
+      permissions: args.installation,
+      events: [],
+      app_slug: "work",
+      suspended_at: null,
+    });
+  return async (input, init) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    const path = url.pathname.replace(/^\/api\/v3(?=\/)/, "");
+    if (
+      method === "GET" &&
+      (path === "/orgs/octo/installation" ||
+        path === `/app/installations/${STAND_IN_INSTALLATION_ID}`)
+    )
+      return installed();
+    if (
+      method === "POST" &&
+      path === `/app/installations/${STAND_IN_INSTALLATION_ID}/access_tokens`
+    ) {
+      const requested: { permissions?: Record<string, string> } = JSON.parse(
+        String(init?.body ?? "{}"),
+      );
+      const asked = requested.permissions ?? { ...args.installation };
+      if (
+        Object.entries(asked).some(
+          ([name, level]) => rank(args.installation[name]) < rank(level),
+        )
+      )
+        return Response.json(
+          {
+            message:
+              "The permissions requested are not granted to this installation.",
+          },
+          { status: 422 },
+        );
+      const response = await args.fetch(input, init);
+      const minted: { token: string } = JSON.parse(
+        await response.clone().text(),
+      );
+      granted.set(minted.token, asked);
+      return response;
+    }
+    const token = new Headers(init?.headers)
+      .get("authorization")
+      ?.replace(/^Bearer /, "");
+    const permissions = token ? granted.get(token) : undefined;
+    const need = needs({ method, path, pulls, commentOn });
+    if (
+      permissions &&
+      need &&
+      rank(permissions[need.permission]) < rank(need.level)
+    )
+      return Response.json(
+        {
+          message: "Resource not accessible by integration",
+          documentation_url: "https://docs.github.com/rest",
+        },
+        {
+          status: 403,
+          headers: { "x-accepted-github-permissions": need.accepted },
+        },
+      );
+    return args.fetch(input, init);
+  };
+}
+
+function rank(level: string | undefined): number {
+  return level === "write" || level === "admin" ? 2 : level === "read" ? 1 : 0;
+}
+
+/** What one request needs, or undefined when the rules leave it open. */
+function needs(args: {
+  method: string;
+  path: string;
+  pulls: ReadonlySet<number>;
+  commentOn: ReadonlyMap<number, number>;
+}): { permission: string; level: string; accepted: string } | undefined {
+  const rest = /^\/repos\/[^/]+\/[^/]+\/(.+)$/.exec(args.path)?.[1];
+  if (!rest) return undefined;
+  const level = args.method === "GET" ? "read" : "write";
+  const only = (permission: string) => ({
+    permission,
+    level,
+    accepted: `${permission}=${level}`,
+  });
+  const conversation = (number: number) => ({
+    permission: args.pulls.has(number) ? "pull_requests" : "issues",
+    level,
+    accepted: `issues=${level}; pull_requests=${level}`,
+  });
+  const comment = /^issues\/comments\/(\d+)$/.exec(rest);
+  if (comment) {
+    const number = args.commentOn.get(Number(comment[1]));
+    return number === undefined ? undefined : conversation(number);
+  }
+  const issue = /^issues\/(\d+)(?:\/comments)?$/.exec(rest);
+  if (issue) return conversation(Number(issue[1]));
+  if (/^pulls(?:\/|$)/.test(rest)) return only("pull_requests");
+  if (
+    /^(?:check-runs|check-suites|commits\/\w+\/check-(?:runs|suites))/.test(
+      rest,
+    )
+  )
+    return only("checks");
+  if (/^(?:statuses\/\w+|commits\/\w+\/status(?:es)?)$/.test(rest))
+    return only("statuses");
+  return undefined;
+}

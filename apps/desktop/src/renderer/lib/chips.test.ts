@@ -107,6 +107,30 @@ describe("pull request chips", () => {
       label: "Checks",
       value: "1 failing, 4 passed",
     });
+    // Checks that could only partly be read are not drawn as passing.
+    const unknown = pullRequestChip({
+      pr: { url: "https://github.com/acme/web/pull/12" },
+      status: status({
+        checks: {
+          state: "unknown",
+          passed: 1,
+          failed: 0,
+          pending: 0,
+          unread: ["commit statuses"],
+        },
+      }),
+    });
+    expect(unknown.badges?.at(-1)).toEqual({
+      label: "Checks",
+      icon: "CircleHelp",
+      tone: "warning",
+    });
+    expect(
+      (unknown.preview === false ? undefined : unknown.preview)?.metadata,
+    ).toContainEqual({
+      label: "Checks",
+      value: "1 passed, commit statuses could not be read",
+    });
   });
 
   it("take the host's title over the one the chat recorded", () => {
