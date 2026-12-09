@@ -1,6 +1,6 @@
 # 0241 — ACP agents run their own command
 
-- **Status:** Accepted (builds on [0050](0050-project-agent-definitions.md) and [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md); amended by [0245](0245-a-harness-says-its-thread-is-gone.md): a session the agent cannot reopen is reported gone, and the turn goes on in a new one, handed the conversation; [0255](0255-acp-agents-run-on-the-work-server.md): on the Work server ACP agents run in their chat's sandbox, their model through the gateway; amended by [0277](0277-agents-reach-trusted-hosts-code-runs-confined-commands-run-as-approved.md): the files an ACP command runs are approved by content too; amended by [0328](0328-hand-offs-keep-results-acp-reports-its-turn.md): effort through the agent's thought level option, usage from its answers)
+- **Status:** Accepted (builds on [0050](0050-project-agent-definitions.md) and [0198](0198-agent-runners-run-harnesses-beside-their-workspace.md); amended by [0245](0245-a-harness-says-its-thread-is-gone.md): a session the agent cannot reopen is reported gone, and the turn goes on in a new one, handed the conversation; [0255](0255-acp-agents-run-on-the-work-server.md): on the Work server ACP agents run in their chat's sandbox, their model through the gateway; amended by [0277](0277-agents-reach-trusted-hosts-code-runs-confined-commands-run-as-approved.md): the files an ACP command runs are approved by content too; amended by [0328](0328-hand-offs-keep-results-acp-reports-its-turn.md): effort through the agent's thought level option, usage from its answers; amended by [0379](0379-a-lost-thread-is-replaced-in-the-same-attempt.md): a session found gone is replaced in the same attempt)
 - **Date:** 2026-10-17
 
 ## Context
@@ -35,9 +35,8 @@ environment, as a command in the person's own terminal would.
   completes, never one from an agent that cannot reopen sessions, so Work
   hands that agent the whole conversation each turn instead. A session the
   agent can no longer reopen (deleted, pruned, or the agent stopped
-  offering either) is reported gone (ADR 0245): the attempt fails before
-  beginning the turn, and Work runs it again on a new session handed the
-  whole conversation.
+  offering either) is reported gone (ADR 0245), and the same attempt goes
+  on in a new session told the whole conversation (ADR 0379).
   A restart on a thread Work never heard of starts the turn's input over:
   core's restart rule (ADR 0240) now carries only what no thread took in
   just when the attempt continues the thread. Native state is

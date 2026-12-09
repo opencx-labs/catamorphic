@@ -1,6 +1,6 @@
 # 0245 — A harness says its thread is gone
 
-- **Status:** Accepted (amends 0198, 0241; a restarted attempt's next one binds the same way, by 0333)
+- **Status:** Accepted (amends 0198, 0241; a restarted attempt's next one binds the same way, by 0333; amended by [0379](0379-a-lost-thread-is-replaced-in-the-same-attempt.md): the harness goes on in a new thread in the same attempt, told the conversation, instead of a second attempt)
 - **Date:** 2026-10-18
 
 ## Context

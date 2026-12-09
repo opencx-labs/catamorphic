@@ -3,6 +3,7 @@ import type {
   AgentTurnUsage,
   Attempt,
   Item,
+  ItemCommon,
   ItemPayload,
   JsonValue,
   NativeRef,
@@ -19,6 +20,7 @@ import type {
 } from "@catamorphic/agent-protocol/runner";
 import type { DB } from "@catamorphic/db";
 import type { Transaction } from "kysely";
+import type { ContextHandoff } from "./context-handoff.js";
 import type { SecretMaskBatch, StreamKey } from "./secret-mask.js";
 import { itemFromRow, requestFromRow } from "./session-rows.js";
 
@@ -43,6 +45,25 @@ export interface IngestState {
   attempt: Attempt;
   thread: ProviderThread;
   agentId: string | null;
+  /**
+   * What the attempt gave a new thread, should its harness find the one it
+   * resumes gone (ADR 0379): the handoff that thread was told.
+   */
+  newThread?: NewThreadState;
+}
+
+/** What an attempt told the new thread it may open (ADR 0379). */
+export interface NewThreadState {
+  /** The handoff before the turn's input, or none when nothing came before. */
+  handoff: ContextHandoff | null;
+}
+
+/** The notice a turn whose thread was lost gets (ADR 0245, 0379). */
+const THREAD_LOST_NOTICE = "thread_lost";
+
+/** The provider thread an attempt opens in place of a lost one (ADR 0379). */
+export function newThreadId(attemptId: string): string {
+  return derivedId(attemptId, "new-thread");
 }
 
 /** What one batch of harness events changed, beyond its session events. */
@@ -62,8 +83,6 @@ export interface IngestResult {
   usage?: AgentTurnUsage;
   title?: string;
   statePath?: string;
-  /** The harness's words for why its thread is gone (`thread.lost`). */
-  threadLost?: string;
   /** Steered inputs the harness took into its context in this batch. */
   consumed: string[];
   /** The harness began the turn on its input in this batch. */
@@ -173,8 +192,9 @@ export async function ingestHarnessEvents(input: {
     switch (event.type) {
       case "thread": {
         // A thread reported gone stays gone (ADR 0245): a replacement the
-        // harness opens is never resumed in its place, for it lacks what
-        // came before; the next attempt binds a thread handed all of it.
+        // harness opens untold of what came before is never resumed in its
+        // place; the next attempt binds a thread handed all of it. One told
+        // the attempt's `newThread` input is the thread now (ADR 0379).
         if (thread.status === "unavailable") break;
         thread = {
           ...thread,
@@ -187,12 +207,78 @@ export async function ingestHarnessEvents(input: {
         break;
       }
       case "thread.lost": {
-        // Kept for the turns that ran on it, never bound again: the next
-        // attempt starts a thread of its own, handed the conversation
-        // (ADR 0245).
-        thread = { ...thread, status: "unavailable", updatedAt: at };
+        // Kept for the turns that ran on it, never bound again (ADR 0245).
+        const lost: ProviderThread = {
+          ...thread,
+          status: "unavailable",
+          updatedAt: at,
+        };
+        out.push({ type: "provider_thread.changed", thread: lost });
+        const replacing = newThreadId(attemptId);
+        // Without the input for a new thread (or with it spent), the
+        // attempt ends as it does: the next one binds a thread of its own,
+        // handed the conversation.
+        if (!state.newThread || thread.id === replacing) {
+          thread = lost;
+          break;
+        }
+        // The harness goes on in a new thread told the whole conversation
+        // (ADR 0379): Work records it in the lost one's place, and says why.
+        const reason = mask ? mask.text(event.reason) : event.reason;
+        thread = {
+          id: replacing,
+          sessionId: state.sessionId,
+          harness: lost.harness,
+          nativeRef: null,
+          status: "active",
+          lastTurnOrdinal: null,
+          portable: false,
+          createdAt: at,
+          updatedAt: at,
+        };
         out.push({ type: "provider_thread.changed", thread });
-        result.threadLost = mask ? mask.text(event.reason) : event.reason;
+        attempt = { ...attempt, providerThreadId: thread.id };
+        out.push({ type: "attempt.changed", attempt });
+        emitTurn({ ...turn, providerThreadId: thread.id });
+        const recorded: Omit<ItemCommon, "id"> = {
+          sessionId: state.sessionId,
+          turnId: turn.id,
+          attemptId,
+          parentItemId: null,
+          position: 0,
+          status: "completed",
+          nativeRef: null,
+          createdAt: at,
+          updatedAt: at,
+          startedAt: at,
+          endedAt: at,
+        };
+        out.push({
+          type: "item.added",
+          item: {
+            ...recorded,
+            id: derivedId(attemptId, "thread-lost"),
+            kind: "notice",
+            code: THREAD_LOST_NOTICE,
+            text: "The agent couldn't reopen its earlier session, so it starts a new one, caught up on the chat so far.",
+            data: { providerThreadId: lost.id, reason },
+          },
+        });
+        const handoff = state.newThread.handoff;
+        if (handoff)
+          out.push({
+            type: "item.added",
+            item: {
+              ...recorded,
+              id: derivedId(attemptId, "new-thread-handoff"),
+              kind: "context_handoff",
+              strategy: handoff.strategy,
+              fromProviderThreadIds: handoff.fromProviderThreadIds,
+              toProviderThreadId: thread.id,
+              coveredTurnOrdinals: handoff.coveredTurnOrdinals,
+              text: handoff.text,
+            },
+          });
         break;
       }
       case "turn.started": {

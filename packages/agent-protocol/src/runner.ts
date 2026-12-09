@@ -189,6 +189,16 @@ export type ThreadBinding =
       lastTurnRef?: NativeRef;
       /** For `file` state: where the native file lives, relative to the harness home. */
       statePath?: string;
+      /**
+       * What a new thread is told in this attempt, should the harness find
+       * this one gone (ADR 0379): the turn's input, after a handoff of the
+       * whole conversation. Set when the thread's native state lives only
+       * with its agent (not portable), so a replaced sandbox or machine can
+       * have lost it. A harness given it that reports `thread.lost` goes on
+       * in the same attempt with a new thread told this input; Work records
+       * that thread in the lost one's place.
+       */
+      newThread?: { input: NonNullable<AttemptStart["input"]> };
     }
   | {
       /** Fork the source thread natively, through `throughTurnRef` when set. */
@@ -359,9 +369,12 @@ export type HarnessEvent =
   | { type: "thread"; ref: NativeRef; statePath?: string }
   /**
    * The native thread this attempt was bound to resume is gone: the harness
-   * cannot reopen it (deleted, pruned, expired). Work never resumes it
-   * again. An attempt that reports it, then fails before beginning the
-   * turn, runs once more on a new thread handed the conversation (ADR 0245).
+   * cannot reopen it (deleted, pruned, expired, or left behind in a sandbox
+   * since replaced). Work never resumes it again (ADR 0245). A harness given
+   * the binding's `newThread` goes on with a new thread told its input, and
+   * Work records that thread in the lost one's place, with a notice and the
+   * handoff (ADR 0379); one without it ends the attempt, and the next turn
+   * starts a new thread handed the conversation.
    */
   | { type: "thread.lost"; reason: string }
   | { type: "turn.started"; ref?: NativeRef }

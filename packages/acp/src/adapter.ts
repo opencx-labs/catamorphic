@@ -437,10 +437,11 @@ function startAttempt(
             message: `${agentName} did not take the gateway as its provider (${error instanceof Error ? error.message : String(error)}); it has WORK_MODEL_BASE_URL.`,
           }),
       );
-    const earlier =
+    const resuming =
       attempt.thread.mode === "resume" || attempt.thread.mode === "restore"
-        ? attempt.thread.nativeRef.id
+        ? attempt.thread
         : undefined;
+    const earlier = resuming?.nativeRef.id;
     // The earlier session reopens with `session/load` when the agent
     // offers it, else `session/resume`. Load replays the history first
     // (which the stream ignores until the turn starts), and that replay is
@@ -510,12 +511,16 @@ function startAttempt(
       }
     }
     // The earlier session is gone (refused, or the agent no longer reopens
-    // sessions): Work is told, and runs the turn again on a new thread that
-    // is handed the conversation (ADR 0245).
+    // sessions): Work is told (ADR 0245), and the turn goes on here in a new
+    // session told the input Work gave for one, the whole conversation
+    // first (ADR 0379). Without that input the attempt ends, and the next
+    // turn starts a new thread handed the conversation.
+    let input = attempt.input;
     if (earlier && !reopened) {
       const reason = `${agentName} couldn't reopen its earlier session${refused ? ` (${refused})` : ""}.`;
       host.emit({ type: "thread.lost", reason });
-      throw new Error(reason);
+      if (!resuming?.newThread) throw new Error(reason);
+      input = resuming.newThread.input;
     }
     let opened: string;
     if (reopened && earlier) opened = earlier;
@@ -611,7 +616,7 @@ function startAttempt(
       connection.request(acp.methods.agent.session.prompt, {
         sessionId: opened,
         prompt: promptBlocks({
-          attempt,
+          attempt: { ...attempt, input },
           takesImages: capabilities?.promptCapabilities?.image === true,
           newSession: !reopened,
         }),
