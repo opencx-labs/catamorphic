@@ -23,9 +23,12 @@ had to reproduce it by hand to learn that the token lacked `pull_requests`.
 numeric `status`. Throwing it is the provider's promise that the reason is
 safe to show: the upstream status and the system's own message, never a
 credential, a request body, or a header beyond the one that explains the
-failure. The broker passes it to the caller, records `{ reason, status }`
-under `upstream` in the connection audit's metadata, and keeps every other
-failure opaque. Denied, refused, expired and unavailable calls behave as
+failure. The broker does not take that on trust: it turns control
+characters into spaces, caps the reason at 1,000 characters, and keeps the
+failure opaque if the reason repeats 16 characters of any secret in the
+credential the call used. Otherwise it passes the error to the caller and
+records `{ reason, status }` under `upstream` in the connection audit's
+metadata. Every other failure stays opaque. Denied, refused, expired and unavailable calls behave as
 before. The connection MCP endpoint returns the reason as a tool error, as it
 does refusals.
 
@@ -33,15 +36,27 @@ does refusals.
 GitHub's `x-accepted-github-permissions` value, and the provider's reason
 reads `GitHub answered 403: Resource not accessible by integration (accepted
 permissions: issues=write; pull_requests=write)`. A token GitHub will not
-mint names the permissions asked for.
+mint names the permissions asked for. GitHub's message is capped, and what
+explains it is added whole after it.
 
 **A conversation's permission is read from what the call addresses.** GitHub
 serves a pull request's conversation under `/issues/` and asks the
 `pull_requests` permission there; `issues` reaches only issues. Actions on a
-comment id read the comment with the installation's read-only token, then
-its conversation, and mint `pull_requests` or `issues` write accordingly.
+comment id read the comment with the installation's read-only token. Its web
+address says which conversation it is on (`/pull/7#issuecomment-31` or
+`/issues/8#issuecomment-33`); only when it does not is the conversation read.
+They then mint `pull_requests` or `issues` write accordingly.
 `complete_check_runs` with a pull request also asks `pull_requests: read` for
-the pull request's commits.
+the pull request's commits. A typed action's App token always names its
+permissions: the grant's type has no App variant without them, since an App
+token naming none carries everything the installation holds.
+
+**A permission an owner grants takes effect without a restart.** The
+provider caches an installation's details, whose permissions shape its
+read-only tokens. When GitHub refuses such a read (403), or will not mint
+its token (422), the provider reads the installation again. If its
+permissions changed, the read runs once more with them. Only reads retry,
+since they may safely run twice.
 
 **A pull request's checks say what could not be read.** A pull request
 status read with an App's token asked only `pull_requests: read`. It then read
@@ -56,16 +71,19 @@ Considered: reusing `ConnectionActionRefusedError`. It means the provider
 declined the request as asked and tells the caller how to narrow it (ADR
 0163); an upstream answer is neither. Considered: minting a token with both
 `issues` and `pull_requests` write, narrowed to what the installation grants.
-It costs no read but grants more than the call needs, and the installation's
-permissions are cached, so a grant an owner adds later would be missed.
+It costs no read, but grants more than the call needs. Considered: a short
+lifetime for the cached installation. It still fails every call until the
+lifetime ends, and costs reads when nothing changed.
 
 ## Consequences
 
 Workflows, agents and the audit see why an upstream call failed, and a
 missing App permission names itself. Every provider that adopts the error
 must keep its reason free of secrets; providers that throw anything else
-stay opaque. Editing or deleting a conversation comment costs two reads
-before the write, and an App's pull request status mints up to three tokens,
+stay opaque. Editing or deleting a conversation comment costs one read
+before the write (two when GitHub's address does not say where the comment
+is). A refused read also costs a read of the installation. An App's pull
+request status mints up to three tokens,
 which the installation token cache then reuses. A token GitHub refuses
 to mint is not cached, so an installation without `statuses` is asked again
 on each status read.

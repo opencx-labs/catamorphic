@@ -25,8 +25,11 @@ export const PRODUCTION_PERMISSIONS: Readonly<Record<string, string>> = {
  * - check runs and suites with checks;
  * - commit statuses with statuses.
  *
- * A refusal is GitHub's 403 with `x-accepted-github-permissions`. Paths the
- * rules do not name pass to the wrapped fake, as do tokens it did not mint.
+ * A refusal is GitHub's 403 with `x-accepted-github-permissions`. A token
+ * minted for some repositories finds any other one missing (404), and so
+ * does every token a conversation comment `commentOn` does not place.
+ * Paths the rules do not name pass to the wrapped fake, as do tokens it did
+ * not mint (a member's own) for the paths they may reach.
  */
 export function enforceGithubPermissions(args: {
   fetch: Fetch;
@@ -38,7 +41,12 @@ export function enforceGithubPermissions(args: {
 }): Fetch {
   const pulls = args.pulls ?? new Set<number>();
   const commentOn = args.commentOn ?? new Map<number, number>();
-  const granted = new Map<string, Record<string, string>>();
+  const granted = new Map<
+    string,
+    { permissions: Record<string, string>; repositories?: string[] }
+  >();
+  const notFound = () =>
+    Response.json({ message: "Not Found" }, { status: 404 });
   const installed = () =>
     Response.json({
       id: STAND_IN_INSTALLATION_ID,
@@ -63,9 +71,10 @@ export function enforceGithubPermissions(args: {
       method === "POST" &&
       path === `/app/installations/${STAND_IN_INSTALLATION_ID}/access_tokens`
     ) {
-      const requested: { permissions?: Record<string, string> } = JSON.parse(
-        String(init?.body ?? "{}"),
-      );
+      const requested: {
+        permissions?: Record<string, string>;
+        repositories?: string[];
+      } = JSON.parse(String(init?.body ?? "{}"));
       const asked = requested.permissions ?? { ...args.installation };
       if (
         Object.entries(asked).some(
@@ -83,18 +92,31 @@ export function enforceGithubPermissions(args: {
       const minted: { token: string } = JSON.parse(
         await response.clone().text(),
       );
-      granted.set(minted.token, asked);
+      granted.set(minted.token, {
+        permissions: asked,
+        ...(requested.repositories
+          ? { repositories: requested.repositories }
+          : {}),
+      });
       return response;
     }
     const token = new Headers(init?.headers)
       .get("authorization")
       ?.replace(/^Bearer /, "");
-    const permissions = token ? granted.get(token) : undefined;
-    const need = needs({ method, path, pulls, commentOn });
+    const grant = token ? granted.get(token) : undefined;
+    const repository = /^\/repos\/[^/]+\/([^/]+)/.exec(path)?.[1];
     if (
-      permissions &&
+      grant?.repositories &&
+      repository !== undefined &&
+      !grant.repositories.includes(repository)
+    )
+      return notFound();
+    const need = needs({ method, path, pulls, commentOn });
+    if (need === "unknown") return notFound();
+    if (
+      grant &&
       need &&
-      rank(permissions[need.permission]) < rank(need.level)
+      rank(grant.permissions[need.permission]) < rank(need.level)
     )
       return Response.json(
         {
@@ -114,13 +136,19 @@ function rank(level: string | undefined): number {
   return level === "write" || level === "admin" ? 2 : level === "read" ? 1 : 0;
 }
 
-/** What one request needs, or undefined when the rules leave it open. */
+/**
+ * What one request needs; `unknown` for a comment no conversation holds,
+ * undefined when the rules leave it open.
+ */
 function needs(args: {
   method: string;
   path: string;
   pulls: ReadonlySet<number>;
   commentOn: ReadonlyMap<number, number>;
-}): { permission: string; level: string; accepted: string } | undefined {
+}):
+  | { permission: string; level: string; accepted: string }
+  | "unknown"
+  | undefined {
   const rest = /^\/repos\/[^/]+\/[^/]+\/(.+)$/.exec(args.path)?.[1];
   if (!rest) return undefined;
   const level = args.method === "GET" ? "read" : "write";
@@ -137,7 +165,7 @@ function needs(args: {
   const comment = /^issues\/comments\/(\d+)$/.exec(rest);
   if (comment) {
     const number = args.commentOn.get(Number(comment[1]));
-    return number === undefined ? undefined : conversation(number);
+    return number === undefined ? "unknown" : conversation(number);
   }
   const issue = /^issues\/(\d+)(?:\/comments)?$/.exec(rest);
   if (issue) return conversation(Number(issue[1]));

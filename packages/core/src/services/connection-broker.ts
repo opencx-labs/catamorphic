@@ -269,6 +269,8 @@ export class ConnectionBroker {
     await requireSandboxing();
     /** The revision of the connection whose authorization the call used. */
     let used: number | undefined;
+    /** A copy of the credential the call used, to keep it out of a reason. */
+    let usedMaterial: Uint8Array | undefined;
     try {
       await this.connections.refreshIfNeeded({
         identity: args.identity,
@@ -292,6 +294,7 @@ export class ConnectionBroker {
         connectionId: binding.connectionId,
         use: (material, connection) => {
           used = connection.revision;
+          usedMaterial = material.slice();
           args.signal?.throwIfAborted();
           if (args.signal && args.deadlineAt)
             requireAttemptTime({
@@ -326,14 +329,19 @@ export class ConnectionBroker {
     } catch (cause) {
       // An upstream failure's reason is safe by its contract (ADR 0377), so
       // the audit says why the call failed; any other failure stays opaque.
-      const upstream = isConnectionUpstreamError(cause)
-        ? {
-            reason: cause.message,
-            ...(typeof cause.status === "number"
-              ? { status: cause.status }
-              : {}),
-          }
+      const reason = isConnectionUpstreamError(cause)
+        ? safeUpstreamReason({ reason: cause.message, material: usedMaterial })
         : undefined;
+      const upstream =
+        reason !== undefined && isConnectionUpstreamError(cause)
+          ? {
+              reason,
+              ...(typeof cause.status === "number" &&
+              Number.isSafeInteger(cause.status)
+                ? { status: cause.status }
+                : {}),
+            }
+          : undefined;
       await this.connections.audit({
         identity: args.identity,
         projectId: allocation.projectId,
@@ -388,6 +396,8 @@ export class ConnectionBroker {
           ...(upstream.status !== undefined ? { status: upstream.status } : {}),
         });
       throw new Error("Connection action failed");
+    } finally {
+      usedMaterial?.fill(0);
     }
   }
 
@@ -1231,6 +1241,59 @@ export class ConnectionBroker {
     if (!provider) throw new Error("Connection provider is unavailable");
     return { allocation, binding, provider };
   }
+}
+
+/** The longest upstream reason the broker passes on. */
+const MAX_UPSTREAM_REASON_CHARS = 1_000;
+/** The shortest run of a credential a reason may not repeat. */
+const CREDENTIAL_WINDOW_CHARS = 16;
+
+/**
+ * An upstream failure's reason as the broker passes it on (ADR 0377): with
+ * control characters and runs of whitespace made single spaces, and capped.
+ * A provider promises its reason is safe; the broker does not take that on
+ * trust for the credential it handed over. Undefined, so the failure stays
+ * opaque, when the reason is empty or repeats 16 characters of any secret
+ * in the credential the call used.
+ */
+function safeUpstreamReason(args: {
+  reason: string;
+  material: Uint8Array | undefined;
+}): string | undefined {
+  const reason = args.reason.replace(/[\p{Cc}\s]+/gu, " ").trim();
+  if (!reason) return undefined;
+  if (
+    args.material &&
+    credentialRuns(args.material).some((run) => reason.includes(run))
+  )
+    return undefined;
+  return reason.slice(0, MAX_UPSTREAM_REASON_CHARS);
+}
+
+/**
+ * Every run of {@link CREDENTIAL_WINDOW_CHARS} characters in a credential's
+ * secrets: its string values when it is JSON, else its text, each split at
+ * whitespace. Shorter words (kinds, names, ids) are not secrets.
+ */
+function credentialRuns(material: Uint8Array): string[] {
+  const text = new TextDecoder().decode(material);
+  const values: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") values.push(value);
+    else if (Array.isArray(value)) for (const item of value) collect(item);
+    else if (typeof value === "object" && value !== null)
+      for (const item of Object.values(value)) collect(item);
+  };
+  try {
+    collect(JSON.parse(text));
+  } catch {
+    values.push(text);
+  }
+  const runs = new Set<string>();
+  for (const word of values.flatMap((value) => value.split(/\s+/)))
+    for (let start = 0; start + CREDENTIAL_WINDOW_CHARS <= word.length; start++)
+      runs.add(word.slice(start, start + CREDENTIAL_WINDOW_CHARS));
+  return [...runs];
 }
 
 function jsonObject(value: Json | undefined): JsonObject {

@@ -1732,8 +1732,8 @@ describe("GitHub connections: the actions a review poster needs", () => {
 
 /**
  * The review stand-in under GitHub's permission rules (see
- * {@link enforceGithubPermissions}): pull requests 7 and 42, issue 8, and
- * comments 31 and 32 on pull request 7 and 33 on issue 8.
+ * {@link enforceGithubPermissions}): pull requests 7 and 42, issue 8,
+ * comments 31, 32, 34 and 35 on pull request 7, and 33 and 36 on issue 8.
  */
 function permissionedGithub(args: {
   installation?: Readonly<Record<string, string>>;
@@ -1750,6 +1750,9 @@ function permissionedGithub(args: {
         [31, 7],
         [32, 7],
         [33, 8],
+        [34, 7],
+        [35, 7],
+        [36, 8],
       ]),
     }),
   };
@@ -1804,6 +1807,161 @@ describe("GitHub connections: the permissions GitHub asks of each action", () =>
         body: "x",
       }),
     ).rejects.toThrow(/ada's; this connection changes only its own comments/);
+  });
+
+  it("knows a pull request's comment from its address, without reading the pull request", async () => {
+    const { github, call } = await setup();
+    await call("update_issue_comment", {
+      repository: "octo/hello",
+      commentId: 31,
+      body: "Reviewed abc.",
+    });
+    const reads = github.calls
+      .filter((entry) => entry.method === "GET")
+      .map((entry) => new URL(entry.url).pathname);
+    expect(reads).toContain("/repos/octo/hello/issues/comments/31");
+    expect(reads).not.toContain("/repos/octo/hello/issues/7");
+  });
+
+  it("reads the conversation when the address does not say, and refuses when nothing does", async () => {
+    const own = (id: number, extra: Record<string, string>) => () =>
+      Response.json({ id, user: BOT, body: "x", ...extra });
+    const { github, call, mints } = await setup({
+      routes: {
+        "GET /repos/octo/hello/issues/8": () => Response.json({ number: 8 }),
+        // An address that names neither, and no issue.
+        "GET /repos/octo/hello/issues/comments/35": own(35, {
+          html_url: "https://github.com/octo/hello#comment-35",
+        }),
+        // An address that names neither, and its issue.
+        "GET /repos/octo/hello/issues/comments/36": own(36, {
+          html_url: "https://github.com/octo/hello#comment-36",
+          issue_url: "https://api.github.com/repos/octo/hello/issues/8",
+        }),
+        "PATCH /repos/octo/hello/issues/comments/36": own(36, {
+          html_url: "https://github.com/octo/hello/issues/8#issuecomment-36",
+        }),
+      },
+    });
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 35,
+        body: "x",
+      }),
+    ).rejects.toThrow(
+      "GitHub did not say which issue or pull request comment 35 is on, so it is left unchanged",
+    );
+    expect(github.calls.some((entry) => entry.method === "PATCH")).toBe(false);
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 36,
+        body: "x",
+      }),
+    ).resolves.toMatchObject({ id: 36 });
+    expect(mints().at(-1)).toEqual({ issues: "write" });
+  });
+
+  it("refuses an installation without pull_requests, then picks up the grant without a restart", async () => {
+    const installation: Record<string, string> = Object.fromEntries(
+      Object.entries(PRODUCTION_PERMISSIONS).filter(
+        ([name]) => name !== "pull_requests",
+      ),
+    );
+    const { call } = await setup({ installation });
+    const edit = () =>
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 31,
+        body: "Reviewed abc.",
+      });
+    // The comment is on a pull request, which issues cannot read.
+    await expect(edit()).rejects.toMatchObject({
+      status: 403,
+      message:
+        "GitHub answered 403: Resource not accessible by integration (accepted permissions: issues=read; pull_requests=read)",
+    });
+    // An owner grants pull_requests: the cached installation is read again.
+    installation.pull_requests = "write";
+    await expect(edit()).resolves.toEqual({
+      id: 31,
+      url: "https://github.com/octo/hello/pull/7#issuecomment-31",
+    });
+  });
+
+  it("lets a member edit and delete only their own comments with their own token", async () => {
+    const MONA = { login: "mona", id: 3, type: "User" };
+    const comment = (body = "Mine") =>
+      Response.json({
+        id: 34,
+        user: MONA,
+        body,
+        html_url: "https://github.com/octo/hello/pull/7#issuecomment-34",
+        issue_url: "https://api.github.com/repos/octo/hello/issues/7",
+      });
+    const github = permissionedGithub({
+      routes: {
+        "GET /repos/octo/hello/issues/comments/34": () => comment(),
+        "PATCH /repos/octo/hello/issues/comments/34": (body) =>
+          comment((body as { body: string }).body),
+        "DELETE /repos/octo/hello/issues/comments/34": () =>
+          new Response(null, { status: 204 }),
+      },
+    });
+    const provider = defineGithubConnectionProvider({
+      fetch: github.fetch,
+      now: () => NOW,
+    });
+    const { material } = await provider.authorizeUser({
+      tokens: {
+        accessToken: "ghu_member",
+        expiresAt: null,
+        refreshToken: null,
+        refreshTokenExpiresAt: null,
+      },
+    });
+    const call = (action: string, input: Record<string, unknown>) =>
+      provider.invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action,
+        input: JSON.parse(JSON.stringify(input)),
+        capabilities: ALL,
+        repositories: REPOS,
+      });
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 34,
+        body: "Edited",
+      }),
+    ).resolves.toEqual({
+      id: 34,
+      url: "https://github.com/octo/hello/pull/7#issuecomment-34",
+    });
+    await expect(
+      call("delete_issue_comment", { repository: "octo/hello", commentId: 34 }),
+    ).resolves.toEqual({ id: 34, deleted: true });
+    await expect(
+      call("delete_issue_comment", { repository: "octo/hello", commentId: 32 }),
+    ).rejects.toThrow(/ada's; this connection changes only its own comments/);
+    const used = github.calls.filter((entry) => entry.url.includes("/repos/"));
+    expect(
+      used.map((entry) => `${entry.method} ${new URL(entry.url).pathname}`),
+    ).toEqual([
+      "GET /repos/octo/hello/issues/comments/34",
+      "PATCH /repos/octo/hello/issues/comments/34",
+      "GET /repos/octo/hello/issues/comments/34",
+      "DELETE /repos/octo/hello/issues/comments/34",
+      "GET /repos/octo/hello/issues/comments/32",
+    ]);
+    expect(
+      used.every((entry) => entry.authorization === "Bearer ghu_member"),
+    ).toBe(true);
+    expect(
+      github.calls.some((entry) => entry.url.endsWith("/access_tokens")),
+    ).toBe(false);
   });
 
   it("edits the App's comment on an issue with issues alone", async () => {
@@ -1927,6 +2085,28 @@ describe("GitHub connections: the permissions GitHub asks of each action", () =>
     });
     for (const secret of ["ghs_", "must-not-leak", "secret description"])
       expect(said).not.toContain(secret);
+  });
+
+  it("keeps the permissions asked for when GitHub's refusal is long", async () => {
+    const { provider } = appProvider({
+      "POST /app/installations/77/access_tokens": () =>
+        Response.json({ message: "No. ".repeat(400) }, { status: 422 }),
+    });
+    const material = await appMaterial(provider);
+    const failure = await provider
+      .invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action: "update_pull_request",
+        input: { repository: "octo/hello", number: 7, body: "x" },
+        capabilities: ALL,
+        repositories: REPOS,
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ConnectionUpstreamError);
+    const message = failure instanceof Error ? failure.message : "";
+    expect(message.startsWith("GitHub answered 422: No. No.")).toBe(true);
+    expect(message.endsWith(" (asked for pull_requests=write)")).toBe(true);
   });
 
   it("says which permission an installation that lacks it was asked for", async () => {

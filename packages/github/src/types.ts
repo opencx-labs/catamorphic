@@ -341,19 +341,23 @@ export class GithubAuthError extends Error {
  * it was sent. `message` is GitHub's own `message` when it gave one.
  * `acceptedPermissions` is GitHub's `x-accepted-github-permissions` header:
  * the App permissions the endpoint accepts, such as
- * `issues=write; pull_requests=write`. Neither ever holds a token.
+ * `issues=write; pull_requests=write`. `requestedPermissions` is what an
+ * installation token request asked for, in the same form, when GitHub
+ * refused to mint it. None of them ever holds a token.
  */
 export class GithubApiError extends Error {
   readonly acceptedPermissions: string | undefined;
+  readonly requestedPermissions: string | undefined;
 
   constructor(
     readonly status: number,
     message: string,
-    options?: { acceptedPermissions?: string },
+    options?: { acceptedPermissions?: string; requestedPermissions?: string },
   ) {
     super(message);
     this.name = "GithubApiError";
     this.acceptedPermissions = options?.acceptedPermissions;
+    this.requestedPermissions = options?.requestedPermissions;
   }
 
   /**

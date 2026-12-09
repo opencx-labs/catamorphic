@@ -114,6 +114,17 @@ const provider: ConnectionProvider = {
           reason: "Upstream answered 403: Resource not accessible",
           status: 403,
         });
+      // A provider whose reason breaks its promise: the broker checks.
+      if (input.upstreamEchoesCredential)
+        throw new ConnectionUpstreamError({
+          reason: `Upstream answered 401: key ${new TextDecoder().decode(material).slice(2)} is wrong`,
+          status: 401,
+        });
+      if (input.upstreamControlCharacters)
+        throw new ConnectionUpstreamError({
+          reason: "Upstream\u0000 answered\u001b[31m 500:\n\n  busy",
+          status: 500,
+        });
     }
     decodedMaterials.push(new TextDecoder().decode(material));
     invokedRevisions.push(`${connection.id}@${connection.revision}`);
@@ -1619,5 +1630,34 @@ describe("credential connections", () => {
       }),
     );
     expect(JSON.stringify(audit)).not.toContain("must-not-enter-errors");
+
+    // A reason repeating part of the credential stays opaque, and in the
+    // audit too; control characters never reach a caller.
+    await expect(
+      localBroker.invoke({
+        identity: admin,
+        allocationId: allocation.id,
+        alias: "safe",
+        action: "users.list",
+        input: { upstreamEchoesCredential: true },
+      }),
+    ).rejects.toThrow(/^Connection action failed$/);
+    await expect(
+      localBroker.invoke({
+        identity: admin,
+        allocationId: allocation.id,
+        alias: "safe",
+        action: "users.list",
+        input: { upstreamControlCharacters: true },
+      }),
+    ).rejects.toMatchObject({
+      message: "Upstream answered [31m 500: busy",
+      status: 500,
+    });
+    const audited = JSON.stringify(
+      await local.listAudit({ identity: admin, projectId }),
+    );
+    expect(audited).not.toContain("st-not-enter-errors");
+    expect(audited).not.toContain("\\u0000");
   });
 });

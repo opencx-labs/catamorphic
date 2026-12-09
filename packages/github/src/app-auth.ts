@@ -279,6 +279,7 @@ export class GithubAppAuth {
     repositories: readonly string[];
     permissions: Record<string, string>;
   }): Promise<GithubInstallationToken> {
+    const asked = Object.entries(args.permissions);
     const raw = await this.appRequest<RawInstallationToken>({
       app: args.app,
       path: `/app/installations/${args.installationId}/access_tokens`,
@@ -287,10 +288,21 @@ export class GithubAppAuth {
         ...(args.repositories.length
           ? { repositories: args.repositories }
           : {}),
-        ...(Object.keys(args.permissions).length
-          ? { permissions: args.permissions }
-          : {}),
+        ...(asked.length ? { permissions: args.permissions } : {}),
       },
+    }).catch((error: unknown) => {
+      // GitHub mints nothing the installation does not grant: keep what was
+      // asked, so the refusal can say which permission is missing.
+      if (error instanceof GithubApiError && asked.length > 0)
+        throw new GithubApiError(error.status, error.message, {
+          ...(error.acceptedPermissions
+            ? { acceptedPermissions: error.acceptedPermissions }
+            : {}),
+          requestedPermissions: asked
+            .map(([name, level]) => `${name}=${level}`)
+            .join("; "),
+        });
+      throw error;
     });
     const expiresAt = Date.parse(raw.expires_at);
     if (!raw.token || Number.isNaN(expiresAt)) {
