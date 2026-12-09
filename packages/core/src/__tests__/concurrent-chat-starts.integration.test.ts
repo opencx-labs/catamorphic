@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { DB } from "@catamorphic/db";
-import { migrateToLatest } from "@catamorphic/db";
+import { createDatabase, type DB, migrateToLatest } from "@catamorphic/db";
 import {
   FsBackend,
   InMemoryObjectStore,
@@ -14,20 +14,12 @@ import {
 } from "@catamorphic/git";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
-import { Kysely, PGliteDialect, WithSchemaPlugin } from "kysely";
+import { Kysely, PGliteDialect, sql, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { CatamorphicCore } from "../core.js";
 import type { Identity } from "../identity.js";
-import { AgentSessionsService } from "../services/agent-sessions-service.js";
-import type { RegisteredCodingAgent } from "../services/coding-agent-registry.js";
-import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
-import { ExecutionEnvironmentsService } from "../services/execution-environments-service.js";
-import { baseHistoryOf } from "../services/followed-repository.js";
-import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
-import { ProjectsService } from "../services/projects-service.js";
-import {
-  closedSessions,
-  SessionWorkspaces,
-} from "../services/session-workspaces.js";
+import type { AgentSessionsService } from "../services/agent-sessions-service.js";
+import { basePin, originPins } from "../services/session-workspaces.js";
 import { RecordingAdapter } from "./recording-adapter.js";
 import { testEnvironmentProvider } from "./test-environment.js";
 
@@ -45,14 +37,11 @@ const git = async (cwd: string, args: string[]) =>
     ])
   ).stdout.trim();
 
-const pglite = new PGlite({ extensions: { pgcrypto } });
-const schema = "catamorphic_concurrent_chat_starts";
-const db = new Kysely<DB>({
-  dialect: new PGliteDialect({ pglite }),
-  plugins: [new WithSchemaPlugin(schema)],
-});
+// Postgres when the run has one, else PGlite in this process.
+const connectionString = process.env.DATABASE_URL ?? "";
+const schema = `catamorphic_starts_${crypto.randomUUID().replaceAll("-", "")}`;
 const identity: Identity = {
-  tenantId: "11111111-1111-4111-8111-111111111111",
+  tenantId: crypto.randomUUID(),
   externalUserId: "reviews",
 };
 
@@ -61,8 +50,8 @@ const PULLS = [4701, 4716, 4761, 4766, 4796];
 
 /**
  * A chat's start that has fetched its base and is about to stand on it
- * waits here until `proceed` is called: as one does while later starts of
- * the same project fetch theirs, when fetches are slow.
+ * waits here while held: as one does while later starts of the same
+ * project fetch theirs, when fetches are slow.
  */
 class HeldProjectManager extends ProjectManager {
   private gate: Promise<void> | null = null;
@@ -71,6 +60,7 @@ class HeldProjectManager extends ProjectManager {
 
   /** Hold every start at its base from now on. */
   hold(): void {
+    this.arrived = 0;
     this.gate = new Promise((resolve) => {
       this.resume = resolve;
     });
@@ -103,21 +93,66 @@ class HeldProjectManager extends ProjectManager {
  * within seconds, each on its head (`refs/pull/<n>/head`), in a project
  * that follows a repository, with its origin in an object store. Each
  * start fetches its head into the project mirror, pinned for its chat,
- * and stands on that pin after it; its chat is recorded only then. Starts
- * whose fetches finished while earlier ones had yet to stand on their
- * base each get their own base: none loses its pin to a later start.
+ * before the chat is recorded, and the fetch first forgets the pins of
+ * chats that are gone (ADR 0376). Wired as the server wires it.
  */
 describe("chats started at once on different refs", () => {
   let tmpDir: string;
   let remote: string;
-  let projectId: string;
+  let db: Kysely<DB>;
+  let core: CatamorphicCore;
+  let origins: ObjectRemoteBackend;
   let projectManager: HeldProjectManager;
-  let sessions: AgentSessionsService;
   /** Each pull request's head and the tree it has. */
   const heads = new Map<number, { commit: string; tree: string }>();
 
+  const sessions = (): AgentSessionsService => {
+    if (!core.agentSessions) throw new Error("sessions not configured");
+    return core.agentSessions;
+  };
+
+  /** A project that follows the code host's repository. */
+  const project = async (name: string): Promise<string> => {
+    const id = (await core.projects.create(identity, { name })).id;
+    await db
+      .updateTable("projects")
+      .set({
+        remote_url: `file://${remote}`,
+        remote_ownership: "attached",
+        default_branch: "main",
+      })
+      .where("id", "=", id)
+      .execute();
+    return id;
+  };
+
+  /** The sessions the project's mirror pins a base for. */
+  const pinnedBases = async (projectId: string): Promise<string[]> => {
+    const mirror = projectManager.mirrorPath({
+      tenantId: identity.tenantId,
+      projectId,
+    });
+    if (!mirror) throw new Error("No mirror");
+    return (
+      await nativeGit(mirror, [
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/work/base/",
+      ])
+    )
+      .split("\n")
+      .filter(Boolean)
+      .map((ref) => ref.slice("refs/work/base/".length))
+      .sort();
+  };
+
+  /** Refs under `prefix` in the project's origin. */
+  const originRefs = (projectId: string, prefix: string) =>
+    origins.withOrigin(identity.tenantId, projectId, async (origin) =>
+      (await origin.listRefs(prefix)).map((entry) => entry.ref).sort(),
+    );
+
   beforeAll(async () => {
-    await migrateToLatest({ db, schema });
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "concurrent-starts-"));
     // The code host: main, and a pull request's head on it for each.
     const seed = path.join(tmpDir, "seed");
@@ -140,69 +175,57 @@ describe("chats started at once on different refs", () => {
       });
     }
 
+    db = connectionString
+      ? createDatabase({ connectionString, schema, poolSize: 4 })
+      : new Kysely<DB>({
+          dialect: new PGliteDialect({
+            pglite: new PGlite({ extensions: { pgcrypto } }),
+          }),
+          plugins: [new WithSchemaPlugin(schema)],
+        });
+    await migrateToLatest({ db, schema });
+    origins = new ObjectRemoteBackend({
+      store: new InMemoryObjectStore(),
+      cachePath: path.join(tmpDir, "origin-cache"),
+    });
     projectManager = new HeldProjectManager(
       new FsBackend(path.join(tmpDir, "projects")),
-      new ObjectRemoteBackend({
-        store: new InMemoryObjectStore(),
-        cachePath: path.join(tmpDir, "origin-cache"),
-      }),
+      origins,
     );
-    const projects = new ProjectsService(db, projectManager, [], {
-      seedFiles: {},
-    });
-    projectId = (await projects.create(identity, { name: "Reviews" })).id;
-    await db
-      .updateTable("projects")
-      .set({
-        remote_url: `file://${remote}`,
-        remote_ownership: "attached",
-        default_branch: "main",
-      })
-      .where("id", "=", projectId)
-      .execute();
-
-    const agent: RegisteredCodingAgent = {
+    const agent = {
       id: "reviewer",
-      harness: { placement: "host", adapter: new RecordingAdapter() },
-      topology: "controller",
+      harness: { placement: "host" as const, adapter: new RecordingAdapter() },
+      topology: "controller" as const,
     };
-    sessions = new AgentSessionsService(db, {
+    core = new CatamorphicCore({
       hostId: "concurrent-starts-host",
+      db,
       projectManager,
-      executionEnvironments: new ExecutionEnvironmentsService(
-        new ProjectEnvironmentsService(db, projectManager),
-        testEnvironmentProvider(),
-      ),
-      executionAllocations: new ExecutionAllocationsService(db),
-      codingAgents: {
+      environmentProvider: testEnvironmentProvider(),
+      codingAgent: {
         defaultAgentId: () => agent.id,
         get: (id) => (id === agent.id ? agent : undefined),
         list: () => [agent],
       },
-      // Wired as the server wires it.
-      workspaces: new SessionWorkspaces({
-        projectManager,
-        origin: async () => ({ url: `file://${remote}`, branch: "main" }),
-        history: (input) => baseHistoryOf({ db, projectManager, ...input }),
-        closedSessions: (input) => closedSessions({ db, ...input }),
-      }),
     });
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
-    await sessions?.stopLocalTurns();
+    await core?.agentSessions?.stopLocalTurns();
+    await sql.raw(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).execute(db);
     await db.destroy();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
   it("each stand on their own ref's commit", async () => {
+    const projectId = await project("Reviews");
     // Each start begins once the one before it fetched its base, and every
     // one stands on its base only after the last has fetched.
     projectManager.hold();
     const starts: Promise<{ sessionId: string }>[] = [];
     for (const [index, pull] of PULLS.entries()) {
       starts.push(
-        sessions.chatForKey(identity, projectId, {
+        sessions().chatForKey(identity, projectId, {
           key: `pr-${pull}`,
           workspace: { ref: `refs/pull/${pull}/head` },
         }),
@@ -253,5 +276,54 @@ describe("chats started at once on different refs", () => {
         await repository.dispose();
       }
     }
+  });
+
+  it("gives back what a start that was not recorded pinned and published", async () => {
+    const projectId = await project("One review per pull request");
+    // Two deliveries for the same pull request start at once: each pins
+    // and publishes a base for a chat of its own, and one is recorded.
+    projectManager.hold();
+    const starts = [0, 1].map(() =>
+      sessions().chatForKey(identity, projectId, {
+        key: "pr-4766",
+        workspace: { ref: "refs/pull/4766/head" },
+      }),
+    );
+    await vi.waitFor(() => expect(projectManager.waiting()).toBe(2), {
+      timeout: 20_000,
+    });
+    projectManager.proceed();
+    const [first, second] = await Promise.all(starts);
+    expect(second?.sessionId).toBe(first?.sessionId);
+    const kept = first?.sessionId ?? "";
+
+    expect(await pinnedBases(projectId)).toEqual([kept]);
+    const pins = await originRefs(projectId, "refs/work/pins/");
+    expect(pins.length).toBeGreaterThan(0);
+    expect(pins.filter((ref) => !ref.startsWith(originPins(kept)))).toEqual([]);
+    expect(await originRefs(projectId, "refs/heads/sessions/")).toEqual([
+      `refs/heads/sessions/${kept}`,
+    ]);
+  });
+
+  it("forgets, at the next fetch, a pin no start here holds for a chat with no record", async () => {
+    const projectId = await project("After a restart");
+    // A start that stopped with the process left its base pinned.
+    const stopped = crypto.randomUUID();
+    await core.sessionWorkspaces.fetch({
+      identity,
+      projectId,
+      sessionId: stopped,
+      ref: "refs/pull/4701/head",
+      pin: basePin(stopped),
+    });
+    expect(await pinnedBases(projectId)).toEqual([stopped]);
+
+    const { sessionId } = await sessions().chatForKey(identity, projectId, {
+      key: "pr-4716",
+      workspace: { ref: "refs/pull/4716/head" },
+    });
+
+    expect(await pinnedBases(projectId)).toEqual([sessionId]);
   });
 });

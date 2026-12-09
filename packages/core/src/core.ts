@@ -173,7 +173,7 @@ import { SessionSyncService } from "./services/session-sync-service.js";
 import { SessionTerminalsService } from "./services/session-terminals-service.js";
 import { SessionWaitsService } from "./services/session-waits-service.js";
 import {
-  closedSessions,
+  recordedSessions,
   SessionWorkspaces,
 } from "./services/session-workspaces.js";
 import { REQUEST_OPENED_EVENT } from "./services/sessions/request-events.js";
@@ -1298,8 +1298,8 @@ export class CatamorphicCore {
       bindingCredentials: (input) =>
         this.connectionBroker?.mirrorCredentials(input) ??
         Promise.resolve(undefined),
-      closedSessions: ({ sessionIds }) =>
-        closedSessions({ db: this.db, sessionIds }),
+      recordedSessions: ({ sessionIds }) =>
+        recordedSessions({ db: this.db, sessionIds }),
     });
     this.deployment = new DeploymentService(
       this.projectManager,

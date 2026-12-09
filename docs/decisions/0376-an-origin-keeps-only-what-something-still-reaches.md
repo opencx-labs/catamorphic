@@ -85,13 +85,19 @@ each replica) is received into the origin, what it lacks of it copied, as
 `compared/<commit>`): Git fetches nothing it can already read through the
 origin and counts what the mirror's own refs reach as held, so a pin may
 read objects only the origin keeps, whoever wrote them. All of a session's
-go when it is released at close, and before it fetches, a replica forgets
-from its own mirror the pins of chats the database records as closed. A
-chat being started is recorded only once it stands on the base it
-pinned, so another start's fetch never takes its pin. A mirror made
-before pins were kept in the origin drops its `previous` and `compared`
-pins once (no other root kept them; a session fetches them again when
-it needs them);
+go when it is released at close. A chat pins its base before it is
+recorded: a sandbox chat stands on it before its record is written, and a
+native chat reads it at its first turn, after. So its start holds its
+pins on the replica making them until its record commits, and the record
+keeps them from then until the chat closes; a start that ends with no
+record gives back what it pinned and the ref its base published, and a
+fetch whose pin the origin could not keep removes that pin. Before it
+fetches, a replica forgets from its own mirror the pins of chats the
+database records as closed, and of chats it has no record of that no
+start there holds (one a stopped process left). A mirror made before
+pins were kept in the origin drops its `previous` and `compared` pins
+once (no other root kept them; a session fetches them again when it
+needs them);
 `base` and `move` pins are roots in the database. The database's are one query,
 `originRootsInDatabase` (`packages/core/src/services/origin-roots.ts`),
 over typed lists of columns and JSON paths. A test fails for a column
