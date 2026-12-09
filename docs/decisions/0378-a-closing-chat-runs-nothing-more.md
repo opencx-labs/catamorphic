@@ -1,4 +1,4 @@
-# 0377 — A closing chat runs nothing more
+# 0378 — A closing chat runs nothing more
 
 - **Status:** Accepted
 - **Date:** 2026-12-09

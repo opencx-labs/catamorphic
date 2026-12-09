@@ -282,7 +282,7 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
     await vi.waitFor(() => expect(provider.running).toBe(true));
     const closing = sessions.close(alice, projectId, chat.id);
     // While close waits for the running turn, the chat is closed already
-    // (ADR 0377): more work is refused, never queued or held.
+    // (ADR 0378): more work is refused, never queued or held.
     await new Promise((resolve) => setTimeout(resolve, 100));
     await expect(
       sessions.deliver(alice, projectId, chat.id, {
@@ -373,7 +373,7 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
       impact: async () => ({ activeProcessCount: 0 }),
       stop: async () => {
         sweeps += 1;
-        // Its one sweep comes after the chat is closed (ADR 0377).
+        // Its one sweep comes after the chat is closed (ADR 0378).
         if (sweeps === 1) throw new Error("host crashed");
       },
     });

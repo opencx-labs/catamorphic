@@ -3491,7 +3491,7 @@ export class AgentSessionsService {
    * stack up. A `message_only` input waits, `in_progress`, for the next turn
    * to take it in, unless it is only for people to read (`forAgent: false`).
    * A subagent's message joins its working parent without stopping it (ADR 0278).
-   * A closed chat runs nothing more (ADR 0377): what still reaches it is
+   * A closed chat runs nothing more (ADR 0378): what still reaches it is
    * kept for people to read, with no turn, steer or attention.
    * Idempotent by `idempotencyKey`. The session row must be locked by the
    * caller.
@@ -3944,7 +3944,7 @@ export class AgentSessionsService {
     const deliveredBy = identity.externalUserId;
     const session = await this.requireSession(identity, projectId, sessionId);
     delivery.signal?.throwIfAborted();
-    // A closed chat takes no more work (ADR 0377): a message to it is
+    // A closed chat takes no more work (ADR 0378): a message to it is
     // refused, so its sender knows; what Work reports about a task it
     // started (a subsession's result) is kept there to read, and runs nothing.
     const kept = delivery.input.kind === "task_notification";
@@ -4024,7 +4024,7 @@ export class AgentSessionsService {
       projectId,
       item.sessionId,
     );
-    // What Work reports to a closed chat is kept, as here (ADR 0377).
+    // What Work reports to a closed chat is kept, as here (ADR 0378).
     if (
       session.status !== "active" &&
       !(item.kind === "input" && item.input.kind === "task_notification")
@@ -15969,7 +15969,7 @@ export class AgentSessionsService {
    * session branch and its repository copy are deleted, connection grants
    * are revoked, and the chat's key is free for a new chat. The transcript
    * stays readable. The chat is closed from the moment its turns are asked
-   * to stop (ADR 0377): no turn starts or queues in it after that, and what
+   * to stop (ADR 0378): no turn starts or queues in it after that, and what
    * Work reports to it meanwhile, a subsession's result among them, is
    * kept as a record.
    */

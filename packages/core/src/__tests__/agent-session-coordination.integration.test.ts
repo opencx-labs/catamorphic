@@ -2103,7 +2103,7 @@ describe("agent session coordination", () => {
     });
     try {
       await sessions.close(identity, project.id, session.id);
-      // Closing begins closed (ADR 0377): the one sweep comes after any
+      // Closing begins closed (ADR 0378): the one sweep comes after any
       // further admission is barred.
       expect(cleanupStatus).toEqual(["closed"]);
     } finally {

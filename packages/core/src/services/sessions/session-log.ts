@@ -1016,7 +1016,7 @@ const WAITING_TURN_STATUSES: readonly TurnStatus[] = ["queued", "held"];
  * Turn changes as they apply to the turns and the chat as they stand, read
  * under the session lock: a writer that read a turn before it settled
  * never puts it back to work, and one that read it before a stop never
- * withdraws it. A closed chat runs nothing more (ADR 0377): a turn that
+ * withdraws it. A closed chat runs nothing more (ADR 0378): a turn that
  * would wait to run in it, whoever writes it (a delivery, a steered
  * message carried over, a continuation, a retry), is cancelled as close
  * cancels a queued turn, its input kept. The log then folds into exactly
