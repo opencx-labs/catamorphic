@@ -37,6 +37,26 @@ export interface ContextHandoff {
 }
 
 /**
+ * What a new thread in place of a lost one is handed (ADR 0379): the
+ * whole conversation before the turn, as a fresh thread is. Built when the
+ * harness asks for the new thread's input, and again, alike, to record it
+ * once the new thread is open: never for a turn whose thread reopens.
+ */
+export function newThreadHandoff(input: {
+  db: Kysely<DB> | Transaction<DB>;
+  turn: { id: string; sessionId: string; ordinal: number };
+}): Promise<ContextHandoff | null> {
+  return buildContextHandoff({
+    db: input.db,
+    sessionId: input.turn.sessionId,
+    fromOrdinal: 1,
+    toOrdinal: input.turn.ordinal - 1,
+    strategy: "full",
+    currentTurn: { id: input.turn.id, ordinal: input.turn.ordinal },
+  });
+}
+
+/**
  * What a provider thread did not see (ADR 0198): the settled turns from
  * `fromOrdinal` through `toOrdinal`, as an auditable, budgeted summary of
  * what was asked, answered, run and changed. Its first request and its most

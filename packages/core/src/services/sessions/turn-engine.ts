@@ -57,7 +57,7 @@ import {
   RemoteSandboxUnknownError,
 } from "../remote-operations.js";
 import { AttemptPhases, phasesEnded, phasesStarted } from "./attempt-phases.js";
-import { buildContextHandoff } from "./context-handoff.js";
+import { buildContextHandoff, newThreadHandoff } from "./context-handoff.js";
 import { NativeStateStore } from "./native-state.js";
 import {
   type RequestEventSession,
@@ -101,11 +101,7 @@ import {
   type UnaskedEnding,
   unaskedEnding,
 } from "./turn-endings.js";
-import {
-  derivedId,
-  ingestHarnessEvents,
-  type NewThreadState,
-} from "./turn-ingest.js";
+import { derivedId, ingestHarnessEvents, replaceable } from "./turn-ingest.js";
 import type { ClaimedTurn, TurnCommandKind, TurnQueue } from "./turn-queue.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -154,11 +150,12 @@ export interface RunnerState {
   groups?: number[];
   interruptSentAt: string | null;
   /**
-   * What the attempt told a new thread, should its harness find the one it
-   * resumes gone (ADR 0379): recorded when the harness says so. Written
-   * once, as the attempt starts (see `runnerWrite`).
+   * What a new thread in place of a lost one is told besides the
+   * conversation and the turn's input (ADR 0379): the notes before the
+   * input, and what a turn with no input of its own says. Kept for a
+   * resumed thread, so the input is built only if it is replaced.
    */
-  newThread?: NewThreadState;
+  replacement?: { notes: string[]; continuation: string };
 }
 
 /** A host tool's answer, and whether the call's side effects are certain. */
@@ -406,9 +403,7 @@ interface LocalTurn {
 /**
  * The runner state to save. Calls are added and removed one at a time, so
  * this keeps the recorded ones and adds only `added`: a whole-state write
- * never brings back a call answered meanwhile. What a new thread is told
- * is written once, as the attempt starts, and kept (`||` keeps a key the
- * write leaves out): a handoff is not rewritten with every batch.
+ * never brings back a call answered meanwhile.
  */
 function runnerWrite(
   runner: RunnerState,
@@ -416,12 +411,7 @@ function runnerWrite(
   /** Appends applied with the frames that carried them. */
   applied: readonly string[] = [],
 ) {
-  const {
-    calls: _calls,
-    applied: _applied,
-    newThread: _newThread,
-    ...rest
-  } = runner;
+  const { calls: _calls, applied: _applied, ...rest } = runner;
   return sql<Json>`${jsonbText(rest)}::jsonb || jsonb_build_object(
     'calls', coalesce(runner -> 'calls', '{}'::jsonb) || ${jsonbText(Object.fromEntries(added))}::jsonb,
     'applied', coalesce(runner -> 'applied', '{}'::jsonb) || ${jsonbText(Object.fromEntries(applied.map((callId) => [callId, true])))}::jsonb)`;
@@ -1445,52 +1435,30 @@ export class TurnEngine {
       reason === "initial" && !turn.continuationOf
         ? await this.cutShortBefore(turn)
         : undefined;
-    const inputOf = (on: { handoff: string | null; continuing: boolean }) =>
-      this.attemptInput({
-        turn,
-        attempt,
-        reason,
-        inputItem: inputItem ? itemFromRow(inputItem) : null,
-        riders,
-        continuation: continuationPrompt(continued),
-        handoff:
-          [
-            on.handoff,
-            // A restart on a new thread starts the turn's input over, told why.
-            reason === "restart" && !on.continuing
-              ? restartedPrompt(restartReason ?? "asked")
-              : null,
-            cutShort ? cutShortNote(cutShort) : null,
-            ...(prepared.notes ?? []),
-          ]
-            .filter(Boolean)
-            .join("\n\n") || null,
-        continuing: on.continuing,
-        ...(restartReason ? { restartReason } : {}),
-      });
-    const resumed = await inputOf({ handoff: binding.handoff, continuing });
-    // What a new thread is told in this attempt, should the one it resumes
-    // be gone (ADR 0379): the turn's input as a new thread takes it.
-    const fresh = binding.newThread
-      ? await inputOf({
-          handoff: binding.newThread.handoff?.text ?? null,
-          continuing: false,
-        })
-      : undefined;
-    const { input } = resumed;
-    // Whichever the harness tells, these are carried: a new thread's input
-    // holds every one the resumed thread's does.
-    const steered = [
-      ...new Set([...resumed.steered, ...(fresh?.steered ?? [])]),
-    ];
-    const read = [
-      ...new Map(
-        [...resumed.read, ...(fresh?.read ?? [])].map((item) => [
-          item.id,
-          item,
-        ]),
-      ).values(),
-    ];
+    // What a new thread is told before the input: a restart on one starts
+    // the turn's input over, told why.
+    const notes = (continuing: boolean) =>
+      [
+        reason === "restart" && !continuing
+          ? restartedPrompt(restartReason ?? "asked")
+          : null,
+        cutShort ? cutShortNote(cutShort) : null,
+        ...(prepared.notes ?? []),
+      ].filter((note): note is string => Boolean(note));
+    const continuation = continuationPrompt(continued);
+    const { input, steered, read } = await this.attemptInput({
+      turn,
+      attempt,
+      reason,
+      inputItem: inputItem ? itemFromRow(inputItem) : null,
+      riders,
+      continuation,
+      handoff:
+        [binding.handoff, ...notes(continuing)].filter(Boolean).join("\n\n") ||
+        null,
+      continuing,
+      ...(restartReason ? { restartReason } : {}),
+    });
     if (
       prepared.checkpointBefore !== undefined &&
       turn.checkpoint.before === null
@@ -1507,12 +1475,7 @@ export class TurnEngine {
       turnId: turn.id,
       attemptId: attempt.id,
       reason,
-      thread:
-        fresh?.input &&
-        (binding.binding.mode === "resume" ||
-          binding.binding.mode === "restore")
-          ? { ...binding.binding, newThread: { input: fresh.input } }
-          : binding.binding,
+      thread: binding.binding,
       input,
     };
     // Starting the runner and its harness is a phase of the attempt (ADR
@@ -1537,7 +1500,9 @@ export class TurnEngine {
       ...(prepared.ownerOnly && prepared.ownerOnlyBecause
         ? { ownerOnlyBecause: prepared.ownerOnlyBecause }
         : {}),
-      ...(binding.newThread ? { newThread: binding.newThread } : {}),
+      ...(continuing
+        ? { replacement: { notes: notes(false), continuation } }
+        : {}),
     };
     const running: Turn = {
       ...turn,
@@ -1881,8 +1846,6 @@ export class TurnEngine {
     turn: Turn;
     attempt: Attempt;
     handoff: string | null;
-    /** What a new thread is handed, should this one be gone (ADR 0379). */
-    newThread?: NewThreadState;
   }> {
     const { db, log } = this.deps;
     const now = new Date().toISOString();
@@ -1987,30 +1950,6 @@ export class TurnEngine {
             currentTurn: { id: input.turn.id, ordinal: input.turn.ordinal },
           })
         : null;
-    // A thread whose state lives only with its agent may be gone (its
-    // sandbox or machine replaced, its store pruned): the attempt carries
-    // what a new thread is told, so the harness goes on in one at once
-    // (ADR 0379). A portable thread is restored wherever it runs.
-    const newThread =
-      (binding.mode === "resume" || binding.mode === "restore") &&
-      !thread.portable
-        ? {
-            handoff:
-              handoffFrom === 1 && strategy === "full"
-                ? handoff
-                : await buildContextHandoff({
-                    db,
-                    sessionId: input.turn.sessionId,
-                    fromOrdinal: 1,
-                    toOrdinal: input.turn.ordinal - 1,
-                    strategy: "full",
-                    currentTurn: {
-                      id: input.turn.id,
-                      ordinal: input.turn.ordinal,
-                    },
-                  }),
-          }
-        : undefined;
     const turn: Turn = {
       ...input.turn,
       providerThreadId: thread.id,
@@ -2071,13 +2010,7 @@ export class TurnEngine {
           : events,
       });
     });
-    return {
-      binding,
-      turn,
-      attempt,
-      handoff: handoff?.text ?? null,
-      ...(newThread ? { newThread } : {}),
-    };
+    return { binding, turn, attempt, handoff: handoff?.text ?? null };
   }
 
   // -------------------------------------------------------------------------
@@ -2984,9 +2917,7 @@ export class TurnEngine {
           attempt: input.attempt,
           thread: input.thread,
           agentId: input.agentId,
-          ...(input.runner.newThread
-            ? { newThread: input.runner.newThread }
-            : {}),
+          started: input.runner.started === true,
         },
         events,
         now: new Date(),
@@ -3406,6 +3337,8 @@ export class TurnEngine {
             })) ?? null;
         } else if (call.kind === "native_state.subpaths") {
           result = await this.native.subpaths({ threadId });
+        } else if (call.kind === "thread.replace") {
+          result = await this.replacementInput(ctx.attempt.id);
         } else if (refusal) {
           error = refusal;
         } else {
@@ -3451,6 +3384,58 @@ export class TurnEngine {
     ]);
     const failed = settled.find((outcome) => outcome.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
+  }
+
+  /**
+   * The input a new thread takes in place of the attempt's lost one (ADR
+   * 0379), built only now that it is asked for: the turn's input as a new
+   * thread takes it, after the whole conversation. Null when the attempt
+   * may not be replaced (its thread was not reported gone, the turn began,
+   * or it was replaced once already). Read from Postgres alone, so the
+   * next holder answers it alike after a takeover. Its item and
+   * attachments are the attempt's own: it carries what the resumed input
+   * did, and, on a restart, the turn's earlier input too.
+   */
+  private async replacementInput(
+    attemptId: string,
+  ): Promise<{ text: string } | null> {
+    const { db } = this.deps;
+    const row = await db
+      .selectFrom("agent_turn_attempts")
+      .selectAll()
+      .where("id", "=", attemptId)
+      .executeTakeFirst();
+    const runner = row?.runner as unknown as RunnerState | null;
+    if (!row?.provider_thread_id || !runner?.replacement) return null;
+    const attempt = attemptFromRow(row);
+    const thread = await this.loadThread(row.provider_thread_id);
+    if (!replaceable({ attempt, thread, started: runner.started === true }))
+      return null;
+    const turn = await this.loadTurn(attempt.turnId);
+    const inputItem = turn.inputItemId
+      ? await db
+          .selectFrom("agent_items")
+          .select("payload")
+          .where("id", "=", turn.inputItemId)
+          .executeTakeFirst()
+      : undefined;
+    const handoff = await newThreadHandoff({ db, turn });
+    // Inputs that joined the turn (riders included) are the turn's own by
+    // now, and a new thread holds none of it.
+    const { input } = await this.attemptInput({
+      turn,
+      attempt,
+      reason: attempt.reason,
+      inputItem: inputItem ? itemFromRow(inputItem) : null,
+      riders: [],
+      continuation: runner.replacement.continuation,
+      handoff:
+        [handoff?.text, ...runner.replacement.notes]
+          .filter(Boolean)
+          .join("\n\n") || null,
+      continuing: false,
+    });
+    return input ? { text: input.text } : null;
   }
 
   /**
@@ -3565,6 +3550,7 @@ export class TurnEngine {
     if (
       call.kind === "tool" ||
       call.kind === "native_state.append" ||
+      call.kind === "thread.replace" ||
       !call.thread
     )
       return own;

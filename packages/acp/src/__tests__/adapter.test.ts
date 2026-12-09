@@ -108,8 +108,15 @@ function attempt(
   };
 }
 
-/** One attempt on the real runner, and a reader of everything it said. */
-function run(start: AttemptStart) {
+/**
+ * One attempt on the real runner, and a reader of everything it said. A
+ * new thread's input, when the adapter asks for one, is `replacement`
+ * (ADR 0379); by default Work refuses it.
+ */
+function run(
+  start: AttemptStart,
+  { replacement = null }: { replacement?: string | null } = {},
+) {
   const runner = new InProcessRunner({
     adapters: { acp: createAcpAdapter() },
     version: "test",
@@ -129,6 +136,13 @@ function run(start: AttemptStart) {
       const read = await runner.read({ afterSeq: cursor, waitMs: 50 });
       frames.push(...read);
       cursor = read.at(-1)?.seq ?? cursor;
+      for (const frame of read)
+        if (frame.type === "call" && frame.call.kind === "thread.replace")
+          send({
+            kind: "host_result",
+            callId: frame.callId,
+            result: replacement === null ? null : { text: replacement },
+          });
     }
   };
   const events = () =>
@@ -789,6 +803,7 @@ describe("ACP adapter", () => {
             reject(new Error("withdrawn")),
           );
         }),
+      replaceThread: async () => null,
       nativeState: {
         append: async () => {},
         load: async () => null,
@@ -1028,19 +1043,14 @@ describe("ACP adapter", () => {
     );
   });
 
-  /** A resumed thread with what Work tells a new one (ADR 0379). */
-  const handedOver = (id: string) => ({
+  /** A thread to resume, made before (as in a sandbox since replaced). */
+  const resumes = (id: string) => ({
     mode: "resume" as const,
     providerThreadId: "thread",
     nativeRef: { id, strength: "strong" as const },
-    newThread: {
-      input: {
-        itemId: "input",
-        text: "Person: first words\n\n---\n\nhello",
-        attachments: [],
-      },
-    },
   });
+  /** What Work answers for a new thread's input in these tests. */
+  const HANDED = "Person: first words\n\n---\n\nhello";
 
   it.each([
     [
@@ -1051,7 +1061,7 @@ describe("ACP adapter", () => {
       "answers a load with nothing replayed, as Hermes does for a session it lost",
       { TEST_AGENT_LOAD: "hermes", TEST_AGENT_LIST: "1" },
     ],
-    ["refuses the load as not found", {}],
+    ["refuses the load as not found, its store new", {}],
     ["no longer reopens sessions", { TEST_AGENT_NO_LOAD: "1" }],
   ])(
     "goes on in a new session handed the conversation when the agent %s",
@@ -1060,23 +1070,33 @@ describe("ACP adapter", () => {
       const turn = run(
         attempt(space, "hello", {
           env: { TEST_AGENT_STATE: space.stateFile, ...env },
-          thread: handedOver("session-9"),
+          thread: resumes("session-9"),
         }),
+        { replacement: HANDED },
       );
       await turn.finished();
-      // Work is told, and the same attempt carries on (ADR 0379).
-      expect(turn.events()).toContainEqual(
-        expect.objectContaining({ type: "thread.lost" }),
-      );
       expect(turn.completed()).toMatchObject({ status: "completed" });
-      const started = turn
+      // Lost, asked for a new thread's input, opened it, said so, then the
+      // turn: all in this attempt (ADR 0379).
+      const order = turn
         .events()
-        .findIndex((event) => event.type === "turn.started");
-      const lost = turn
+        .map((event) => event.type)
+        .filter((type) =>
+          ["thread.lost", "thread.replaced", "turn.started"].includes(type),
+        );
+      expect(order).toEqual(["thread.lost", "thread.replaced", "turn.started"]);
+      expect(
+        turn.calls().filter((frame) => frame.call.kind === "thread.replace"),
+      ).toHaveLength(1);
+      const replaced = turn
         .events()
-        .findIndex((event) => event.type === "thread.lost");
-      expect(lost).toBeGreaterThanOrEqual(0);
-      expect(started).toBeGreaterThan(lost);
+        .find((event) => event.type === "thread.replaced");
+      expect(replaced).toEqual({
+        type: "thread.replaced",
+        reason: expect.stringContaining(
+          "test-agent couldn't reopen its earlier session",
+        ),
+      });
       // A new session, told what Work gave for one, then reported once the
       // turn ends: never the lost one.
       const sessions = space.state().sessions;
@@ -1096,31 +1116,67 @@ describe("ACP adapter", () => {
     },
   );
 
+  it("says no new session is open when the agent fails to open one, and fails the turn", async () => {
+    const space = workspace();
+    const turn = run(
+      attempt(space, "hello", {
+        env: { TEST_AGENT_STATE: space.stateFile, TEST_AGENT_NEW: "fail" },
+        thread: resumes("session-9"),
+      }),
+      { replacement: HANDED },
+    );
+    await turn.finished();
+    expect(turn.completed()).toMatchObject({ status: "failed" });
+    expect(turn.events()).toContainEqual(
+      expect.objectContaining({ type: "thread.lost" }),
+    );
+    expect(
+      turn
+        .events()
+        .some(
+          (event) =>
+            event.type === "thread.replaced" || event.type === "turn.started",
+        ),
+    ).toBe(false);
+  });
+
   it.each([
-    ["fails with an internal error", "busy"],
-    ["replays nothing, as Hermes does when a restore fails", "hermes-flaky"],
+    ["an error about its folder", { TEST_AGENT_LOAD: "bad-cwd" }, "session-1"],
+    ["a model it does not have", { TEST_AGENT_LOAD: "model" }, "session-1"],
+    [
+      "an error about its folder, though it lists the session",
+      { TEST_AGENT_LOAD: "bad-cwd", TEST_AGENT_LIST: "1" },
+      "session-1",
+    ],
+    [
+      "an internal error, its list too long to tell",
+      { TEST_AGENT_LOAD: "opencode", TEST_AGENT_LIST: "paged" },
+      "session-9",
+    ],
   ])(
-    "leaves a session the agent still lists for the next turn when its load %s, even with what a new one would be told",
-    async (_why, failing) => {
+    "leaves the session for the next turn when reopening fails for %s",
+    async (_why, env, sessionId) => {
       const space = workspace();
       const first = run(attempt(space, "hello"));
       await first.finished();
-      const second = run(
+      const turn = run(
         attempt(space, "again", {
-          env: {
-            TEST_AGENT_STATE: space.stateFile,
-            TEST_AGENT_LOAD: failing,
-            TEST_AGENT_LIST: "1",
-          },
-          thread: handedOver("session-1"),
+          env: { TEST_AGENT_STATE: space.stateFile, ...env },
+          thread: resumes(sessionId),
         }),
+        { replacement: HANDED },
       );
-      await second.finished();
-      expect(second.completed()).toMatchObject({ status: "failed" });
+      await turn.finished();
+      expect(turn.completed()).toMatchObject({ status: "failed" });
       expect(
-        second.events().some((event) => event.type === "thread.lost"),
+        turn
+          .events()
+          .some(
+            (event) =>
+              event.type === "thread.lost" || event.type === "thread.replaced",
+          ),
       ).toBe(false);
-      expect(Object.keys(space.state().sessions)).toEqual(["session-1"]);
+      expect(turn.calls()).toEqual([]);
     },
   );
 

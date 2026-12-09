@@ -57,6 +57,11 @@ const CAPABILITIES: HarnessCapabilities = {
  *   attempt as a rate limit Work retries; a retry passes it by
  * - `[[slow-start <ms>]]` takes a while to begin a turn's first attempt
  *   (no thread, no turn yet), as a harness still starting does
+ * - `[[forgot]]` finds the thread it resumes gone, as an ACP agent whose
+ *   sandbox was replaced does: it says so, asks Work for a new thread's
+ *   input and goes on in a new thread told it (ADR 0379), or fails when
+ *   refused; `[[forgot unopened]]` fails to open the new thread once told;
+ *   `[[forgot late]]` finds it gone only after the turn began
  *
  * Its native state is the list of turns it saw, stored with Work, so a
  * restored thread remembers ("turn 3") wherever it resumes.
@@ -104,25 +109,72 @@ export class EchoAdapter implements HarnessAdapter {
           return;
         }
       }
+      let thread = attempt.thread;
+      let input = attempt.input;
+      const forgot = directives(input?.text ?? "").find(
+        (directive) => directive.split(" ")[0] === "forgot",
+      );
+      const resuming = thread.mode === "resume" || thread.mode === "restore";
+      /** The thread it resumes is gone: Work hears, and is asked for a new one's input. */
+      const lose = async () => {
+        const reason = "Its earlier session is gone.";
+        host.emit({ type: "thread.lost", reason });
+        return { reason, told: await host.replaceThread() };
+      };
+      if (resuming && forgot && forgot !== "forgot late") {
+        const { reason, told } = await lose();
+        if (!told || forgot === "forgot unopened") {
+          host.emit({
+            type: "turn.completed",
+            status: "failed",
+            error: {
+              message: told
+                ? "The echo agent couldn't open a new session."
+                : "The echo agent couldn't reopen its earlier session.",
+            },
+          });
+          return;
+        }
+        host.emit({ type: "thread.replaced", reason });
+        thread = { mode: "fresh", providerThreadId: thread.providerThreadId };
+        input = {
+          ...(input ?? { itemId: "", attachments: [] }),
+          text: told.text,
+        };
+      }
       const ref =
-        attempt.thread.mode === "fresh"
+        thread.mode === "fresh"
           ? { id: randomUUID(), strength: "strong" as const }
-          : attempt.thread.mode === "fork"
+          : thread.mode === "fork"
             ? { id: randomUUID(), strength: "strong" as const }
-            : attempt.thread.nativeRef;
+            : thread.nativeRef;
       host.emit({ type: "thread", ref });
       const seen =
-        attempt.thread.mode === "fresh"
+        thread.mode === "fresh"
           ? []
-          : attempt.thread.mode === "fork"
-            ? await forkedFrom(host, attempt.thread)
+          : thread.mode === "fork"
+            ? await forkedFrom(host, thread)
             : ((await host.nativeState.load({})) ?? []);
       const turnNumber = seen.length + 1;
       host.emit({
         type: "turn.started",
         ref: { id: `${ref.id}:${turnNumber}`, strength: "strong" },
       });
-      const text = attempt.input?.text ?? lastText(seen) ?? "";
+      // Found gone once the turn began: too late for a new thread.
+      if (resuming && forgot === "forgot late") {
+        const { told } = await lose();
+        host.emit({
+          type: "turn.completed",
+          status: "failed",
+          error: {
+            message: told
+              ? "The echo agent was given a new thread mid-turn."
+              : "The echo agent lost its session mid-turn.",
+          },
+        });
+        return;
+      }
+      const text = input?.text ?? lastText(seen) ?? "";
       for (const directive of directives(text)) {
         if (interrupted) break;
         // The step before this one ended: what was steered meanwhile is in.

@@ -16,9 +16,11 @@ Work's host tools reach the agent as a loopback MCP server for the attempt;
 the attempt's own MCP servers pass through. A later turn reopens the agent's
 session with `session/load` when the agent offers it (its replay proves the
 session is there), else `session/resume`; a session the agent no longer has
-is reported gone (`thread.lost`, ADR 0245), and the same attempt goes on in
-a new session told the input Work gave for one: the whole conversation, then
-the turn (ADR 0379). A crash, a sign-in, a session the agent
+is reported gone (`thread.lost`, ADR 0245); the adapter asks Work for a new
+session's input (`thread.replace`: the whole conversation, then the turn),
+opens one, reports `thread.replaced`, and the same attempt goes on (ADR
+0379). "Gone" means absent: a session the agent no longer lists, or, for one
+that cannot list, an error naming the session missing. A crash, a sign-in, a session the agent
 still lists or a passing error fails the turn and leaves the session to the
 next one.
 A turn ends once the agent's process has exited, so a session it saves on

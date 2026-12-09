@@ -114,10 +114,13 @@ export async function runAttempt(input: {
         if (frame.type === "call") {
           const call = frame.call;
           const key =
-            call.kind === "tool"
+            call.kind === "tool" || call.kind === "thread.replace"
               ? ""
               : `${call.thread ?? "own"}/${"subpath" in call ? (call.subpath ?? "") : ""}`;
-          if (call.kind === "tool") {
+          // One attempt on a fresh thread: nothing is lost to replace.
+          if (call.kind === "thread.replace")
+            send({ kind: "host_result", callId: frame.callId, result: null });
+          else if (call.kind === "tool") {
             try {
               if (!input.tool)
                 throw new Error(
@@ -150,7 +153,7 @@ export async function runAttempt(input: {
               callId: frame.callId,
               result: nativeState.get(key) ?? null,
             });
-          else
+          else if (call.kind === "native_state.subpaths")
             send({
               kind: "host_result",
               callId: frame.callId,

@@ -20,7 +20,7 @@ import type {
 } from "@catamorphic/agent-protocol/runner";
 import type { DB } from "@catamorphic/db";
 import type { Transaction } from "kysely";
-import type { ContextHandoff } from "./context-handoff.js";
+import { newThreadHandoff } from "./context-handoff.js";
 import type { SecretMaskBatch, StreamKey } from "./secret-mask.js";
 import { itemFromRow, requestFromRow } from "./session-rows.js";
 
@@ -45,25 +45,35 @@ export interface IngestState {
   attempt: Attempt;
   thread: ProviderThread;
   agentId: string | null;
-  /**
-   * What the attempt gave a new thread, should its harness find the one it
-   * resumes gone (ADR 0379): the handoff that thread was told.
-   */
-  newThread?: NewThreadState;
+  /** The harness began the turn in an earlier batch (absent: it had not). */
+  started?: boolean;
 }
 
-/** What an attempt told the new thread it may open (ADR 0379). */
-export interface NewThreadState {
-  /** The handoff before the turn's input, or none when nothing came before. */
-  handoff: ContextHandoff | null;
-}
-
-/** The notice a turn whose thread was lost gets (ADR 0245, 0379). */
+/** The notice a turn whose thread was replaced gets (ADR 0245, 0379). */
 const THREAD_LOST_NOTICE = "thread_lost";
 
 /** The provider thread an attempt opens in place of a lost one (ADR 0379). */
 export function newThreadId(attemptId: string): string {
   return derivedId(attemptId, "new-thread");
+}
+
+/**
+ * Whether the attempt may go on in a new thread in place of its own (ADR
+ * 0379): its harness reported the thread it resumes gone, the turn has
+ * not begun, and it has not been replaced once already.
+ */
+export function replaceable(input: {
+  attempt: Attempt;
+  thread: ProviderThread;
+  started: boolean;
+}): boolean {
+  return (
+    !input.started &&
+    input.thread.status === "unavailable" &&
+    input.thread.nativeRef !== null &&
+    input.thread.id === input.attempt.providerThreadId &&
+    input.attempt.providerThreadId !== newThreadId(input.attempt.id)
+  );
 }
 
 /** What one batch of harness events changed, beyond its session events. */
@@ -193,8 +203,8 @@ export async function ingestHarnessEvents(input: {
       case "thread": {
         // A thread reported gone stays gone (ADR 0245): a replacement the
         // harness opens untold of what came before is never resumed in its
-        // place; the next attempt binds a thread handed all of it. One told
-        // the attempt's `newThread` input is the thread now (ADR 0379).
+        // place; the next attempt binds a thread handed all of it. One
+        // reported as `thread.replaced` is the thread now (ADR 0379).
         if (thread.status === "unavailable") break;
         thread = {
           ...thread,
@@ -208,25 +218,27 @@ export async function ingestHarnessEvents(input: {
       }
       case "thread.lost": {
         // Kept for the turns that ran on it, never bound again (ADR 0245).
-        const lost: ProviderThread = {
-          ...thread,
-          status: "unavailable",
-          updatedAt: at,
-        };
-        out.push({ type: "provider_thread.changed", thread: lost });
-        const replacing = newThreadId(attemptId);
-        // Without the input for a new thread (or with it spent), the
-        // attempt ends as it does: the next one binds a thread of its own,
-        // handed the conversation.
-        if (!state.newThread || thread.id === replacing) {
-          thread = lost;
+        thread = { ...thread, status: "unavailable", updatedAt: at };
+        out.push({ type: "provider_thread.changed", thread });
+        break;
+      }
+      case "thread.replaced": {
+        // Recorded only now that the new thread is open, and only before
+        // the turn began: items of two native threads never mix (ADR 0379).
+        if (
+          !replaceable({
+            attempt,
+            thread,
+            started: state.started === true || result.started === true,
+          })
+        )
           break;
-        }
-        // The harness goes on in a new thread told the whole conversation
-        // (ADR 0379): Work records it in the lost one's place, and says why.
+        const lost = thread;
         const reason = mask ? mask.text(event.reason) : event.reason;
+        // What the harness was told, built as its answer was.
+        const handoff = await newThreadHandoff({ db: trx, turn });
         thread = {
-          id: replacing,
+          id: newThreadId(attemptId),
           sessionId: state.sessionId,
           harness: lost.harness,
           nativeRef: null,
@@ -264,7 +276,6 @@ export async function ingestHarnessEvents(input: {
             data: { providerThreadId: lost.id, reason },
           },
         });
-        const handoff = state.newThread.handoff;
         if (handoff)
           out.push({
             type: "item.added",
