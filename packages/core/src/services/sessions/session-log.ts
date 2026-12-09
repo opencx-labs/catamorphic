@@ -1009,11 +1009,18 @@ const COPIED_SESSION_FIELDS = new Set([
   "updatedAt",
 ]);
 
+/** Where a turn waits to run: a closed chat's log never puts one there. */
+const WAITING_TURN_STATUSES: readonly TurnStatus[] = ["queued", "held"];
+
 /**
- * Turn changes as they apply to the turns as they stand, read under the
- * session lock: a writer that read a turn before it settled never puts it
- * back to work, and one that read it before a stop never withdraws it. The
- * log then folds into exactly what the projection holds.
+ * Turn changes as they apply to the turns and the chat as they stand, read
+ * under the session lock: a writer that read a turn before it settled
+ * never puts it back to work, and one that read it before a stop never
+ * withdraws it. A closed chat runs nothing more (ADR 0377): a turn that
+ * would wait to run in it, whoever writes it (a delivery, a steered
+ * message carried over, a continuation, a retry), is cancelled as close
+ * cancels a queued turn, its input kept. The log then folds into exactly
+ * what the projection holds.
  */
 async function currentTurns(
   trx: Transaction<DB>,
@@ -1029,11 +1036,34 @@ async function currentTurns(
     .where("session_id", "=", input.sessionId)
     .where("id", "in", ids)
     .execute();
+  const session = await trx
+    .selectFrom("agent_sessions")
+    .select("status")
+    .where("id", "=", input.sessionId)
+    .executeTakeFirst();
   const current = new Map(rows.map((row) => [row.id, row]));
   const active = (status: string) =>
     (ACTIVE_TURN_STATUSES as readonly string[]).includes(status);
+  let closed = session?.status === "closed";
   return input.events.flatMap((event): SessionEvent[] => {
+    // The chat as it stands at this event: one closed in the same batch is
+    // closed for the events after it.
+    if (event.type === "session.changed" && event.session.status)
+      closed = event.session.status === "closed";
     if (event.type !== "turn.changed") return [event];
+    if (closed && WAITING_TURN_STATUSES.includes(event.turn.status))
+      return [
+        {
+          ...event,
+          turn: {
+            ...event.turn,
+            status: "cancelled",
+            retryAt: null,
+            error: { message: "Chat closed" },
+            completedAt: event.turn.updatedAt,
+          },
+        },
+      ];
     const row = current.get(event.turn.id);
     if (!row) return [event];
     if (

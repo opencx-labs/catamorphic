@@ -3491,6 +3491,8 @@ export class AgentSessionsService {
    * stack up. A `message_only` input waits, `in_progress`, for the next turn
    * to take it in, unless it is only for people to read (`forAgent: false`).
    * A subagent's message joins its working parent without stopping it (ADR 0278).
+   * A closed chat runs nothing more (ADR 0377): what still reaches it is
+   * kept for people to read, with no turn, steer or attention.
    * Idempotent by `idempotencyKey`. The session row must be locked by the
    * caller.
    */
@@ -3516,6 +3518,9 @@ export class AgentSessionsService {
     },
   ): Promise<SessionDeliveryReceipt> {
     const { input, session } = delivery;
+    const open = session.status === "active";
+    const forAgent = open && delivery.forAgent !== false;
+    const given: DispatchMode = open ? delivery.dispatch : "message_only";
     if (
       input.kind === "task_notification"
         ? !input.summary.trim()
@@ -3569,7 +3574,7 @@ export class AgentSessionsService {
     // deliver it during that work, never hold it for another turn or stop
     // the current one. Context-only messages still wake nothing when idle.
     const fromChild =
-      delivery.forAgent !== false &&
+      forAgent &&
       input.kind === "inbound_message" &&
       input.from.kind === "agent" &&
       (await trx
@@ -3581,9 +3586,9 @@ export class AgentSessionsService {
     const requested: DispatchMode =
       fromChild &&
       ((active !== undefined && active.status !== "finalizing") ||
-        delivery.dispatch === "queue")
+        given === "queue")
         ? "steer"
-        : delivery.dispatch;
+        : given;
     // A person's message while the turn waits on a question joins that
     // turn (ADR 0195), as does their own assistant's asking for them: the
     // question stays open as a non-blocking one and its answer arrives
@@ -3695,7 +3700,7 @@ export class AgentSessionsService {
         });
       }
     }
-    const attention = delivery.attention === "required";
+    const attention = open && delivery.attention === "required";
     const item: InputItem = {
       id: itemId,
       sessionId,
@@ -3706,7 +3711,7 @@ export class AgentSessionsService {
       // Unread until the agent takes it in: delivered without a turn, until
       // the next turn does; steered, until the turn's next step.
       status:
-        (dispatch === "message_only" && delivery.forAgent !== false) ||
+        (dispatch === "message_only" && forAgent) ||
         (dispatch === "steer" && active)
           ? "in_progress"
           : "completed",
@@ -3939,7 +3944,11 @@ export class AgentSessionsService {
     const deliveredBy = identity.externalUserId;
     const session = await this.requireSession(identity, projectId, sessionId);
     delivery.signal?.throwIfAborted();
-    if (session.status !== "active")
+    // A closed chat takes no more work (ADR 0377): a message to it is
+    // refused, so its sender knows; what Work reports about a task it
+    // started (a subsession's result) is kept there to read, and runs nothing.
+    const kept = delivery.input.kind === "task_notification";
+    if (session.status !== "active" && !kept)
       throw new AgentSessionClosedError(sessionId);
     if (
       session.authority_host_id !== "unassigned" &&
@@ -3980,7 +3989,7 @@ export class AgentSessionsService {
         .where("id", "=", sessionId)
         .forUpdate()
         .executeTakeFirstOrThrow();
-      if (locked.status !== "active")
+      if (locked.status !== "active" && !kept)
         throw new AgentSessionClosedError(sessionId);
       delivery.signal?.throwIfAborted();
       const result = await this.deliverIn(trx, {
@@ -4015,7 +4024,11 @@ export class AgentSessionsService {
       projectId,
       item.sessionId,
     );
-    if (session.status !== "active")
+    // What Work reports to a closed chat is kept, as here (ADR 0377).
+    if (
+      session.status !== "active" &&
+      !(item.kind === "input" && item.input.kind === "task_notification")
+    )
       throw new AgentSessionClosedError(item.sessionId);
     if (
       session.authority_host_id !== this.hostId ||
@@ -4400,7 +4413,9 @@ export class AgentSessionsService {
         session,
         requestId: command.requestId,
       });
-    if (command.type === "send") this.assertAcceptsInput(session);
+    // Sending or retrying runs a turn, which a closed chat refuses.
+    if (command.type === "send" || command.type === "retry")
+      this.assertAcceptsInput(session);
     else if (
       session.authority_host_id !== "unassigned" &&
       session.authority_host_id !== this.hostId
@@ -15953,7 +15968,10 @@ export class AgentSessionsService {
    * workspace Allocation is released (its node destroys the sandbox), the
    * session branch and its repository copy are deleted, connection grants
    * are revoked, and the chat's key is free for a new chat. The transcript
-   * stays readable.
+   * stays readable. The chat is closed from the moment its turns are asked
+   * to stop (ADR 0377): no turn starts or queues in it after that, and what
+   * Work reports to it meanwhile, a subsession's result among them, is
+   * kept as a record.
    */
   async close(
     identity: Identity,
@@ -15978,21 +15996,36 @@ export class AgentSessionsService {
           projectId,
           sessionId,
         );
-        const cancelOpenTurns = (trx: Transaction<DB>) =>
-          this.stopSessionTurns(trx, {
-            sessionIds,
-            reason: "Chat closed",
-            by: identity.externalUserId,
-          });
         input.signal?.throwIfAborted();
-        await this.db.transaction().execute((trx) =>
-          this.stopSessionTurns(trx, {
+        // Closing begins closed: under the chats' locks, their queued work
+        // is cancelled, running work asked to stop, and they are closed in
+        // the same commit. From then on nothing reaches them as work: a
+        // delivery is refused or kept as a record, and their log queues no
+        // turn (see SessionLog), whatever settles while their turns stop.
+        await this.db.transaction().execute(async (trx) => {
+          await this.stopSessionTurns(trx, {
             sessionIds,
             reason: "Chat closed",
             by: identity.externalUserId,
             signal: input.signal,
-          }),
-        );
+          });
+          if (input.origin)
+            await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...input.origin.author, causation: input.origin.causation ?? [] })}, true)`.execute(
+              trx,
+            );
+          for (const id of sessionIds)
+            await this.log.append(trx, {
+              sessionId: id,
+              events: [
+                {
+                  type: "session.changed",
+                  session: { status: "closed", activity: null },
+                },
+              ],
+            });
+        });
+        // Admission rechecks status under the session's row lock: a watcher
+        // that committed before closure is swept here, and none after.
         await this.archiveResources?.stop({
           identity,
           projectId,
@@ -16010,36 +16043,7 @@ export class AgentSessionsService {
           { timeoutMs: 30_000 },
         );
 
-        const busy = await this.db.transaction().execute(async (trx) => {
-          if (input.origin)
-            await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...input.origin.author, causation: input.origin.causation ?? [] })}, true)`.execute(
-              trx,
-            );
-          for (const id of sessionIds)
-            await this.log.append(trx, {
-              sessionId: id,
-              events: [
-                {
-                  type: "session.changed",
-                  session: { status: "closed", activity: null },
-                },
-              ],
-            });
-          // Work delivered while the running turns stopped would wait on a
-          // closed chat forever: cancel it with the closing, under the lock.
-          await cancelOpenTurns(trx);
-          return this.sessionsWithRunningTurns({
-            sessionIds,
-            executor: trx,
-          });
-        });
-        // Admission rechecks status under this session's row lock. Sweep any
-        // watcher that committed before closure, after further admission is barred.
-        await this.archiveResources?.stop({
-          identity,
-          projectId,
-          sessionIds,
-        });
+        const busy = await this.sessionsWithRunningTurns({ sessionIds });
         // What a chat holds outside its row is given back once no turn runs
         // in it: now, or by the process running its last turn, when that
         // turn ends. Its sandbox is never taken from under a running turn,

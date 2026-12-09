@@ -565,7 +565,7 @@ export const SESSION_OPERATIONS = {
   session_close: define("session_close", {
     title: "Close a chat",
     description:
-      "Use this when a task is finished and you will send the chat nothing more. It ends the chat: its work stops, its workspace on the server is released and its key is freed; the transcript and results stay readable with session_read. It cannot be undone. It returns closed: whether this call closed it.",
+      "Use this when a task is finished and you will send the chat nothing more. It ends the chat: its work stops and nothing runs in it again (a subagent's result that arrives later is kept there to read), its workspace on the server is released and its key is freed; the transcript and results stay readable with session_read. It cannot be undone. It returns closed: whether this call closed it.",
     input: chat(mutation),
     output: SessionStateSchema.partial().extend({
       sessionId: z.string().nullable(),

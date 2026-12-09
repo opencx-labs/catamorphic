@@ -332,6 +332,8 @@ describe("agent session coordination", () => {
   const checkoutBySession = new Map<string, string>();
   /** Chats the host was asked to give a checkout of their own. */
   const plannedCheckouts: string[] = [];
+  /** What a chat's checkout does first while its turn prepares, by chat. */
+  const preparing = new Map<string, () => Promise<void>>();
 
   const snapshot = async (sessionId: string, projectId: string) =>
     (await sessions.get(identity, projectId, sessionId)).snapshot;
@@ -500,6 +502,7 @@ describe("agent session coordination", () => {
         sessionId: string;
         sharedWith?: string;
       }) => {
+        await preparing.get(sessionId)?.();
         // A shared subsession works in its parent's checkout (ADR 0322).
         const checkout =
           checkoutBySession.get(sharedWith ?? sessionId) ??
@@ -2081,7 +2084,7 @@ describe("agent session coordination", () => {
   // -------------------------------------------------------------------------
   // Closing and archiving (ADR 0173)
 
-  it("sweeps resources again after closing a session to fence late watcher admission", async () => {
+  it("sweeps resources once the session is closed, fencing late watcher admission", async () => {
     const project = await projects.create(identity, {
       name: "Close admission",
     });
@@ -2100,12 +2103,223 @@ describe("agent session coordination", () => {
     });
     try {
       await sessions.close(identity, project.id, session.id);
-      expect(cleanupStatus).toEqual(["active", "closed"]);
+      // Closing begins closed (ADR 0377): the one sweep comes after any
+      // further admission is barred.
+      expect(cleanupStatus).toEqual(["closed"]);
     } finally {
       sessions.setArchiveResourcesHandler({
         impact: async () => ({ activeProcessCount: 0 }),
         stop: async () => {},
       });
+    }
+  });
+
+  it("keeps a subsession's result that arrives while its parent closes, and runs nothing for it", async () => {
+    const project = await projects.create(identity, {
+      name: "Late subsession result",
+    });
+    const parent = await sessions.create(identity, project.id);
+    // The child's result is published late, as when it finishes after its
+    // parent's turn ended.
+    const delivery = vi
+      .spyOn(sessions, "notify")
+      .mockRejectedValue(new Error("fetch failed: ECONNRESET"));
+    let worker: ReturnType<AgentSessionsService["startWorker"]> | undefined;
+    try {
+      const child = await sessions.createSubsession(
+        identity,
+        project.id,
+        parent.id,
+        { task: "Verify the audit findings" },
+      );
+      await vi.waitFor(
+        async () => {
+          expect(
+            (await turnsOf(child.session.id, project.id)).map(
+              (turn) => turn.status,
+            ),
+          ).toEqual(["completed"]);
+          expect(delivery).toHaveBeenCalled();
+        },
+        { timeout: 10_000 },
+      );
+      delivery.mockRestore();
+      // The result reaches the parent once its closing has begun.
+      sessions.setArchiveResourcesHandler({
+        impact: async () => ({ activeProcessCount: 0 }),
+        stop: async () => {
+          if (worker) return;
+          worker = sessions.startWorker({
+            resolveIdentity: async () => identity,
+            pollIntervalMs: 20,
+          });
+          await vi.waitFor(
+            async () =>
+              expect(
+                (
+                  await sessions.listSubsessions(
+                    identity,
+                    project.id,
+                    parent.id,
+                  )
+                )[0]?.status,
+              ).toBe("completed"),
+            { timeout: 10_000 },
+          );
+        },
+      });
+      await sessions.close(identity, project.id, parent.id);
+      // No turn started or waits for it in the closed chat.
+      expect(await turnsOf(parent.id, project.id)).toEqual([]);
+      // The result is kept there to read, delivered once.
+      const results = (await snapshot(parent.id, project.id)).items.filter(
+        (item) =>
+          item.kind === "task_notification" &&
+          item.task.type === "subsession" &&
+          item.task.id === child.session.id,
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        status: "completed",
+        turnId: null,
+        dispatch: "message_only",
+      });
+      // A person's message to the closed chat is refused.
+      await expect(
+        send(project.id, parent.id, "One more thing"),
+      ).rejects.toThrow(/closed/i);
+    } finally {
+      delivery.mockRestore();
+      await worker?.stop();
+      sessions.setArchiveResourcesHandler({
+        impact: async () => ({ activeProcessCount: 0 }),
+        stop: async () => {},
+      });
+    }
+  });
+
+  it("cancels, as part of the close, a turn a stopping turn leaves queued", async () => {
+    const project = await projects.create(identity, {
+      name: "Close while working",
+    });
+    const chat = await sessions.create(identity, project.id);
+    provider.refuseSteers = true;
+    provider.questions = async ({ attempt, say }) => {
+      // A report steered into the working turn, which its harness does not
+      // take in: it runs as a turn of its own once this one ends.
+      await sessions.deliver(identity, project.id, chat.id, {
+        content: "The verifier found two more issues",
+        author: {
+          kind: "workflow",
+          runId: randomUUID(),
+          workflowName: "runAudit",
+        },
+        mode: "steer",
+      });
+      await vi.waitFor(
+        async () =>
+          expect(
+            await db
+              .selectFrom("agent_turn_commands")
+              .select("status")
+              .where("turn_id", "=", attempt.turnId)
+              .where("kind", "=", "steer")
+              .execute(),
+          ).toEqual([{ status: "acknowledged" }]),
+        { timeout: 10_000 },
+      );
+      // The chat closes while this turn still works, and the turn ends
+      // after: closed from its own turn, the close does not wait for it.
+      await sessions.close(identity, project.id, chat.id, {
+        origin: {
+          author: { kind: "agent", sessionId: chat.id, agentId: null },
+        },
+      });
+      say("Closed");
+    };
+    try {
+      await send(project.id, chat.id, "questions: close while a report waits");
+      await vi.waitFor(
+        async () => {
+          const turns = await turnsOf(chat.id, project.id);
+          expect(turns).toHaveLength(2);
+          expect(turns[0]?.completedAt).not.toBeNull();
+        },
+        { timeout: 10_000 },
+      );
+    } finally {
+      provider.questions = undefined;
+      provider.refuseSteers = false;
+    }
+    const [, carried] = await turnsOf(chat.id, project.id);
+    const report = (await snapshot(chat.id, project.id)).items.find(
+      (item) =>
+        item.kind === "inbound_message" &&
+        item.text === "The verifier found two more issues",
+    );
+    // The report's turn is cancelled with the closing, its input kept.
+    expect(carried).toMatchObject({
+      status: "cancelled",
+      inputItemId: report?.id,
+      error: { message: "Chat closed" },
+    });
+    expect(
+      await db
+        .selectFrom("agent_turns")
+        .select("id")
+        .where("session_id", "=", chat.id)
+        .where("status", "in", ["queued", "held"])
+        .execute(),
+    ).toEqual([]);
+  });
+
+  it("ends a turn the close stopped while it prepared as stopped, not as what it could no longer get", async () => {
+    const project = await projects.create(identity, {
+      name: "Stopped while preparing",
+    });
+    const chat = await sessions.create(identity, project.id);
+    // Its preparation goes on until the close asks it to stop, and then
+    // cannot get what it needs: a model grant is never issued to a turn
+    // asked to stop.
+    preparing.set(chat.id, async () => {
+      await vi.waitFor(
+        async () =>
+          expect(
+            (
+              await db
+                .selectFrom("agent_turns")
+                .select("cancellation_requested_at")
+                .where("session_id", "=", chat.id)
+                .executeTakeFirstOrThrow()
+            ).cancellation_requested_at,
+          ).not.toBeNull(),
+        { timeout: 10_000 },
+      );
+      throw new Error(
+        "This agent reaches its model through the gateway, and this chat has no model connection",
+      );
+    });
+    try {
+      await send(project.id, chat.id, "Audit the codebase");
+      await vi.waitFor(
+        async () =>
+          expect((await turnsOf(chat.id, project.id))[0]?.status).toBe(
+            "preparing",
+          ),
+        { timeout: 10_000 },
+      );
+      await sessions.close(identity, project.id, chat.id);
+      await vi.waitFor(
+        async () =>
+          expect((await turnsOf(chat.id, project.id))[0]).toMatchObject({
+            status: "interrupted",
+            error: null,
+            ending: { cause: "stopped", through: "closing" },
+          }),
+        { timeout: 10_000 },
+      );
+    } finally {
+      preparing.delete(chat.id);
     }
   });
 

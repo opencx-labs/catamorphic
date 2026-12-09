@@ -16,7 +16,10 @@ import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { EVERY_ARTIFACT, type Identity } from "../identity.js";
-import { AgentSessionsService } from "../services/agent-sessions-service.js";
+import {
+  AgentSessionClosedError,
+  AgentSessionsService,
+} from "../services/agent-sessions-service.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
 import { ExecutionEnvironmentsService } from "../services/execution-environments-service.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
@@ -264,7 +267,7 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
     }
   }, 30_000);
 
-  it("closing cancels work delivered while its running turn stopped", async () => {
+  it("closing refuses work delivered while its running turn stops", async () => {
     const sessions = service();
     const chat = await sessions.create(alice, projectId);
     let unblock = () => {};
@@ -278,19 +281,16 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
     });
     await vi.waitFor(() => expect(provider.running).toBe(true));
     const closing = sessions.close(alice, projectId, chat.id);
-    // While close waits for the running turn, more work arrives and is held.
+    // While close waits for the running turn, the chat is closed already
+    // (ADR 0377): more work is refused, never queued or held.
     await new Promise((resolve) => setTimeout(resolve, 100));
-    const late = await sessions.deliver(alice, projectId, chat.id, {
-      content: "Late",
-      author: { kind: "user", externalUserId: "alice" },
-      mode: "queue",
-    });
-    await sessions.command(alice, projectId, chat.id, {
-      type: "edit_queued",
-      commandId: randomUUID(),
-      turnId: late.turnId ?? "",
-      held: true,
-    });
+    await expect(
+      sessions.deliver(alice, projectId, chat.id, {
+        content: "Late",
+        author: { kind: "user", externalUserId: "alice" },
+        mode: "queue",
+      }),
+    ).rejects.toBeInstanceOf(AgentSessionClosedError);
     unblock();
     await closing;
     const open = await db
@@ -373,7 +373,8 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
       impact: async () => ({ activeProcessCount: 0 }),
       stop: async () => {
         sweeps += 1;
-        if (sweeps === 2) throw new Error("host crashed");
+        // Its one sweep comes after the chat is closed (ADR 0377).
+        if (sweeps === 1) throw new Error("host crashed");
       },
     });
     const merged = { key: "pr-12", idempotencyKey: "merged-12" };
@@ -386,7 +387,7 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
       sessionId: chat.sessionId,
       closed: true,
     });
-    expect(sweeps).toBeGreaterThan(2);
+    expect(sweeps).toBeGreaterThan(1);
   });
 
   it("admits a released chat again although the machine it left is gone", async () => {

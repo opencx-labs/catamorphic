@@ -4889,6 +4889,21 @@ export class TurnEngine {
           completedAt: null,
         };
     if (local.channel) await this.stopRunner(local, local.channel);
+    // A turn asked to stop ends stopped, as it would have once its
+    // preparation finished: what its preparation could no longer get (a
+    // model grant is never issued to a stopping turn) is not its failure.
+    if (turn.cancellationRequested) {
+      await this.settle(local, {
+        identity,
+        session,
+        turn,
+        attempt,
+        status: "interrupted",
+        outcome: turn.outcome ?? { changedFiles: [] },
+        checkpointAfter: null,
+      });
+      return;
+    }
     await this.settle(local, {
       identity,
       session,
