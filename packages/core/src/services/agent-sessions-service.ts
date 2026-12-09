@@ -707,12 +707,19 @@ interface PreparedSessionCreate {
   /**
    * Called once the transaction `insert` ran in ended, or creation stopped
    * before it ran (ADR 0376). Until then the pins the start made in this
-   * replica's mirror are held for it. A start whose chat was not recorded
-   * gives back what it pinned and the ref its base published: its own, so
-   * it races with no other chat.
+   * replica's mirror are held for it. A start whose chat was certainly not
+   * recorded gives back what it pinned and the ref its base published: its
+   * own, so it races with no other chat.
    */
-  settle(input: { committed: boolean }): Promise<void>;
+  settle(input: { outcome: CommitOutcome }): Promise<void>;
 }
+
+/**
+ * How the transaction that would record a prepared chat ended. `unknown`:
+ * its COMMIT failed, which a dropped connection reports even when the
+ * server committed. `not committed`: it never began, or its work threw.
+ */
+type CommitOutcome = "committed" | "not committed" | "unknown";
 
 /** What a creation that pins nothing settles. */
 const NOTHING_TO_SETTLE = async () => {};
@@ -8669,13 +8676,19 @@ export class AgentSessionsService {
       allowFurtherDelegation?: boolean;
       /** Run in the harness's read-only mode (a subsession, ADR 0271). */
       readOnly?: boolean;
-      transaction?: Transaction<DB>;
-      prepared?: PreparedSessionCreate;
+      /**
+       * Record a chat the caller prepared, in the caller's transaction: the
+       * caller settles it once that transaction ends.
+       */
+      within?: {
+        transaction: Transaction<DB>;
+        prepared: PreparedSessionCreate;
+      };
       workspace?: SessionWorkspaceRequest;
     },
   ): Promise<AgentSession> {
     assertTokenScope(identity, "sessions:run");
-    if (input.sourceActionId && !input.transaction) {
+    if (input.sourceActionId && !input.within) {
       const existing = await this.db
         .selectFrom("agent_sessions")
         .select("id")
@@ -8685,7 +8698,7 @@ export class AgentSessionsService {
       if (existing) return this.get(identity, projectId, existing.id);
     }
     const prepared =
-      input.prepared ??
+      input.within?.prepared ??
       (await this.prepareSessionCreate(identity, projectId, input));
     const insert = async (transaction: Transaction<DB>) => {
       if (input.origin)
@@ -8695,15 +8708,9 @@ export class AgentSessionsService {
       input.signal?.throwIfAborted();
       return prepared.insert(transaction);
     };
-    // A caller that prepared the chat commits it in its own transaction
-    // and settles it after; one prepared here is settled here.
-    const row = input.transaction
-      ? await insert(input.transaction)
-      : input.prepared
-        ? await this.db.transaction().execute(insert)
-        : await this.settled(prepared, () =>
-            this.db.transaction().execute(insert),
-          );
+    const row = input.within
+      ? await insert(input.within.transaction)
+      : await this.settled(prepared, insert);
     this.chatsChanged();
 
     return mapSession(row, false, this.hostId, this.authorityLeaseMs, {
@@ -8713,27 +8720,40 @@ export class AgentSessionsService {
   }
 
   /**
-   * Run `commit`, the transaction that records a prepared chat, and settle
-   * the chat's start by whether it committed.
+   * Run `work` in the transaction that records a prepared chat, and settle
+   * the chat's start by how it ended. Only a transaction whose work
+   * finished can have committed: an error after that is its COMMIT's, and
+   * leaves the outcome unknown.
    */
   private async settled<T>(
     prepared: PreparedSessionCreate | undefined,
-    commit: () => Promise<T>,
+    work: (transaction: Transaction<DB>) => Promise<T>,
   ): Promise<T> {
-    const result = await commit().catch(async (error: unknown) => {
-      await prepared?.settle({ committed: false });
-      throw error;
-    });
-    await prepared?.settle({ committed: true });
+    const ran = { finished: false };
+    const result = await this.db
+      .transaction()
+      .execute(async (transaction) => {
+        const value = await work(transaction);
+        ran.finished = true;
+        return value;
+      })
+      .catch(async (error: unknown) => {
+        await prepared?.settle({
+          outcome: ran.finished ? "unknown" : "not committed",
+        });
+        throw error;
+      });
+    await prepared?.settle({ outcome: "committed" });
     return result;
   }
 
   /**
    * The start of a chat this replica creates (ADR 0376): the pins it makes
    * in the project mirror are held for it from now until it settles. One
-   * that settles with no record gives back its pins and the ref its base
-   * published. A commit whose outcome was not seen may have recorded it
-   * all the same, so the record is read first.
+   * certainly not recorded gives back its pins and the ref its base
+   * published. One whose commit's outcome is unknown keeps them: recorded,
+   * its record keeps them; if not, the mirror forgets its pins at the next
+   * fetch, and what stays in the origin is only kept too long.
    */
   private sessionStart(input: {
     identity: Identity;
@@ -8742,7 +8762,7 @@ export class AgentSessionsService {
   }): {
     published(): void;
     inserted(): void;
-    settle(input: { committed: boolean }): Promise<void>;
+    settle(input: { outcome: CommitOutcome }): Promise<void>;
   } {
     const { sessionId } = input;
     const workspaces = this.workspaces;
@@ -8765,18 +8785,12 @@ export class AgentSessionsService {
       inserted: () => {
         state.inserted = true;
       },
-      settle: async ({ committed }) => {
+      settle: async ({ outcome }) => {
         if (state.settled) return;
         state.settled = true;
         try {
-          if (committed && state.inserted) return;
-          const recorded = await this.db
-            .selectFrom("agent_sessions")
-            .select("id")
-            .where("id", "=", sessionId)
-            .executeTakeFirst()
-            .catch(() => ({ id: sessionId }));
-          if (recorded) return;
+          if (outcome === "unknown") return;
+          if (outcome === "committed" && state.inserted) return;
           await workspaces?.release(where).catch(warn("its pins"));
           if (state.published)
             await this.projectManager
@@ -9014,7 +9028,7 @@ export class AgentSessionsService {
       return workspace;
     };
     const workspace = await standOnBase().catch(async (error: unknown) => {
-      await start.settle({ committed: false });
+      await start.settle({ outcome: "not committed" });
       throw error;
     });
     const visibility = input.visibility ?? "promoted";
@@ -12621,211 +12635,209 @@ export class AgentSessionsService {
               ...(title ? { title } : {}),
               visibility: "promoted",
             });
-        return this.settled(prepared, () =>
-          this.db.transaction().execute(async (trx) => {
-            // A native session Work's own chat holds is that chat's: a thread
-            // that reported it, or a new Claude Code thread, whose native id
-            // Work chose (its own id) before the harness said a word. Only
-            // the import of this very session holds it as an import.
-            const own = await trx
-              .selectFrom("agent_provider_threads as thread")
-              .innerJoin(
-                "agent_sessions as session",
-                "session.id",
-                "thread.session_id",
-              )
-              .innerJoin(
-                "projects as project",
-                "project.id",
-                "session.project_id",
-              )
-              .select("thread.id")
-              .where("project.tenant_id", "=", identity.tenantId)
-              .where("thread.harness", "=", transcript.harness)
-              .where((eb) =>
-                eb.or([
-                  eb(
-                    sql<string>`thread.native_ref ->> 'id'`,
-                    "=",
-                    transcript.nativeSessionId,
-                  ),
-                  eb(
-                    sql<string>`thread.id::text`,
-                    "=",
-                    transcript.nativeSessionId,
-                  ),
-                ]),
-              )
-              .where((eb) =>
-                eb.or([
-                  eb("session.imported", "is", null),
-                  eb(
-                    sql<string>`session.imported ->> 'nativeSessionId'`,
-                    "<>",
-                    transcript.nativeSessionId,
-                  ),
-                ]),
-              )
+        return this.settled(prepared, async (trx) => {
+          // A native session Work's own chat holds is that chat's: a thread
+          // that reported it, or a new Claude Code thread, whose native id
+          // Work chose (its own id) before the harness said a word. Only
+          // the import of this very session holds it as an import.
+          const own = await trx
+            .selectFrom("agent_provider_threads as thread")
+            .innerJoin(
+              "agent_sessions as session",
+              "session.id",
+              "thread.session_id",
+            )
+            .innerJoin(
+              "projects as project",
+              "project.id",
+              "session.project_id",
+            )
+            .select("thread.id")
+            .where("project.tenant_id", "=", identity.tenantId)
+            .where("thread.harness", "=", transcript.harness)
+            .where((eb) =>
+              eb.or([
+                eb(
+                  sql<string>`thread.native_ref ->> 'id'`,
+                  "=",
+                  transcript.nativeSessionId,
+                ),
+                eb(
+                  sql<string>`thread.id::text`,
+                  "=",
+                  transcript.nativeSessionId,
+                ),
+              ]),
+            )
+            .where((eb) =>
+              eb.or([
+                eb("session.imported", "is", null),
+                eb(
+                  sql<string>`session.imported ->> 'nativeSessionId'`,
+                  "<>",
+                  transcript.nativeSessionId,
+                ),
+              ]),
+            )
+            .limit(1)
+            .executeTakeFirst();
+          if (own) return { outcome: "own" as const, sessionId: null };
+          const existing = await findExisting(trx)
+            .forUpdate()
+            .executeTakeFirst();
+          if (existing) {
+            // Work ran a turn in it: the chat goes on here, and what the
+            // tool writes after that is not read into it.
+            const continued = await trx
+              .selectFrom("agent_turns")
+              .select("id")
+              .where("session_id", "=", existing.id)
+              .where("provider_thread_id", "is not", null)
               .limit(1)
               .executeTakeFirst();
-            if (own) return { outcome: "own" as const, sessionId: null };
-            const existing = await findExisting(trx)
-              .forUpdate()
-              .executeTakeFirst();
-            if (existing) {
-              // Work ran a turn in it: the chat goes on here, and what the
-              // tool writes after that is not read into it.
-              const continued = await trx
-                .selectFrom("agent_turns")
-                .select("id")
-                .where("session_id", "=", existing.id)
-                .where("provider_thread_id", "is not", null)
-                .limit(1)
-                .executeTakeFirst();
-              if (continued)
-                return {
-                  outcome: "taken_over" as const,
-                  sessionId: existing.id,
-                };
-              if (
-                importedSessionFromRow(existing.imported)?.contentSha256 ===
-                input.contentSha256
-              )
-                return {
-                  outcome: "unchanged" as const,
-                  sessionId: existing.id,
-                };
-            }
-            if (!existing && !prepared)
-              return { outcome: "unchanged" as const, sessionId: null };
-            // The tool's history is not new activity here: no workflow fires on it.
-            await sql`select set_config('catamorphic.suppress_session_events', 'true', true)`.execute(
-              trx,
-            );
-            const created =
-              existing || !prepared ? undefined : await prepared.insert(trx);
-            const sessionId = existing?.id ?? created?.id ?? "";
-            if (created)
-              // The source tool ran the imported turns on this harness.
-              await trx
-                .updateTable("agent_sessions")
-                .set({
-                  harness: transcript.harness,
-                  created_at: new Date(transcript.startedAt),
-                })
-                .where("id", "=", sessionId)
-                .execute();
-            // Only the turns this read names: a long session's update reads
-            // and rewrites its last turns, not its whole history.
-            const keys = transcript.turns.map((turn) => turn.key);
-            const attempts =
-              existing && keys.length > 0
-                ? (
-                    await trx
-                      .selectFrom("agent_turn_attempts")
-                      .selectAll()
-                      .where("session_id", "=", sessionId)
-                      .where(sql<string>`native_turn_ref ->> 'id'`, "in", keys)
-                      .execute()
-                  ).map(attemptFromRow)
-                : [];
-            const turnIds = [
-              ...new Set(attempts.map((attempt) => attempt.turnId)),
-            ];
-            const lastOrdinal = async () =>
-              Number(
-                (
-                  await trx
-                    .selectFrom("agent_turns")
-                    .select((eb) => eb.fn.max("ordinal").as("ordinal"))
-                    .where("session_id", "=", sessionId)
-                    .executeTakeFirst()
-                )?.ordinal ?? 0,
-              );
-            const current = {
-              turns:
-                turnIds.length > 0
-                  ? (
-                      await trx
-                        .selectFrom("agent_turns")
-                        .selectAll()
-                        .where("id", "in", turnIds)
-                        .execute()
-                    ).map(turnFromRow)
-                  : [],
-              attempts,
-              items:
-                turnIds.length > 0
-                  ? (
-                      await trx
-                        .selectFrom("agent_items")
-                        .select("payload")
-                        .where("session_id", "=", sessionId)
-                        .where("turn_id", "in", turnIds)
-                        .execute()
-                    ).map(itemFromRow)
-                  : [],
-            };
-            const events = importedTranscriptEvents({
-              sessionId,
-              owner: identity.externalUserId,
-              transcript,
-              existing: current,
-              lastOrdinal: existing ? await lastOrdinal() : 0,
-            });
-            // The tool's own title, unless the person named the chat
-            // (ADR 0247).
+            if (continued)
+              return {
+                outcome: "taken_over" as const,
+                sessionId: existing.id,
+              };
             if (
-              existing &&
-              transcript.title &&
-              transcript.title !== existing.title &&
-              !(await this.log.namedByPerson(trx, sessionId))
+              importedSessionFromRow(existing.imported)?.contentSha256 ===
+              input.contentSha256
             )
-              events.push({
-                type: "session.changed",
-                session: { title: transcript.title },
-              });
-            await this.log.append(trx, { sessionId, events });
-            const stored = existing
-              ? importedNativeEntries(existing.imported)
-              : 0;
-            const native = input.native;
-            const nativeEntries =
-              native && native.offset <= stored
-                ? Math.max(stored, native.offset + native.entries.length)
-                : stored;
-            if (native && native.offset <= stored) {
-              const fresh = native.entries.slice(stored - native.offset);
-              await this.importNativeState(trx, {
-                sessionId,
-                harness: transcript.harness,
-                nativeSessionId: transcript.nativeSessionId,
-                lastTurnOrdinal: await lastOrdinal(),
-                entries: fresh,
-              });
-            }
-            const imported = {
-              harness: transcript.harness,
-              nativeSessionId: transcript.nativeSessionId,
-              sourcePath: input.sourcePath,
-              contentSha256: input.contentSha256,
-              sourceModifiedAt: input.sourceModifiedAt,
-              nativeEntries,
-            } satisfies ImportedSession & { nativeEntries: number };
+              return {
+                outcome: "unchanged" as const,
+                sessionId: existing.id,
+              };
+          }
+          if (!existing && !prepared)
+            return { outcome: "unchanged" as const, sessionId: null };
+          // The tool's history is not new activity here: no workflow fires on it.
+          await sql`select set_config('catamorphic.suppress_session_events', 'true', true)`.execute(
+            trx,
+          );
+          const created =
+            existing || !prepared ? undefined : await prepared.insert(trx);
+          const sessionId = existing?.id ?? created?.id ?? "";
+          if (created)
+            // The source tool ran the imported turns on this harness.
             await trx
               .updateTable("agent_sessions")
-              .set({ imported: sql<Json>`${jsonbText(imported)}::jsonb` })
+              .set({
+                harness: transcript.harness,
+                created_at: new Date(transcript.startedAt),
+              })
               .where("id", "=", sessionId)
               .execute();
-            await sql`select set_config('catamorphic.suppress_session_events', 'false', true)`.execute(
-              trx,
+          // Only the turns this read names: a long session's update reads
+          // and rewrites its last turns, not its whole history.
+          const keys = transcript.turns.map((turn) => turn.key);
+          const attempts =
+            existing && keys.length > 0
+              ? (
+                  await trx
+                    .selectFrom("agent_turn_attempts")
+                    .selectAll()
+                    .where("session_id", "=", sessionId)
+                    .where(sql<string>`native_turn_ref ->> 'id'`, "in", keys)
+                    .execute()
+                ).map(attemptFromRow)
+              : [];
+          const turnIds = [
+            ...new Set(attempts.map((attempt) => attempt.turnId)),
+          ];
+          const lastOrdinal = async () =>
+            Number(
+              (
+                await trx
+                  .selectFrom("agent_turns")
+                  .select((eb) => eb.fn.max("ordinal").as("ordinal"))
+                  .where("session_id", "=", sessionId)
+                  .executeTakeFirst()
+              )?.ordinal ?? 0,
             );
-            return {
-              outcome: existing ? ("updated" as const) : ("created" as const),
+          const current = {
+            turns:
+              turnIds.length > 0
+                ? (
+                    await trx
+                      .selectFrom("agent_turns")
+                      .selectAll()
+                      .where("id", "in", turnIds)
+                      .execute()
+                  ).map(turnFromRow)
+                : [],
+            attempts,
+            items:
+              turnIds.length > 0
+                ? (
+                    await trx
+                      .selectFrom("agent_items")
+                      .select("payload")
+                      .where("session_id", "=", sessionId)
+                      .where("turn_id", "in", turnIds)
+                      .execute()
+                  ).map(itemFromRow)
+                : [],
+          };
+          const events = importedTranscriptEvents({
+            sessionId,
+            owner: identity.externalUserId,
+            transcript,
+            existing: current,
+            lastOrdinal: existing ? await lastOrdinal() : 0,
+          });
+          // The tool's own title, unless the person named the chat
+          // (ADR 0247).
+          if (
+            existing &&
+            transcript.title &&
+            transcript.title !== existing.title &&
+            !(await this.log.namedByPerson(trx, sessionId))
+          )
+            events.push({
+              type: "session.changed",
+              session: { title: transcript.title },
+            });
+          await this.log.append(trx, { sessionId, events });
+          const stored = existing
+            ? importedNativeEntries(existing.imported)
+            : 0;
+          const native = input.native;
+          const nativeEntries =
+            native && native.offset <= stored
+              ? Math.max(stored, native.offset + native.entries.length)
+              : stored;
+          if (native && native.offset <= stored) {
+            const fresh = native.entries.slice(stored - native.offset);
+            await this.importNativeState(trx, {
               sessionId,
-            };
-          }),
-        );
+              harness: transcript.harness,
+              nativeSessionId: transcript.nativeSessionId,
+              lastTurnOrdinal: await lastOrdinal(),
+              entries: fresh,
+            });
+          }
+          const imported = {
+            harness: transcript.harness,
+            nativeSessionId: transcript.nativeSessionId,
+            sourcePath: input.sourcePath,
+            contentSha256: input.contentSha256,
+            sourceModifiedAt: input.sourceModifiedAt,
+            nativeEntries,
+          } satisfies ImportedSession & { nativeEntries: number };
+          await trx
+            .updateTable("agent_sessions")
+            .set({ imported: sql<Json>`${jsonbText(imported)}::jsonb` })
+            .where("id", "=", sessionId)
+            .execute();
+          await sql`select set_config('catamorphic.suppress_session_events', 'false', true)`.execute(
+            trx,
+          );
+          return {
+            outcome: existing ? ("updated" as const) : ("created" as const),
+            sessionId,
+          };
+        });
       },
     );
   }
@@ -12981,121 +12993,118 @@ export class AgentSessionsService {
           projectId,
           forkInput,
         );
-        const row = await this.settled(prepared, () =>
-          this.db.transaction().execute(async (trx) => {
-            const created = await this.createInner(identity, projectId, {
-              ...forkInput,
-              prepared,
-              transaction: trx,
-            });
-            const forkId = created.id;
-            const copy = copySettledHistory({
-              snapshot: history,
+        const row = await this.settled(prepared, async (trx) => {
+          const created = await this.createInner(identity, projectId, {
+            ...forkInput,
+            within: { transaction: trx, prepared },
+          });
+          const forkId = created.id;
+          const copy = copySettledHistory({
+            snapshot: history,
+            sessionId: forkId,
+            ...(input.messageId ? { throughItemId: input.messageId } : {}),
+          });
+          if (!copy)
+            throw new AgentSessionNotFoundError(input.messageId ?? sessionId);
+          await trx
+            .updateTable("agent_sessions")
+            .set({
+              icon: session.icon,
+              base_commit_sha: session.base_commit_sha,
+            })
+            .where("id", "=", forkId)
+            .execute();
+          // The copied history is not new activity: no workflow fires on it.
+          await sql`select set_config('catamorphic.suppress_session_events', 'true', true)`.execute(
+            trx,
+          );
+          // Positions stay the source's, so the fork's log continues after
+          // the source's sequence.
+          await this.log.importSnapshot(trx, {
+            sessionId: forkId,
+            snapshot: copy.snapshot,
+          });
+          await sql`select set_config('catamorphic.suppress_session_events', 'false', true)`.execute(
+            trx,
+          );
+          // The copied history last ran on the source's harness.
+          if (session.harness !== null)
+            await this.log.append(trx, {
               sessionId: forkId,
-              ...(input.messageId ? { throughItemId: input.messageId } : {}),
+              events: [
+                {
+                  type: "session.changed",
+                  session: { harness: session.harness },
+                },
+              ],
             });
-            if (!copy)
-              throw new AgentSessionNotFoundError(input.messageId ?? sessionId);
+          // The fork's first turn forks the source's native thread through
+          // the fork point, when the harness can (ADR 0198); otherwise it
+          // starts fresh and is handed the copied history.
+          if (copy.forkPoint) {
+            const now = new Date().toISOString();
+            const threadId = randomUUID();
+            const source = await trx
+              .selectFrom("agent_provider_threads")
+              .select("state_path")
+              .where("id", "=", copy.forkPoint.threadId)
+              .executeTakeFirst();
+            await this.log.append(trx, {
+              sessionId: forkId,
+              events: [
+                {
+                  type: "provider_thread.changed",
+                  thread: {
+                    id: threadId,
+                    sessionId: forkId,
+                    harness: copy.forkPoint.harness,
+                    nativeRef: null,
+                    status: "active",
+                    lastTurnOrdinal:
+                      copy.snapshot.turns.at(-1)?.ordinal ?? null,
+                    portable: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            });
             await trx
-              .updateTable("agent_sessions")
+              .updateTable("agent_provider_threads")
               .set({
-                icon: session.icon,
-                base_commit_sha: session.base_commit_sha,
+                fork_source: protocolJson({
+                  threadId: copy.forkPoint.threadId,
+                  source: copy.forkPoint.source,
+                  bornAtOrdinal: copy.snapshot.turns.at(-1)?.ordinal ?? null,
+                  ...(copy.forkPoint.throughTurnRef
+                    ? { throughTurnRef: copy.forkPoint.throughTurnRef }
+                    : {}),
+                  ...(source?.state_path
+                    ? { statePath: source.state_path }
+                    : {}),
+                }),
               })
-              .where("id", "=", forkId)
+              .where("id", "=", threadId)
               .execute();
-            // The copied history is not new activity: no workflow fires on it.
-            await sql`select set_config('catamorphic.suppress_session_events', 'true', true)`.execute(
-              trx,
-            );
-            // Positions stay the source's, so the fork's log continues after
-            // the source's sequence.
-            await this.log.importSnapshot(trx, {
-              sessionId: forkId,
-              snapshot: copy.snapshot,
-            });
-            await sql`select set_config('catamorphic.suppress_session_events', 'false', true)`.execute(
-              trx,
-            );
-            // The copied history last ran on the source's harness.
-            if (session.harness !== null)
-              await this.log.append(trx, {
-                sessionId: forkId,
-                events: [
-                  {
-                    type: "session.changed",
-                    session: { harness: session.harness },
-                  },
-                ],
-              });
-            // The fork's first turn forks the source's native thread through
-            // the fork point, when the harness can (ADR 0198); otherwise it
-            // starts fresh and is handed the copied history.
-            if (copy.forkPoint) {
-              const now = new Date().toISOString();
-              const threadId = randomUUID();
-              const source = await trx
-                .selectFrom("agent_provider_threads")
-                .select("state_path")
-                .where("id", "=", copy.forkPoint.threadId)
-                .executeTakeFirst();
-              await this.log.append(trx, {
-                sessionId: forkId,
-                events: [
-                  {
-                    type: "provider_thread.changed",
-                    thread: {
-                      id: threadId,
-                      sessionId: forkId,
-                      harness: copy.forkPoint.harness,
-                      nativeRef: null,
-                      status: "active",
-                      lastTurnOrdinal:
-                        copy.snapshot.turns.at(-1)?.ordinal ?? null,
-                      portable: false,
-                      createdAt: now,
-                      updatedAt: now,
-                    },
-                  },
-                ],
-              });
-              await trx
-                .updateTable("agent_provider_threads")
-                .set({
-                  fork_source: protocolJson({
-                    threadId: copy.forkPoint.threadId,
-                    source: copy.forkPoint.source,
-                    bornAtOrdinal: copy.snapshot.turns.at(-1)?.ordinal ?? null,
-                    ...(copy.forkPoint.throughTurnRef
-                      ? { throughTurnRef: copy.forkPoint.throughTurnRef }
-                      : {}),
-                    ...(source?.state_path
-                      ? { statePath: source.state_path }
-                      : {}),
-                  }),
-                })
-                .where("id", "=", threadId)
-                .execute();
-            }
-            // The divider that tells the user where this conversation came from.
-            await this.appendNotice(trx, {
-              sessionId: forkId,
-              code: "session_fork",
-              text: session.title
-                ? `Forked from "${session.title}"`
-                : "Forked from another conversation",
-              data: { parentSessionId: sessionId },
-            });
-            // As the log made it (its harness, say).
-            const result = await trx
-              .selectFrom("agent_sessions")
-              .selectAll()
-              .where("id", "=", forkId)
-              .executeTakeFirstOrThrow();
-            input.signal?.throwIfAborted();
-            return result;
-          }),
-        );
+          }
+          // The divider that tells the user where this conversation came from.
+          await this.appendNotice(trx, {
+            sessionId: forkId,
+            code: "session_fork",
+            text: session.title
+              ? `Forked from "${session.title}"`
+              : "Forked from another conversation",
+            data: { parentSessionId: sessionId },
+          });
+          // As the log made it (its harness, say).
+          const result = await trx
+            .selectFrom("agent_sessions")
+            .selectAll()
+            .where("id", "=", forkId)
+            .executeTakeFirstOrThrow();
+          input.signal?.throwIfAborted();
+          return result;
+        });
         return mapSession(row, false, this.hostId, this.authorityLeaseMs);
       },
     );
@@ -13378,93 +13387,90 @@ export class AgentSessionsService {
       projectId,
       childInput,
     );
-    const created = await this.settled(preparedChild, () =>
-      this.db.transaction().execute(async (transaction) => {
-        await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...origin.author, causation: origin.causation ?? [] })}, true)`.execute(
-          transaction,
+    const created = await this.settled(preparedChild, async (transaction) => {
+      await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...origin.author, causation: origin.causation ?? [] })}, true)`.execute(
+        transaction,
+      );
+      const lockedSource = await transaction
+        .selectFrom("agent_sessions")
+        .select(["id", "status"])
+        .where("id", "=", sourceSessionId)
+        .where("project_id", "=", projectId)
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+      if (lockedSource.status !== "active") {
+        throw new AgentSessionClosedError(sourceSessionId);
+      }
+      const incoming = await transaction
+        .selectFrom("agent_delegations")
+        .select("allow_further_delegation")
+        .where("target_session_id", "=", sourceSessionId)
+        .executeTakeFirst();
+      if (incoming && !incoming.allow_further_delegation) {
+        throw new AgentDelegationDeniedError(
+          "This subsession is not allowed to delegate further",
         );
-        const lockedSource = await transaction
-          .selectFrom("agent_sessions")
-          .select(["id", "status"])
-          .where("id", "=", sourceSessionId)
-          .where("project_id", "=", projectId)
-          .forUpdate()
-          .executeTakeFirstOrThrow();
-        if (lockedSource.status !== "active") {
-          throw new AgentSessionClosedError(sourceSessionId);
-        }
-        const incoming = await transaction
-          .selectFrom("agent_delegations")
-          .select("allow_further_delegation")
-          .where("target_session_id", "=", sourceSessionId)
-          .executeTakeFirst();
-        if (incoming && !incoming.allow_further_delegation) {
-          throw new AgentDelegationDeniedError(
-            "This subsession is not allowed to delegate further",
+      }
+      // Again under the parent's lock: two spawns racing take one slot.
+      await this.assertChildCapacity({
+        executor: transaction,
+        sourceSessionId,
+        maxConcurrentChildren: policy.maxConcurrentChildren,
+      });
+
+      input.signal?.throwIfAborted();
+      const child = await this.createInner(identity, projectId, {
+        ...childInput,
+        within: { transaction, prepared: preparedChild },
+      });
+      if (inherited) {
+        const copy = copySettledHistory({
+          snapshot: inherited,
+          sessionId: child.id,
+        });
+        if (copy) {
+          await sql`select set_config('catamorphic.suppress_session_events', 'true', true)`.execute(
+            transaction,
+          );
+          await this.log.importSnapshot(transaction, {
+            sessionId: child.id,
+            snapshot: copy.snapshot,
+          });
+          await sql`select set_config('catamorphic.suppress_session_events', 'false', true)`.execute(
+            transaction,
           );
         }
-        // Again under the parent's lock: two spawns racing take one slot.
-        await this.assertChildCapacity({
-          executor: transaction,
-          sourceSessionId,
-          maxConcurrentChildren: policy.maxConcurrentChildren,
-        });
-
-        input.signal?.throwIfAborted();
-        const child = await this.createInner(identity, projectId, {
-          ...childInput,
-          prepared: preparedChild,
-          transaction,
-        });
-        if (inherited) {
-          const copy = copySettledHistory({
-            snapshot: inherited,
-            sessionId: child.id,
-          });
-          if (copy) {
-            await sql`select set_config('catamorphic.suppress_session_events', 'true', true)`.execute(
-              transaction,
-            );
-            await this.log.importSnapshot(transaction, {
-              sessionId: child.id,
-              snapshot: copy.snapshot,
-            });
-            await sql`select set_config('catamorphic.suppress_session_events', 'false', true)`.execute(
-              transaction,
-            );
-          }
-        }
-        const delegation = await transaction
-          .insertInto("agent_delegations")
-          .values({
-            tenant_id: identity.tenantId,
-            project_id: projectId,
-            source_session_id: sourceSessionId,
-            target_session_id: child.id,
-            grant_agent: grant.agent,
-            task,
-            context_mode: contextMode,
-            allow_further_delegation: allowFurtherDelegation,
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow();
-        const childRow = await transaction
-          .selectFrom("agent_sessions")
-          .selectAll()
-          .where("id", "=", child.id)
-          .executeTakeFirstOrThrow();
-        const receipt = await this.deliverIn(transaction, {
-          session: childRow,
-          input: messageInput({ author: origin.author, text: task }),
-          deliveredBy: identity.externalUserId,
-          causation: origin.causation ?? [],
-          dispatch: "queue",
-          idempotencyKey: `delegation:${delegation.id}:task`,
-        });
-        input.signal?.throwIfAborted();
-        return { child, delegation, receipt };
-      }),
-    );
+      }
+      const delegation = await transaction
+        .insertInto("agent_delegations")
+        .values({
+          tenant_id: identity.tenantId,
+          project_id: projectId,
+          source_session_id: sourceSessionId,
+          target_session_id: child.id,
+          grant_agent: grant.agent,
+          task,
+          context_mode: contextMode,
+          allow_further_delegation: allowFurtherDelegation,
+        })
+        .returningAll()
+        .executeTakeFirstOrThrow();
+      const childRow = await transaction
+        .selectFrom("agent_sessions")
+        .selectAll()
+        .where("id", "=", child.id)
+        .executeTakeFirstOrThrow();
+      const receipt = await this.deliverIn(transaction, {
+        session: childRow,
+        input: messageInput({ author: origin.author, text: task }),
+        deliveredBy: identity.externalUserId,
+        causation: origin.causation ?? [],
+        dispatch: "queue",
+        idempotencyKey: `delegation:${delegation.id}:task`,
+      });
+      input.signal?.throwIfAborted();
+      return { child, delegation, receipt };
+    });
     // A child in a folder that asked for its own gets a checkout of its own
     // before its first turn; one at the parent's base is started there.
     if (workspace === "own" && !startAt && targetAgent.topology === "native")

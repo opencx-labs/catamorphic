@@ -300,7 +300,11 @@ export class SessionWorkspaces {
   /**
    * Hold the pins a chat being started makes in this replica's mirror until
    * {@link endStart}: before its record commits, it is neither open nor
-   * closed to anyone who reads the database.
+   * closed to anyone who reads the database. This process's starts are all
+   * the starts this mirror has only because each process has a mirror of
+   * its own (`ProjectManager.mirrorPath`, on its own disk): if processes
+   * ever shared one, another's start would hold nothing here, and its
+   * fresh pins would be forgotten again before it stood on them.
    */
   beginStart(input: { sessionId: string }): void {
     this.starting.add(input.sessionId);

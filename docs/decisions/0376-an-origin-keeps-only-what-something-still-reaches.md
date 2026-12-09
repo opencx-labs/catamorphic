@@ -84,20 +84,25 @@ each replica) is received into the origin, what it lacks of it copied, as
 `refs/work/pins/<session>/<kind>` (one ref per commit compared,
 `compared/<commit>`): Git fetches nothing it can already read through the
 origin and counts what the mirror's own refs reach as held, so a pin may
-read objects only the origin keeps, whoever wrote them. All of a session's
-go when it is released at close. A chat pins its base before it is
-recorded: a sandbox chat stands on it before its record is written, and a
-native chat reads it at its first turn, after. So its start holds its
-pins on the replica making them until its record commits, and the record
-keeps them from then until the chat closes; a start that ends with no
-record gives back what it pinned and the ref its base published, and a
-fetch whose pin the origin could not keep removes that pin. Before it
-fetches, a replica forgets from its own mirror the pins of chats the
-database records as closed, and of chats it has no record of that no
-start there holds (one a stopped process left). A mirror made before
-pins were kept in the origin drops its `previous` and `compared` pins
-once (no other root kept them; a session fetches them again when it
-needs them);
+read objects only the origin keeps, whoever wrote them. All of a
+session's go when it is released at close. A chat pins its base before
+it is recorded: a sandbox chat stands on it before its record is
+written, and a native chat reads it at its first turn, after. So its
+start holds its pins on the replica making them until its record
+commits, and the record keeps them from then until the chat closes. A
+start certainly not recorded (its transaction never committed) gives
+back what it pinned and the ref its base published; one whose COMMIT
+failed may be recorded all the same, so it gives nothing back. A fetch
+whose pin the origin could not keep removes that pin. Before it fetches,
+a replica forgets from its own mirror the pins of chats the database
+records as closed, and of chats it has no record of that no start there
+holds (one a stopped process left). That set of starts is held in the
+process, and is complete only because each process has a mirror of its
+own on its own disk: project storage shared by several instances would
+forget the pins of another's starts again. A mirror made before pins
+were kept in the origin drops its `previous` and `compared` pins once
+(no other root kept them; a session fetches them again when it needs
+them);
 `base` and `move` pins are roots in the database. The database's are one query,
 `originRootsInDatabase` (`packages/core/src/services/origin-roots.ts`),
 over typed lists of columns and JSON paths. A test fails for a column
