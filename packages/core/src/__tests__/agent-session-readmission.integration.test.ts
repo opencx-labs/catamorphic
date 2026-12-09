@@ -312,93 +312,101 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
     expect(open).toEqual([]);
   }, 30_000);
 
-  it("ends a closed chat's turn whose process died with the stop asked of it, and gives back its machine", async () => {
-    const sessions = service();
-    const chat = await sessions.create(alice, projectId);
-    await db
-      .updateTable("agent_sessions")
-      .set({ authority_host_id: HOST })
-      .where("id", "=", chat.id)
-      .execute();
-    const now = new Date().toISOString();
-    const stop = {
-      cause: "stopped",
-      by: "alice",
-      through: "closing",
-    } as const;
-    const turn: Turn = {
-      id: randomUUID(),
-      sessionId: chat.id,
-      ordinal: 1,
-      status: "running",
-      inputItemId: null,
-      dispatch: "queue",
-      priority: 0,
-      activity: null,
-      activityAt: null,
-      providerRetry: null,
-      attemptCount: 1,
-      activeAttemptId: null,
-      providerThreadId: null,
-      retryAt: null,
-      cancellationRequested: true,
-      error: null,
-      ending: stop,
-      outcome: null,
-      checkpoint: { before: null, after: null },
-      continuationOf: null,
-      createdAt: now,
-      startedAt: now,
-      completedAt: null,
-      updatedAt: now,
-    };
-    // The close asked the turn to stop and closed the chat; the process
-    // running the turn died before it ended it.
-    await db.transaction().execute((trx) =>
-      new SessionLog(db).append(trx, {
+  it.each([
+    {
+      lease: "lapsed",
+      owner: "worker.gone",
+      expires: () => new Date(Date.now() - 60_000),
+    },
+    // A turn no process holds counts as lapsed, as a claim reads it.
+    { lease: "none", owner: null, expires: () => null },
+  ])(
+    "ends a closed chat's turn whose process died (lease: $lease) with the stop asked of it, and gives back its machine",
+    async ({ owner, expires }) => {
+      const sessions = service();
+      const chat = await sessions.create(alice, projectId);
+      await db
+        .updateTable("agent_sessions")
+        .set({ authority_host_id: HOST })
+        .where("id", "=", chat.id)
+        .execute();
+      const now = new Date().toISOString();
+      const stop = {
+        cause: "stopped",
+        by: "alice",
+        through: "closing",
+      } as const;
+      const turn: Turn = {
+        id: randomUUID(),
         sessionId: chat.id,
-        events: [
-          { type: "turn.changed", turn },
-          { type: "session.changed", session: { status: "closed" } },
-        ],
-      }),
-    );
-    await db
-      .updateTable("agent_turns")
-      .set({
-        lease_owner: "worker.gone",
-        lease_expires_at: new Date(Date.now() - 60_000),
-      })
-      .where("id", "=", turn.id)
-      .execute();
-    const worker = sessions.startWorker({
-      resolveIdentity,
-      pollIntervalMs: 50,
-    });
-    try {
-      await vi.waitFor(
-        async () => {
-          expect(
-            await db
-              .selectFrom("agent_turns")
-              .select(["status", "ending", "error"])
-              .where("id", "=", turn.id)
-              .executeTakeFirstOrThrow(),
-          ).toEqual({ status: "interrupted", ending: stop, error: null });
-          expect(
-            await db
-              .selectFrom("execution_allocations")
-              .select("status")
-              .where("id", "=", chat.allocationId ?? "")
-              .executeTakeFirstOrThrow(),
-          ).not.toEqual({ status: "active" });
-        },
-        { timeout: 10_000 },
+        ordinal: 1,
+        status: "running",
+        inputItemId: null,
+        dispatch: "queue",
+        priority: 0,
+        activity: null,
+        activityAt: null,
+        providerRetry: null,
+        attemptCount: 1,
+        activeAttemptId: null,
+        providerThreadId: null,
+        retryAt: null,
+        cancellationRequested: true,
+        error: null,
+        ending: stop,
+        outcome: null,
+        checkpoint: { before: null, after: null },
+        continuationOf: null,
+        createdAt: now,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      };
+      // The close asked the turn to stop and closed the chat; the process
+      // running the turn died before it ended it.
+      await db.transaction().execute((trx) =>
+        new SessionLog(db).append(trx, {
+          sessionId: chat.id,
+          events: [
+            { type: "turn.changed", turn },
+            { type: "session.changed", session: { status: "closed" } },
+          ],
+        }),
       );
-    } finally {
-      await worker.stop();
-    }
-  });
+      await db
+        .updateTable("agent_turns")
+        .set({ lease_owner: owner, lease_expires_at: expires() })
+        .where("id", "=", turn.id)
+        .execute();
+      const worker = sessions.startWorker({
+        resolveIdentity,
+        pollIntervalMs: 50,
+      });
+      try {
+        await vi.waitFor(
+          async () => {
+            expect(
+              await db
+                .selectFrom("agent_turns")
+                .select(["status", "ending", "error"])
+                .where("id", "=", turn.id)
+                .executeTakeFirstOrThrow(),
+            ).toEqual({ status: "interrupted", ending: stop, error: null });
+            expect(
+              await db
+                .selectFrom("execution_allocations")
+                .select("status")
+                .where("id", "=", chat.allocationId ?? "")
+                .executeTakeFirstOrThrow(),
+            ).not.toEqual({ status: "active" });
+          },
+          { timeout: 10_000 },
+        );
+      } finally {
+        await worker.stop();
+      }
+    },
+  );
 
   it("names a keyed chat only to those who may see it", async () => {
     const sessions = service();

@@ -53,9 +53,11 @@ forever and the result stays readable. A person's `retry` of a closed
 chat's turn is refused, checked again under the chat's lock.
 
 **A closed subsession ends its delegation.** A subsession closed before it
-reported a result reports none: once nothing of it runs, the delegation
+reported a result reports none: once no turn of it runs, the delegation
 sweep ends its delegation (`interrupted`), so its parent no longer waits on
-it, and an open parent is told it was closed.
+it, and an open parent is told it was closed. The sweep reads the latest
+turn that took its input, never one cancelled before it ran or rolled back:
+a result its last working turn left, or still brings, reaches the parent.
 
 **A turn asked to stop ends stopped.** A turn whose preparation fails after
 its stop was requested settles `interrupted`, its ending the stop that was

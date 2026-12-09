@@ -2357,6 +2357,129 @@ describe("agent session coordination", () => {
     ]);
   });
 
+  /** Queue a turn in a chat without waking anything to run it. */
+  const queueQuietly = (sessionId: string) =>
+    sessionLogFixture(db).queueTurn({ sessionId, text: "Also check the docs" });
+
+  it("waits for a closed subsession's turn still running, and hands its parent the result", async () => {
+    const project = await projects.create(identity, {
+      name: "Closed subsession still working",
+    });
+    const parent = await sessions.create(identity, project.id);
+    let child = "";
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let working = () => {};
+    const started = new Promise<void>((resolve) => {
+      working = resolve;
+    });
+    // The child's turn finishes its work whether or not it is stopped.
+    provider.questions = async ({ attempt, say }) => {
+      if (attempt.sessionId !== child) return say("Noted");
+      working();
+      await released;
+      say("Verified the findings");
+    };
+    const worker = sessions.startWorker({
+      resolveIdentity: async () => identity,
+      pollIntervalMs: 20,
+    });
+    try {
+      child = (
+        await sessions.createSubsession(identity, project.id, parent.id, {
+          task: "questions: verify the findings",
+        })
+      ).session.id;
+      await started;
+      await queueQuietly(child);
+      // Closed from its own turn, the close does not wait for that turn.
+      await sessions.close(identity, project.id, child, {
+        origin: { author: { kind: "agent", sessionId: child, agentId: null } },
+      });
+      expect(
+        (await turnsOf(child, project.id)).map((turn) => turn.status),
+      ).toEqual(["running", "cancelled"]);
+      // The sweep runs many times meanwhile: the delegation waits.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(
+        (await sessions.listSubsessions(identity, project.id, parent.id))[0]
+          ?.status,
+      ).toBe("running");
+      release();
+      await vi.waitFor(
+        async () => {
+          expect(
+            (await sessions.listSubsessions(identity, project.id, parent.id))[0]
+              ?.status,
+          ).toBe("completed");
+          expect(
+            (await snapshot(parent.id, project.id)).items.filter(
+              (item) =>
+                item.kind === "task_notification" &&
+                item.task.type === "subsession" &&
+                item.task.id === child,
+            ),
+          ).toMatchObject([{ task: { status: "completed" } }]);
+        },
+        { timeout: 10_000 },
+      );
+    } finally {
+      release();
+      provider.questions = undefined;
+      await worker.stop();
+    }
+  });
+
+  it("delivers a closed subsession's result whose publication failed, past its cancelled turn", async () => {
+    const project = await projects.create(identity, {
+      name: "Closed subsession with a result",
+    });
+    const parent = await sessions.create(identity, project.id);
+    const delivery = vi
+      .spyOn(sessions, "notify")
+      .mockRejectedValue(new Error("fetch failed: ECONNRESET"));
+    let worker: ReturnType<AgentSessionsService["startWorker"]> | undefined;
+    try {
+      const child = (
+        await sessions.createSubsession(identity, project.id, parent.id, {
+          task: "Summarize the open issues",
+        })
+      ).session.id;
+      await vi.waitFor(
+        async () => {
+          expect(
+            (await turnsOf(child, project.id)).map((turn) => turn.status),
+          ).toEqual(["completed"]);
+          expect(delivery).toHaveBeenCalled();
+        },
+        { timeout: 10_000 },
+      );
+      delivery.mockRestore();
+      await queueQuietly(child);
+      await sessions.close(identity, project.id, child);
+      expect(
+        (await turnsOf(child, project.id)).map((turn) => turn.status),
+      ).toEqual(["completed", "cancelled"]);
+      worker = sessions.startWorker({
+        resolveIdentity: async () => identity,
+        pollIntervalMs: 20,
+      });
+      await vi.waitFor(
+        async () =>
+          expect(
+            (await sessions.listSubsessions(identity, project.id, parent.id))[0]
+              ?.status,
+          ).toBe("completed"),
+        { timeout: 10_000 },
+      );
+    } finally {
+      delivery.mockRestore();
+      await worker?.stop();
+    }
+  });
+
   it("ends a subsession's delegation when it is closed, and tells its parent", async () => {
     const project = await projects.create(identity, {
       name: "Closed subsession",

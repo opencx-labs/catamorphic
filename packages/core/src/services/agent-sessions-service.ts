@@ -16177,20 +16177,23 @@ export class AgentSessionsService {
    */
   private async settleAbandonedTurns(sessionId: string): Promise<void> {
     await this.db.transaction().execute(async (trx) => {
+      // Under the chat's lock, then the turns', as a claim takes them: a
+      // holder settling its turn meanwhile is read settled, never
+      // overwritten with what was read before it.
+      const { closed } = await this.log.lock(trx, sessionId);
+      if (!closed) return;
       const abandoned = await trx
         .selectFrom("agent_turns")
         .selectAll()
         .where("session_id", "=", sessionId)
         .where("status", "in", [...ACTIVE_TURN_STATUSES])
-        .where("lease_expires_at", "<=", sql<Date>`now()`)
-        .where(({ exists, selectFrom }) =>
-          exists(
-            selectFrom("agent_sessions")
-              .select("agent_sessions.id")
-              .where("agent_sessions.id", "=", sessionId)
-              .where("agent_sessions.status", "=", "closed"),
-          ),
+        .where((eb) =>
+          eb.or([
+            eb("lease_expires_at", "is", null),
+            eb("lease_expires_at", "<=", sql<Date>`now()`),
+          ]),
         )
+        .forUpdate()
         .execute();
       const now = new Date().toISOString();
       if (abandoned.length === 0) return;
@@ -18832,12 +18835,15 @@ export class AgentSessionsService {
       .execute();
     for (const child of children) {
       try {
-        // A child's latest turn says where its work stands: still working,
-        // waiting on its person, or settled with a result.
+        // A child's latest turn that took its input says where its work
+        // stands: still working, waiting on its person, or settled with a
+        // result. A turn cancelled before it ran, or rolled back, says
+        // nothing of it.
         const latest = await this.db
           .selectFrom("agent_turns")
           .selectAll()
           .where("session_id", "=", child.id)
+          .where("status", "not in", ["cancelled", "rolled_back"])
           .orderBy("ordinal", "desc")
           .limit(1)
           .executeTakeFirst();
@@ -18851,11 +18857,17 @@ export class AgentSessionsService {
                 ? "failed"
                 : null;
         // A closed child that left no result reports none (ADR 0378):
-        // once nothing of it runs, its delegation ends.
+        // once no turn of it runs, its delegation ends. One still running
+        // may yet settle with a result.
         const closedWithout =
           !status &&
           child.status === "closed" &&
-          (!turn || !isActiveTurnStatus(turn.status));
+          (await this.db
+            .selectFrom("agent_turns")
+            .select("id")
+            .where("session_id", "=", child.id)
+            .where("status", "in", [...ACTIVE_TURN_STATUSES])
+            .executeTakeFirst()) === undefined;
         if (!status && !closedWithout) continue;
         const identity = await resolveIdentity({
           tenantId: child.tenant_id,
