@@ -254,6 +254,20 @@ describe("index", () => {
           keychainService: "Aside Safe Storage",
           keychainAccount: "Aside",
         });
+        // The native helper refuses any account outside its own allowlist.
+        const helperSource = fs.readFileSync(
+          path.resolve(
+            import.meta.dirname,
+            "../../../../native/browser-import/keychain.m",
+          ),
+          "utf8",
+        );
+        const allowlist = /NSSet \*browsers = \[NSSet setWithArray:@\[(.*?)\]\]/
+          .exec(helperSource)?.[1]
+          ?.match(/@"([^"]+)"/g)
+          ?.map((entry) => entry.slice(2, -1));
+        expect(allowlist).toContain("Chrome");
+        expect(allowlist).toContain("Aside");
       } finally {
         if (original === undefined) delete process.env.HOME;
         else process.env.HOME = original;
