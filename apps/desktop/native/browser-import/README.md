@@ -48,7 +48,7 @@ password export, decrypted credential or encryption key is written to a temp fil
 
 ## Browser coverage and Owl investigation
 
-Chrome, Edge, Opera, Brave, Arc and Chromium use explicit registry entries.
+Chrome, Edge, Opera, Brave, Arc, Aside and Chromium use explicit registry entries.
 Edge and Opera lead the non-Chrome Chromium desktop share; Brave is the next
 major cross-platform choice with macOS support. Samsung's desktop browser is
 Windows-only (https://browser.samsung.com/).
