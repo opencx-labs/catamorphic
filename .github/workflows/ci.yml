@@ -34,6 +34,17 @@ jobs:
               core.setOutput("allowed", "true");
               return;
             }
+            // A branch of this repository was pushed by someone with write
+            // access, the scheduled harness bump's bot included; its pull
+            // request gets full CI, so a red bump cannot pass `checks`.
+            if (
+              context.payload.pull_request.head.repo?.full_name ===
+              `${context.repo.owner}/${context.repo.repo}`
+            ) {
+              core.info("The head branch is in this repository; full CI allowed: true");
+              core.setOutput("allowed", "true");
+              return;
+            }
 
             const username = context.payload.pull_request.user.login;
             let permission = "none";
