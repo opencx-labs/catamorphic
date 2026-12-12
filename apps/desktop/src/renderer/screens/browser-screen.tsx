@@ -33,7 +33,7 @@ import type {
   PageDialogAnswer,
   UnloadIntent,
 } from "../../shared/page-dialogs.js";
-import { samePage } from "../../shared/page-url.js";
+import { samePage, siteAddress } from "../../shared/page-url.js";
 import { siteOrigin } from "../../shared/site-settings.js";
 import { VOICE_ACTIONS } from "../../shared/voice.js";
 import { AuthorizationInspector } from "../components/authorization-inspector.js";
@@ -1609,7 +1609,9 @@ export function BrowserScreen({
 
   const displayValue = editing
     ? inputValue
-    : pageUrl.replace(/^https?:\/\/(www\.)?/, "");
+    : sidebarToolbar
+      ? siteAddress(pageUrl)
+      : pageUrl.replace(/^https?:\/\/(www\.)?/, "");
 
   const showSuggestions = editing && suggestions.length > 0;
 
@@ -1713,8 +1715,8 @@ export function BrowserScreen({
           autoComplete="off"
           aria-label="Address and search bar"
           className={`field h-7 w-full rounded-full px-3.5 text-[13px] ${
-            editing ? "text-fg" : "text-fg-muted"
-          }`}
+            sidebarToolbar ? "sidebar-address " : ""
+          }${editing ? "text-fg" : "text-fg-muted"}`}
           onFocus={(event) => {
             setEditing(true);
             setInputValue(pageUrl);

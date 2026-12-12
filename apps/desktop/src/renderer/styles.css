@@ -1283,6 +1283,23 @@ kbd {
     box-shadow: 0 0 0 3px
       color-mix(in srgb, var(--color-accent) 18%, transparent);
   }
+
+  /* The sidebar's address, after Arc: a soft well of the sidebar's own
+     wash showing the site, no outline at rest; focused, it is a field
+     like any other. */
+  .field.sidebar-address {
+    transition:
+      border-color 150ms var(--ease-standard),
+      box-shadow 150ms var(--ease-standard),
+      background-color 150ms var(--ease-standard);
+  }
+  .field.sidebar-address:not(:focus) {
+    border-color: transparent;
+    background-color: color-mix(in oklab, var(--color-fg) 7%, transparent);
+  }
+  .field.sidebar-address:not(:focus):hover {
+    background-color: color-mix(in oklab, var(--color-fg) 10%, transparent);
+  }
 }
 
 /* A press on a surface the agent holds shows its veil for a moment: a sheet
@@ -1827,6 +1844,51 @@ kbd {
 .row-reveal:focus-visible,
 .row-reveal[aria-expanded="true"] {
   opacity: 1;
+}
+/* Sidebar rows, after Arc: a row is bare at rest, a faint wash of the text
+   color under the pointer, and the row in front lifts off the sidebar as a
+   pill: the raised surface on a light sidebar, a brighter wash on a dark one,
+   with a hairline edge and a soft shadow beneath. Pinned tiles are wells of
+   the same wash, so the pinned grid reads as one surface. All of it mixes
+   the theme's own tokens, so every preset and override keeps it. */
+.sidebar-row {
+  transition:
+    background-color 150ms var(--ease-standard),
+    box-shadow 150ms var(--ease-standard),
+    scale 100ms var(--ease-standard);
+}
+.sidebar-row:hover {
+  background: color-mix(in oklab, var(--color-fg) 7%, transparent);
+}
+/* A press gives a little, as Arc's and Zen's rows do (not while renaming). */
+.sidebar-row:active:not(:has(input)) {
+  scale: 0.98;
+}
+.sidebar-row.sidebar-tile {
+  border-radius: var(--radius-lg);
+  background: color-mix(in oklab, var(--color-fg) 9%, transparent);
+}
+.sidebar-row.sidebar-tile:hover {
+  background: color-mix(in oklab, var(--color-fg) 13%, transparent);
+}
+/* On a light sidebar, tiles are wells of white, as Arc's favorites are. */
+[data-theme="light"] .sidebar-row.sidebar-tile {
+  background: color-mix(in oklab, var(--color-bg-raised) 50%, transparent);
+}
+[data-theme="light"] .sidebar-row.sidebar-tile:hover {
+  background: color-mix(in oklab, var(--color-bg-raised) 75%, transparent);
+}
+.sidebar-row[data-contextual="row"] {
+  background: color-mix(in oklab, var(--color-fg) 12%, var(--color-sidebar));
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--color-fg) 10%, transparent),
+    0 1px 2px rgb(0 0 0 / 0.18);
+}
+[data-theme="light"] .sidebar-row[data-contextual="row"] {
+  background: var(--color-bg-raised);
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--color-fg) 8%, transparent),
+    0 0.8px 1.5px rgb(0 0 0 / 0.15);
 }
 /* Secondary row text can yield its whole width at rest while keeping the
    same pointer and keyboard reveal as the row's controls. */

@@ -143,7 +143,9 @@ ordinary documents, privacy, or the existence of a proposal.
    Work Light or Work Dark. An explicit theme selection stays
    fixed until the user changes it.
 2. **Flat depth.** Hierarchy comes from surface steps and 1px borders, not drop
-   shadows. Shadows are reserved for true overlays (menus, dialogs).
+   shadows. Shadows are reserved for true overlays (menus, dialogs), and for
+   one thing in the sidebar: the row in front lifts off it as a pill with a
+   hairline shadow, as in Arc (design log, 2026-12-12).
 3. **One accent.** A single Catamorphic orange. If something needs to stand
    out beyond the accent, the layout is wrong, not the palette.
 4. **Desktop density.** 13px base type, 28px list rows, 4px spacing grid. This
@@ -886,6 +888,40 @@ the historical log explains how it arrived here.
 - [Performance](docs/performance.md): idle lifecycle checks and sustained measurement.
 
 ## Design log
+
+### 2026-12-12: The sidebar reads like Arc's; tabs go by number; a page's link copies
+
+Arc closes on 22 December 2026, and Dia and Zen carry its sidebar on. We
+measured Zen's source and Dia's changelog against Work's sidebar layout
+(tabs and address in the sidebar, ADR 0105) and closed the gaps that make
+theirs look finished:
+
+- **The row in front is a pill.** On a light sidebar it is the raised
+  surface with a 0.5px edge and a 0.8px by 1.5px shadow, Arc's white pill.
+  On a dark one it is the text color at 12% over the sidebar, with the same
+  edge. Hover is the text color at 7%, and a press gives to 98% over 100ms.
+  Before, the row in front was the overlay surface, two steps from the dark
+  sidebar and hard to find. Everything mixes the theme's own tokens, so
+  every preset and override keeps it; no new token.
+- **Pinned tiles are wells, not cards.** 44px tall, the panel radius, no
+  border: the text color at 9% on a dark sidebar, white at half strength on
+  a light one, as Arc's favorites are.
+- **The address shows the site.** At rest the sidebar's field shows
+  `en.wikipedia.org` on a soft well with no outline; focused, it shows the
+  whole address and is a field like any other. The top toolbar keeps the
+  full address, as Chrome does.
+- **A tab reads by its title.** A tab row's address waits for the pointer,
+  so a title gets the row's width.
+- **Shortcuts Arc, Dia, Zen and Chrome share.** Cmd+1 through Cmd+8 go to
+  the tab in that place and Cmd+9 to the last, as a press on it would.
+  Cmd+Shift+C copies the page's address and Cmd+Alt+Shift+C copies it as a
+  Markdown link; a "Link copied" pill confirms, since nothing else on screen
+  moves. All are ordinary actions, so Settings rebinds them and pages pass
+  them on.
+
+Not taken yet: a space's color gradient behind the frame (it would be a
+second accent and needs its own decision), Ctrl+Tab through recent tabs,
+and Ctrl+1 through Ctrl+9 between projects.
 
 ### 2026-12-03: Selected text shows on every page, whatever the accent
 

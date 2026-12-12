@@ -385,11 +385,9 @@ export function SidebarItemRow({
       data-sidebar-item-id={itemId}
       data-contextual={active ? contextualIndicator : undefined}
       data-interacting={open || previewOpen || renaming ? "true" : undefined}
-      className={`group relative flex items-center rounded-md transition-colors duration-150 ${presentation === "tile" ? "h-9 border border-border bg-bg-raised" : "h-7"} ${
-        active && contextualIndicator === "row"
-          ? "bg-bg-overlay"
-          : "hover:bg-bg-overlay/60"
-      }`}
+      // The row in front lifts off the sidebar as a pill, as in Arc; its
+      // look (and the tile's) lives with the sidebar's in styles.css.
+      className={`sidebar-row group relative flex items-center rounded-md ${presentation === "tile" ? "sidebar-tile h-11" : "h-7"}`}
       data-point-key={pointKey ?? `sidebar:${label}`}
       onMouseEnter={() => {
         rowHoveredRef.current = true;
