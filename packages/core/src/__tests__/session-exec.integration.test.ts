@@ -1872,6 +1872,41 @@ describeIf("workflows run commands in a chat's workspace (ADR 0324)", () => {
     }
   }, 180_000);
 
+  it("names no setup when ending the one it replaces fails (ADR 0381)", async () => {
+    await listeningForSetup();
+    const sessionId = (await sessions().create(root, projectId)).id;
+    const earlier = crypto.randomUUID();
+    await db
+      .updateTable("agent_sessions")
+      .set({ setup_run: setupRun({ event: earlier, deadlineMs: 600_000 }) })
+      .where("id", "=", sessionId)
+      .execute();
+    // Narrowing the replaced setup's sandbox fails, and fails closed.
+    const ended = vi
+      .spyOn(exec(), "endSetup")
+      .mockRejectedValue(new Error("the proxy is gone"));
+    try {
+      await sessions()
+        .sendMessage(root, projectId, sessionId, "Review it")
+        .catch(() => undefined);
+      expect(ended.mock.calls[0]?.[0]).toMatchObject({ event: earlier });
+      // Neither the replaced setup nor one that never began.
+      expect(
+        (
+          await db
+            .selectFrom("agent_sessions")
+            .select("setup_run")
+            .where("id", "=", sessionId)
+            .executeTakeFirstOrThrow()
+        ).setup_run,
+      ).toBeNull();
+      expect(await setupEventsOf(sessionId)).toEqual([]);
+    } finally {
+      ended.mockRestore();
+      await core.runs.stopWorkers();
+    }
+  }, 180_000);
+
   it("lets go of a setup and stops its commands even when ending its wait fails (ADR 0381)", async () => {
     await listeningForSetup();
     const sessionId = (await sessions().create(root, projectId)).id;

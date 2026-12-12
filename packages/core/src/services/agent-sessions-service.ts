@@ -10726,19 +10726,31 @@ export class AgentSessionsService {
     // anything of this setup starts.
     if (replaced && replaced !== event.id) {
       try {
-        await hooks.events.end({
-          tenantId: input.identity.tenantId,
-          event: { id: replaced, projectId: input.projectId },
-          reason: "A newer setup of this workspace replaced it",
-        });
-      } finally {
-        await hooks.end({
-          tenantId: input.identity.tenantId,
-          projectId: input.projectId,
-          sessionId: session.id,
-          event: replaced,
-          network: true,
-        });
+        try {
+          await hooks.events.end({
+            tenantId: input.identity.tenantId,
+            event: { id: replaced, projectId: input.projectId },
+            reason: "A newer setup of this workspace replaced it",
+          });
+        } finally {
+          await hooks.end({
+            tenantId: input.identity.tenantId,
+            projectId: input.projectId,
+            sessionId: session.id,
+            event: replaced,
+            network: true,
+          });
+        }
+      } catch (error) {
+        // This setup never began: the chat names no setup rather than one
+        // whose event was never recorded.
+        await this.db
+          .updateTable("agent_sessions")
+          .set({ setup_run: null })
+          .where("id", "=", session.id)
+          .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
+          .execute();
+        throw error;
       }
     }
     // The wait for the event's runs is two phases of the attempt (ADRs
