@@ -27,8 +27,11 @@ export class PostgresObjectStore implements ObjectStore {
   /**
    * One stored object, read as base64 text (ADR 0383): node-postgres reads
    * no binary results, and a part of a pack sent as base64 is a third
-   * smaller than as hex, and decoded by Node in one native step with no
-   * copy after.
+   * smaller than as hex, decoded in one native step. Postgres breaks base64
+   * into lines, so the runtime sizes its buffer for the text and copies
+   * the bytes once into one of their own size: an 8 MiB part holds about
+   * 30 MB while it is read (the text, then the two buffers), against about
+   * 48 MB as hex.
    */
   async get(key: string): Promise<{ data: Uint8Array; etag: string } | null> {
     const row = await this.db
