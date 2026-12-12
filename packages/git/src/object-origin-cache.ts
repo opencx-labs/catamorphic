@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import {
   type GitObjectType,
@@ -28,12 +29,26 @@ import {
 } from "./native-git.js";
 import type { ObjectStore } from "./object-store.js";
 import { mapLimit, parseTree } from "./origin-objects.js";
+import { inTurn } from "./serial-locks.js";
 
 /** Bytes of a pack one stored part holds. */
 export const PACK_PART_BYTES = 8 * 1024 * 1024;
 
-/** Parts of one pack written or read at once. */
+/**
+ * Parts of one pack written, or read while it is installed, at once: enough
+ * to keep Git busy, few enough that an install holds only this many parts
+ * and as many of the database's connections (ADR 0383).
+ */
 const PART_CONCURRENCY = 4;
+
+/**
+ * Threads Git indexes an installed pack with: a cache filling shares the
+ * machine with requests and lease renewals (ADR 0383).
+ */
+const INDEX_THREADS = Math.max(
+  1,
+  Math.min(4, Math.floor(availableParallelism() / 2)),
+);
 
 /** Single objects read from the store at once. */
 const OBJECT_CONCURRENCY = 16;
@@ -226,22 +241,21 @@ function missingFile(error: unknown): null {
 /** One piece of work per cache folder at a time, in this process. */
 const cacheLocks = new Map<string, Promise<unknown>>();
 
-async function withCacheLock<T>(
+/**
+ * Run `work` alone in a cache folder. A caller whose `signal` aborts stops
+ * waiting for its turn at once (ADR 0383).
+ */
+function withCacheLock<T>(
   directory: string,
   work: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const previous = cacheLocks.get(directory) ?? Promise.resolve();
-  const next = previous.then(work, work);
-  const settled = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  cacheLocks.set(directory, settled);
-  try {
-    return await next;
-  } finally {
-    if (cacheLocks.get(directory) === settled) cacheLocks.delete(directory);
-  }
+  return inTurn({
+    locks: cacheLocks,
+    key: directory,
+    work,
+    ...(signal ? { signal } : {}),
+  });
 }
 
 /**
@@ -271,6 +285,7 @@ export class ObjectOriginCache {
   readonly bytes: ObjectStore;
   private readonly basePath: string;
   private readonly locate: () => Promise<string>;
+  private readonly signal: AbortSignal | undefined;
 
   constructor(opts: {
     store: ObjectStore;
@@ -279,11 +294,23 @@ export class ObjectOriginCache {
     basePath: string;
     /** The folder on this machine that holds this origin's cache. */
     directory: () => Promise<string>;
+    /**
+     * Whoever uses this cache stops waiting for its turn when this aborts
+     * (ADR 0383). Work under way (a pack being installed, which others
+     * may be waiting for) runs on.
+     */
+    signal?: AbortSignal;
   }) {
     this.store = opts.store;
     this.bytes = opts.bytes ?? opts.store;
     this.basePath = opts.basePath;
     this.locate = opts.directory;
+    this.signal = opts.signal;
+  }
+
+  /** Run `work` alone in a cache folder, waiting no longer than {@link signal}. */
+  private locked<T>(directory: string, work: () => Promise<T>): Promise<T> {
+    return withCacheLock(directory, work, this.signal);
   }
 
   /**
@@ -380,7 +407,7 @@ export class ObjectOriginCache {
     const existing = await this.exists();
     if (existing) return existing;
     const folder = await this.locate();
-    return withCacheLock(`${folder}\0create`, async () => {
+    return this.locked(`${folder}\0create`, async () => {
       const made = await this.exists();
       if (made) return made;
       // A cache made again is a new folder, never the old one refilled: a
@@ -440,7 +467,7 @@ export class ObjectOriginCache {
     // When the compaction began: a pack this cache gathered from single
     // objects before then may hold what it removed.
     const began = Number(epoch.split(" ")[1]);
-    await withCacheLock(present, async () => {
+    await this.locked(present, async () => {
       await this.installMissing({ directory: present, installing: new Set() });
       const listed = new Set(await this.listedPacks());
       const marks = path.join(present, "work-packs");
@@ -539,7 +566,7 @@ export class ObjectOriginCache {
     const pending = await this.missingPacks(new Set());
     if (pending.length === 0) return;
     const directory = await this.ensure();
-    await withCacheLock(directory, () =>
+    await this.locked(directory, () =>
       this.installMissing({ directory, installing: new Set() }),
     );
   }
@@ -561,7 +588,7 @@ export class ObjectOriginCache {
     )
       return present;
     const directory = await this.ensure();
-    await withCacheLock(directory, async () => {
+    await this.locked(directory, async () => {
       await this.materializeLocked({
         directory,
         commit,
@@ -707,21 +734,40 @@ export class ObjectOriginCache {
     await this.endHistoryAt(directory, manifest.shallow ?? []);
     const store = this.bytes;
     const partKey = (part: number) => this.partKey(id, part);
+    const read = async (part: number) => {
+      const stored = await store.get(partKey(part));
+      if (!stored)
+        throw new Error(
+          `The project's origin store has lost part ${part + 1} of ${manifest.parts} of a pack`,
+        );
+      return stored.data;
+    };
+    // A few parts read ahead, in order: Git is never kept waiting on one
+    // read, and no more than these are held at once (ADR 0383).
     async function* parts(): AsyncGenerator<Uint8Array> {
-      for (let part = 0; part < manifest.parts; part++) {
-        const stored = await store.get(partKey(part));
-        if (!stored)
-          throw new Error(
-            `The project's origin store has lost part ${part + 1} of ${manifest.parts} of a pack`,
-          );
-        yield stored.data;
+      const ahead: Promise<Uint8Array>[] = [];
+      let next = 0;
+      try {
+        while (next < manifest.parts && ahead.length < PART_CONCURRENCY)
+          ahead.push(read(next++));
+        for (let reading = ahead.shift(); reading; reading = ahead.shift()) {
+          const data = await reading;
+          if (next < manifest.parts) ahead.push(read(next++));
+          yield data;
+        }
+      } finally {
+        // Stopped part way: what was read ahead is let go.
+        for (const reading of ahead) reading.catch(() => {});
       }
     }
     const printed: string[] = [];
     const decoder = new TextDecoder();
     await nativeGitStream({
       cwd: directory,
-      args: ["index-pack", "--stdin"],
+      // Indexed below this process's priority, on a few threads: a cache
+      // filling never starves requests or lease renewals (ADR 0383).
+      args: ["index-pack", `--threads=${INDEX_THREADS}`, "--stdin"],
+      background: true,
       input: parts(),
       onOutput: (chunk) => {
         printed.push(decoder.decode(chunk, { stream: true }));
@@ -756,7 +802,7 @@ export class ObjectOriginCache {
     if (keys.length === 0) return [];
     const directory = await this.ensure();
     const installed: string[] = [];
-    await withCacheLock(directory, async () => {
+    await this.locked(directory, async () => {
       const held = await this.installedPacks(directory);
       for (const key of keys) {
         const id = key.slice(prefix.length);
@@ -780,7 +826,7 @@ export class ObjectOriginCache {
     if (ids.length === 0) return;
     const directory = await this.exists();
     if (!directory) return;
-    await withCacheLock(directory, async () => {
+    await this.locked(directory, async () => {
       const marks = path.join(directory, "work-packs");
       for (const id of ids) {
         const name = (
@@ -1033,7 +1079,7 @@ export class ObjectOriginCache {
           ...(input.shallow?.length ? { shallow: [...input.shallow] } : {}),
         },
       });
-      await withCacheLock(directory, async () => {
+      await this.locked(directory, async () => {
         const installing = new Set([id]);
         for (const base of input.bases)
           await this.materializeLocked({ directory, commit: base, installing });
@@ -1087,7 +1133,7 @@ export class ObjectOriginCache {
         },
       });
       // Kept here as written: this cache need not fetch it back.
-      await withCacheLock(directory, async () => {
+      await this.locked(directory, async () => {
         await placePack({ directory, pack });
         await this.markInstalled({
           directory,

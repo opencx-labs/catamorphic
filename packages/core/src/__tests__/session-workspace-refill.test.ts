@@ -1,0 +1,175 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  FsBackend,
+  InMemoryObjectStore,
+  ObjectRemoteBackend,
+  type ObjectStore,
+  ProjectManager,
+} from "@catamorphic/git";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { basePin, SessionWorkspaces } from "../services/session-workspaces.js";
+
+/*
+ * A chat start on a replica that has just started, whose copy of a large
+ * origin is empty, never waits for it to fill (ADR 0383).
+ */
+
+const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
+const SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+const identity = { tenantId: TENANT, externalUserId: "alice" };
+
+const git = (cwd: string, args: readonly string[]) =>
+  execFileSync(
+    "git",
+    ["-c", "user.name=P", "-c", "user.email=p@example.test", ...args],
+    { cwd, encoding: "utf8" },
+  ).trim();
+
+let temp: string;
+beforeEach(async () => {
+  temp = await fs.mkdtemp(path.join(os.tmpdir(), "workspace-refill-"));
+});
+afterEach(async () => {
+  await fs.rm(temp, { recursive: true, force: true });
+});
+
+/** Fails when `promise` takes longer than `ms`: it waited for something. */
+function within<T>(ms: number, promise: Promise<T>, what: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`${what} waited`)), ms).unref(),
+    ),
+  ]);
+}
+
+/** A store none of whose pack parts can be read until `open()`. */
+function closedStore(inner: ObjectStore) {
+  let open: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const store: ObjectStore = {
+    get: async (key) => {
+      if (key.includes("/pack-parts/")) await gate;
+      return inner.get(key);
+    },
+    has: (key) => inner.has(key),
+    put: (key, data, opts) => inner.put(key, data, opts),
+    list: (prefix) => inner.list(prefix),
+    entries: (prefix) => inner.entries(prefix),
+    delete: (key, opts) => inner.delete(key, opts),
+    deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
+    deletePrefix: (prefix) => inner.deletePrefix(prefix),
+  };
+  return { store, open: () => open() };
+}
+
+/**
+ * A code host whose main is large enough to be a pack in the origin, a
+ * pull request on it, and an origin holding main.
+ */
+async function projectOnCodeHost(inner: ObjectStore) {
+  const work = path.join(temp, "host-work");
+  await fs.mkdir(work);
+  git(work, ["init", "--quiet", "--initial-branch=main"]);
+  for (let index = 0; index < 600; index++)
+    await fs.writeFile(
+      path.join(work, `file-${index}.ts`),
+      `export const value${index} = ${index};\n`,
+    );
+  git(work, ["add", "-A"]);
+  git(work, ["commit", "--quiet", "-m", "Main"]);
+  const main = git(work, ["rev-parse", "HEAD"]);
+  await fs.writeFile(path.join(work, "change.md"), "a pull request\n");
+  git(work, ["add", "-A"]);
+  git(work, ["commit", "--quiet", "-m", "The pull request"]);
+  const head = git(work, ["rev-parse", "HEAD"]);
+  git(work, ["branch", "pr", head]);
+  git(work, ["reset", "--quiet", "--hard", main]);
+  const url = path.join(temp, "host.git");
+  git(temp, ["clone", "--quiet", "--bare", work, url]);
+  const writer = new ObjectRemoteBackend({
+    store: inner,
+    cachePath: path.join(temp, "writer-cache"),
+  });
+  await writer.initRemote(TENANT, PROJECT);
+  await writer.withOrigin(TENANT, PROJECT, async (origin) => {
+    await origin.receive({
+      repoPath: work,
+      commit: main,
+      ref: "refs/heads/main",
+    });
+    await origin.updateRef({ ref: "refs/heads/main", sha: main });
+  });
+  return { url: `file://${url}`, main, head };
+}
+
+describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)", () => {
+  it("fetches its base while the copy cannot fill at all", async () => {
+    const inner = new InMemoryObjectStore();
+    const host = await projectOnCodeHost(inner);
+    const closed = closedStore(inner);
+    const backend = new ObjectRemoteBackend({
+      store: closed.store,
+      cachePath: path.join(temp, "cold-cache"),
+    });
+    const workspaces = new SessionWorkspaces({
+      projectManager: new ProjectManager(
+        new FsBackend(path.join(temp, "projects")),
+        backend,
+      ),
+      origin: async () => ({ url: host.url, branch: "main" }),
+      history: async () => "none",
+    });
+    try {
+      const base = await within(
+        15_000,
+        workspaces.fetch({
+          identity,
+          projectId: PROJECT,
+          sessionId: SESSION,
+          ref: "pr",
+          pin: basePin(SESSION),
+        }),
+        "The chat start",
+      );
+
+      expect(base.commit).toBe(host.head);
+    } finally {
+      closed.open();
+      await backend.warmed(TENANT, PROJECT);
+    }
+  }, 60_000);
+
+  it("stands on nothing when the start was stopped, never on the project's own main", async () => {
+    const inner = new InMemoryObjectStore();
+    const host = await projectOnCodeHost(inner);
+    const workspaces = new SessionWorkspaces({
+      projectManager: new ProjectManager(
+        new FsBackend(path.join(temp, "projects")),
+        new ObjectRemoteBackend({
+          store: inner,
+          cachePath: path.join(temp, "cache"),
+        }),
+      ),
+      origin: async () => ({ url: host.url, branch: "main" }),
+      history: async () => "none",
+    });
+    const stop = new AbortController();
+    stop.abort(new Error("the start was stopped"));
+
+    await expect(
+      workspaces.defaultBase({
+        identity,
+        projectId: PROJECT,
+        sessionId: SESSION,
+        signal: stop.signal,
+      }),
+    ).rejects.toThrow("the start was stopped");
+  }, 60_000);
+});

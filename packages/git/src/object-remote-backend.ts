@@ -41,6 +41,7 @@ import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
 import type {
   CommitInfo,
   DraftSupport,
+  OriginOptions,
   OriginRepo,
   RemoteBackend,
 } from "./types.js";
@@ -177,6 +178,12 @@ export class ObjectRemoteBackend implements RemoteBackend {
   private readonly keyPrefix: string;
   private draftCheck: Promise<DraftSupport> | undefined;
   private readonly cachePath: string;
+  /**
+   * Replica memory (a): the refills of this machine's caches that chat
+   * starts set going, by project, so each runs once and none is waited
+   * for (ADR 0383). Lost with the process, the next start begins another.
+   */
+  private readonly warming = new Map<string, Promise<void>>();
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
@@ -193,12 +200,17 @@ export class ObjectRemoteBackend implements RemoteBackend {
     return Promise.resolve(path.join(this.cachePath, tenantId, projectId));
   }
 
-  private cache(tenantId: string, projectId: string): ObjectOriginCache {
+  private cache(
+    tenantId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): ObjectOriginCache {
     return new ObjectOriginCache({
       store: this.store,
       bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
       directory: () => this.cacheDirectory(tenantId, projectId),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -264,8 +276,9 @@ export class ObjectRemoteBackend implements RemoteBackend {
     tenantId: string,
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
+    options?: OriginOptions,
   ): Promise<T> {
-    const origin = this.origin(tenantId, projectId);
+    const origin = this.origin(tenantId, projectId, options?.signal);
     try {
       return await fn(origin);
     } finally {
@@ -275,13 +288,54 @@ export class ObjectRemoteBackend implements RemoteBackend {
     }
   }
 
-  private origin(tenantId: string, projectId: string): ObjectOriginRepo {
+  private origin(
+    tenantId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): ObjectOriginRepo {
     return new ObjectOriginRepo({
       store: this.store,
       bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
-      cache: this.cache(tenantId, projectId),
+      cache: this.cache(tenantId, projectId, signal),
     });
+  }
+
+  /**
+   * Whether this machine's cache holds the project's `main`, so a mirror
+   * can borrow it with nothing to bring (ADR 0383). When it does not, or a
+   * refill is under way here, one refill starts in the background, at most
+   * one per project in this process, and the answer is no at once: a chat
+   * start never waits for a cache to fill.
+   */
+  async readyToLend(tenantId: string, projectId: string): Promise<boolean> {
+    const key = this.basePath(tenantId, projectId);
+    if (this.warming.has(key)) return false;
+    const origin = this.origin(tenantId, projectId);
+    const main = await origin.resolveRef("refs/heads/main");
+    if (!main) return true;
+    const cache = this.cache(tenantId, projectId);
+    if (await cache.has(main)) return true;
+    const warm = (async () => {
+      await cache.refreshPacks();
+      await cache.materialize(main);
+    })()
+      .catch((error: unknown) =>
+        console.warn(
+          `[catamorphic] Bringing the origin of project ${projectId} to this machine failed; the next chat start tries again`,
+          error,
+        ),
+      )
+      .finally(() => this.warming.delete(key));
+    this.warming.set(key, warm);
+    return false;
+  }
+
+  /** The refill {@link readyToLend} started for a project, if one runs. */
+  warmed(tenantId: string, projectId: string): Promise<void> {
+    return (
+      this.warming.get(this.basePath(tenantId, projectId)) ?? Promise.resolve()
+    );
   }
 
   /**

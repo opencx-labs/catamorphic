@@ -8998,6 +8998,7 @@ export class AgentSessionsService {
             ref: input.workspace.ref,
             pin: basePin(sessionId),
             bindings: connections,
+            ...(input.signal ? { signal: input.signal } : {}),
           })
         : input.startAt
           ? input.startAt.source === "origin"
@@ -9012,6 +9013,7 @@ export class AgentSessionsService {
                   ref: input.startAt.commit,
                   pin: basePin(sessionId),
                   bindings: connections,
+                  ...(input.signal ? { signal: input.signal } : {}),
                 })),
                 ref: input.startAt.ref,
               }
@@ -9021,6 +9023,7 @@ export class AgentSessionsService {
                 projectId,
                 sessionId,
                 bindings: connections,
+                ...(input.signal ? { signal: input.signal } : {}),
               }).then(({ base, notice }) => {
                 workspaceNote = notice;
                 return base;
@@ -9321,6 +9324,7 @@ export class AgentSessionsService {
     projectId: string;
     sessionId: string;
     bindings?: readonly ResolvedConnectionBinding[];
+    signal?: AbortSignal;
   }): Promise<{ base: SessionWorkspaceBase; notice?: string }> {
     if (this.workspaces) return this.workspaces.defaultBase(input);
     return {

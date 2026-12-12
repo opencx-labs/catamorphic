@@ -1,6 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
-import { devNull } from "node:os";
+import os, { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -257,6 +257,8 @@ const MANAGED_CONFIG: ReadonlyArray<readonly [string, string]> = [
 
 export interface NativeGitOptions {
   timeoutMs?: number;
+  /** Stops Git when it aborts: the command fails with the signal's reason. */
+  signal?: AbortSignal;
   /**
    * Whether the repository is one Work manages. Left out, the repository
    * says so itself (see {@link markManagedRepository}); a person's own
@@ -337,15 +339,103 @@ export async function nativeGit(
 ): Promise<string> {
   // A transfer, and a command over a whole working tree, need a different
   // budget from a local read.
+  const env = await nativeGitEnvironment({
+    cwd,
+    auth,
+    managed: options?.managed,
+    discover: options?.discover,
+  });
+  const timeoutMs = options?.timeoutMs ?? budgetFor(args);
+  if (options?.signal)
+    return stoppableGit({ cwd, args, env, timeoutMs, signal: options.signal });
   return (
     await execute("git", ["-C", cwd, ...args], {
-      env: await nativeGitEnvironment({ cwd, auth, ...options }),
-      timeout: options?.timeoutMs ?? budgetFor(args),
-      maxBuffer: 32 * 1024 * 1024,
+      env,
+      timeout: timeoutMs,
+      maxBuffer: OUTPUT_MAX_BYTES,
     }).catch((error: unknown) => {
       throw isMissingProgram(error) ? missingGit() : error;
     })
   ).stdout;
+}
+
+/** What one Git command may print before it is stopped. */
+const OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Run Git so that `signal` stops it, and everything it started: a fetch
+ * talks to the code host through a helper of its own (`git-remote-http`),
+ * which outlives Git stopped alone and keeps the connection open. So Git
+ * leads a process group of its own, and the group goes (ADR 0383). Fails
+ * as `execFile` does, or with the signal's reason.
+ */
+async function stoppableGit(input: {
+  cwd: string;
+  args: readonly string[];
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  signal: AbortSignal;
+}): Promise<string> {
+  const { signal } = input;
+  signal.throwIfAborted();
+  const group = process.platform !== "win32";
+  const child = spawn("git", ["-C", input.cwd, ...input.args], {
+    env: input.env,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: group,
+  });
+  let killed = false;
+  const stop = () => {
+    killed = true;
+    if (child.pid === undefined || child.exitCode !== null) return;
+    try {
+      if (group) process.kill(-child.pid, "SIGKILL");
+      else child.kill("SIGKILL");
+    } catch {
+      // Gone already.
+    }
+  };
+  const timer = setTimeout(stop, input.timeoutMs);
+  timer.unref?.();
+  signal.addEventListener("abort", stop, { once: true });
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  let printed = 0;
+  child.stdout.on("data", (chunk: Buffer) => {
+    printed += chunk.byteLength;
+    if (printed > OUTPUT_MAX_BYTES) stop();
+    else stdout.push(chunk);
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderr.length < 64) stderr.push(chunk);
+  });
+  try {
+    const [code, ended] = await new Promise<
+      [number | null, NodeJS.Signals | null]
+    >((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (exit, by) => resolve([exit, by]));
+    });
+    signal.throwIfAborted();
+    const output = Buffer.concat(stdout).toString("utf8");
+    if (code !== 0)
+      throw Object.assign(
+        new Error(`Command failed: git ${input.args.join(" ")}`),
+        {
+          code,
+          killed,
+          signal: ended,
+          stdout: output,
+          stderr: Buffer.concat(stderr).toString("utf8"),
+        },
+      );
+    return output;
+  } catch (error) {
+    throw isMissingProgram(error) ? missingGit() : error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
 }
 
 export async function nativeGitBytes(
@@ -385,6 +475,35 @@ function stopChild(child: ChildProcess): void {
 }
 
 /**
+ * Stop `child` when `signal` aborts; returns what forgets the signal. A
+ * signal already aborted stops it at once.
+ */
+function stopOnAbort(
+  child: ChildProcess,
+  signal: AbortSignal | undefined,
+): () => void {
+  if (!signal) return () => {};
+  const stop = () => stopChild(child);
+  if (signal.aborted) stop();
+  else signal.addEventListener("abort", stop, { once: true });
+  return () => signal.removeEventListener("abort", stop);
+}
+
+/**
+ * Run `child` below this process's priority, so work it can wait for (a
+ * cache filling from the store) never starves what cannot (requests, lease
+ * renewals). Where the system refuses, it runs as it is.
+ */
+function yieldPriority(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  try {
+    os.setPriority(child.pid, 10);
+  } catch {
+    // Not permitted here: it keeps this process's priority.
+  }
+}
+
+/**
  * Run Git with a stream on each side, so neither what it reads nor what it
  * writes is ever held whole in this process: a list of a history's objects,
  * or a pack. Resolves once Git exits cleanly; `onOutput` sees every chunk
@@ -400,7 +519,12 @@ export async function nativeGitStream(opts: {
   auth?: NativeGitAuth;
   timeoutMs?: number;
   managed?: boolean;
+  /** Stops Git when it aborts: the command fails with the signal's reason. */
+  signal?: AbortSignal;
+  /** Run below this process's priority: work nothing urgent waits for. */
+  background?: boolean;
 }): Promise<void> {
+  opts.signal?.throwIfAborted();
   const child = spawn("git", ["-C", opts.cwd, ...opts.args], {
     env: await nativeGitEnvironment({
       cwd: opts.cwd,
@@ -409,6 +533,8 @@ export async function nativeGitStream(opts: {
     }),
     stdio: ["pipe", "pipe", "pipe"],
   });
+  if (opts.background) yieldPriority(child);
+  const forget = stopOnAbort(child, opts.signal);
   const timer = setTimeout(
     () => stopChild(child),
     opts.timeoutMs ?? TRANSFER_TIMEOUT_MS,
@@ -447,6 +573,7 @@ export async function nativeGitStream(opts: {
       if (chunk instanceof Uint8Array) await opts.onOutput?.(chunk);
     await written;
     const code = await exited;
+    opts.signal?.throwIfAborted();
     if (code !== 0)
       throw Object.assign(
         new Error(
@@ -455,6 +582,7 @@ export async function nativeGitStream(opts: {
         { code, stderr: Buffer.concat(stderr).toString("utf8") },
       );
   } finally {
+    forget();
     clearTimeout(timer);
     stopChild(child);
     // Whatever stopped this early, neither side is left unobserved.
@@ -491,11 +619,15 @@ export async function* nativeGitLines(opts: {
   managed?: boolean;
   /** What ends a record; a line break when left out. */
   separator?: string;
+  /** Stops Git when it aborts: the walk fails with the signal's reason. */
+  signal?: AbortSignal;
 }): AsyncGenerator<string> {
+  opts.signal?.throwIfAborted();
   const child = spawn("git", ["-C", opts.cwd, ...opts.args], {
     env: await nativeGitEnvironment({ cwd: opts.cwd, managed: opts.managed }),
     stdio: ["pipe", "pipe", "pipe"],
   });
+  const forget = stopOnAbort(child, opts.signal);
   const timer = setTimeout(
     () => stopChild(child),
     opts.timeoutMs ?? TRANSFER_TIMEOUT_MS,
@@ -529,6 +661,7 @@ export async function* nativeGitLines(opts: {
     }
     if (rest) yield rest;
     const code = await exited;
+    opts.signal?.throwIfAborted();
     if (code !== 0)
       throw Object.assign(new Error("git failed"), {
         code,
@@ -536,6 +669,7 @@ export async function* nativeGitLines(opts: {
       });
     finished = true;
   } finally {
+    forget();
     clearTimeout(timer);
     if (!finished) stopChild(child);
   }

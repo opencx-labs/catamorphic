@@ -22,6 +22,7 @@ import {
 import { assertObjectId, isObjectId, isValidRefName } from "./ref-names.js";
 import type {
   CommitInfo,
+  OriginOptions,
   OriginRepo,
   ProjectPathResolver,
   RemoteBackend,
@@ -53,11 +54,18 @@ export class CheckoutRemoteBackend implements RemoteBackend {
     tenantId: string,
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
+    options?: OriginOptions,
   ): Promise<T> {
     const root = await this.roots(tenantId, projectId);
     return root
       ? fn(new CheckoutOrigin(root))
-      : this.shared.withOrigin(tenantId, projectId, fn);
+      : this.shared.withOrigin(tenantId, projectId, fn, options);
+  }
+
+  /** A person's own folder is on this disk; any other origin is asked. */
+  async readyToLend(tenantId: string, projectId: string): Promise<boolean> {
+    if (await this.roots(tenantId, projectId)) return true;
+    return (await this.shared.readyToLend?.(tenantId, projectId)) ?? true;
   }
 
   /**

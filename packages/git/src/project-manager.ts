@@ -10,6 +10,7 @@ import { FsOriginRepo } from "./fs-remote-backend.js";
 import { closeObjectReaders } from "./git-objects.js";
 import { push } from "./git-sync.js";
 import {
+  borrowedObjects,
   discoverLocalFolder,
   initManagedRepository,
   nativeGit,
@@ -768,18 +769,32 @@ export class ProjectManager {
   async lendToMirror(args: {
     tenantId: string;
     projectId: string;
+    /** The caller's: its waits for the mirror stop when it aborts. */
+    signal?: AbortSignal;
   }): Promise<void> {
     const mirrorPath = this.mirrorPath(args);
     const remote = this.remote;
+    const { signal } = args;
     // A person's own folder never lends its objects.
     if (!mirrorPath || !remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
     await emptyMirrorIf({
       mirrorPath,
       gone: () => borrowsFromMissing(mirrorPath),
+      ...(signal ? { signal } : {}),
     });
-    await prepareMirror(mirrorPath);
-    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+    await prepareMirror(mirrorPath, signal);
+    // An origin this machine does not hold yet is brought here in the
+    // background; until then the mirror fetches from the code host what it
+    // needs (ADR 0383).
+    if (
+      remote.readyToLend &&
+      !(await remote.readyToLend(args.tenantId, args.projectId))
+    )
+      return;
+    const lend = (work: (origin: OriginRepo) => Promise<void>) =>
+      remote.withOrigin(args.tenantId, args.projectId, work, { signal });
+    await lend(async (origin) => {
       const main = await origin.resolveRef("refs/heads/main");
       if (!main) return;
       await origin.send({ repoPath: mirrorPath, commit: main, borrow: true });
@@ -810,11 +825,21 @@ export class ProjectManager {
     from: string;
     commit: string;
     ref: string;
+    /** The caller's: its waits for the origin stop when it aborts. */
+    signal?: AbortSignal;
   }): Promise<void> {
     const remote = this.remote;
     if (!remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
-    await remote.withOrigin(args.tenantId, args.projectId, async (origin) => {
+    // A repository that borrows nothing holds everything its pin reaches:
+    // nothing of it is read through the origin, which need keep none of it
+    // (ADR 0383). A mirror borrows once the origin was lent to it.
+    if ((await borrowedObjects(args.from)).length === 0) return;
+    const keep = (work: (origin: OriginRepo) => Promise<void>) =>
+      remote.withOrigin(args.tenantId, args.projectId, work, {
+        ...(args.signal ? { signal: args.signal } : {}),
+      });
+    await keep(async (origin) => {
       if ((await origin.resolveRef(args.ref)) === args.commit) return;
       await origin.receive({
         repoPath: args.from,
