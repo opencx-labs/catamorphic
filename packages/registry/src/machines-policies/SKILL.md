@@ -39,6 +39,20 @@ machine starts again when its work waits for it. `onDemand` drops a
 machine quiet for `idleMinutes`, keeping the most recently quiet up to
 `keep`. Quiet is the machine's `quietSince` fact.
 
+`onePerChatKey` makes at most `max` machines (default 50), spares
+included. Stopped machines count toward it, so at the cap a new key's chat
+takes the place of the machine that has been stopped longest: that machine
+is dropped from the plan and Work destroys it, one for each waiting chat.
+Only a machine stopped for 10 minutes or more that holds no live workspace
+and that no waiting work wants gives up its place; a stopped workspace on it goes with it, as
+with `destroyStoppedAfterDays`, and its chat continues from the save made
+when it stopped. A running machine is never given up: with none stopped,
+further keys wait. Spares fill free room only and never take a stopped
+machine's place. Set `keep` to whether the key's pull request is still
+open, so a closed pull request's machine goes as soon as it holds nothing,
+and the places given up are those of open pull requests nobody is working
+on.
+
 Work that must run on one machine names it in `work.machine` (a sign-in made
 on that machine, a workspace kept stopped there). Every policy plans that
 machine running and makes no other for it; `takes` honors it.
@@ -85,7 +99,8 @@ it stands, and so does its reason in the listing.
 Size `spares` by how many new chats can start within one preparation time
 (the image build plus the fills, often 10 minutes), and count them in
 `max`: a spare is a running machine that does no work. A chat that arrives
-when no spare is left gets a machine of its own, cold, as without spares.
+when no spare is left gets a machine of its own, cold, as without spares,
+taking the longest stopped machine's place when the policy is at `max`.
 `stopWhenQuietMinutes` and `destroyStoppedAfterDays` leave a spare alone:
 it is idle by design. A preparation that fails leaves a cold spare that still takes the
 next chat, whose own preparation makes the caches it lacks (ADR 0372);

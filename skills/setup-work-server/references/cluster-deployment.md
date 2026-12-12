@@ -381,6 +381,15 @@ plan: compose(
 )
 ```
 
+Stopped machines count toward `onePerChatKey`'s `max`. At the cap, a chat
+for a key with no machine takes the place of the machine stopped longest
+(stopped 10 minutes or more, holding no live workspace, wanted by no
+waiting work): the plan drops
+it and Work destroys it, so stopped review machines never keep a new pull
+request waiting for their days to pass. A running machine is never given
+up. Give it `keep` (is the key's pull request still open?) so machines of
+closed pull requests go first.
+
 `replaceNeverEnrolled` replaces a machine that never connected once
 (`attempts`, default 1), whatever `minutes` is. When its replacement does not connect either, it is
 kept: a machine made the same way would fail the same way. Each machine's
@@ -437,7 +446,8 @@ const machines = {
 
 Size `spares` by how many new chats can start within one preparation (the
 image build plus the caches' fills). A spare is a running machine that does no
-work, and it counts toward `max`. A machine is prepared for an Environment
+work, and it counts toward `max`. Spares fill free room only: at the cap
+a new chat takes a stopped machine's place, never a spare. A machine is prepared for an Environment
 only while the caches it holds were not evicted; Work makes a sandbox of the
 image again every 8 hours, so the machine's own cleanup keeps it.
 

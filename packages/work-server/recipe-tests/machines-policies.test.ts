@@ -6,7 +6,7 @@ import {
   onePerPerson,
   replaceNeverEnrolled,
 } from "../../registry/src/machines-policies/machines-policies.js";
-import type { PersonFacts } from "../src/machines/contract.js";
+import type { MachineFacts, PersonFacts } from "../src/machines/contract.js";
 import { MemoryCloud, machinesHook, SimulatedWork } from "../src/testing.js";
 
 /*
@@ -352,5 +352,188 @@ describe("replaceNeverEnrolled stops when replacing does not help (ADR 0369)", (
     }
     expect(calls(sim, "create")).toHaveLength(3);
     expect(sim.machine("pr-pr-7")?.replacedUnconnected).toBe(2);
+  });
+});
+
+describe("onePerChatKey at its max gives a new chat the longest stopped machine's place", () => {
+  /** Review machines as a team ran them: stopped when quiet, kept 3 days. */
+  const capped = (max: number) =>
+    setup(
+      compose(
+        onePerChatKey({
+          prefix: "pr",
+          project: PROJECT,
+          max,
+          stopWhenQuietMinutes: 20,
+          destroyStoppedAfterDays: 3,
+        }),
+      ),
+    );
+  const review = (sim: SimulatedWork, key: string) =>
+    sim.addWork({ project: PROJECT, key, environment: "review" });
+
+  it("destroys the longest stopped machine for a new chat, one per chat, and never a running one", async () => {
+    const { sim, settle } = capped(3);
+    const first = review(sim, "pr-1");
+    const second = review(sim, "pr-2");
+    const third = review(sim, "pr-3");
+    await settle();
+    expect(sim.placedOn(first.id)).toBe("pr-pr-1");
+    expect(sim.placedOn(second.id)).toBe("pr-pr-2");
+    expect(sim.placedOn(third.id)).toBe("pr-pr-3");
+
+    // The first two go quiet an hour apart and stop with their workspaces
+    // kept; the third keeps working.
+    sim.quietWork(first.id);
+    sim.advance({ minutes: 21 });
+    await settle();
+    sim.advance({ minutes: 60 });
+    sim.quietWork(second.id);
+    sim.advance({ minutes: 21 });
+    await settle();
+    expect(sim.machine("pr-pr-1")).toMatchObject({
+      state: "stopped",
+      holding: { workspaces: 0, stopped: 1 },
+    });
+    expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
+    expect(sim.machine("pr-pr-3")).toMatchObject({
+      state: "serving",
+      holding: { workspaces: 1 },
+    });
+
+    // A new pull request at the cap: the machine stopped longest goes.
+    const fourth = review(sim, "pr-4");
+    await settle();
+    expect(sim.placedOn(fourth.id)).toBe("pr-pr-4");
+    expect(sim.machine("pr-pr-1")).toBeUndefined();
+    expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
+
+    // The other stopped only minutes ago: the next chat waits rather than
+    // take the place of a machine whose chat may be about to work again.
+    expect(
+      Date.parse(sim.now) - Date.parse(sim.machine("pr-pr-2")?.since ?? ""),
+    ).toBeLessThan(10 * 60_000);
+    const fifth = review(sim, "pr-5");
+    await settle();
+    expect(sim.placedOn(fifth.id)).toBeUndefined();
+    expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
+    // Ten minutes after it stopped, it gives up its place.
+    sim.advance({ minutes: 10 });
+    await settle();
+    expect(sim.placedOn(fifth.id)).toBe("pr-pr-5");
+    expect(sim.machine("pr-pr-2")).toBeUndefined();
+
+    // Nothing is stopped now: a further one waits, and no running machine
+    // or machine holding a workspace is given up for it.
+    const sixth = review(sim, "pr-6");
+    await settle();
+    expect(sim.placedOn(sixth.id)).toBeUndefined();
+    expect(
+      sim
+        .facts()
+        .map((machine) => [machine.name, machine.state])
+        .sort(),
+    ).toEqual([
+      ["pr-pr-3", "serving"],
+      ["pr-pr-4", "serving"],
+      ["pr-pr-5", "serving"],
+    ]);
+  });
+
+  it("keeps a stopped machine whose chat works again, and gives up the next longest stopped one", async () => {
+    const { sim, settle } = capped(2);
+    const first = review(sim, "pr-1");
+    const second = review(sim, "pr-2");
+    await settle();
+    sim.quietWork(first.id);
+    sim.advance({ minutes: 21 });
+    await settle();
+    sim.advance({ minutes: 60 });
+    sim.quietWork(second.id);
+    sim.advance({ minutes: 21 });
+    await settle();
+    expect(sim.machine("pr-pr-1")).toMatchObject({ state: "stopped" });
+    expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
+    sim.advance({ minutes: 10 });
+    await settle();
+
+    // The first chat works again as a new pull request arrives: its machine
+    // is wanted, so the other stopped one gives up its place.
+    sim.workAgain(first.id);
+    const third = review(sim, "pr-3");
+    await settle();
+    expect(sim.placedOn(first.id)).toBe("pr-pr-1");
+    expect(sim.machine("pr-pr-1")).toMatchObject({ state: "serving" });
+    expect(sim.placedOn(third.id)).toBe("pr-pr-3");
+    expect(sim.machine("pr-pr-2")).toBeUndefined();
+  });
+
+  it("never gives up a stopped machine that still holds a live workspace, or a spare", async () => {
+    const at = "2026-01-02T00:00:00.000Z";
+    const machine = (
+      name: string,
+      fields: Partial<MachineFacts>,
+    ): MachineFacts => ({
+      name,
+      ref: name,
+      managed: true,
+      state: "stopped",
+      since: "2026-01-01T00:00:00.000Z",
+      labels: {},
+      for: [{ project: PROJECT, key: name }],
+      spare: false,
+      project: PROJECT,
+      preparations: [],
+      trusted: false,
+      options: {},
+      reason: null,
+      holding: { workspaces: 0, stopped: 0, for: [] },
+      quietSince: null,
+      lastSeenAt: null,
+      capacity: null,
+      usage: null,
+      disk: null,
+      isolation: null,
+      signedIn: [],
+      replacedUnconnected: 0,
+      notice: null,
+      lastError: null,
+      ...fields,
+    });
+    const plan = compose(
+      onePerChatKey({ prefix: "pr", project: PROJECT, max: 2, spares: 1 }),
+    );
+    const machines = await plan({
+      now: at,
+      people: [],
+      machines: [
+        machine("pr-held", {
+          holding: { workspaces: 1, stopped: 0, for: [] },
+        }),
+        machine("pr-spare-1", {
+          state: "serving",
+          for: [{ project: PROJECT }],
+          spare: true,
+        }),
+      ],
+      work: ["pr-8", "pr-9"].map((key) => ({
+        id: key,
+        kind: "chat",
+        project: PROJECT,
+        user: null,
+        key,
+        environment: "review",
+        pool: {},
+        requirements: { resources: {}, capabilities: [] },
+        reason: "unavailable",
+        machine: null,
+        waitingSince: at,
+      })),
+    });
+    // The first chat lands on the spare; the second waits.
+    expect(machines.map((entry) => entry.name).sort()).toEqual([
+      "pr-held",
+      "pr-spare-1",
+    ]);
   });
 });
