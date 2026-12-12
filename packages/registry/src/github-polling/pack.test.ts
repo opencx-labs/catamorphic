@@ -854,14 +854,14 @@ it("carries at most 256 KiB in a busy repository's worst case, forgetting what d
       String(index + 1),
       index < 1000
         ? {
-            head: `h${index}`,
+            head: `h${index}`.padEnd(40, "0"),
             state: "open",
             draft: false,
             title,
             updatedAt: `T-${100_000 - index}`,
           }
         : {
-            head: `h${index}`,
+            head: `h${index}`.padEnd(40, "0"),
             state: "closed",
             draft: false,
             title,
@@ -884,7 +884,9 @@ it("carries at most 256 KiB in a busy repository's worst case, forgetting what d
     const entry = pull({
       number: index + 1,
       head: `n${index}`,
-      created: "T-200000",
+      // Older than polling, and forgotten: what fits keeps the open pull
+      // requests that changed most recently.
+      created: "T-200001",
       updated: `T+${10 + index}`,
     });
     return {
@@ -908,8 +910,107 @@ it("carries at most 256 KiB in a busy repository's worst case, forgetting what d
   );
   expect(result?.error).toBeUndefined();
   expect(result?.carried).toBeLessThanOrEqual(256 * 1024);
-  // Twenty pushes and a hundred comments, recorded.
+  // Twenty forgotten pull requests' heads, as ones the cursor does not
+  // know, and a hundred comments, recorded.
   expect(result?.recorded).toHaveLength(120);
+  const heads = (result?.recorded ?? []).filter(
+    (event) => event.kind === "github.pull_request",
+  );
+  expect(heads.map((event) => event.id)).toEqual(
+    Array.from(
+      { length: 20 },
+      (_, index) => `pull_request:${index + 1}:synchronize:n${index}`,
+    ),
+  );
+  for (const event of heads)
+    expect(event.payload.body).not.toHaveProperty("before");
   // What does not fit was forgotten, closed first.
   expect(result?.cursorBytes).toBeLessThan(200 * 1024);
+});
+
+it("carries at most 256 KiB while the baseline reads open pull requests beside a large cursor", async () => {
+  const title = "界".repeat(256);
+  const known = Object.fromEntries(
+    Array.from({ length: 2000 }, (_, index) => [
+      String(index + 1000),
+      {
+        head: `h${index}`.padEnd(40, "0"),
+        state: "open",
+        draft: false,
+        title,
+        updatedAt: `T-${100_000 - index}`,
+      },
+    ]),
+  );
+  const cursor = {
+    repository: "acme/web",
+    baselineAt: "T-200000",
+    pulls: {
+      since: "T-200000",
+      page: 1,
+      sweepTop: "T-200000",
+      openPage: 1,
+      known,
+    },
+    issueComments: { since: "T-200000" },
+    reviewComments: { since: "T-200000" },
+  };
+  const repo = { full_name: "acme/web", description: "r".repeat(6000) };
+  const open = Array.from({ length: 20 }, (_, index) => {
+    const entry = pull({
+      number: index + 1,
+      head: `o${index}`,
+      created: "T-300000",
+      updated: "T-250000",
+    });
+    return {
+      ...entry,
+      title,
+      body: "b".repeat(60_000),
+      head: { ...entry.head, repo },
+      base: { ...entry.base, repo },
+    };
+  });
+  const [result] = await polls(
+    [{ world: { pulls: open, issueComments: [], reviewComments: [] } }],
+    { cursor },
+  );
+  expect(result?.error).toBeUndefined();
+  expect(result?.carried).toBeLessThanOrEqual(256 * 1024);
+  expect(result?.recorded).toEqual([]);
+  expect(result?.requests.map((request) => request.query.page)).toEqual(["1"]);
+});
+
+it("records the close of a pull request the cursor does not know when it closed after polling began, once", async () => {
+  // #7 was open when polling began but is not known (forgotten, or missed);
+  // #8 closed before polling began and was only touched since.
+  const closed = pull({
+    number: 7,
+    head: "s1",
+    created: "T-7200",
+    updated: "T+10",
+    state: "closed",
+    closed: "T+10",
+    merged: "T+10",
+  });
+  const old = pull({
+    number: 8,
+    head: "t1",
+    created: "T-7200",
+    updated: "T+11",
+    state: "closed",
+    closed: "T-3600",
+  });
+  const world = { pulls: [closed, old], issueComments: [], reviewComments: [] };
+  const results = await polls([
+    { world: { pulls: [], issueComments: [], reviewComments: [] } },
+    { world },
+    { world },
+  ]);
+  expect(
+    results.map((result) => result.recorded.map((event) => event.id)),
+  ).toEqual([[], [expect.stringMatching(/^pull_request:7:closed:/)], []]);
+  expect(results[1]?.recorded[0]?.payload).toMatchObject({
+    body: { action: "closed", pull_request: { merged: true } },
+  });
 });

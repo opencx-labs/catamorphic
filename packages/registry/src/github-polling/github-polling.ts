@@ -41,10 +41,13 @@ const KEEP_CLOSED_DAYS = 30;
 /**
  * The most the cursor's remembered pull requests take, in bytes of JSON.
  * The cursor travels in each poll's carried state, which holds at most
- * 256 KiB; past this, closed pull requests are forgotten first, then the
- * open ones that changed least recently (see `withinBudget`).
+ * 256 KiB; past this, titles are shortened and then the fewest pull
+ * requests forgotten (see `withinBudget`).
  */
 const KNOWN_BYTES = 192 * 1024;
+
+/** How far the first poll reads back before its own clock: a minute. */
+const CLOCK_SKEW_MS = 60_000;
 
 interface GithubUser {
   login: string;
@@ -201,13 +204,68 @@ function delivery<Body extends object>(event: string, id: string, body: Body) {
 const bytesOf = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value)).length;
 
+/** Bytes of a title kept once the cursor is over its budget. */
+const SHORT_TITLE_BYTES = 80;
+
+/** A title cut to at most `bytes` of UTF-8, never inside a character. */
+function cutTitle({ title, bytes }: { title: string; bytes: number }): string {
+  const characters: string[] = [];
+  let used = 0;
+  for (const character of title) {
+    used += bytesOf(character) - 2;
+    if (used > bytes) break;
+    characters.push(character);
+  }
+  return characters.join("");
+}
+
+/** Each remembered pull request, changed by `shrink`. */
+const shrunk = (args: {
+  known: Record<string, PullSnapshot>;
+  shrink: (pull: PullSnapshot) => PullSnapshot;
+}): Record<string, PullSnapshot> =>
+  Object.fromEntries(
+    Object.entries(args.known).map(([number, pull]) => [
+      number,
+      args.shrink(pull),
+    ]),
+  );
+
 /**
- * The remembered pull requests, within `KNOWN_BYTES`. Past it, closed pull
- * requests are forgotten first, longest closed first, then open ones that
- * changed least recently. A forgotten one that reopens or changes is
- * recorded as a pull request the baseline missed: its current head as new.
+ * The remembered pull requests, within `KNOWN_BYTES`. Past it, they are
+ * shrunk before any is forgotten: closed ones lose their titles, then open
+ * ones' titles are cut to `SHORT_TITLE_BYTES`, so a comment's event may
+ * carry a shortened title. Only then are closed pull requests forgotten,
+ * longest closed first, then open ones that changed least recently. A
+ * forgotten one that changes is recorded as one the cursor does not know.
  */
 function withinBudget({
+  known,
+}: {
+  known: Record<string, PullSnapshot>;
+}): Record<string, PullSnapshot> {
+  if (bytesOf(known) <= KNOWN_BYTES) return known;
+  const untitled = shrunk({
+    known,
+    shrink: (pull) => (pull.state === "closed" ? { ...pull, title: "" } : pull),
+  });
+  if (bytesOf(untitled) <= KNOWN_BYTES) return untitled;
+  const short = shrunk({
+    known: untitled,
+    shrink: (pull) => ({
+      ...pull,
+      title: cutTitle({ title: pull.title, bytes: SHORT_TITLE_BYTES }),
+    }),
+  });
+  return forgotten({ known: short });
+}
+
+/**
+ * The remembered pull requests with the fewest forgotten to fit
+ * `KNOWN_BYTES`: closed ones first, longest closed first, then open ones
+ * that changed least recently.
+ */
+function forgotten({
   known,
 }: {
   known: Record<string, PullSnapshot>;
@@ -288,20 +346,21 @@ export function planPulls(args: {
   /** A page of open pull requests, while the baseline reads them. */
   open: OpenPull[];
 }): { events: GithubEvent[]; next: PollCursor } {
-  const newest = latest(
-    args.pulls.map((pull) => pull.updated_at),
-    args.cursor?.pulls.since ?? args.startedAt,
-  );
   if (!args.cursor) {
+    // A minute early, so a runner's clock ahead of GitHub's costs a change
+    // made just then a review of its own, never the change.
+    const since = new Date(
+      Date.parse(args.startedAt) - CLOCK_SKEW_MS,
+    ).toISOString();
     return {
       events: [],
       next: {
         repository: REPOSITORY,
         baselineAt: args.startedAt,
         pulls: {
-          since: newest,
+          since,
           page: 1,
-          sweepTop: newest,
+          sweepTop: since,
           openPage: nextOpenPage({ open: args.open, page: 1 }),
           known: learnOpen({
             known: Object.fromEntries(
@@ -312,7 +371,7 @@ export function planPulls(args: {
             ),
             open: args.open,
             baselineAt: args.startedAt,
-            since: newest,
+            since,
           }),
         },
         issueComments: { since: args.startedAt },
@@ -344,6 +403,10 @@ export function planPulls(args: {
       },
     };
   }
+  const newest = latest(
+    args.pulls.map((pull) => pull.updated_at),
+    cursor.pulls.since,
+  );
   const known = { ...cursor.pulls.known };
   const events: GithubEvent[] = [];
   const repository = { full_name: REPOSITORY };
@@ -380,8 +443,15 @@ export function planPulls(args: {
     };
     const isNew = pull.created_at >= cursor.baselineAt;
     if (pull.state === "closed") {
-      if (before?.state === "open" || (!before && isNew))
-        recordPull("closed", pull.closed_at ?? pull.updated_at);
+      // Closed while known open, or closed since polling began though the
+      // cursor does not know it (forgotten, or missed by the baseline), so
+      // its chat is closed. Once per close.
+      const closedAt = pull.closed_at ?? pull.updated_at;
+      if (
+        before?.state === "open" ||
+        (!before && (isNew || closedAt >= cursor.baselineAt))
+      )
+        recordPull("closed", closedAt);
     } else if (!before) {
       // Opened since polling began: a pull request opens once. An older one
       // the cursor does not know (it changed before the baseline read it,

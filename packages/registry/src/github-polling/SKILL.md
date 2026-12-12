@@ -23,7 +23,7 @@ never know the difference.
 | `github.pull_request` `synchronize` | A known open pull request's head changed (`before` and `after` set), or an older open pull request the cursor does not know changed in any way (no `before`: its current head is new) | `pull_request:<number>:synchronize:<head sha>` |
 | `github.pull_request` `ready_for_review` | A known draft is no longer a draft | `pull_request:<number>:ready_for_review:<head sha>` |
 | `github.pull_request` `reopened` | A known closed pull request is open again | `pull_request:<number>:reopened:<when it had closed>` |
-| `github.pull_request` `closed` | A known open pull request closed or merged (`merged` says which) | `pull_request:<number>:closed:<closed_at>` |
+| `github.pull_request` `closed` | A known open pull request closed or merged (`merged` says which), or one the cursor does not know that closed after polling began | `pull_request:<number>:closed:<closed_at>` |
 | `github.issue_comment` `created` | A person commented on a known pull request's conversation | `issue_comment:<comment id>` |
 | `github.pull_request_review_comment` `created` | A person commented on a known pull request's diff | `pull_request_review_comment:<comment id>` |
 
@@ -58,7 +58,9 @@ declares its folder in `documents` (`store/github-polling/`, write, ADR
 0335): turned on for the project, its runs reach that folder and nothing
 else of the store, so keep `CURSOR_PATH` under it. It holds:
 
-- `baselineAt`: when polling began. Nothing created before it becomes an
+- `baselineAt`: when polling began. The first sweep reads changes from a
+  minute before it, so a runner's clock ahead of GitHub's costs at most an
+  extra review, never a change. Nothing created before it becomes an
   `opened` event. **The baseline records nothing**: the first poll
   remembers the most recently updated pull requests (one page, open and
   closed) and the first page of open pull requests, and each poll after it
@@ -108,14 +110,20 @@ carried: each arrives as the `result` of the step that reads it, which
 records its events at once, so only the cursor and a page of open pull
 request snapshots travel between steps, however large the pull requests'
 bodies, repositories or comments are. The cursor's `pulls.known` is kept
-under `KNOWN_BYTES` (192 KiB): about 990 pull requests with 60-character
-titles, or about 215 with 256-character titles in a script of 3-byte
-characters. Past it, closed pull requests are forgotten first, longest
-closed first, then the open ones that changed least recently; a forgotten
-one is recorded as one the cursor does not know, above. The pack's test of
-a thousand open and a thousand closed pull requests with such titles, a
-full page of list items with 60,000-character bodies and full pages of
-long comments carries at most about 197 KB.
+under `KNOWN_BYTES` (192 KiB), which holds about 990 open pull requests
+with 60-character titles but only about 215 with 256-character titles in a
+script of 3-byte characters. Past it, the cursor shrinks before it forgets:
+closed pull requests lose their titles, then open ones' titles are cut to
+80 bytes (`SHORT_TITLE_BYTES`; a comment's event then carries the shortened
+title). That holds about 900 open pull requests in any script, or about
+1,100 closed ones. Only past that are closed pull requests forgotten,
+longest closed first, then the open ones that changed least recently. A
+forgotten one is recorded as one the cursor does not know (above) when it
+next changes, or as `closed` when it closes. The pack's tests of a
+thousand open and a thousand closed pull requests with 256-character
+titles, beside a full page of list items with 60,000-character bodies and
+full pages of long comments, carry at most about 197 KB live and 215 KB
+while the baseline reads a page.
 
 Everything compared comes from one source, GitHub's REST API through the
 connection's `get`, so text never differs between sources.
