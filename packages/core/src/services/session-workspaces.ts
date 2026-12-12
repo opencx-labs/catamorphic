@@ -333,6 +333,8 @@ export class SessionWorkspaces {
     tenantId: string;
     projectId: string;
     mirrorPath: string;
+    /** The start's: stops the waits for the pin's and the mirror's lock. */
+    signal?: AbortSignal;
   }): Promise<void> {
     const pins = await mirrorPins({
       mirrorPath: input.mirrorPath,
@@ -377,6 +379,7 @@ export class SessionWorkspaces {
           mirrorPath: input.mirrorPath,
           pin,
           expected: commit,
+          ...(input.signal ? { signal: input.signal } : {}),
         });
     }
   }
@@ -407,7 +410,13 @@ export class SessionWorkspaces {
     pin: string;
     /** The session's connection bindings, when it has any. */
     bindings?: readonly ResolvedConnectionBinding[];
+    /**
+     * The start's: its waits for the mirror and the origin end, and Git
+     * with them, when it aborts (ADR 0383).
+     */
+    signal?: AbortSignal;
   }): Promise<SessionWorkspaceBase> {
+    const { signal } = input;
     return withSpan(
       {
         tracer,
@@ -445,14 +454,18 @@ export class SessionWorkspaces {
             this.deps.projectManager.lendToMirror({
               tenantId: input.identity.tenantId,
               projectId: input.projectId,
+              ...(signal ? { signal } : {}),
             }),
           )
-          .catch((error: unknown) =>
+          .catch((error: unknown) => {
+            // A start that was stopped says so just below.
+            if (signal?.aborted) return;
             console.warn(
               `[catamorphic] The mirror of project ${input.projectId} could not borrow from its origin`,
               error,
-            ),
-          );
+            );
+          });
+        signal?.throwIfAborted();
         const mirrorPath = this.mirrorPath({
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
@@ -461,6 +474,7 @@ export class SessionWorkspaces {
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
           mirrorPath,
+          ...(signal ? { signal } : {}),
         });
         const { commit } = await pinInMirror({
           mirrorPath,
@@ -468,6 +482,7 @@ export class SessionWorkspaces {
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
           pin: input.pin,
+          ...(signal ? { signal } : {}),
           // One commit for a project that follows the repository (ADR
           // 0371); a repository Work created, and a person's own folder,
           // are given the branch whole.
@@ -489,6 +504,7 @@ export class SessionWorkspaces {
                 pin: input.pin,
                 commit,
               }),
+              ...(signal ? { signal } : {}),
             }),
         });
         return { ref: input.ref, commit };
@@ -507,6 +523,8 @@ export class SessionWorkspaces {
     projectId: string;
     sessionId: string;
     bindings?: readonly ResolvedConnectionBinding[];
+    /** The start's, as for {@link fetch}. */
+    signal?: AbortSignal;
   }): Promise<{ base: SessionWorkspaceBase; notice?: string }> {
     const own = async (): Promise<SessionWorkspaceBase> => ({
       ref: "main",
@@ -530,6 +548,8 @@ export class SessionWorkspaces {
         }),
       };
     } catch (error) {
+      // A start that was stopped stops: it stands on nothing.
+      if (input.signal?.aborted) throw input.signal.reason;
       const base = await own();
       const why = error instanceof Error ? error.message : String(error);
       return {

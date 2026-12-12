@@ -649,6 +649,9 @@ describe("compacting an object-store origin", () => {
       commit: next,
       ref: "refs/sessions/n",
     });
+    // The save brings the cache up to the store in the background (ADR
+    // 0383), never in its way.
+    await other.warmed(TENANT, PROJECT);
 
     expect(await holds(other, gone)).toBe(false);
   });
@@ -875,7 +878,8 @@ describe("what a replica's cache may answer after a compaction", () => {
     skew += 2 * DAY;
     await compact(backend);
 
-    // The replica's next save brings its cache up to the store.
+    // The replica's next save brings its cache up to the store, in the
+    // background (ADR 0383).
     const small = await repo.commit({
       files: { "small.md": "small\n" },
       message: "Small",
@@ -887,6 +891,7 @@ describe("what a replica's cache may answer after a compaction", () => {
       commit: small,
       ref: "refs/sessions/s",
     });
+    await other.backend.warmed(TENANT, PROJECT);
 
     expect(await fs.readFile(path.join(other.folder, "current"), "utf8")).toBe(
       generation,
@@ -1134,8 +1139,13 @@ describe("what a save in flight takes for stored (ADR 0376)", () => {
     // A review of the chat's first commit, one commit deep.
     const taken = await snapshotOf({ work: repo.work, commit: chat });
     const review = await taken.commit("review.md", "looks good\n");
+    // A replica whose copy of the origin is filled: one filling answers
+    // from the store alone, and stores the commit again (ADR 0383).
+    const reviewer = replica({ store });
+    expect(await reviewer.readyToLend(TENANT, PROJECT)).toBe(false);
+    await reviewer.warmed(TENANT, PROJECT);
     await save({
-      backend: replica({ store }),
+      backend: reviewer,
       work: taken.snapshot,
       commit: review,
       ref: "refs/sessions/review",
@@ -1144,6 +1154,49 @@ describe("what a save in flight takes for stored (ADR 0376)", () => {
     // Held as stored, with its parents: no mark says its history ends.
     expect(await origin(backend, (o) => o.isBoundary(chat))).toBe(false);
     await readsWhole(replica({ store }), review);
+  });
+});
+
+describe("a save on a cold copy of the origin (ADR 0383)", () => {
+  it("never cuts the history of a commit the origin holds whole, whatever a cold save marks", async () => {
+    const { store, backend, repo, main } = await project();
+    // On main: X, then S, then D, saved by a chat with its whole history:
+    // S is held whole, with no mark.
+    const x = await repo.commit({
+      files: { "x.md": "x\n" },
+      message: "X",
+      on: main,
+    });
+    const s = await repo.commit({ files: { "s.md": "s\n" }, message: "S" });
+    const d = await repo.commit({ files: { "d.md": "d\n" }, message: "D" });
+    await save({ backend, work: repo.work, commit: d, ref: "refs/sessions/d" });
+    expect(await origin(backend, (o) => o.isBoundary(s))).toBe(false);
+
+    // A replica just started keeps S, pinned from a copy one commit deep:
+    // its copy is cold, so nothing tells it S is held whole.
+    const pinned = await snapshotOf({ work: repo.work, commit: s });
+    const cold = replica({ store });
+    await origin(cold, async (o) => {
+      await o.receive({
+        repoPath: pinned.snapshot,
+        commit: s,
+        ref: "refs/work/pins/z/base",
+      });
+      await o.updateRef({ ref: "refs/work/pins/z/base", sha: s });
+    });
+    await cold.warmed(TENANT, PROJECT);
+    // It marked S as a snapshot.
+    expect(await origin(backend, (o) => o.isBoundary(s))).toBe(true);
+
+    // Compactions, a grace period apart and more.
+    skew += 2 * DAY;
+    await compact(backend);
+    skew += 2 * DAY;
+    await compact(backend);
+
+    expect(await origin(backend, (o) => o.isBoundary(s))).toBe(false);
+    await readsWhole(replica({ store }), d);
+    expect(await holds(replica({ store }), x)).toBe(true);
   });
 });
 

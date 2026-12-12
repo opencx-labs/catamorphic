@@ -130,6 +130,7 @@ export type {
   GitCredentials,
   InitProjectOptions,
   MergeResult,
+  OriginOptions,
   OriginRepo,
   ProjectPathResolver,
   ProjectRepo,

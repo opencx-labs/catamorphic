@@ -20,6 +20,7 @@ import {
 } from "./native-git.js";
 import { revisionThenPaths } from "./ref-names.js";
 import { makeScratch } from "./scratch.js";
+import { inTurn } from "./serial-locks.js";
 import type { GitCredentials } from "./types.js";
 
 /**
@@ -82,23 +83,21 @@ export function isCommitId(ref: string): boolean {
  */
 const mirrorLocks = new Map<string, Promise<unknown>>();
 
-/** One Git operation per mirror at a time, in this process. */
-async function withMirrorLock<T>(
+/**
+ * One Git operation per mirror at a time, in this process. A caller whose
+ * `signal` aborts stops waiting for its turn at once (ADR 0383).
+ */
+function withMirrorLock<T>(
   mirrorPath: string,
   work: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const previous = mirrorLocks.get(mirrorPath) ?? Promise.resolve();
-  const next = previous.then(work, work);
-  const settled = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  mirrorLocks.set(mirrorPath, settled);
-  try {
-    return await next;
-  } finally {
-    if (mirrorLocks.get(mirrorPath) === settled) mirrorLocks.delete(mirrorPath);
-  }
+  return inTurn({
+    locks: mirrorLocks,
+    key: mirrorPath,
+    work,
+    ...(signal ? { signal } : {}),
+  });
 }
 
 /**
@@ -112,24 +111,18 @@ const pinLocks = new Map<string, Promise<unknown>>();
  * One writer of `pin` of the mirror at a time, in this process. Taken
  * before the mirror's lock, never inside it.
  */
-async function withPinLock<T>(
+function withPinLock<T>(
   mirrorPath: string,
   pin: string,
   work: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const key = `${mirrorPath}\0${pin}`;
-  const previous = pinLocks.get(key) ?? Promise.resolve();
-  const next = previous.then(work, work);
-  const settled = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  pinLocks.set(key, settled);
-  try {
-    return await next;
-  } finally {
-    if (pinLocks.get(key) === settled) pinLocks.delete(key);
-  }
+  return inTurn({
+    locks: pinLocks,
+    key: `${mirrorPath}\0${pin}`,
+    work,
+    ...(signal ? { signal } : {}),
+  });
 }
 
 /**
@@ -139,8 +132,11 @@ async function withPinLock<T>(
 export async function emptyMirrorIf(input: {
   mirrorPath: string;
   gone: () => Promise<boolean>;
+  signal?: AbortSignal;
 }): Promise<void> {
-  await withMirrorLock(input.mirrorPath, async () => {
+  const locked = (work: () => Promise<void>) =>
+    withMirrorLock(input.mirrorPath, work, input.signal);
+  await locked(async () => {
     if (await input.gone())
       await fs.rm(input.mirrorPath, { recursive: true, force: true });
   });
@@ -150,8 +146,11 @@ export async function emptyMirrorIf(input: {
  * Make the mirror when it is missing. Callers that then write into it do so
  * under {@link withMirrorLock}.
  */
-export function prepareMirror(mirrorPath: string): Promise<void> {
-  return withMirrorLock(mirrorPath, () => ensureMirror(mirrorPath));
+export function prepareMirror(
+  mirrorPath: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return withMirrorLock(mirrorPath, () => ensureMirror(mirrorPath), signal);
 }
 
 /**
@@ -247,18 +246,28 @@ export async function pinInMirror(opts: {
    * pin (ADR 0376). Called before the pin is written.
    */
   keep: (commit: string) => Promise<void>;
+  /**
+   * The caller's: its waits for the pin and the mirror stop, and the
+   * fetch's Git with them, when it aborts (ADR 0383).
+   */
+  signal?: AbortSignal;
 }): Promise<{ commit: string }> {
   const ref = parseWorkspaceRef(opts.ref);
   assertPinRef(opts.pin);
-  return withPinLock(opts.mirrorPath, opts.pin, async () => {
-    const arrived = await withMirrorLock(opts.mirrorPath, async () => {
+  const { signal } = opts;
+  const pinning = <T>(work: () => Promise<T>) =>
+    withPinLock(opts.mirrorPath, opts.pin, work, signal);
+  const locked = <T>(work: () => Promise<T>) =>
+    withMirrorLock(opts.mirrorPath, work, signal);
+  return pinning(async () => {
+    const arrived = await locked(async () => {
       await ensureMirror(opts.mirrorPath);
       const previous = await refValue(opts.mirrorPath, opts.pin);
       const commit = await arrive({ ...opts, ref });
       return { previous, commit };
     });
     await opts.keep(arrived.commit);
-    await withMirrorLock(opts.mirrorPath, () =>
+    await locked(() =>
       nativeGit(opts.mirrorPath, [
         "update-ref",
         "--end-of-options",
@@ -297,8 +306,9 @@ async function arrive(opts: {
   ref: string;
   pin: string;
   history: BaseHistory;
+  signal?: AbortSignal;
 }): Promise<string> {
-  const { ref } = opts;
+  const { ref, signal } = opts;
   // A commit id is known only when one of the mirror's own refs holds
   // it. That the object can be read is not enough: the mirror borrows
   // the project's origin (ADR 0356), where other chats' checkpoints and
@@ -363,9 +373,9 @@ async function arrive(opts: {
           ref,
         ],
         auth,
-        { timeoutMs: TRANSFER_TIMEOUT_MS },
+        { timeoutMs: TRANSFER_TIMEOUT_MS, ...(signal ? { signal } : {}) },
       ).catch(async (error: unknown) => {
-        throw await refused(error);
+        throw signal?.aborted ? signal.reason : await refused(error);
       });
     } finally {
       await fs.rm(probe, { recursive: true, force: true });
@@ -396,34 +406,115 @@ async function arrive(opts: {
   // keeps it, no ref of the mirror names it. A fetch that ends history at
   // what it fetches rewrites the mirror's record of where its history
   // ends, and so takes its turn with every other writer of it.
-  await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), () =>
-    nativeGit(
-      opts.mirrorPath,
-      [
-        // Whether an update would be forced is never asked: no ref is
-        // updated, and the walk it takes is one Work never reads.
-        "-c",
-        "fetch.showForcedUpdates=false",
-        ...(main ? [] : ["-c", "fetch.negotiationAlgorithm=noop"]),
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        ...(opts.history === "none" ? ["--depth=1"] : []),
-        ...(main ? ["--negotiation-tip=refs/work/origin/main"] : []),
-        "--end-of-options",
-        opts.url,
-        ref,
-      ],
-      auth,
-      { timeoutMs: TRANSFER_TIMEOUT_MS },
-    ),
-  ).catch(async (error: unknown) => {
-    throw await refused(error);
+  await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), async () => {
+    // Only a fetch that can be stopped can leave a lock behind.
+    const locks = signal ? await lockSnapshot(opts.mirrorPath) : null;
+    let killed = false;
+    try {
+      await nativeGit(
+        opts.mirrorPath,
+        [
+          // Whether an update would be forced is never asked: no ref is
+          // updated, and the walk it takes is one Work never reads.
+          "-c",
+          "fetch.showForcedUpdates=false",
+          ...(main ? [] : ["-c", "fetch.negotiationAlgorithm=noop"]),
+          "fetch",
+          "--quiet",
+          "--no-tags",
+          ...(opts.history === "none" ? ["--depth=1"] : []),
+          ...(main ? ["--negotiation-tip=refs/work/origin/main"] : []),
+          "--end-of-options",
+          opts.url,
+          ref,
+        ],
+        auth,
+        {
+          timeoutMs: TRANSFER_TIMEOUT_MS,
+          ...(signal
+            ? {
+                signal,
+                onKilled: () => {
+                  killed = true;
+                },
+              }
+            : {}),
+        },
+      );
+    } catch (error) {
+      // A Git that had to be killed left the lock files it took: this
+      // fetch's, still in its turn and under the mirror's lock, where
+      // nothing else writes (ADR 0383).
+      if (killed) await locks?.removeNew();
+      throw error;
+    }
+  }).catch(async (error: unknown) => {
+    throw signal?.aborted ? signal.reason : await refused(error);
   });
   const fetched = await refValue(opts.mirrorPath, "FETCH_HEAD");
   if (!fetched)
     throw new Error(`The project's remote sent no commit for '${ref}'`);
   return fetched;
+}
+
+/**
+ * The lock files Git has in `mirrorPath` now, its history's and its refs'.
+ * `removeNew` removes those that appeared since, and no others, and says
+ * which: what a Git that had to be killed left (ADR 0383).
+ */
+export async function lockSnapshot(
+  mirrorPath: string,
+): Promise<{ removeNew: () => Promise<string[]> }> {
+  const before = await lockFiles(mirrorPath);
+  return {
+    removeNew: async () => {
+      const removed: string[] = [];
+      for (const file of await lockFiles(mirrorPath))
+        if (!before.has(file)) {
+          await fs.rm(file, { force: true });
+          removed.push(file);
+        }
+      return removed;
+    },
+  };
+}
+
+/** The lock files Git has in `mirrorPath` now. */
+async function lockFiles(mirrorPath: string): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const name of ["shallow.lock", "packed-refs.lock", "HEAD.lock"]) {
+    const file = path.join(mirrorPath, name);
+    if (
+      await fs.access(file).then(
+        () => true,
+        () => false,
+      )
+    )
+      found.add(file);
+  }
+  const walk = async (folder: string): Promise<void> => {
+    for (const entry of await fs
+      .readdir(folder, { withFileTypes: true })
+      .catch(() => [])) {
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) await walk(file);
+      else if (entry.name.endsWith(".lock")) found.add(file);
+    }
+  };
+  await walk(path.join(mirrorPath, "refs"));
+  return found;
+}
+
+/**
+ * Run `work`, which writes into the mirror, with no other Git operation of
+ * this process there: lending writes its borrowing and a ref (ADR 0383).
+ */
+export function inMirror<T>(
+  mirrorPath: string,
+  work: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return withMirrorLock(mirrorPath, work, signal);
 }
 
 /**
@@ -488,6 +579,8 @@ export async function unpinMirrorRef(opts: {
   mirrorPath: string;
   pin: string;
   expected?: string;
+  /** Stops the waits for the pin's and the mirror's lock (ADR 0383). */
+  signal?: AbortSignal;
 }): Promise<void> {
   assertPinRef(opts.pin);
   if (opts.expected !== undefined && !COMMIT.test(opts.expected))
@@ -497,16 +590,23 @@ export async function unpinMirrorRef(opts: {
     () => false,
   );
   if (!exists) return;
-  await withPinLock(opts.mirrorPath, opts.pin, () =>
-    withMirrorLock(opts.mirrorPath, () =>
-      nativeGit(opts.mirrorPath, [
-        "update-ref",
-        "-d",
-        "--end-of-options",
-        opts.pin,
-        ...(opts.expected ? [opts.expected] : []),
-      ]).catch(() => ""),
-    ),
+  await withPinLock(
+    opts.mirrorPath,
+    opts.pin,
+    () =>
+      withMirrorLock(
+        opts.mirrorPath,
+        () =>
+          nativeGit(opts.mirrorPath, [
+            "update-ref",
+            "-d",
+            "--end-of-options",
+            opts.pin,
+            ...(opts.expected ? [opts.expected] : []),
+          ]).catch(() => ""),
+        opts.signal,
+      ),
+    opts.signal,
   );
 }
 
