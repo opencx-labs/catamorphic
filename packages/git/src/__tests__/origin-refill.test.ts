@@ -130,13 +130,15 @@ async function codeHost() {
 async function originOf(input: {
   host: { work: string; main: string };
   inner: ObjectStore;
+  project?: string;
 }) {
+  const project = input.project ?? PROJECT;
   const writer = new ObjectRemoteBackend({
     store: input.inner,
     cachePath: path.join(temp, "writer-cache"),
   });
-  await writer.initRemote(TENANT, PROJECT);
-  await writer.withOrigin(TENANT, PROJECT, async (origin) => {
+  await writer.initRemote(TENANT, project);
+  await writer.withOrigin(TENANT, project, async (origin) => {
     await origin.receive({
       repoPath: input.host.work,
       commit: input.host.main,
@@ -145,8 +147,45 @@ async function originOf(input: {
     await origin.updateRef({ ref: "refs/heads/main", sha: input.host.main });
   });
   expect(
-    await input.inner.list(`${TENANT}/${PROJECT}/packs/`),
+    await input.inner.list(`${TENANT}/${project}/packs/`),
   ).not.toHaveLength(0);
+}
+
+/** Cut a project's pack into `parts` small parts, as a large one is cut. */
+async function cutPack(input: {
+  inner: ObjectStore;
+  project: string;
+  parts: number;
+}) {
+  const base = `${TENANT}/${input.project}`;
+  const [manifestKey] = await input.inner.list(`${base}/packs/`);
+  if (!manifestKey) throw new Error("No pack");
+  const id = manifestKey.slice(`${base}/packs/`.length, -".json".length);
+  const manifest: unknown = JSON.parse(
+    new TextDecoder().decode((await input.inner.get(manifestKey))?.data),
+  );
+  if (!manifest || typeof manifest !== "object" || !("parts" in manifest))
+    throw new Error("No description");
+  const chunks: Uint8Array[] = [];
+  for (let part = 0; part < Number(manifest.parts); part++) {
+    const key = `${base}/pack-parts/${id}/${String(part).padStart(6, "0")}`;
+    const stored = await input.inner.get(key);
+    if (stored) chunks.push(stored.data);
+    await input.inner.delete(key);
+  }
+  const whole = Buffer.concat(chunks);
+  const size = Math.ceil(whole.byteLength / input.parts);
+  for (let part = 0; part < input.parts; part++)
+    await input.inner.put(
+      `${base}/pack-parts/${id}/${String(part).padStart(6, "0")}`,
+      whole.subarray(part * size, (part + 1) * size),
+    );
+  await input.inner.put(
+    manifestKey,
+    new TextEncoder().encode(
+      JSON.stringify({ ...manifest, parts: input.parts }),
+    ),
+  );
 }
 
 /** A replica just deployed: nothing of the origin on its disk. */
@@ -477,6 +516,135 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     expect(gated.most()).toBeLessThanOrEqual(4);
   }, 60_000);
 
+  it("reads no more than two packs, and four parts, at once, however many projects fill", async () => {
+    const host = await codeHost();
+    const inner = new InMemoryObjectStore();
+    const projects = [
+      "b1c2d3e4-f5a6-7890-abcd-ef1234567801",
+      "b1c2d3e4-f5a6-7890-abcd-ef1234567802",
+      "b1c2d3e4-f5a6-7890-abcd-ef1234567803",
+    ];
+    for (const project of projects) {
+      await originOf({ host, inner, project });
+      await cutPack({ inner, project, parts: 12 });
+    }
+    // Every part read waits a little, and is counted, by pack.
+    let reading = 0;
+    let most = 0;
+    const packs = new Map<string, number>();
+    let mostPacks = 0;
+    const store: ObjectStore = {
+      ...inner,
+      get: async (key) => {
+        if (!key.includes("/pack-parts/")) return inner.get(key);
+        const pack = key.split("/pack-parts/")[1]?.split("/")[0] ?? "";
+        reading++;
+        most = Math.max(most, reading);
+        packs.set(pack, (packs.get(pack) ?? 0) + 1);
+        mostPacks = Math.max(mostPacks, packs.size);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return await inner.get(key);
+        } finally {
+          reading--;
+          const left = (packs.get(pack) ?? 1) - 1;
+          if (left === 0) packs.delete(pack);
+          else packs.set(pack, left);
+        }
+      },
+      has: (key) => inner.has(key),
+      put: (key, data, opts) => inner.put(key, data, opts),
+      list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
+      delete: (key, opts) => inner.delete(key, opts),
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
+      deletePrefix: (prefix) => inner.deletePrefix(prefix),
+    };
+    const { backend } = coldReplica(store);
+
+    for (const project of projects)
+      expect(await backend.readyToLend(TENANT, project)).toBe(false);
+    for (const project of projects) await backend.warmed(TENANT, project);
+
+    for (const project of projects)
+      expect(await backend.readyToLend(TENANT, project)).toBe(true);
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(4);
+    expect(mostPacks).toBe(2);
+  }, 60_000);
+
+  it("stops a keep's upload when its start stops, and stores none of it", async () => {
+    const host = await codeHost();
+    const inner = new InMemoryObjectStore();
+    await originOf({ host, inner });
+    // A pull request of many files: kept as a pack, stored from the mirror.
+    const work = path.join(temp, "large-work");
+    git(temp, ["clone", "--quiet", host.work, work]);
+    for (let index = 0; index < 700; index++)
+      await fs.writeFile(
+        path.join(work, `large-${index}.ts`),
+        `export const large${index} = ${index};\n`,
+      );
+    git(work, ["add", "-A"]);
+    git(work, ["commit", "--quiet", "-m", "A large pull request"]);
+    const large = git(work, ["rev-parse", "HEAD"]);
+    git(work, ["branch", "large", large]);
+    const url = path.join(temp, "large.git");
+    git(temp, ["clone", "--quiet", "--bare", work, url]);
+    // The start is stopped while the keep marks where the history ends.
+    const stop = new AbortController();
+    let marked: () => void = () => {};
+    const marking = new Promise<void>((resolve) => {
+      marked = resolve;
+    });
+    const store: ObjectStore = {
+      ...inner,
+      get: (key) => inner.get(key),
+      has: (key) => inner.has(key),
+      put: async (key, data, opts) => {
+        if (key.includes("/shallow/")) {
+          stop.abort(new Error("the start was stopped"));
+          marked();
+        }
+        return inner.put(key, data, opts);
+      },
+      list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
+      delete: (key, opts) => inner.delete(key, opts),
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
+      deletePrefix: (prefix) => inner.deletePrefix(prefix),
+    };
+    const { backend, manager, mirror } = coldReplica(store);
+    const { commit } = await fetchIntoMirror({
+      mirrorPath: mirror,
+      url: `file://${url}`,
+      ref: "large",
+      pin: "refs/work/base/s1",
+      history: "none",
+    });
+    const packsBefore = await inner.list(`${TENANT}/${PROJECT}/packs/`);
+
+    await expect(
+      within(
+        10_000,
+        manager.keepInOrigin({
+          ...args,
+          from: mirror,
+          commit,
+          ref: "refs/work/pins/s1/base",
+          signal: stop.signal,
+        }),
+        "The keep",
+      ),
+    ).rejects.toThrow("the start was stopped");
+    await marking;
+
+    expect(await inner.list(`${TENANT}/${PROJECT}/packs/`)).toEqual(
+      packsBefore,
+    );
+    await backend.warmed(TENANT, PROJECT);
+  }, 60_000);
+
   it("stops waiting for the copy when its caller stops, and the refill runs on", async () => {
     const host = await codeHost();
     const gated = gatedStore();
@@ -638,6 +806,10 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
       });
       fetching.catch(() => {});
       await within(10_000, stalling.reached, "The host");
+      // Another writer's lock, taken before: never this fetch's to remove.
+      const theirs = path.join(mirror, "refs", "work", "theirs.lock");
+      await fs.mkdir(path.dirname(theirs), { recursive: true });
+      await fs.writeFile(theirs, "");
       for (let tries = 0; !(await held()) && tries < 200; tries++)
         await new Promise((resolve) => setTimeout(resolve, 25));
       expect(await held()).toBe(true);
@@ -652,6 +824,13 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
         spawnSync("pgrep", ["-f", stalling.url], { encoding: "utf8" }).stdout,
       ).toBe("");
       expect(await held()).toBe(false);
+      expect(
+        await fs.access(theirs).then(
+          () => true,
+          () => false,
+        ),
+      ).toBe(true);
+      await fs.rm(theirs);
       const next = await within(
         10_000,
         fetchIntoMirror({

@@ -27,7 +27,11 @@ import {
   objectsDirectory,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
-import { newObjects, ObjectOriginCache } from "./object-origin-cache.js";
+import {
+  newObjects,
+  ObjectOriginCache,
+  parseManifest,
+} from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
 import {
   compactObjectOrigin,
@@ -299,6 +303,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
       basePath: this.basePath(tenantId, projectId),
       cache: this.cache(tenantId, projectId, signal),
       ready: () => this.readyToLend(tenantId, projectId),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -436,6 +441,8 @@ export class ObjectOriginRepo implements OriginRepo {
   /** The records of what this origin's saves took for stored (ADR 0376). */
   private readonly holdings: string[] = [];
   private readonly ready: (() => Promise<boolean>) | undefined;
+  /** The caller's: what it stores stops when it aborts (ADR 0383). */
+  private readonly signal: AbortSignal | undefined;
 
   constructor(opts: {
     store: ObjectStore;
@@ -449,6 +456,7 @@ export class ObjectOriginRepo implements OriginRepo {
      * a save brings the cache up to the store itself first.
      */
     ready?: () => Promise<boolean>;
+    signal?: AbortSignal;
   }) {
     this.store = opts.store;
     this.bytes = opts.bytes ?? opts.store;
@@ -456,6 +464,7 @@ export class ObjectOriginRepo implements OriginRepo {
     this.gitdir = `objectstore://${opts.basePath}`;
     this.cache = opts.cache;
     this.ready = opts.ready;
+    this.signal = opts.signal;
   }
 
   private refKey(ref: string): string {
@@ -830,40 +839,80 @@ export class ObjectOriginRepo implements OriginRepo {
    * the cache holds reaches. Anything else is no, and stored again.
    */
   private async rootReaches(commit: string, cold: boolean): Promise<boolean> {
-    const held = cold
-      ? async (sha: string) =>
-          (await this.cache.has(sha)) ||
-          (await this.bytes.has(this.objectKey(sha)))
-      : async (sha: string) =>
-          (await this.readObject(sha).catch(absentObject))?.type === "commit";
+    if (cold) return this.rootReachesCold(commit);
+    const held = async (sha: string) =>
+      (await this.readObject(sha).catch(absentObject))?.type === "commit";
     if (!(await held(commit))) return false;
     if (await this.wasMain(commit)) return true;
+    const tips = await this.rootTips();
+    if (tips.has(commit)) return true;
+    const gathered: string[] = [];
+    for (const tip of tips) {
+      if (!(await held(tip))) continue;
+      await this.cache.materialize(tip);
+      gathered.push(tip);
+    }
+    if (gathered.length === 0) return false;
+    return reachedFrom({
+      directory: await this.cache.materialize(commit),
+      commit,
+      tips: gathered,
+    });
+  }
+
+  /**
+   * {@link rootReaches} on a copy that is empty, filling or behind the
+   * store, which is never filled for it (ADR 0383). A commit marked as a
+   * snapshot is stored again with its mark, which changes nothing. One
+   * `main` stood on, or that a ref names, is reached: a compaction keeps
+   * every ref's and record's commit whole, or stops. Otherwise, one that a
+   * tip this copy holds reaches. Anything else is stored again, with a
+   * mark where its history ends in the repository it comes from. A mark on
+   * a commit the origin holds whole cuts nothing: no copy that holds its
+   * parents applies it, and a compaction removes it.
+   */
+  private async rootReachesCold(commit: string): Promise<boolean> {
+    if (await this.isBoundary(commit)) return false;
+    if (await this.wasMain(commit)) return true;
+    // A ref's own commit only where the store is seen to hold it: here, one
+    // at a time, or as what a listed pack was built for. A ref that names a
+    // commit the store lost is never taken for stored (ADR 0376).
+    const here =
+      (await this.cache.has(commit)) ||
+      (await this.bytes.has(this.objectKey(commit)));
+    const tips = await this.rootTips();
+    if (tips.has(commit) && (here || (await this.packTip(commit)))) return true;
+    if (!(await this.cache.has(commit))) return false;
+    const gathered: string[] = [];
+    for (const tip of tips) if (await this.cache.has(tip)) gathered.push(tip);
+    if (gathered.length === 0) return false;
+    return reachedFrom({
+      directory: await this.cache.directory(),
+      commit,
+      tips: gathered,
+    });
+  }
+
+  /** Whether a listed pack was built for `commit`, which it then holds. */
+  private async packTip(commit: string): Promise<boolean> {
+    const prefix = `${this.basePath}/packs/`;
+    for (const key of await this.store.list(prefix)) {
+      if (!key.endsWith(".json")) continue;
+      const entry = await this.store.get(key);
+      if (entry && parseManifest(entry.data).tip === commit) return true;
+    }
+    return false;
+  }
+
+  /** The commits every compaction keeps whole: refs, `main`, its records. */
+  private async rootTips(): Promise<Set<string>> {
     const tips = new Set<string>();
     const main = await this.resolveRef("refs/heads/main");
     if (main) tips.add(main);
     for (const sha of await this.mainHistories()) tips.add(sha);
     for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
       for (const { sha } of await this.listRefs(prefix)) tips.add(sha);
-    if (tips.has(commit)) return true;
-    const gathered: string[] = [];
-    for (const tip of tips) {
-      if (cold) {
-        if (await this.cache.has(tip)) gathered.push(tip);
-        continue;
-      }
-      if (!(await held(tip))) continue;
-      await this.cache.materialize(tip);
-      gathered.push(tip);
-    }
-    if (gathered.length === 0) return false;
-    if (cold && !(await this.cache.has(commit))) return false;
-    return reachedFrom({
-      directory: cold
-        ? await this.cache.directory()
-        : await this.cache.materialize(commit),
-      commit,
-      tips: gathered,
-    });
+    return tips;
   }
 
   /**
@@ -1124,6 +1173,7 @@ export class ObjectOriginRepo implements OriginRepo {
       contents: true,
     });
     const store = async (oid: string) => {
+      this.signal?.throwIfAborted();
       const object = await contents.ask(oid);
       if (!object)
         throw new Error(`Object ${oid} is missing from the copy being saved`);

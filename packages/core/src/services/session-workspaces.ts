@@ -435,12 +435,14 @@ export class SessionWorkspaces {
               ...(signal ? { signal } : {}),
             }),
           )
-          .catch((error: unknown) =>
+          .catch((error: unknown) => {
+            // A start that was stopped says so where it stops: at the fetch.
+            if (signal?.aborted) return;
             console.warn(
               `[catamorphic] The mirror of project ${input.projectId} could not borrow from its origin`,
               error,
-            ),
-          );
+            );
+          });
         const mirrorPath = this.mirrorPath({
           tenantId: input.identity.tenantId,
           projectId: input.projectId,

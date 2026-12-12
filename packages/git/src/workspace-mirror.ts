@@ -309,28 +309,47 @@ export async function fetchIntoMirror(opts: {
       // A fetch that ends history at what it fetches rewrites the
       // mirror's record of where its history ends, and so takes its turn
       // with every other writer of it.
-      await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), () =>
-        nativeGit(
-          opts.mirrorPath,
-          [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            ...(opts.history === "none" ? ["--depth=1"] : []),
-            "--end-of-options",
-            opts.url,
-            `+${ref}:${opts.pin}`,
-          ],
-          auth,
-          { timeoutMs: TRANSFER_TIMEOUT_MS, ...(signal ? { signal } : {}) },
-        ),
-      ).catch(async (error: unknown) => {
-        if (!signal?.aborted) throw refused(error);
-        // Git stopped part way may have left its lock files: still under
-        // the mirror's lock, nothing else here writes them (ADR 0383).
-        await removeStaleLocks(opts.mirrorPath);
-        throw signal.reason;
+      await withBoundaryFile(
+        path.join(opts.mirrorPath, "shallow"),
+        async () => {
+          const before = await lockFiles(opts.mirrorPath);
+          let killed = false;
+          try {
+            await nativeGit(
+              opts.mirrorPath,
+              [
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                ...(opts.history === "none" ? ["--depth=1"] : []),
+                "--end-of-options",
+                opts.url,
+                `+${ref}:${opts.pin}`,
+              ],
+              auth,
+              {
+                timeoutMs: TRANSFER_TIMEOUT_MS,
+                ...(signal
+                  ? {
+                      signal,
+                      onKilled: () => {
+                        killed = true;
+                      },
+                    }
+                  : {}),
+              },
+            );
+          } catch (error) {
+            // A Git that had to be killed left the lock files it took: this
+            // fetch's, still in its turn and under the mirror's lock, where
+            // nothing else writes (ADR 0383).
+            if (killed) await removeLocks(opts.mirrorPath, before);
+            throw error;
+          }
+        },
+      ).catch((error: unknown) => {
+        throw signal?.aborted ? signal.reason : refused(error);
       });
     }
     const commit = (
@@ -344,24 +363,51 @@ export async function fetchIntoMirror(opts: {
   });
 }
 
-/**
- * Remove the lock files a Git stopped part way left in `mirrorPath`: the
- * history boundary's, and refs'. Only under the mirror's lock, with no Git
- * at work there.
- */
-async function removeStaleLocks(mirrorPath: string): Promise<void> {
-  for (const file of ["shallow.lock", "packed-refs.lock", "HEAD.lock"])
-    await fs.rm(path.join(mirrorPath, file), { force: true });
+/** The lock files Git has in `mirrorPath` now: its history's, its refs'. */
+async function lockFiles(mirrorPath: string): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const name of ["shallow.lock", "packed-refs.lock", "HEAD.lock"]) {
+    const file = path.join(mirrorPath, name);
+    if (
+      await fs.access(file).then(
+        () => true,
+        () => false,
+      )
+    )
+      found.add(file);
+  }
   const walk = async (folder: string): Promise<void> => {
     for (const entry of await fs
       .readdir(folder, { withFileTypes: true })
       .catch(() => [])) {
       const file = path.join(folder, entry.name);
       if (entry.isDirectory()) await walk(file);
-      else if (entry.name.endsWith(".lock")) await fs.rm(file, { force: true });
+      else if (entry.name.endsWith(".lock")) found.add(file);
     }
   };
   await walk(path.join(mirrorPath, "refs"));
+  return found;
+}
+
+/** Remove the lock files in `mirrorPath` that were not there `before`. */
+async function removeLocks(
+  mirrorPath: string,
+  before: ReadonlySet<string>,
+): Promise<void> {
+  for (const file of await lockFiles(mirrorPath))
+    if (!before.has(file)) await fs.rm(file, { force: true });
+}
+
+/**
+ * Run `work`, which writes into the mirror, with no other Git operation of
+ * this process there: lending writes its borrowing and a ref (ADR 0383).
+ */
+export function inMirror<T>(
+  mirrorPath: string,
+  work: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return withMirrorLock(mirrorPath, work, signal);
 }
 
 /** Drop a pin (a closed session's base). Missing is a no-op. */

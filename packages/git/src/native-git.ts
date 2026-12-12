@@ -260,6 +260,11 @@ export interface NativeGitOptions {
   /** Stops Git when it aborts: the command fails with the signal's reason. */
   signal?: AbortSignal;
   /**
+   * Told when Git stopped by {@link signal} had to be killed, not having
+   * ended when asked: what it was writing, lock files included, is left.
+   */
+  onKilled?: () => void;
+  /**
    * Whether the repository is one Work manages. Left out, the repository
    * says so itself (see {@link markManagedRepository}); a person's own
    * folder keeps the person's configuration.
@@ -347,7 +352,14 @@ export async function nativeGit(
   });
   const timeoutMs = options?.timeoutMs ?? budgetFor(args);
   if (options?.signal)
-    return stoppableGit({ cwd, args, env, timeoutMs, signal: options.signal });
+    return stoppableGit({
+      cwd,
+      args,
+      env,
+      timeoutMs,
+      signal: options.signal,
+      ...(options.onKilled ? { onKilled: options.onKilled } : {}),
+    });
   return (
     await execute("git", ["-C", cwd, ...args], {
       env,
@@ -384,6 +396,7 @@ async function stoppableGit(input: {
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   signal: AbortSignal;
+  onKilled?: () => void;
 }): Promise<string> {
   const { signal } = input;
   signal.throwIfAborted();
@@ -413,7 +426,7 @@ async function stoppableGit(input: {
     killed = true;
     if (!send("SIGTERM")) return;
     setTimeout(() => {
-      if (send(0)) send("SIGKILL");
+      if (send(0) && send("SIGKILL")) input.onKilled?.();
     }, STOP_GRACE_MS).unref?.();
   };
   const timer = setTimeout(stop, input.timeoutMs);

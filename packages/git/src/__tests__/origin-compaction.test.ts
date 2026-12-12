@@ -1152,6 +1152,49 @@ describe("what a save in flight takes for stored (ADR 0376)", () => {
   });
 });
 
+describe("a save on a cold copy of the origin (ADR 0383)", () => {
+  it("never cuts the history of a commit the origin holds whole, whatever a cold save marks", async () => {
+    const { store, backend, repo, main } = await project();
+    // On main: X, then S, then D, saved by a chat with its whole history:
+    // S is held whole, with no mark.
+    const x = await repo.commit({
+      files: { "x.md": "x\n" },
+      message: "X",
+      on: main,
+    });
+    const s = await repo.commit({ files: { "s.md": "s\n" }, message: "S" });
+    const d = await repo.commit({ files: { "d.md": "d\n" }, message: "D" });
+    await save({ backend, work: repo.work, commit: d, ref: "refs/sessions/d" });
+    expect(await origin(backend, (o) => o.isBoundary(s))).toBe(false);
+
+    // A replica just started keeps S, pinned from a copy one commit deep:
+    // its copy is cold, so nothing tells it S is held whole.
+    const pinned = await snapshotOf({ work: repo.work, commit: s });
+    const cold = replica({ store });
+    await origin(cold, async (o) => {
+      await o.receive({
+        repoPath: pinned.snapshot,
+        commit: s,
+        ref: "refs/work/pins/z/base",
+      });
+      await o.updateRef({ ref: "refs/work/pins/z/base", sha: s });
+    });
+    await cold.warmed(TENANT, PROJECT);
+    // It marked S as a snapshot.
+    expect(await origin(backend, (o) => o.isBoundary(s))).toBe(true);
+
+    // Compactions, a grace period apart and more.
+    skew += 2 * DAY;
+    await compact(backend);
+    skew += 2 * DAY;
+    await compact(backend);
+
+    expect(await origin(backend, (o) => o.isBoundary(s))).toBe(false);
+    await readsWhole(replica({ store }), d);
+    expect(await holds(replica({ store }), x)).toBe(true);
+  });
+});
+
 describe("what a compaction deletes", () => {
   it("removes an unreached single object only on the next run, if nobody wrote it since", async () => {
     const { store, backend, repo, main } = await project();

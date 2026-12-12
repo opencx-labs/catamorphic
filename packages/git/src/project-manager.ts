@@ -49,6 +49,7 @@ import {
   type BaseMoveOutcome,
   borrowFromMirror,
   emptyMirrorIf,
+  inMirror,
   prepareMirror,
 } from "./workspace-mirror.js";
 
@@ -804,8 +805,15 @@ export class ProjectManager {
       !(await remote.readyToLend(args.tenantId, args.projectId))
     )
       return;
+    // Its writes into the mirror (where it borrows from, a ref) take the
+    // mirror's turn, as a fetch's do.
     const lend = (work: (origin: OriginRepo) => Promise<void>) =>
-      remote.withOrigin(args.tenantId, args.projectId, work, { signal });
+      inMirror(
+        mirrorPath,
+        () =>
+          remote.withOrigin(args.tenantId, args.projectId, work, { signal }),
+        signal,
+      );
     await lend(async (origin) => {
       const main = await origin.resolveRef("refs/heads/main");
       if (!main) return;

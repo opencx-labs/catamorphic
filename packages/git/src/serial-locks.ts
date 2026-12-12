@@ -51,3 +51,41 @@ export async function inTurn<T>(input: {
     );
   });
 }
+
+/**
+ * At most `size` holders at once in this process, the rest waiting in
+ * order (ADR 0383): what a server may spend on work nothing urgent waits
+ * for, however many projects want it.
+ */
+export class Slots {
+  private free: number;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(size: number) {
+    this.free = size;
+  }
+
+  /** Wait for a slot; the answer gives it back, once. */
+  async take(): Promise<() => void> {
+    if (this.free > 0) this.free--;
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    let given = false;
+    return () => {
+      if (given) return;
+      given = true;
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.free++;
+    };
+  }
+
+  /** Run `work` in a slot. */
+  async run<T>(work: () => Promise<T>): Promise<T> {
+    const give = await this.take();
+    try {
+      return await work();
+    } finally {
+      give();
+    }
+  }
+}
