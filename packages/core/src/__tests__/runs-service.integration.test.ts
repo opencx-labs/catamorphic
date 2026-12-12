@@ -61,6 +61,10 @@ let canceledBatchItemsStarted: Promise<void> | undefined;
 let canceledBatchItemsGate: Promise<void> = Promise.resolve();
 let markCanceledBatchItemsStarted: (() => void) | undefined;
 let canceledBatchItemCount = 0;
+let lateMemberGate: Promise<void> = Promise.resolve();
+let releaseLateMember: (() => void) | undefined;
+let lateMemberStarted: Promise<void> = Promise.resolve();
+let markLateMemberStarted: (() => void) | undefined;
 
 describeIf("unified RunsService integration", () => {
   beforeAll(async () => {
@@ -143,6 +147,12 @@ describeIf("unified RunsService integration", () => {
     });
     canceledBatchItemsGate = new Promise<void>((resolve) => {
       releaseCanceledBatchItems = resolve;
+    });
+    lateMemberGate = new Promise<void>((resolve) => {
+      releaseLateMember = resolve;
+    });
+    lateMemberStarted = new Promise<void>((resolve) => {
+      markLateMemberStarted = resolve;
     });
     providerOne.invocationCount = 0;
     providerTwo.invocationCount = 0;
@@ -1985,6 +1995,106 @@ describeIf("unified RunsService integration", () => {
     ]);
   }, 20_000);
 
+  it("runs a physical step with the member admitted as its window closed", async () => {
+    // Item late-1 opens a physical invocation. Item late-2 joins it, and its
+    // admission is held open (after it inserted its member, before it
+    // commits) while the invocation's window closes and the step job runs.
+    // The step must wait for that admission and invoke both members; read
+    // without waiting, it ran late-1 alone and late-2 stayed waiting forever.
+    core.runs.startWorker({
+      name: "late-member-items",
+      kinds: ["batch_source", "batch_item", "batch_sink"],
+      concurrency: 2,
+      pollIntervalMs: 5,
+      leaseSeconds: 5,
+    });
+    const run = await core.runs.triggerProduction({
+      identity,
+      projectId,
+      workflowName: "lateMemberBatchWorkflow",
+      input: { late: true },
+    });
+    await waitForJob({ runId: run.id, kind: "batch_step" });
+    await lateMemberStarted;
+
+    let releaseAdmission: () => void = () => {};
+    const admissionHeld = new Promise<void>((resolve) => {
+      releaseAdmission = resolve;
+    });
+    let reportLockHolder: (pid: number) => void = () => {};
+    const lockHolder = new Promise<number>((resolve) => {
+      reportLockHolder = resolve;
+    });
+    // Holding late-2's item row stops its admission at its last write, while
+    // it holds the invocation's row lock and its member is not yet visible.
+    // NO KEY UPDATE lets the admission's foreign-key checks through.
+    const holding = db.transaction().execute(async (trx) => {
+      await trx
+        .selectFrom("batch_items")
+        .where("run_id", "=", run.id)
+        .where("item_key", "=", "late-2")
+        .select("id")
+        .forNoKeyUpdate()
+        .executeTakeFirstOrThrow();
+      const { rows } = await sql<{
+        pid: number;
+      }>`SELECT pg_backend_pid() AS pid`.execute(trx);
+      reportLockHolder(rows[0]?.pid ?? 0);
+      await admissionHeld;
+    });
+    try {
+      const holder = await lockHolder;
+      releaseLateMember?.();
+      const admission = await waitForBlockedBackend({
+        blockedBy: holder,
+        query: 'update "batch_items"',
+      });
+
+      // The window closes and the step job runs while late-2 is in flight.
+      await db
+        .updateTable("execution_jobs")
+        .set({ available_at: new Date() })
+        .where("workflow_run_id", "=", run.id)
+        .where("kind", "=", "batch_step")
+        .execute();
+      core.runs.startWorker({
+        name: "late-member-step",
+        kinds: ["batch_step"],
+        pollIntervalMs: 5,
+        leaseSeconds: 5,
+      });
+      await waitForBlockedBackend({
+        blockedBy: admission,
+        query: "batch_step_invocations",
+      });
+    } finally {
+      releaseAdmission();
+      await holding;
+    }
+
+    await waitForStatus({ runId: run.id, status: "completed", timeout: 5_000 });
+    await core.runs.stopWorkers();
+    const members = await db
+      .selectFrom("batch_step_members")
+      .where("run_id", "=", run.id)
+      .select(["member_key", "invocation_id", "status"])
+      .orderBy("member_key")
+      .execute();
+    expect(members).toEqual([
+      {
+        member_key: "late-1",
+        invocation_id: expect.any(String),
+        status: "succeeded",
+      },
+      {
+        member_key: "late-2",
+        invocation_id: members[0]?.invocation_id,
+        status: "succeeded",
+      },
+    ]);
+    expect(physicalBatches).toEqual([["late-1", "late-2"]]);
+  }, 20_000);
+
   it("timestamps a physical invocation after its final failed attempt", async () => {
     const setup = core.runs.startWorker({
       name: "physical-failure-setup",
@@ -2425,6 +2535,27 @@ async function waitForJob(args: {
   throw new Error(`Timed out waiting for ${args.kind} job`);
 }
 
+/** Waits for a backend running `query` to wait on a lock `blockedBy` holds. */
+async function waitForBlockedBackend(args: {
+  blockedBy: number;
+  query: string;
+}): Promise<number> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const { rows } = await sql<{ pid: number }>`
+      SELECT pid FROM pg_stat_activity
+      WHERE ${args.blockedBy}::integer = ANY (pg_blocking_pids(pid))
+        AND query ILIKE ${`%${args.query}%`}
+    `.execute(db);
+    const blocked = rows[0]?.pid;
+    if (blocked !== undefined) return blocked;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(
+    `Timed out waiting for a ${args.query} query blocked by ${args.blockedBy}`,
+  );
+}
+
 async function waitForJobStatus(args: {
   jobId: string;
   status: string;
@@ -2729,7 +2860,8 @@ async function invokeRuntime(
     }
     const count =
       workflowName === "batchWorkflow" ||
-      workflowName === "occurrenceBatchWorkflow"
+      workflowName === "occurrenceBatchWorkflow" ||
+      workflowName === "lateMemberBatchWorkflow"
         ? 2
         : workflowName === "cancelBatchWorkflow"
           ? 3
@@ -2739,7 +2871,9 @@ async function invokeRuntime(
         ? "occurrence"
         : workflowName === "physicalFailureWorkflow"
           ? "failure"
-          : "item";
+          : workflowName === "lateMemberBatchWorkflow"
+            ? "late"
+            : "item";
     return receipt(
       invocation,
       completed({
@@ -2762,6 +2896,29 @@ async function invokeRuntime(
       }
       if (invocation.target.exportName === "nullBatchWorkflow") {
         return receipt(invocation, completed(null));
+      }
+      if (invocation.target.exportName === "lateMemberBatchWorkflow") {
+        const input = record(invocation.input);
+        const replay = record(input.replay);
+        if (Object.hasOwn(replay, "node_4:0")) {
+          return receipt(invocation, completed(replay["node_4:0"]));
+        }
+        if (input.key === "late-2") {
+          markLateMemberStarted?.();
+          await lateMemberGate;
+        }
+        return receipt(invocation, {
+          status: "suspended",
+          suspension: {
+            nodeId: "node_4",
+            occurrence: 0,
+            name: "Classify",
+            functionName: "classifyItems",
+            input: input.item,
+            policy: { maxItems: 3, maxWaitMs: 60_000 },
+          },
+          steps: [],
+        });
       }
       if (
         invocation.target.exportName === "occurrenceBatchWorkflow" ||
@@ -2823,6 +2980,15 @@ async function invokeRuntime(
     const keys = items.map((item) => String(record(item).key));
     if (keys.every((key) => key.startsWith("failure-"))) {
       return receipt(invocation, failed("physical invocation failed"));
+    }
+    if (keys.every((key) => key.startsWith("late-"))) {
+      physicalBatches.push(keys);
+      return receipt(
+        invocation,
+        completed(
+          keys.map((key) => ({ key, status: "succeeded", result: key })),
+        ),
+      );
     }
     if (keys.every((key) => key.startsWith("occurrence-"))) {
       return receipt(
@@ -3257,6 +3423,13 @@ export const occurrenceBatchWorkflow = defineWorkflow(({ defineBatch }) => ({
       await classifyItems(item);
       return classifyItems(item);
     },
+  })],
+}));
+
+export const lateMemberBatchWorkflow = defineWorkflow(({ defineBatch }) => ({
+  steps: [defineBatch({
+    source: ({ input }: { input: { late: boolean } }) => ({ source, config: input }),
+    process: async ({ item }: { key: string; item: { index: number } }) => classifyItems(item),
   })],
 }));
 
