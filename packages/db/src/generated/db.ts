@@ -885,6 +885,8 @@ export interface ProjectEvents {
   received_at: Generated<Timestamp>;
   sequence: Generated<Int8>;
   source: string;
+  wait_end_reason: string | null;
+  wait_ended_at: Timestamp | null;
   waited: Generated<boolean>;
 }
 

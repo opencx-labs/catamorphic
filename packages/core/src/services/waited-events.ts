@@ -1,6 +1,6 @@
 import type { DB } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
-import type { Kysely, Transaction } from "kysely";
+import { type Kysely, sql, type Transaction } from "kysely";
 import { projectPrincipalIdentity } from "../identity.js";
 import { assertAgentSessionAccess } from "./agent-session-access.js";
 import { AccessDeniedError } from "./artifact-scope.js";
@@ -216,7 +216,7 @@ export class WaitedEventsService {
    * run it started ended, or `deadlineAt` passes, or `signal` aborts.
    * `deadlineAt` is asked on every look, so an emitter that did work of its
    * own meanwhile (`onPoll`) can give that time back. Runs still going at
-   * the end are the emitter's to cancel, with {@link cancel}.
+   * the end are ended with the wait, by its emitter's {@link end}.
    *
    * It looks again when this process says something it reads may have
    * changed (a delivery made, a job of a run processed, a run asking the
@@ -286,14 +286,24 @@ export class WaitedEventsService {
   }
 
   /**
-   * Cancel every run the event started that has not ended: nobody waits
-   * for them any more.
+   * End the wait for `event` (ADR 0381): nobody waits for its runs any
+   * more, so none outlives it. From the moment it is recorded the
+   * dispatcher starts no run for the event, and each run it started that
+   * has not ended is cancelled: here, and by the dispatcher for one whose
+   * cancel fails here or that a delivery started late, until it ends. The
+   * first reason given stands. Ending it again changes nothing more.
    */
-  async cancel(input: {
+  async end(input: {
     tenantId: string;
     event: Pick<PendingProjectEvent, "id" | "projectId">;
     reason: string;
   }): Promise<void> {
+    await this.deps.db
+      .updateTable("project_events")
+      .set({ wait_ended_at: sql<Date>`now()`, wait_end_reason: input.reason })
+      .where("id", "=", input.event.id)
+      .where("wait_ended_at", "is", null)
+      .execute();
     const runs = await this.deps.db
       .selectFrom("workflow_runs")
       .select("id")
@@ -301,6 +311,7 @@ export class WaitedEventsService {
       .where("event_id", "=", input.event.id)
       .where("status", "not in", [...ENDED])
       .execute();
+    const left: string[] = [];
     for (const run of runs) {
       await this.deps
         .cancelRun({
@@ -308,13 +319,16 @@ export class WaitedEventsService {
           runId: run.id,
           reason: input.reason,
         })
-        .catch((error: unknown) =>
+        .catch((error: unknown) => {
+          left.push(run.id);
           console.warn(
-            `[catamorphic] Could not cancel run ${run.id} of an event nobody waits for any more`,
+            `[catamorphic] Could not cancel run ${run.id} of an event nobody waits for any more; the dispatcher tries again`,
             error,
-          ),
-        );
+          );
+        });
     }
+    // The dispatcher cancels what was left at its next look, now.
+    if (left.length > 0) this.deps.wakeups?.notify("events");
   }
 
   /**

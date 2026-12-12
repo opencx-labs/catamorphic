@@ -60,7 +60,12 @@ describe("temporary watchers", () => {
   /** What core's dispatchEvents does: expire watchers, then deliver. */
   const dispatchPending = async () => {
     await watchers.expireDue();
-    return new ProjectEventDispatcher(db, triggers, enablements).dispatch();
+    return new ProjectEventDispatcher({
+      db,
+      triggers,
+      enablements,
+      cancelRun: async () => {},
+    }).dispatch();
   };
   const bindingKinds = new Map([
     ["watchIssue", "issue.changed"],

@@ -23,6 +23,7 @@ import { AccessDeniedError } from "../services/artifact-scope.js";
 import { projectChatIdentity } from "../services/chat-delivery.js";
 import { MemoryCredentialVault } from "../services/credential-vault.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
+import { SetupEndedError } from "../services/session-exec.js";
 import type { TriggerKindRuntime } from "../services/trigger-kinds.js";
 import {
   recordWorkspaceGone,
@@ -751,6 +752,78 @@ describeIf("workflows run commands in a chat's workspace (ADR 0324)", () => {
     await expect(
       call({ caller: root, runId: stamped, args: setupArgs("current") }),
     ).resolves.toMatchObject({ exitCode: 0, stdout: "in-setup\n" });
+    await core.runs.stopWorkers();
+  }, 120_000);
+
+  it("tells a run of a setup that ended so, before asking for any permission (ADR 0381)", async () => {
+    const sessionId = (
+      await sessions().create(
+        projectChatIdentity({ tenantId, projectId }),
+        projectId,
+      )
+    ).id;
+    await runExec({
+      sessionId,
+      in: "session",
+      idempotencyKey: "start",
+      command: "true",
+    });
+    // The setup event that started the run, recorded as Work records one.
+    const ended = crypto.randomUUID();
+    await db
+      .insertInto("project_events")
+      .values({
+        id: ended,
+        project_id: projectId,
+        source: "session",
+        kind: WORKSPACE_SETUP_EVENT,
+        external_id: ended,
+        occurred_at: new Date(),
+        payload: { sessionId },
+        waited: true,
+      })
+      .execute();
+    const runId = (
+      await core.runs.triggerProduction({
+        identity: root,
+        projectId,
+        workflowName: "execInChat",
+        input: { exec: {} },
+      })
+    ).id;
+    await stamp(runId, ended);
+    // A setup's run holds no sessions:write: its setup was its way in.
+    const automation: Identity = {
+      tenantId,
+      externalUserId: "catamorphic:project",
+      scope: [],
+      projectPermissions: [],
+    };
+    // Its setup is over: the chat sets up with nothing, or with another.
+    for (const [index, now] of [
+      null,
+      setupRun({ event: crypto.randomUUID(), deadlineMs: 600_000 }),
+    ].entries()) {
+      await db
+        .updateTable("agent_sessions")
+        .set({ setup_run: now })
+        .where("id", "=", sessionId)
+        .execute();
+      await expect(
+        call({
+          caller: automation,
+          runId,
+          args: {
+            sessionId,
+            in: "setup",
+            idempotencyKey: `late-${index}`,
+            command: "true",
+          },
+        }),
+      ).rejects.toBeInstanceOf(SetupEndedError);
+    }
+    // The project's setup events are the later tests' to count.
+    await db.deleteFrom("project_events").where("id", "=", ended).execute();
     await core.runs.stopWorkers();
   }, 120_000);
 
@@ -1603,6 +1676,187 @@ describeIf("workflows run commands in a chat's workspace (ADR 0324)", () => {
           generation: 2,
         }),
       ]);
+    } finally {
+      await dispatcher.stop();
+      await core.runs.stopWorkers();
+    }
+  }, 180_000);
+
+  /** `prepareChat` enabled for the project: it listens for setup events. */
+  async function listeningForSetup(): Promise<string> {
+    const live = await db
+      .selectFrom("workflow_enablements")
+      .select("id")
+      .where("project_id", "=", projectId)
+      .where("workflow_name", "=", "prepareChat")
+      .where("status", "=", "active")
+      .executeTakeFirst();
+    if (live) return live.id;
+    const preview = await core.workflowEnablements.preview({
+      identity: root,
+      projectId,
+      workflowName: "prepareChat",
+      owner: { type: "project" },
+    });
+    return (
+      await core.workflowEnablements.create({
+        identity: root,
+        projectId,
+        workflowName: "prepareChat",
+        owner: { type: "project" },
+        consentDigest: preview.consentDigest,
+      })
+    ).id;
+  }
+
+  /** The setup events recorded for a chat. */
+  const setupEventsOf = (sessionId: string) =>
+    db
+      .selectFrom("project_events")
+      .select(["id", "wait_ended_at", "wait_end_reason"])
+      .where("project_id", "=", projectId)
+      .where("kind", "=", WORKSPACE_SETUP_EVENT)
+      .where(sql<boolean>`payload->>'sessionId' = ${sessionId}`)
+      .orderBy("sequence")
+      .execute();
+
+  it("starts no run for a setup that gave up on its delivery, when the delivery comes late (ADR 0381)", async () => {
+    await listeningForSetup();
+    // The setup event's deliveries fail, as when the deployment cannot be
+    // read for a while. The tries the setup waits for come at once; the
+    // dispatcher's later ones keep their backoff.
+    const failing = { on: true };
+    const dispatchAtCommit = core.triggers.dispatchAtCommit.bind(core.triggers);
+    const failed = vi
+      .spyOn(core.triggers, "dispatchAtCommit")
+      .mockImplementation(async (args) => {
+        if (failing.on && args.kind === WORKSPACE_SETUP_EVENT)
+          throw new Error("the deployment could not be read");
+        return dispatchAtCommit(args);
+      });
+    const hurry = setInterval(() => {
+      void db
+        .updateTable("project_event_deliveries")
+        .set({ next_attempt_at: new Date(0) })
+        .where("status", "=", "pending")
+        .where("attempt_count", "<", 3)
+        .execute()
+        .catch(() => undefined);
+    }, 25);
+    startWorkers();
+    const dispatcher = startEventDispatcher({ core, pollEveryMs: 25 });
+    try {
+      const sessionId = (await sessions().create(root, projectId)).id;
+      const before = setupInputs.length;
+      // The setup gives up on a delivery that keeps failing: it ends
+      // failed, and the turn goes on.
+      const sent = await sessions().sendMessage(
+        root,
+        projectId,
+        sessionId,
+        "Review it",
+      );
+      expect(sent.turn.status).toBe("completed");
+      const [event] = await setupEventsOf(sessionId);
+      if (!event) throw new Error("No setup event was recorded");
+      // Its delivery works now, after the setup ended, and is tried again:
+      // it starts no run.
+      failing.on = false;
+      await db
+        .updateTable("project_event_deliveries")
+        .set({ next_attempt_at: new Date(0) })
+        .where("event_id", "=", event.id)
+        .where("status", "=", "pending")
+        .execute();
+      await vi.waitFor(
+        async () =>
+          expect(
+            await db
+              .selectFrom("project_event_deliveries")
+              .select(["status", "error"])
+              .where("event_id", "=", event.id)
+              .executeTakeFirstOrThrow(),
+          ).toMatchObject({
+            status: "completed",
+            error: expect.stringContaining("nobody waits for this event"),
+          }),
+        { timeout: 30_000, interval: 50 },
+      );
+      expect(
+        await db
+          .selectFrom("workflow_runs")
+          .select("id")
+          .where("event_id", "=", event.id)
+          .execute(),
+      ).toEqual([]);
+      expect(setupInputs.length).toBe(before);
+      expect((await setupEventsOf(sessionId))[0]).toMatchObject({
+        wait_ended_at: expect.any(Date),
+        wait_end_reason: "Setup failed",
+      });
+    } finally {
+      clearInterval(hurry);
+      failed.mockRestore();
+      await dispatcher.stop();
+      await core.runs.stopWorkers();
+    }
+  }, 180_000);
+
+  it("ends the setup a newer one replaces, cancelling its run still going (ADR 0381)", async () => {
+    const enablementId = await listeningForSetup();
+    const sessionId = (await sessions().create(root, projectId)).id;
+    // An earlier setup of the chat whose turn's process stopped before it
+    // ended it: still the chat's, its run still going.
+    const earlier = crypto.randomUUID();
+    await db
+      .insertInto("project_events")
+      .values({
+        id: earlier,
+        project_id: projectId,
+        source: "session",
+        kind: WORKSPACE_SETUP_EVENT,
+        external_id: earlier,
+        occurred_at: new Date(),
+        payload: { sessionId },
+        waited: true,
+      })
+      .execute();
+    const leftover = await db
+      .insertInto("workflow_runs")
+      .values({
+        project_id: projectId,
+        workflow_name: "prepareChat",
+        workflow_enablement_id: enablementId,
+        external_user_id: "catamorphic:project",
+        provenance: JSON.stringify({}),
+        status: "running",
+        event_id: earlier,
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await db
+      .updateTable("agent_sessions")
+      .set({ setup_run: setupRun({ event: earlier, deadlineMs: 600_000 }) })
+      .where("id", "=", sessionId)
+      .execute();
+    startWorkers();
+    const dispatcher = startEventDispatcher({ core, pollEveryMs: 25 });
+    try {
+      await sessions().sendMessage(root, projectId, sessionId, "Review it");
+      expect(
+        await db
+          .selectFrom("workflow_runs")
+          .select(["cancel_reason"])
+          .where("id", "=", leftover.id)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({
+        cancel_reason: "A newer setup of this workspace replaced it",
+      });
+      expect(
+        (await setupEventsOf(sessionId)).find((row) => row.id === earlier),
+      ).toMatchObject({
+        wait_end_reason: "A newer setup of this workspace replaced it",
+      });
     } finally {
       await dispatcher.stop();
       await core.runs.stopWorkers();
