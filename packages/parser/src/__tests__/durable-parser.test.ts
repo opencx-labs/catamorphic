@@ -379,7 +379,7 @@ export const nurture = defineWorkflow(({ defineBoundary }) => ({
     expect(pause?.metadata.signal).toBe("reply");
   });
 
-  it("rejects rate limits that are not analyzable object literals", () => {
+  it("rejects rate limits that cannot be read statically", () => {
     expect(() =>
       parseWorkflow(`
 export const flow = defineWorkflow(({ defineBoundary }) => ({
@@ -391,7 +391,9 @@ export const flow = defineWorkflow(({ defineBoundary }) => ({
   ],
 }));
 `),
-    ).toThrow("must be an array literal");
+    ).toThrow(
+      "Workflow 'flow' boundary 1 'rateLimits' must be a literal or a const bound to one",
+    );
   });
 
   it.each([

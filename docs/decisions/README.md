@@ -386,3 +386,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0379](0379-a-lost-thread-is-replaced-in-the-same-attempt.md) | A lost thread is replaced in the same attempt, told the conversation | Accepted (amends 0198, 0241, 0245) |
 | [0380](0380-guards-can-review-connection-discovery.md) | Guards can review connection discovery | Accepted (amends 0162, 0175) |
 | [0381](0381-a-waited-events-runs-never-outlive-its-wait.md) | A waited event's runs never outlive its wait | Accepted (amends 0355) |
+| [0382](0382-a-policy-in-a-constant-reads-as-if-inline.md) | A policy in a constant reads as if inline, and one that cannot be read fails the check | Accepted (refines 0295) |
