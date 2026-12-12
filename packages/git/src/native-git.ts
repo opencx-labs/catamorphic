@@ -363,11 +363,20 @@ export async function nativeGit(
 const OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
+ * How long Git stopped by {@link stoppableGit} has to clean up (its lock
+ * files: a depth fetch holds `shallow.lock` while the pack arrives) before
+ * it is killed.
+ */
+const STOP_GRACE_MS = 3_000;
+
+/**
  * Run Git so that `signal` stops it, and everything it started: a fetch
  * talks to the code host through a helper of its own (`git-remote-http`),
  * which outlives Git stopped alone and keeps the connection open. So Git
- * leads a process group of its own, and the group goes (ADR 0383). Fails
- * as `execFile` does, or with the signal's reason.
+ * leads a process group of its own, and the group goes (ADR 0383): asked
+ * first, so Git removes its lock files, then killed if it is still there
+ * after {@link STOP_GRACE_MS}. Fails as `execFile` does, or with the
+ * signal's reason.
  */
 async function stoppableGit(input: {
   cwd: string;
@@ -385,15 +394,27 @@ async function stoppableGit(input: {
     detached: group,
   });
   let killed = false;
-  const stop = () => {
-    killed = true;
-    if (child.pid === undefined || child.exitCode !== null) return;
+  const send = (sent: NodeJS.Signals | 0): boolean => {
+    if (child.pid === undefined) return false;
     try {
-      if (group) process.kill(-child.pid, "SIGKILL");
-      else child.kill("SIGKILL");
+      if (group) process.kill(-child.pid, sent);
+      else if (sent === 0)
+        return child.exitCode === null && child.signalCode === null;
+      else child.kill(sent);
+      return true;
     } catch {
-      // Gone already.
+      // The whole group is gone.
+      return false;
     }
+  };
+  // The group, not Git alone: a helper Git started may outlive it.
+  const stop = () => {
+    if (killed) return;
+    killed = true;
+    if (!send("SIGTERM")) return;
+    setTimeout(() => {
+      if (send(0)) send("SIGKILL");
+    }, STOP_GRACE_MS).unref?.();
   };
   const timer = setTimeout(stop, input.timeoutMs);
   timer.unref?.();
@@ -492,7 +513,10 @@ function stopOnAbort(
 /**
  * Run `child` below this process's priority, so work it can wait for (a
  * cache filling from the store) never starves what cannot (requests, lease
- * renewals). Where the system refuses, it runs as it is.
+ * renewals). Where the system refuses, it runs as it is. On Linux this
+ * renices one thread, the process's first: it works for Git because the
+ * threads it starts later (`index-pack` resolves deltas on them once the
+ * pack has arrived) take their priority from that one.
  */
 function yieldPriority(child: ChildProcess): void {
   if (child.pid === undefined) return;

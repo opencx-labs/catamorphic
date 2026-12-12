@@ -1,9 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FsBackend } from "../fs-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
@@ -164,63 +165,149 @@ function coldReplica(store: ObjectStore) {
 }
 
 describe("a chat start while this machine's copy of the origin fills (ADR 0383)", () => {
-  it("lends nothing and keeps nothing in the origin while it fills, then lends once it holds main", async () => {
+  it("starts a chat on a pull request, its base kept and its workspace seeded, while the copy cannot fill", async () => {
     const host = await codeHost();
     const gated = gatedStore();
     await originOf({ host, inner: gated.inner });
     const { backend, manager, mirror } = coldReplica(gated.store);
+    const session = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+    const pin = `refs/work/base/${session}`;
 
-    // The copy cannot fill: every part of every pack waits.
+    // The copy cannot fill: every part of every pack waits. A start lends
+    // nothing, fetches its base, keeps it in the origin from the mirror
+    // alone, stands the chat on it, and seeds its first turn.
     await within(5_000, manager.lendToMirror(args), "Lending");
-    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
     const { commit } = await within(
       10_000,
       fetchIntoMirror({
         mirrorPath: mirror,
         url: host.url,
         ref: "pr",
-        pin: "refs/work/base/s1",
+        pin,
         history: "none",
       }),
       "The fetch",
     );
     await within(
-      5_000,
+      10_000,
       manager.keepInOrigin({
         ...args,
         from: mirror,
         commit,
-        ref: "refs/work/pins/s1/base",
+        ref: `refs/work/pins/${session}/base`,
       }),
-      "Keeping the pin",
+      "Keeping the base",
     );
+    await within(
+      10_000,
+      manager.setSessionBase({
+        ...args,
+        sessionId: session,
+        pin,
+        commit,
+        history: "none",
+      }),
+      "Standing the chat on it",
+    );
+    const seed = await within(
+      10_000,
+      manager.openSessionRepository({ ...args, sessionId: session }),
+      "The seed",
+    );
+    try {
+      expect(
+        new TextDecoder().decode(
+          (await seed.readFile("change.md")) ?? undefined,
+        ),
+      ).toBe("a pull request\n");
+    } finally {
+      await seed.dispose();
+    }
 
     expect(commit).toBe(host.head);
-    // The mirror holds all its pin reaches: the origin need keep none of it.
     expect(await borrowedObjects(mirror)).toEqual([]);
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
     expect(
       await backend.withOrigin(TENANT, PROJECT, (origin) =>
-        origin.resolveRef("refs/work/pins/s1/base"),
+        origin.resolveRef(`refs/work/pins/${session}/base`),
       ),
-    ).toBeNull();
-
-    // Once filled, a start lends, and a pin is kept in the origin.
+    ).toBe(commit);
+    // Read whole on a replica that holds nothing, from the store alone.
     gated.open();
     await backend.warmed(TENANT, PROJECT);
+    const cold = coldReplica(gated.inner);
+    const target = path.join(temp, "read-back");
+    await initManagedRepository({ path: target, bare: true });
+    await cold.backend.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.send({ repoPath: target, commit }),
+    );
+    expect(
+      git(target, ["rev-list", "--objects", "--missing=print", commit])
+        .split("\n")
+        .filter((line) => line.startsWith("?")),
+    ).toEqual([]);
+
+    // Filled, a start lends.
     expect(await backend.readyToLend(TENANT, PROJECT)).toBe(true);
     await manager.lendToMirror(args);
     expect(await borrowedObjects(mirror)).not.toEqual([]);
+  }, 60_000);
+
+  it("keeps reading whole a pin kept while the copy was cold, once it is lent and the origin is compacted elsewhere", async () => {
+    const host = await codeHost();
+    const gated = gatedStore();
+    await originOf({ host, inner: gated.inner });
+    const { backend, manager, mirror } = coldReplica(gated.store);
+    const pin = "refs/work/base/s1";
+    const { commit } = await fetchIntoMirror({
+      mirrorPath: mirror,
+      url: host.url,
+      ref: "pr",
+      pin,
+      history: "none",
+    });
     await manager.keepInOrigin({
       ...args,
       from: mirror,
       commit,
-      ref: "refs/work/pins/s2/base",
+      ref: "refs/work/pins/s1/base",
     });
+    gated.open();
+    await backend.warmed(TENANT, PROJECT);
+    await manager.lendToMirror(args);
+    expect(await borrowedObjects(mirror)).not.toEqual([]);
+
+    // Another replica compacts, well past the grace period.
+    const elsewhere = new ObjectRemoteBackend({
+      store: gated.inner,
+      cachePath: path.join(temp, "compacting-cache"),
+    });
+    const later = () => Date.now() + 3 * 24 * 60 * 60_000;
+    await elsewhere.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      retireAfterMs: 0,
+      now: later,
+    });
+    await elsewhere.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      retireAfterMs: 0,
+      now: () => later() + 2 * 24 * 60 * 60_000,
+    });
+
+    // This replica's copy comes up to the store: what no pack lists goes.
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
+    await backend.warmed(TENANT, PROJECT);
+    // Work never repacks a mirror: what it fetched before it borrowed
+    // anything is its own, and the rest the origin keeps.
     expect(
-      await backend.withOrigin(TENANT, PROJECT, (origin) =>
-        origin.resolveRef("refs/work/pins/s2/base"),
-      ),
-    ).toBe(commit);
+      git(mirror, ["rev-list", "--objects", "--missing=print", pin])
+        .split("\n")
+        .filter((line) => line.startsWith("?")),
+    ).toEqual([]);
   }, 60_000);
 
   it("lends only once the refill under way is over, not when main's pack is in", async () => {
@@ -284,6 +371,59 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
       expect(await holdsMain()).toBe(true);
 
       // Main is here, the refill is not over: a start would wait for it.
+      expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
+    } finally {
+      gated.open();
+      await backend.warmed(TENANT, PROJECT);
+    }
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(true);
+  }, 60_000);
+
+  it("saves without waiting for its copy to take in another replica's compaction", async () => {
+    const host = await codeHost();
+    const inner = new InMemoryObjectStore();
+    await originOf({ host, inner });
+    // This replica's copy is full and current.
+    const before = new ObjectRemoteBackend({
+      store: inner,
+      cachePath: path.join(temp, "cold-cache"),
+    });
+    expect(await before.readyToLend(TENANT, PROJECT)).toBe(false);
+    await before.warmed(TENANT, PROJECT);
+    expect(await before.readyToLend(TENANT, PROJECT)).toBe(true);
+    // Another replica compacts, a few days on: a new pack, a new epoch.
+    const elsewhere = new ObjectRemoteBackend({
+      store: inner,
+      cachePath: path.join(temp, "compacting-cache"),
+    });
+    await elsewhere.compact({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      roots: [],
+      retireAfterMs: 4 * 60 * 60_000,
+      now: () => Date.now() + 3 * 24 * 60 * 60_000,
+    });
+    // Now none of the store's pack parts comes: a chat's work is saved.
+    const gated = gatedStore(inner);
+    const { backend } = coldReplica(gated.store);
+    git(host.work, ["checkout", "--quiet", "--detach", host.main]);
+    await fs.writeFile(path.join(host.work, "saved.md"), "a chat's work\n");
+    git(host.work, ["add", "-A"]);
+    git(host.work, ["commit", "--quiet", "-m", "A chat's save"]);
+    const saved = git(host.work, ["rev-parse", "HEAD"]);
+    try {
+      await within(
+        10_000,
+        backend.withOrigin(TENANT, PROJECT, async (origin) => {
+          await origin.receive({
+            repoPath: host.work,
+            commit: saved,
+            ref: "refs/sessions/c",
+          });
+          await origin.updateRef({ ref: "refs/sessions/c", sha: saved });
+        }),
+        "The save",
+      );
       expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
     } finally {
       gated.open();
@@ -394,6 +534,140 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
       },
     };
   }
+
+  /**
+   * A code host over smart HTTP (protocol v2) that answers a fetch with
+   * its refs and where the history it sends ends, then never sends the
+   * pack: Git holds the mirror's `shallow.lock` meanwhile.
+   */
+  async function stallingHost(repository: string) {
+    let stalled: () => void = () => {};
+    const reached = new Promise<void>((resolve) => {
+      stalled = resolve;
+    });
+    const sockets = new Set<Socket>();
+    const run = (gitArgs: readonly string[], input: Buffer) =>
+      new Promise<Buffer>((resolve, reject) => {
+        const child = spawn("git", [...gitArgs], {
+          env: { ...process.env, GIT_PROTOCOL: "version=2" },
+        });
+        const out: Buffer[] = [];
+        child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+        child.once("error", reject);
+        child.once("close", () => resolve(Buffer.concat(out)));
+        child.stdin.end(input);
+      });
+    const server = http.createServer((request, response) => {
+      sockets.add(request.socket);
+      const body: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => body.push(chunk));
+      request.on("end", async () => {
+        const raw = Buffer.concat(body);
+        const input =
+          request.headers["content-encoding"] === "gzip"
+            ? gunzipSync(raw)
+            : raw;
+        if (request.method === "GET") {
+          response.writeHead(200, {
+            "content-type": "application/x-git-upload-pack-advertisement",
+          });
+          response.end(
+            await run(
+              [
+                "upload-pack",
+                "--stateless-rpc",
+                "--advertise-refs",
+                repository,
+              ],
+              Buffer.alloc(0),
+            ),
+          );
+          return;
+        }
+        const output = await run(
+          ["upload-pack", "--stateless-rpc", repository],
+          input,
+        );
+        response.writeHead(200, {
+          "content-type": "application/x-git-upload-pack-result",
+        });
+        const packfile = output.indexOf("packfile\n");
+        if (!input.includes("command=fetch") || packfile < 0) {
+          response.end(output);
+          return;
+        }
+        // Where history ends, the pack's header, and then nothing.
+        response.write(output.subarray(0, packfile + "packfile\n".length));
+        stalled();
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("The server has no port");
+    return {
+      url: `http://127.0.0.1:${address.port}/repository.git`,
+      reached,
+      stop: async () => {
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  it("leaves no lock behind when a fetch that ends history is stopped while its pack arrives", async () => {
+    const host = await codeHost();
+    const stalling = await stallingHost(path.join(temp, "host.git"));
+    const mirror = path.join(temp, "mirror.git");
+    const held = () =>
+      fs.access(path.join(mirror, "shallow.lock")).then(
+        () => true,
+        () => false,
+      );
+    try {
+      const stop = new AbortController();
+      const fetching = fetchIntoMirror({
+        mirrorPath: mirror,
+        url: stalling.url,
+        ref: "pr",
+        pin: "refs/work/base/s1",
+        history: "none",
+        signal: stop.signal,
+      });
+      fetching.catch(() => {});
+      await within(10_000, stalling.reached, "The host");
+      for (let tries = 0; !(await held()) && tries < 200; tries++)
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(await held()).toBe(true);
+
+      stop.abort(new Error("the start was stopped"));
+      await expect(within(10_000, fetching, "The fetch")).rejects.toThrow(
+        "the start was stopped",
+      );
+
+      // Answered once Git, and the helper that talked to the host, are gone.
+      expect(
+        spawnSync("pgrep", ["-f", stalling.url], { encoding: "utf8" }).stdout,
+      ).toBe("");
+      expect(await held()).toBe(false);
+      const next = await within(
+        10_000,
+        fetchIntoMirror({
+          mirrorPath: mirror,
+          url: host.url,
+          ref: "pr",
+          pin: "refs/work/base/s2",
+          history: "none",
+        }),
+        "The next fetch",
+      );
+      expect(next.commit).toBe(host.head);
+    } finally {
+      await stalling.stop();
+    }
+  }, 60_000);
 
   it("stops Git, frees the mirror, and one waiting behind it stops waiting at once", async () => {
     const host = await codeHost();

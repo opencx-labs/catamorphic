@@ -9044,6 +9044,7 @@ export class AgentSessionsService {
             tenantId: identity.tenantId,
             projectId,
           }),
+          ...(input.signal ? { signal: input.signal } : {}),
         });
       }
       return workspace;
@@ -10913,6 +10914,7 @@ export class AgentSessionsService {
             tenantId: identity.tenantId,
             projectId,
             sessionId: copyId,
+            signal: input.signal,
           }),
       }),
     );

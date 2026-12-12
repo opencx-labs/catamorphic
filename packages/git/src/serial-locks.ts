@@ -3,7 +3,8 @@
  * at a time in this process. A caller whose `signal` aborts while it waits
  * stops waiting at once, with the signal's reason, and its work never runs;
  * the queue goes on behind whatever is running (ADR 0383). Work already
- * running is the caller's to stop, through the same signal.
+ * running is the caller's to stop, through the same signal, and the caller
+ * hears how it ended once it has: nothing it began is left under way.
  */
 export async function inTurn<T>(input: {
   locks: Map<string, Promise<unknown>>;
@@ -13,8 +14,10 @@ export async function inTurn<T>(input: {
 }): Promise<T> {
   const { locks, key, signal } = input;
   signal?.throwIfAborted();
+  let started = false;
   const run = () => {
     signal?.throwIfAborted();
+    started = true;
     return input.work();
   };
   const previous = locks.get(key) ?? Promise.resolve();
@@ -32,7 +35,9 @@ export async function inTurn<T>(input: {
   // A caller that stopped waiting leaves nothing to reject unobserved.
   next.catch(() => {});
   return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
+    const abort = () => {
+      if (!started) reject(signal.reason);
+    };
     signal.addEventListener("abort", abort, { once: true });
     next.then(
       (value) => {

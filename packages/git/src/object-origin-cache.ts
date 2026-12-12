@@ -242,6 +242,15 @@ function missingFile(error: unknown): null {
 const cacheLocks = new Map<string, Promise<unknown>>();
 
 /**
+ * Replica memory (a): the stored packs this process is reading into a
+ * cache folder, by folder and pack. A pack is read once however many wait
+ * for it, and it is read with no lock on the folder held (ADR 0383): what
+ * is already here stays readable, and a short write (a pack a save placed,
+ * one gathered from single objects) waits only for another short one.
+ */
+const installs = new Map<string, Promise<"installed" | "vanished">>();
+
+/**
  * Run `work` alone in a cache folder. A caller whose `signal` aborts stops
  * waiting for its turn at once (ADR 0383).
  */
@@ -311,6 +320,31 @@ export class ObjectOriginCache {
   /** Run `work` alone in a cache folder, waiting no longer than {@link signal}. */
   private locked<T>(directory: string, work: () => Promise<T>): Promise<T> {
     return withCacheLock(directory, work, this.signal);
+  }
+
+  /**
+   * Wait for work others may wait for too (a pack being read), no longer
+   * than {@link signal}: the work runs on.
+   */
+  private waitFor<T>(work: Promise<T>): Promise<T> {
+    const signal = this.signal;
+    if (!signal) return work;
+    signal.throwIfAborted();
+    work.catch(() => {});
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      work.then(
+        (value) => {
+          signal.removeEventListener("abort", abort);
+          resolve(value);
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", abort);
+          reject(error);
+        },
+      );
+    });
   }
 
   /**
@@ -467,8 +501,11 @@ export class ObjectOriginCache {
     // When the compaction began: a pack this cache gathered from single
     // objects before then may hold what it removed.
     const began = Number(epoch.split(" ")[1]);
+    // The packs the store lists come first, read with no lock held.
+    await this.waitFor(
+      this.installMissing({ directory: present, installing: new Set() }),
+    );
     await this.locked(present, async () => {
-      await this.installMissing({ directory: present, installing: new Set() });
       const listed = new Set(await this.listedPacks());
       const marks = path.join(present, "work-packs");
       const keep = new Set<string>();
@@ -514,6 +551,21 @@ export class ObjectOriginCache {
   /** The store's epoch now, for a save that checks it did not change. */
   epoch(): Promise<string> {
     return this.storeEpoch();
+  }
+
+  /**
+   * Whether this cache is as the store's last compaction left it: no
+   * {@link renew} is due. A cache not made yet is.
+   */
+  async upToDate(): Promise<boolean> {
+    const present = await this.exists();
+    if (!present) return true;
+    const held = (
+      (await fs
+        .readFile(path.join(present, "work-epoch"), "utf8")
+        .catch(missingFile)) ?? NEVER_COMPACTED
+    ).trim();
+    return held === (await this.storeEpoch());
   }
 
   /** The ids of the packs the store lists now. */
@@ -566,7 +618,7 @@ export class ObjectOriginCache {
     const pending = await this.missingPacks(new Set());
     if (pending.length === 0) return;
     const directory = await this.ensure();
-    await this.locked(directory, () =>
+    await this.waitFor(
       this.installMissing({ directory, installing: new Set() }),
     );
   }
@@ -588,13 +640,9 @@ export class ObjectOriginCache {
     )
       return present;
     const directory = await this.ensure();
-    await this.locked(directory, async () => {
-      await this.materializeLocked({
-        directory,
-        commit,
-        installing: new Set(),
-      });
-    });
+    await this.waitFor(
+      this.gather({ directory, commit, installing: new Set() }),
+    );
     return directory;
   }
 
@@ -696,6 +744,12 @@ export class ObjectOriginCache {
     return ids.filter((id) => !installed.has(id) && !installing.has(id));
   }
 
+  /**
+   * Read every pack the store lists that this cache lacks, each once in
+   * this process whoever asks: one being read is waited for. `installing`
+   * names those this chain of installs is reading already, whose bases
+   * it may be gathering.
+   */
   private async installMissing(input: {
     directory: string;
     installing: Set<string>;
@@ -705,22 +759,42 @@ export class ObjectOriginCache {
     let vanished = false;
     for (const id of pending) {
       installing.add(id);
-      const entry = await this.store.get(this.manifestKey(id));
-      // A manifest is written last, and goes only when a compaction has
-      // listed the pack that holds what this one did (ADR 0376): the
-      // list is read again below, which names that pack.
-      if (!entry) {
-        vanished = true;
-        continue;
+      const key = `${directory}\0${id}`;
+      let install = installs.get(key);
+      if (!install) {
+        const started = this.installListed({ directory, id, installing });
+        install = started;
+        installs.set(key, started);
+        void started
+          .catch(() => "vanished")
+          .then(() => {
+            if (installs.get(key) === started) installs.delete(key);
+          });
       }
-      const manifest = parseManifest(entry.data);
-      // A pack is whole once the histories it was built on are: they come
-      // first, so nothing here is ever found without what it reaches.
-      for (const base of manifest.bases)
-        await this.materializeLocked({ directory, commit: base, installing });
-      await this.installPack({ directory, id, manifest });
+      if ((await install) === "vanished") vanished = true;
     }
     if (vanished) await this.installMissing(input);
+  }
+
+  /** Read one listed pack here, after the histories it was built on. */
+  private async installListed(input: {
+    directory: string;
+    id: string;
+    installing: Set<string>;
+  }): Promise<"installed" | "vanished"> {
+    const { directory, id, installing } = input;
+    const entry = await this.store.get(this.manifestKey(id));
+    // A manifest is written last, and goes only when a compaction has
+    // listed the pack that holds what this one did (ADR 0376): the list
+    // is read again, which names that pack.
+    if (!entry) return "vanished";
+    const manifest = parseManifest(entry.data);
+    // A pack is whole once the histories it was built on are: they come
+    // first, so nothing here is ever found without what it reaches.
+    for (const base of manifest.bases)
+      await this.gather({ directory, commit: base, installing });
+    await this.installPack({ directory, id, manifest });
+    return "installed";
   }
 
   /** Read a stored pack's parts into this cache, as Git indexes them. */
@@ -730,8 +804,12 @@ export class ObjectOriginCache {
     manifest: PackManifest;
   }): Promise<void> {
     const { directory, id, manifest } = input;
-    // Where the pack's history ends is known here before the pack is.
-    await this.endHistoryAt(directory, manifest.shallow ?? []);
+    // Where the pack's history ends is known here before the pack is. The
+    // pack itself is read with no lock held: Git places it whole, under a
+    // name of its own (ADR 0383).
+    await withCacheLock(directory, () =>
+      this.endHistoryAt(directory, manifest.shallow ?? []),
+    );
     const store = this.bytes;
     const partKey = (part: number) => this.partKey(id, part);
     const read = async (part: number) => {
@@ -782,12 +860,14 @@ export class ObjectOriginCache {
       printed.join(""),
     )?.[1];
     if (!hash) throw new Error("Git did not say which pack it indexed");
-    await this.markInstalled({
-      directory,
-      id,
-      pack: `pack-${hash}`,
-      tip: manifest.tip,
-    });
+    await withCacheLock(directory, () =>
+      this.markInstalled({
+        directory,
+        id,
+        pack: `pack-${hash}`,
+        tip: manifest.tip,
+      }),
+    );
   }
 
   /**
@@ -802,22 +882,20 @@ export class ObjectOriginCache {
     if (keys.length === 0) return [];
     const directory = await this.ensure();
     const installed: string[] = [];
-    await this.locked(directory, async () => {
-      const held = await this.installedPacks(directory);
-      for (const key of keys) {
-        const id = key.slice(prefix.length);
-        if (!PACK_ID.test(id) || held.has(id)) continue;
-        const entry = await this.store.get(key);
-        const manifest = entry ? parseRetired(entry.data).manifest : undefined;
-        if (!manifest) continue;
-        // Its parts may be going: a pack read part way is never placed.
-        const read = await this.installPack({ directory, id, manifest }).then(
-          () => true,
-          () => false,
-        );
-        if (read) installed.push(id);
-      }
-    });
+    const held = await this.installedPacks(directory);
+    for (const key of keys) {
+      const id = key.slice(prefix.length);
+      if (!PACK_ID.test(id) || held.has(id)) continue;
+      const entry = await this.store.get(key);
+      const manifest = entry ? parseRetired(entry.data).manifest : undefined;
+      if (!manifest) continue;
+      // Its parts may be going: a pack read part way is never placed.
+      const read = await this.installPack({ directory, id, manifest }).then(
+        () => true,
+        () => false,
+      );
+      if (read) installed.push(id);
+    }
     return installed;
   }
 
@@ -945,7 +1023,13 @@ export class ObjectOriginCache {
     );
   }
 
-  private async materializeLocked(input: {
+  /**
+   * Make `commit` and what it reaches readable here: what single objects
+   * hold is gathered into a scratch repository, and packs this cache
+   * lacks are read, with no lock held; only the pack gathered is placed
+   * under the folder's lock (ADR 0383).
+   */
+  private async gather(input: {
     directory: string;
     commit: string;
     installing: Set<string>;
@@ -1028,7 +1112,9 @@ export class ObjectOriginCache {
       }
       const file = path.join(directory, "shallow");
       if (fetched.length === 0) {
-        await removeBoundary({ file, commits: reopened });
+        await withCacheLock(directory, () =>
+          removeBoundary({ file, commits: reopened }),
+        );
         return;
       }
       // One pack, placed whole: an object is never here without what it
@@ -1039,10 +1125,12 @@ export class ObjectOriginCache {
         input: `${fetched.join("\n")}\n`,
         into: scratch,
       });
-      await this.endHistoryAt(directory, ends);
-      await placePack({ directory, pack });
-      // Their parents are here now, with what they reach.
-      await removeBoundary({ file, commits: reopened });
+      await withCacheLock(directory, async () => {
+        await this.endHistoryAt(directory, ends);
+        await placePack({ directory, pack });
+        // Their parents are here now, with what they reach.
+        await removeBoundary({ file, commits: reopened });
+      });
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });
     }
@@ -1079,19 +1167,25 @@ export class ObjectOriginCache {
           ...(input.shallow?.length ? { shallow: [...input.shallow] } : {}),
         },
       });
-      await this.locked(directory, async () => {
-        const installing = new Set([id]);
-        for (const base of input.bases)
-          await this.materializeLocked({ directory, commit: base, installing });
-        await this.endHistoryAt(directory, input.shallow ?? []);
-        await placePack({ directory, pack });
-        await this.markInstalled({
-          directory,
-          id,
-          pack: path.basename(pack.pack, ".pack"),
-          tip: input.commit,
+      // Kept here too when the histories it was built on are here: never
+      // without them, and never by waiting for this cache to fill (ADR
+      // 0383). One not kept is read from the store when it is needed.
+      let whole = true;
+      for (const base of input.bases)
+        whole &&=
+          (await this.has(base)) &&
+          !(await this.reopened({ directory, commit: base }));
+      if (whole)
+        await withCacheLock(directory, async () => {
+          await this.endHistoryAt(directory, input.shallow ?? []);
+          await placePack({ directory, pack });
+          await this.markInstalled({
+            directory,
+            id,
+            pack: path.basename(pack.pack, ".pack"),
+            tip: input.commit,
+          });
         });
-      });
       return { bytes };
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });

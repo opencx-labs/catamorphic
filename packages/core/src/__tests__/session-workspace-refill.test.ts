@@ -10,7 +10,11 @@ import {
   ProjectManager,
 } from "@catamorphic/git";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { basePin, SessionWorkspaces } from "../services/session-workspaces.js";
+import {
+  basePin,
+  originPin,
+  SessionWorkspaces,
+} from "../services/session-workspaces.js";
 
 /*
  * A chat start on a replica that has just started, whose copy of a large
@@ -110,7 +114,7 @@ async function projectOnCodeHost(inner: ObjectStore) {
 }
 
 describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)", () => {
-  it("fetches its base while the copy cannot fill at all", async () => {
+  it("fetches its base and keeps it in the origin while the copy cannot fill at all", async () => {
     const inner = new InMemoryObjectStore();
     const host = await projectOnCodeHost(inner);
     const closed = closedStore(inner);
@@ -140,6 +144,18 @@ describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)
       );
 
       expect(base.commit).toBe(host.head);
+      // Kept in the origin all the same, from the mirror alone.
+      expect(
+        await backend.withOrigin(TENANT, PROJECT, (origin) =>
+          origin.resolveRef(
+            originPin({
+              sessionId: SESSION,
+              pin: basePin(SESSION),
+              commit: host.head,
+            }),
+          ),
+        ),
+      ).toBe(host.head);
     } finally {
       closed.open();
       await backend.warmed(TENANT, PROJECT);

@@ -325,8 +325,12 @@ export async function fetchIntoMirror(opts: {
           auth,
           { timeoutMs: TRANSFER_TIMEOUT_MS, ...(signal ? { signal } : {}) },
         ),
-      ).catch((error: unknown) => {
-        throw signal?.aborted ? signal.reason : refused(error);
+      ).catch(async (error: unknown) => {
+        if (!signal?.aborted) throw refused(error);
+        // Git stopped part way may have left its lock files: still under
+        // the mirror's lock, nothing else here writes them (ADR 0383).
+        await removeStaleLocks(opts.mirrorPath);
+        throw signal.reason;
       });
     }
     const commit = (
@@ -338,6 +342,26 @@ export async function fetchIntoMirror(opts: {
     ).trim();
     return { commit };
   });
+}
+
+/**
+ * Remove the lock files a Git stopped part way left in `mirrorPath`: the
+ * history boundary's, and refs'. Only under the mirror's lock, with no Git
+ * at work there.
+ */
+async function removeStaleLocks(mirrorPath: string): Promise<void> {
+  for (const file of ["shallow.lock", "packed-refs.lock", "HEAD.lock"])
+    await fs.rm(path.join(mirrorPath, file), { force: true });
+  const walk = async (folder: string): Promise<void> => {
+    for (const entry of await fs
+      .readdir(folder, { withFileTypes: true })
+      .catch(() => [])) {
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) await walk(file);
+      else if (entry.name.endsWith(".lock")) await fs.rm(file, { force: true });
+    }
+  };
+  await walk(path.join(mirrorPath, "refs"));
 }
 
 /** Drop a pin (a closed session's base). Missing is a no-op. */

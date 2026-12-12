@@ -10,7 +10,6 @@ import { FsOriginRepo } from "./fs-remote-backend.js";
 import { closeObjectReaders } from "./git-objects.js";
 import { push } from "./git-sync.js";
 import {
-  borrowedObjects,
   discoverLocalFolder,
   initManagedRepository,
   nativeGit,
@@ -520,13 +519,23 @@ export class ProjectManager {
 
   /** Run `fn` with the repository that keeps a chat's ref, and the ref. */
   private async withSessionOrigin<T>(
-    args: { tenantId: string; projectId: string; sessionId: string },
+    args: {
+      tenantId: string;
+      projectId: string;
+      sessionId: string;
+      /** The caller's: its waits for the origin end when it aborts. */
+      signal?: AbortSignal;
+    },
     fn: (origin: OriginRepo, ref: string) => Promise<T>,
   ): Promise<T> {
     const ref = this.sessionRef(args.sessionId);
+    const options = args.signal ? { signal: args.signal } : {};
     if (this.remote)
-      return this.remote.withOrigin(args.tenantId, args.projectId, (origin) =>
-        fn(origin, ref),
+      return this.remote.withOrigin(
+        args.tenantId,
+        args.projectId,
+        (origin) => fn(origin, ref),
+        options,
       );
     const own = await this.open(args.tenantId, args.projectId);
     try {
@@ -553,6 +562,8 @@ export class ProjectManager {
     tenantId: string;
     projectId: string;
     sessionId: string;
+    /** The caller's: its waits for the origin end when it aborts (ADR 0383). */
+    signal?: AbortSignal;
   }): Promise<SessionRepository> {
     const { repo, found } = await this.openBare({
       projectId: args.projectId,
@@ -619,6 +630,7 @@ export class ProjectManager {
     repoPath: string;
     head: string;
     expected: string | null;
+    signal?: AbortSignal;
   }): Promise<void> {
     await this.withSessionOrigin(args, async (origin, ref) => {
       if (args.head === args.expected) {
@@ -831,10 +843,9 @@ export class ProjectManager {
     const remote = this.remote;
     if (!remote || (await this.localPath(args))) return;
     if (!(await remote.exists(args.tenantId, args.projectId))) return;
-    // A repository that borrows nothing holds everything its pin reaches:
-    // nothing of it is read through the origin, which need keep none of it
-    // (ADR 0383). A mirror borrows once the origin was lent to it.
-    if ((await borrowedObjects(args.from)).length === 0) return;
+    // Kept whatever this machine's copy of the origin holds: while it is
+    // empty or filling, what the pin reaches is stored from the mirror
+    // alone, never by filling the copy (ADR 0383).
     const keep = (work: (origin: OriginRepo) => Promise<void>) =>
       remote.withOrigin(args.tenantId, args.projectId, work, {
         ...(args.signal ? { signal: args.signal } : {}),
@@ -911,6 +922,7 @@ export class ProjectManager {
     pin?: string;
     commit: string;
     history: BaseHistory;
+    signal?: AbortSignal;
   }): Promise<void> {
     assertObjectId(args.commit);
     const { repoPath } = args.session;
@@ -1008,6 +1020,8 @@ export class ProjectManager {
      * which the caller knows and this package does not.
      */
     history: BaseHistory;
+    /** The start's: its waits for the origin end when it aborts (ADR 0383). */
+    signal?: AbortSignal;
   }): Promise<void> {
     const session = await this.openSessionRepository(args);
     try {
@@ -1046,6 +1060,7 @@ export class ProjectManager {
     history: BaseHistory;
     message: string;
     author: { name: string; email: string };
+    signal?: AbortSignal;
   }): Promise<void> {
     const session = await this.openSessionRepository(args);
     try {
@@ -1097,6 +1112,7 @@ export class ProjectManager {
     update: "reset" | "rebase";
     history: BaseHistory;
     author: { name: string; email: string };
+    signal?: AbortSignal;
   }): Promise<BaseMoveOutcome> {
     for (const id of [args.from, args.to])
       if (!isObjectId(id))
