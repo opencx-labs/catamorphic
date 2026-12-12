@@ -992,6 +992,7 @@ describe.skipIf(!enabled)(
           statuses: probed.statuses,
           failures: probed.failures,
           front: front?.problems,
+          forwarder: probed.forwarder,
         }),
       ).toEqual([]);
       for (const key of [SERVER_MODEL_KEY, CONNECTION_MODEL_KEY])

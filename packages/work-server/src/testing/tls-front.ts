@@ -129,8 +129,11 @@ export async function startTlsFront(input: {
       socket.pipe(upstream).pipe(socket);
     },
   );
-  server.on("tlsClientError", (error) =>
-    problems.push(`handshake: ${reason(error)}`),
+  // DIAGNOSTIC (temporary): which proxy connection, and when.
+  server.on("tlsClientError", (error, socket) =>
+    problems.push(
+      `handshake: ${reason(error)} port=${socket.remotePort} at=${Date.now()}`,
+    ),
   );
   await new Promise<void>((resolve) =>
     server.listen(0, input.host, () => resolve()),

@@ -84,7 +84,11 @@ function tunnel(proxy, target) {
       timeout: 10_000,
     });
     request.on("connect", (response, socket) => {
-      if (response.statusCode === 200) resolve(socket);
+      if (response.statusCode === 200) {
+        // DIAGNOSTIC (temporary): the forwarder logs this as its peer.
+        socket.tunnelPort = socket.localPort;
+        resolve(socket);
+      }
       else {
         socket.destroy();
         reject(new Error(`CONNECT answered ${response.statusCode}`));
@@ -164,7 +168,13 @@ async function attempt(proxy, target, key, failures) {
     request.on("error", (error) => {
       const status = `error: ${error.code ?? error.message}`;
       const stage = !secured ? "handshake" : sent ? "answer" : "request";
-      failures.push({ status, stage, ms: Date.now() - started });
+      failures.push({
+        status,
+        stage,
+        ms: Date.now() - started,
+        port: socket.tunnelPort,
+        at: started,
+      });
       resolve(status);
     });
     request.end(body);
@@ -223,6 +233,25 @@ export async function probe() {
       }
     }),
   );
+  // DIAGNOSTIC (temporary): what the forwarder saw of the failed tries.
+  let forwarder = [];
+  try {
+    const lines = fs
+      .readFileSync("/tmp/.work/forwarder-lo.log", "utf8")
+      .split("\n");
+    const ports = new Set(failures.map((failure) => `port=${failure.port} `));
+    forwarder = [
+      lines[0],
+      `lines=${lines.length}`,
+      ...lines.filter(
+        (line) =>
+          [...ports].some((port) => line.includes(port)) ||
+          /err:|!/.test(line),
+      ),
+    ].slice(0, 40);
+  } catch (error) {
+    forwarder = [`unreadable: ${error.message}`];
+  }
   const hash = (value) =>
     createHash("sha256").update(value).digest("hex").slice(0, 16);
   console.log(
@@ -236,6 +265,7 @@ export async function probe() {
       skipped,
       statuses,
       failures,
+      forwarder,
     })}`,
   );
 }

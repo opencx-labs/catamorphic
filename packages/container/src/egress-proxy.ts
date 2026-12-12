@@ -290,6 +290,27 @@ export async function startEgressProxy(args: {
   const clients = new Set<net.Socket>();
 
   const server = net.createServer((client) => {
+    // DIAGNOSTIC (temporary): one line per connection, for finding resets.
+    const t0 = Date.now();
+    const events: string[] = [];
+    const note = (event: string) => events.push(`${event}@${Date.now() - t0}`);
+    const tally = { up: 0, down: 0, target: "", local: 0, closed: 0 };
+    const report = () => {
+      tally.closed += 1;
+      if (tally.closed === 2 || (tally.closed === 1 && !tally.local))
+        process.stderr.write(
+          `WORK-PROXY at=${t0} target=${tally.target} local=${tally.local} up=${tally.up} down=${tally.down} open=${clients.size} ${events.join(",")}\n`,
+        );
+    };
+    client.on("end", () => note("cend"));
+    client.on("finish", () => note("cfin"));
+    client.on("error", (error: NodeJS.ErrnoException) =>
+      note(`cerr:${error.code ?? error.message}`),
+    );
+    client.on("close", (failed: boolean) => {
+      note(failed ? "cclose!" : "cclose");
+      report();
+    });
     sockets.add(client);
     clients.add(client);
     client.once("close", () => {
@@ -331,6 +352,26 @@ export async function startEgressProxy(args: {
         const upstream = net.connect({
           host: decision.address,
           port: decision.port,
+        });
+        tally.target = `${target.host}:${target.port}`;
+        upstream.on("connect", () => {
+          tally.local = upstream.localPort ?? -1;
+          note("uconn");
+        });
+        upstream.on("data", (chunk: Buffer) => {
+          tally.down += chunk.length;
+        });
+        client.on("data", (chunk: Buffer) => {
+          tally.up += chunk.length;
+        });
+        upstream.on("end", () => note("uend"));
+        upstream.on("finish", () => note("ufin"));
+        upstream.on("error", (error: NodeJS.ErrnoException) =>
+          note(`uerr:${error.code ?? error.message}`),
+        );
+        upstream.on("close", (failed: boolean) => {
+          note(failed ? "uclose!" : "uclose");
+          report();
         });
         sockets.add(upstream);
         let connected = false;
@@ -573,12 +614,34 @@ function answer(socket: net.Socket, status: number, reason: string): void {
 export const FORWARDER_SOURCE = `import fs from "node:fs";
 import net from "node:net";
 const [socketPath, host, port, ready] = process.argv.slice(2);
+// DIAGNOSTIC (temporary): one line per connection, for finding resets.
+const runtime = typeof Bun === "object" ? "bun " + Bun.version : "node " + process.version;
+console.error("WORK-FWD start " + runtime);
 const server = net.createServer((client) => {
+  const t0 = Date.now();
+  const events = [];
+  const note = (event) => events.push(event + "@" + (Date.now() - t0));
+  let up = 0;
+  let down = 0;
+  let closed = 0;
+  const peer = client.remotePort;
   const upstream = net.connect(socketPath);
-  client.on("error", () => upstream.destroy());
-  upstream.on("error", () => client.destroy());
-  client.on("close", () => upstream.destroy());
-  upstream.on("close", () => client.destroy());
+  upstream.on("connect", () => note("uconn"));
+  client.on("data", (chunk) => { up += chunk.length; });
+  upstream.on("data", (chunk) => { down += chunk.length; });
+  client.on("end", () => note("cend"));
+  upstream.on("end", () => note("uend"));
+  client.on("finish", () => note("cfin"));
+  upstream.on("finish", () => note("ufin"));
+  const report = () => {
+    closed += 1;
+    if (closed === 2)
+      console.error("WORK-FWD port=" + peer + " at=" + t0 + " up=" + up + " down=" + down + " " + events.join(","));
+  };
+  client.on("error", (error) => { note("cerr:" + (error.code || error.message)); upstream.destroy(); });
+  upstream.on("error", (error) => { note("uerr:" + (error.code || error.message)); client.destroy(); });
+  client.on("close", (failed) => { note(failed ? "cclose!" : "cclose"); upstream.destroy(); report(); });
+  upstream.on("close", (failed) => { note(failed ? "uclose!" : "uclose"); client.destroy(); report(); });
   client.pipe(upstream);
   upstream.pipe(client);
 });
