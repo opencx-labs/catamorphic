@@ -310,7 +310,7 @@ describe("workspace refs (ADR 0178)", () => {
     expect(await sessionFile({ manager, args, path: "notes.md" })).toBeNull();
   });
 
-  it("writes a pin only once the origin keeps its commit, and leaves it as it was when that fails (ADR 0380)", async () => {
+  it("writes a pin only once the origin keeps its commit, and leaves it as it was when that fails (ADR 0384)", async () => {
     const mirror = path.join(dir, "mirror.git");
     const pin = "refs/work/base/one";
     const read = async (ref: string) =>
@@ -359,7 +359,7 @@ describe("workspace refs (ADR 0178)", () => {
     ).toBe("");
   });
 
-  it("ends a snapshot's history at the pinned commit, however the mirror came to hold it (ADR 0380)", async () => {
+  it("ends a snapshot's history at the pinned commit, however the mirror came to hold it (ADR 0384)", async () => {
     const mirror = path.join(dir, "mirror.git");
     const parent = (await nativeGit(work, ["rev-parse", "HEAD"])).trim();
     await commit({ "app.ts": "two\n" }, "Next");
@@ -388,7 +388,7 @@ describe("workspace refs (ADR 0178)", () => {
     expect((await fs.readFile(shallow, "utf8")).split("\n")).toContain(parent);
   });
 
-  it("never reads a pin's earlier commit to fetch its next one (ADR 0380)", async () => {
+  it("never reads a pin's earlier commit to fetch its next one (ADR 0384)", async () => {
     // The mirror borrows a lender's objects, as it borrows the origin's.
     const lender = path.join(dir, "lender.git");
     await execute("git", ["clone", "-q", "--bare", upstream, lender]);
@@ -448,7 +448,7 @@ describe("workspace refs (ADR 0178)", () => {
     expect(next).toBe(rewritten);
   });
 
-  it("names the pin that reaches an object it misses, and repairs nothing (ADR 0380)", async () => {
+  it("names the pin that reaches an object it misses, and repairs nothing (ADR 0384)", async () => {
     const lender = path.join(dir, "lender.git");
     await execute("git", ["init", "-q", "--bare", lender]);
     const mirror = path.join(dir, "mirror.git");

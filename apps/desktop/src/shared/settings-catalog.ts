@@ -98,6 +98,12 @@ export const SETTINGS_CATALOG: readonly SettingsEntry[] = [
     keywords: ["dark", "light", "system", "colors", "preset", "appearance"],
   },
   {
+    id: "theme.grain",
+    label: "Grain",
+    category: "appearance",
+    keywords: ["grain", "noise", "texture", "film", "sidebar", "background"],
+  },
+  {
     id: "theme.fonts.sans",
     label: "Interface font",
     category: "appearance",

@@ -3,7 +3,7 @@
 ### A project mirror an earlier release damaged is cleared by a restart with an empty data directory
 
 What changes: a Work server's project mirror now pins only what the
-project's origin keeps, and forgets a pin the origin let go (ADR 0380). A
+project's origin keeps, and forgets a pin the origin let go (ADR 0384). A
 pin an earlier release left over a commit a compaction removed (chat starts
 failed with `Could not read <commit>` and `could not parse commit
 <commit>`) is not repaired. A fetch no longer walks it, and it goes when its

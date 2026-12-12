@@ -31,7 +31,7 @@ import {
  * Replicas pin pull requests' heads in their project mirrors as chats do,
  * through what they borrow from the origin; after every compaction, once
  * a mirror forgets what the origin no longer keeps for it, every ref of
- * every mirror must be readable whole (ADR 0380).
+ * every mirror must be readable whole (ADR 0384).
  */
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -700,7 +700,7 @@ describe("compacting an object-store origin, over random histories", () => {
             `refs/work/pins/${chat}/compared/${commit}`;
           /**
            * Forget the mirror's pins the origin no longer keeps, as a chat's
-           * fetch does first (ADR 0380).
+           * fetch does first (ADR 0384).
            */
           const forgetUnkept = async (on: (typeof replicas)[number]) => {
             const mirror = mirrorOf(on);
@@ -762,7 +762,7 @@ describe("compacting an object-store origin, over random histories", () => {
           /**
            * Every ref of every replica's mirror reads whole, once its cache
            * is brought up to the store and the mirror forgot what the
-           * origin no longer keeps for it (ADR 0380).
+           * origin no longer keeps for it (ADR 0384).
            */
           const checkMirrors = async (where: string) => {
             for (const on of replicas) {
@@ -884,7 +884,7 @@ describe("compacting an object-store origin, over random histories", () => {
            * only through what it borrows (its cache holds it after a
            * compaction); then the chat closes on another replica and a
            * compaction removes the commit. The mirror forgets the pin
-           * before anything reads it (ADR 0380).
+           * before anything reads it (ADR 0384).
            */
           const mirrorAcross = async (step: string): Promise<string> => {
             const on = w.rng.pick(replicas);

@@ -320,7 +320,7 @@ export class SessionWorkspaces {
 
   /**
    * Forget from this replica's mirror every pin the project's origin no
-   * longer keeps at the commit it names (ADR 0380): a chat moved on, or
+   * longer keeps at the commit it names (ADR 0384): a chat moved on, or
    * released, by another replica, whose pins here would name objects a
    * compaction removes. And the pins of chats that closed, and of chats
    * with no record that no start here holds (one a stopped process left).
@@ -476,7 +476,7 @@ export class SessionWorkspaces {
             projectId: input.projectId,
           }),
           // The origin keeps what the pin reaches, as a ref of the
-          // session's, before the pin is written (ADR 0380): the mirror
+          // session's, before the pin is written (ADR 0384): the mirror
           // reads through the origin whatever it already held.
           keep: (commit) =>
             this.deps.projectManager.keepInOrigin({
@@ -638,7 +638,7 @@ export class SessionWorkspaces {
   }
 
   /**
-   * Forget the pin of a move that settled (ADR 0380), in the mirror and
+   * Forget the pin of a move that settled (ADR 0384), in the mirror and
    * then in the origin, where it still names that move's commit: nothing
    * reads it again, and the origin need not keep it for the chat's life.
    */
@@ -666,7 +666,7 @@ export class SessionWorkspaces {
 
   /**
    * Forget a closed session's pins, in the mirror and then in the origin:
-   * a mirror pin never outlives the origin's (ADR 0380).
+   * a mirror pin never outlives the origin's (ADR 0384).
    */
   async release(input: {
     tenantId: string;

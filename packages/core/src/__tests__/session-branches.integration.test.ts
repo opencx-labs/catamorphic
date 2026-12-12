@@ -156,7 +156,7 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
   };
   /**
    * A chat keeps no move pin once its move settled: not in the mirror, and
-   * then not in the origin that kept it (ADR 0380).
+   * then not in the origin that kept it (ADR 0384).
    */
   const expectNoMovePin = async (sessionId: string) => {
     const mirror = projectManager.mirrorPath({
@@ -707,7 +707,7 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
       status: [],
     });
     // The move settled: its pin goes, in the mirror and the origin (ADR
-    // 0380). Its base stays pinned in both.
+    // 0384). Its base stays pinned in both.
     await expectNoMovePin(review.id);
     await git(seed, ["checkout", "-q", "trunk"]);
 

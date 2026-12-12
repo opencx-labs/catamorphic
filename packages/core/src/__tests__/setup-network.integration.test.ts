@@ -1177,7 +1177,7 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
           bound: (input) => waited.bound(input),
           listeners: (input) => waited.listeners(input),
           record: (input) => waited.record(input),
-          cancel: (input) => waited.cancel(input),
+          end: (input) => waited.end(input),
           // The setup's time is minutes; a test of its end caps it.
           settle: (input) => {
             const cap =

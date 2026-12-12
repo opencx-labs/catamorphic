@@ -219,7 +219,7 @@ async function world(history: BaseHistory) {
   };
 }
 
-describe("a mirror pin is kept by the origin (ADR 0380)", () => {
+describe("a mirror pin is kept by the origin (ADR 0384)", () => {
   for (const history of ["none", "whole"] as const)
     for (const outcome of ["moved", "conflict"] as const)
       it(`through a review chat's moves, compactions and force-pushes (history ${history}, a move that ${outcome === "moved" ? "lands" : "conflicts"})`, async () => {

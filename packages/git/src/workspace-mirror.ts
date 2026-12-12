@@ -104,7 +104,7 @@ async function withMirrorLock<T>(
 /**
  * Replica memory (a), ADR 0193: one writer of each pin of a mirror at a
  * time, in this process, from the fetch through the origin keeping it to
- * the pin's write (ADR 0380). The mirror is this process's own.
+ * the pin's write (ADR 0384). The mirror is this process's own.
  */
 const pinLocks = new Map<string, Promise<unknown>>();
 
@@ -223,7 +223,7 @@ function missingIsFalse(error: unknown): false {
 /**
  * Pin under `pin` (for example `refs/work/base/<session>`) the commit `ref`
  * names on a network remote, in the host's bare mirror of it, once the
- * project's origin keeps it (ADR 0380): the commit arrives in the mirror,
+ * project's origin keeps it (ADR 0384): the commit arrives in the mirror,
  * `keep` keeps it in the origin, and only then is the pin written, from
  * the value it had when the commit arrived. When anything fails, the pin is
  * as it was. A mirror ref therefore never names what the origin does not
@@ -429,7 +429,7 @@ async function arrive(opts: {
 /**
  * Say which of the mirror's refs reach an object that `error` (Git's) says
  * is missing, so a pin that outlived what the origin keeps is named where
- * it fails (ADR 0380). Nothing is repaired: a missing object is a fault.
+ * it fails (ADR 0384). Nothing is repaired: a missing object is a fault.
  */
 async function reportMissing(input: {
   mirrorPath: string;

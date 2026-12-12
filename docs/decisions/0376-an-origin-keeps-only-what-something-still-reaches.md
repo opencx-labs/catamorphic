@@ -94,7 +94,7 @@ start certainly not recorded (its transaction never committed) gives
 back what it pinned and the ref its base published; one whose COMMIT
 failed may be recorded all the same, so it gives nothing back. A pin is
 written only once the origin keeps its commit, and a fetch reads no pin
-(ADR 0380). Before it fetches, a replica forgets from its own mirror
+(ADR 0384). Before it fetches, a replica forgets from its own mirror
 every pin the origin does not hold at the same commit (another replica
 moved the chat on), and the pins of chats the database records as
 closed, and of chats it has no record of that no start there holds (one
@@ -103,7 +103,7 @@ is complete only because each process has a mirror of its own on its own
 disk: project storage shared by several instances would forget the pins
 of another's starts again. A mirror made before pins were kept in the
 origin drops every session's pin once, and fetches it again, kept, when
-a session needs it (ADR 0380). The database's roots are one query,
+a session needs it (ADR 0384). The database's roots are one query,
 `originRootsInDatabase` (`packages/core/src/services/origin-roots.ts`),
 over typed lists of columns and JSON paths. A test fails for a column
 shaped like a commit id (`commit`, `checkpoint` or a `sha` in its name, or

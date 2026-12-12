@@ -1,4 +1,4 @@
-# 0380 — A mirror pin stands only where the origin keeps it
+# 0384 — A mirror pin stands only where the origin keeps it
 
 - **Status:** Accepted
 - **Date:** 2026-12-12
