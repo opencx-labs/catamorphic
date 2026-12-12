@@ -326,6 +326,56 @@ function withCacheLock<T>(
   });
 }
 
+/** `work`, or the reason `stop` gives once it aborts, whichever is first. */
+function unlessStopped<T>(work: Promise<T>, stop?: AbortSignal): Promise<T> {
+  if (!stop) return work;
+  if (stop.aborted) {
+    work.catch(() => {});
+    return Promise.reject(stop.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      work.catch(() => {});
+      reject(stop.reason);
+    };
+    stop.addEventListener("abort", abort, { once: true });
+    work.then(
+      (value) => {
+        stop.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        stop.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Wait until no work of this process is under way in a cache folder under
+ * `folder`: no pack being read into one, nothing holding one's turn. For a
+ * backend that has stopped its work there ({@link ObjectOriginCache}'s
+ * `stop`) and must not return while any of it still writes.
+ */
+export async function cacheWorkSettled(folder: string): Promise<void> {
+  const root = path.resolve(folder);
+  const under = (directory: string) =>
+    directory === root || directory.startsWith(`${root}${path.sep}`);
+  for (;;) {
+    const running = [
+      ...[...installs].flatMap(([key, work]) =>
+        under(key.slice(0, key.indexOf("\0"))) ? [work] : [],
+      ),
+      ...[...cacheLocks].flatMap(([key, work]) =>
+        under(key.split("\0")[0] ?? "") ? [work] : [],
+      ),
+    ];
+    if (running.length === 0) return;
+    await Promise.allSettled(running);
+  }
+}
+
 /**
  * This machine's copy of the packs an object-store origin keeps (ADR 0356):
  * a bare repository Git reads them from, and that copies on this machine
@@ -354,6 +404,12 @@ export class ObjectOriginCache {
   private readonly basePath: string;
   private readonly locate: () => Promise<string>;
   private readonly signal: AbortSignal | undefined;
+  private readonly stop: AbortSignal | undefined;
+  /**
+   * What ends this user's waits: its own signal (a request's, which a host
+   * stops before it closes), else the cache's stop.
+   */
+  private readonly waits: AbortSignal | undefined;
 
   constructor(opts: {
     store: ObjectStore;
@@ -368,28 +424,37 @@ export class ObjectOriginCache {
      * may be waiting for) runs on.
      */
     signal?: AbortSignal;
+    /**
+     * Stops the work under way here, a pack being read for others too:
+     * the backend that made this cache is closing (ADR 0383). A pack read
+     * part way is removed, never placed.
+     */
+    stop?: AbortSignal;
   }) {
     this.store = opts.store;
     this.bytes = opts.bytes ?? opts.store;
     this.basePath = opts.basePath;
     this.locate = opts.directory;
     this.signal = opts.signal;
+    this.stop = opts.stop;
+    this.waits = opts.signal ?? opts.stop;
   }
 
-  /** Run `work` alone in a cache folder, waiting no longer than {@link signal}. */
+  /** Run `work` alone in a cache folder, waiting no longer than {@link waits}. */
   private locked<T>(directory: string, work: () => Promise<T>): Promise<T> {
-    return withCacheLock(directory, work, this.signal);
+    return withCacheLock(directory, work, this.waits);
   }
 
   /**
    * Wait for work others may wait for too (a pack being read), no longer
-   * than {@link signal}: the work runs on.
+   * than {@link waits}: the work runs on.
    */
   private waitFor<T>(work: Promise<T>): Promise<T> {
-    const signal = this.signal;
+    const signal = this.waits;
     if (!signal) return work;
-    signal.throwIfAborted();
+    // Not waited for, its failure is nobody's to hear.
     work.catch(() => {});
+    signal.throwIfAborted();
     return new Promise<T>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
@@ -841,6 +906,7 @@ export class ObjectOriginCache {
     const pending = until ? listed.reverse() : listed;
     let vanished = false;
     for (const id of pending) {
+      this.stop?.throwIfAborted();
       if (until && (await until())) return;
       installing.add(id);
       const install = once({
@@ -892,16 +958,24 @@ export class ObjectOriginCache {
     manifest: PackManifest;
   }): Promise<void> {
     const { directory, id, manifest } = input;
+    const { stop } = this;
+    stop?.throwIfAborted();
     // Where the pack's history ends is known here before the pack is. The
-    // pack itself is read with no lock held: Git places it whole, under a
-    // name of its own (ADR 0383).
+    // pack itself is read with no lock held, into a folder of its own, and
+    // placed whole (ADR 0383).
     await withCacheLock(directory, () =>
       this.endHistoryAt(directory, manifest.shallow ?? []),
     );
     const store = this.bytes;
     const partKey = (part: number) => this.partKey(id, part);
     const read = async (part: number) => {
-      const stored = await partReads.run(() => store.get(partKey(part)));
+      stop?.throwIfAborted();
+      // Stopped, the part is not waited for: a read under way ends by
+      // itself, and nothing is written with it.
+      const stored = await unlessStopped(
+        partReads.run(() => store.get(partKey(part))),
+        stop,
+      );
       if (!stored)
         throw new Error(
           `The project's origin store has lost part ${part + 1} of ${manifest.parts} of a pack`,
@@ -913,49 +987,71 @@ export class ObjectOriginCache {
     async function* parts(): AsyncGenerator<Uint8Array> {
       const ahead: Promise<Uint8Array>[] = [];
       let next = 0;
-      try {
-        while (next < manifest.parts && ahead.length < PART_CONCURRENCY)
-          ahead.push(read(next++));
-        for (let reading = ahead.shift(); reading; reading = ahead.shift()) {
-          const data = await reading;
-          if (next < manifest.parts) ahead.push(read(next++));
-          yield data;
-        }
-      } finally {
-        // Stopped part way: what was read ahead is let go.
-        for (const reading of ahead) reading.catch(() => {});
+      // A part read ahead may fail (or be stopped) while Git still takes
+      // the one before: its failure is heard when its turn comes, or never
+      // when the pack stops first.
+      const readAhead = () => {
+        const reading = read(next++);
+        reading.catch(() => {});
+        ahead.push(reading);
+      };
+      while (next < manifest.parts && ahead.length < PART_CONCURRENCY)
+        readAhead();
+      for (let reading = ahead.shift(); reading; reading = ahead.shift()) {
+        const data = await reading;
+        if (next < manifest.parts) readAhead();
+        yield data;
       }
     }
     const printed: string[] = [];
     const decoder = new TextDecoder();
-    await nativeGitStream({
-      cwd: directory,
-      // Indexed below this process's priority, on a few threads: a cache
-      // filling never starves requests or lease renewals (ADR 0383).
-      args: ["index-pack", `--threads=${INDEX_THREADS}`, "--stdin"],
-      background: true,
-      input: parts(),
-      onOutput: (chunk) => {
-        printed.push(decoder.decode(chunk, { stream: true }));
-      },
-    }).catch((error: unknown) => {
-      throw new Error(
-        `Could not read a pack from the project's origin store: ${gitErrorText(error)}`,
-      );
-    });
-    // Git names the pack it wrote: `pack` or `keep`, then its hash.
-    const hash = /^(?:pack|keep)\t([0-9a-f]{40,64})$/m.exec(
-      printed.join(""),
-    )?.[1];
-    if (!hash) throw new Error("Git did not say which pack it indexed");
-    await withCacheLock(directory, () =>
-      this.markInstalled({
-        directory,
-        id,
-        pack: `pack-${hash}`,
-        tip: manifest.tip,
-      }),
-    );
+    // Written where nothing else is: a pack read part way, or stopped, goes
+    // with its folder, and Git leaves no temporary pack in the cache.
+    const scratch = await fs.mkdtemp(path.join(directory, "incoming-"));
+    try {
+      const written = {
+        pack: path.join(scratch, "incoming.pack"),
+        index: path.join(scratch, "incoming.idx"),
+      };
+      await nativeGitStream({
+        cwd: directory,
+        // Indexed below this process's priority, on a few threads: a cache
+        // filling never starves requests or lease renewals (ADR 0383).
+        args: [
+          "index-pack",
+          `--threads=${INDEX_THREADS}`,
+          "--stdin",
+          written.pack,
+        ],
+        background: true,
+        input: parts(),
+        ...(stop ? { signal: stop } : {}),
+        onOutput: (chunk) => {
+          printed.push(decoder.decode(chunk, { stream: true }));
+        },
+      }).catch((error: unknown) => {
+        if (stop?.aborted) throw stop.reason;
+        throw new Error(
+          `Could not read a pack from the project's origin store: ${gitErrorText(error)}`,
+        );
+      });
+      // Git names the pack it wrote: `pack` or `keep`, then its hash.
+      const hash = /^(?:pack|keep)\t([0-9a-f]{40,64})$/m.exec(
+        printed.join(""),
+      )?.[1];
+      if (!hash) throw new Error("Git did not say which pack it indexed");
+      await withCacheLock(directory, async () => {
+        await placePack({ directory, pack: written, name: `pack-${hash}` });
+        await this.markInstalled({
+          directory,
+          id,
+          pack: `pack-${hash}`,
+          tip: manifest.tip,
+        });
+      });
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
   }
 
   /**
@@ -1157,6 +1253,7 @@ export class ObjectOriginCache {
       let refreshed: Promise<void> | undefined;
       let frontier = [commit];
       while (frontier.length > 0) {
+        this.stop?.throwIfAborted();
         const found = await mapLimit(
           frontier,
           OBJECT_CONCURRENCY,
@@ -1507,19 +1604,28 @@ async function writePack(input: {
   };
 }
 
-/** Move a written pack into a repository; its index last, which lists it. */
+/**
+ * Move a written pack into a repository, as `name` or under the name it
+ * has: the pack, its reverse index where Git wrote one, and its index
+ * last, which lists it.
+ */
 async function placePack(input: {
   directory: string;
   pack: WrittenPack;
+  name?: string;
 }): Promise<void> {
   const folder = path.join(input.directory, "objects", "pack");
+  const name = input.name ?? path.basename(input.pack.pack, ".pack");
   await fs.mkdir(folder, { recursive: true });
-  await fs.rename(
-    input.pack.pack,
-    path.join(folder, path.basename(input.pack.pack)),
-  );
-  await fs.rename(
-    input.pack.index,
-    path.join(folder, path.basename(input.pack.index)),
-  );
+  await fs.rename(input.pack.pack, path.join(folder, `${name}.pack`));
+  const reverse = input.pack.pack.replace(/\.pack$/, ".rev");
+  await fs
+    .rename(reverse, path.join(folder, `${name}.rev`))
+    .catch((error: unknown) => {
+      if (
+        !(error instanceof Error && "code" in error && error.code === "ENOENT")
+      )
+        throw error;
+    });
+  await fs.rename(input.pack.index, path.join(folder, `${name}.idx`));
 }

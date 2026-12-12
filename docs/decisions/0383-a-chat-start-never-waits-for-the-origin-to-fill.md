@@ -121,6 +121,15 @@ minutes after a deploy wait for that copy to fill.
     parts, and between single objects.
   - A stopped `defaultBase` throws instead of falling back to the project's
     own `main`.
+  - A host that shuts down stops the refills too. `ObjectRemoteBackend`'s
+    `close()` stops the refills it set going and every pack being read into
+    its copies, and returns once they have stopped: nothing is written
+    under `cachePath` after it, and no refill starts again. The Work server
+    closes its origins after it stops taking requests, before its database
+    goes.
+  - A pack is read into a folder of its own and moved into the copy whole,
+    so one stopped or failed part way is removed with its folder. Git never
+    leaves a temporary pack in the copy for a later process to sweep.
 - **A refill costs less.**
   - Pack parts are read four ahead, in order: an install holds at most five
     parts and four database connections.

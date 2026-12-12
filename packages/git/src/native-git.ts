@@ -2,6 +2,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os, { devNull } from "node:os";
 import path from "node:path";
+import type { Writable } from "node:stream";
 import { promisify } from "node:util";
 import {
   addBoundary,
@@ -596,15 +597,18 @@ export async function nativeGitStream(opts: {
       if (typeof opts.input === "string") child.stdin.write(opts.input);
       else if (opts.input)
         for await (const chunk of opts.input) {
-          if (!child.stdin.write(chunk))
-            await new Promise<void>((resolve) =>
-              child.stdin.once("drain", () => resolve()),
-            );
+          // Git stopped reading (it failed, or was stopped): nothing more
+          // is written, and no wait for room it will never make.
+          if (child.stdin.destroyed) break;
+          if (!child.stdin.write(chunk)) await room(child.stdin);
         }
     } finally {
       child.stdin.end();
     }
   })();
+  // Its failure (the input's, such as a part that could not be read) is
+  // heard below, once Git's output has ended.
+  written.catch(() => {});
   try {
     for await (const chunk of child.stdout)
       if (chunk instanceof Uint8Array) await opts.onOutput?.(chunk);
@@ -625,6 +629,20 @@ export async function nativeGitStream(opts: {
     // Whatever stopped this early, neither side is left unobserved.
     await Promise.allSettled([written, exited]);
   }
+}
+
+/** Until `stream` takes more, or is closed. */
+function room(stream: Writable): Promise<void> {
+  if (stream.destroyed) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      stream.off("drain", done);
+      stream.off("close", done);
+      resolve();
+    };
+    stream.once("drain", done);
+    stream.once("close", done);
+  });
 }
 
 /**

@@ -23,6 +23,19 @@ import {
 import { MemoryCredentialVault } from "../services/credential-vault.js";
 import { fakeCodeHost, gitHttpServer } from "./code-host-fixture.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -96,6 +109,7 @@ beforeAll(async () => {
 }, 30_000);
 
 afterAll(async () => {
+  await closeOrigins();
   await db.destroy();
   if (temp) await fs.rm(temp, { recursive: true, force: true });
 });
@@ -363,7 +377,7 @@ describe("CodeHostsService", () => {
     // A server project: no folder of its own, its program in an origin.
     const server = new ProjectManager(
       new FsBackend(path.join(temp, "server")),
-      new ObjectRemoteBackend({
+      newOrigin({
         store: new InMemoryObjectStore(),
         cachePath: originCache(),
       }),

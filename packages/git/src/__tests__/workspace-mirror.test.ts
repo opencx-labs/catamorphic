@@ -19,6 +19,19 @@ import {
 } from "../workspace-mirror.js";
 import { saveSession, sessionFile } from "./session-saves.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -58,6 +71,7 @@ describe("workspace refs (ADR 0178)", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(dir, { recursive: true, force: true });
   });
 
@@ -73,7 +87,7 @@ describe("workspace refs (ADR 0178)", () => {
     const head = await commit({ "app.ts": "two\n" }, "Change app");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/42/head"]);
 
-    const remote = new ObjectRemoteBackend({
+    const remote = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -180,7 +194,7 @@ describe("workspace refs (ADR 0178)", () => {
     await nativeGit(work, ["checkout", "-q", "-b", "feature"]);
     const first = await commit({ "app.ts": "two\n" }, "First push");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
-    const remote = new ObjectRemoteBackend({
+    const remote = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });

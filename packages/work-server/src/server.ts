@@ -523,6 +523,9 @@ async function createWorkServerInner(
         cachePath: path.join(data, "projects", ".origins"),
       })
     : undefined;
+  // Its refills stop, and are awaited, once requests have, before the
+  // database goes (disposers run last pushed first).
+  if (origins) disposers.push(() => origins.close());
   // The credential vault key is its own secret (ADR 0162): never derived
   // from the sign-in secret, and supplied by a key service through a hook
   // when the deployment has one.

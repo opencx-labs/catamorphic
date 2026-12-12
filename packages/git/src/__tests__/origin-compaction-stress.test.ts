@@ -19,6 +19,27 @@ import {
   unpinMirrorRef,
 } from "../workspace-mirror.js";
 
+/**
+ * Every origin a seed opened, by where its cache is: closed, their refills
+ * stopped, before the seed's folder goes (ADR 0383). Seeds run at once, so
+ * each closes only its own.
+ */
+const opened = new Map<ObjectRemoteBackend, string>();
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.set(origin, opts.cachePath);
+  return origin;
+}
+async function closeOrigins(folder: string): Promise<void> {
+  const under = [...opened].filter(([, cachePath]) =>
+    cachePath.startsWith(`${folder}${path.sep}`),
+  );
+  for (const [origin] of under) opened.delete(origin);
+  await Promise.all(under.map(([origin]) => origin.close()));
+}
+
 /*
  * Compaction never loses what something reaches (ADR 0376), checked over
  * random, reproducible histories: saves that reuse old content, snapshots
@@ -106,6 +127,7 @@ async function inFolder<T>(body: (temp: string) => Promise<T>): Promise<T> {
   try {
     return await body(temp);
   } finally {
+    await closeOrigins(temp);
     await fs.rm(temp, { recursive: true, force: true });
   }
 }
@@ -413,7 +435,7 @@ describe("compacting an object-store origin, over random histories", () => {
           let made = 0;
           const replica = () => {
             const name = `replica-${++made}`;
-            const backend = new ObjectRemoteBackend({
+            const backend = newOrigin({
               store,
               cachePath: path.join(temp, name, "cache"),
             });
@@ -931,6 +953,8 @@ describe("compacting an object-store origin, over random histories", () => {
               where: `seed ${seed}, ${where}`,
               temp,
             });
+            // The replica goes, its refills stopped first.
+            await closeOrigins(cold.folder);
             await fs.rm(cold.folder, { recursive: true, force: true });
           };
 

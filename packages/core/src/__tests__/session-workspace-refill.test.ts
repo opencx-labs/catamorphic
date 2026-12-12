@@ -20,6 +20,19 @@ import {
   SessionWorkspaces,
 } from "../services/session-workspaces.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /*
  * A chat start on a replica that has just started, whose copy of a large
  * origin is empty, never waits for it to fill (ADR 0383).
@@ -42,6 +55,7 @@ beforeEach(async () => {
   temp = await fs.mkdtemp(path.join(os.tmpdir(), "workspace-refill-"));
 });
 afterEach(async () => {
+  await closeOrigins();
   await fs.rm(temp, { recursive: true, force: true });
 });
 
@@ -127,7 +141,7 @@ async function projectOnCodeHost(inner: ObjectStore) {
   git(work, ["reset", "--quiet", "--hard", main]);
   const url = path.join(temp, "host.git");
   git(temp, ["clone", "--quiet", "--bare", work, url]);
-  const writer = new ObjectRemoteBackend({
+  const writer = newOrigin({
     store: inner,
     cachePath: path.join(temp, "writer-cache"),
   });
@@ -148,7 +162,7 @@ describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)
     const inner = new InMemoryObjectStore();
     const host = await projectOnCodeHost(inner);
     const closed = closedStore(inner);
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       store: closed.store,
       cachePath: path.join(temp, "cold-cache"),
     });
@@ -196,7 +210,7 @@ describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)
     const inner = new InMemoryObjectStore();
     const host = await projectOnCodeHost(inner);
     const closed = closedStore(inner);
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       store: closed.store,
       cachePath: path.join(temp, "cold-cache"),
     });
@@ -282,7 +296,7 @@ describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)
     const host = await projectOnCodeHost(inner);
     const closed = closedStore(inner);
     const silent = await silentHost();
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       store: closed.store,
       cachePath: path.join(temp, "cold-cache"),
     });
@@ -385,7 +399,7 @@ describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)
     const workspaces = new SessionWorkspaces({
       projectManager: new ProjectManager(
         new FsBackend(path.join(temp, "projects")),
-        new ObjectRemoteBackend({
+        newOrigin({
           store: inner,
           cachePath: path.join(temp, "cache"),
         }),
