@@ -380,9 +380,8 @@ function ThemeEditor({
         <button
           type="button"
           aria-label={`Remove ${item.label}`}
-          title={`Remove ${item.label}`}
           onClick={() => removeTheme(custom)}
-          className="absolute right-1.5 bottom-2 grid size-6 cursor-pointer place-items-center rounded-md text-fg-faint opacity-0 transition-opacity duration-150 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-bg-overlay hover:text-fg focus-visible:opacity-100"
+          className="row-reveal absolute right-1.5 bottom-2 grid size-6 cursor-pointer place-items-center rounded-md text-fg-faint hover:bg-bg-overlay hover:text-fg"
         >
           <X className="size-3.5" />
         </button>
