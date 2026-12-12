@@ -50,3 +50,16 @@ restart it: the mirrors (`<data>/projects/.mirrors/`) and origin caches
 (`<data>/projects/.origins/`) are made again from the origin as chats need
 them. With a data directory that is kept, stop the server, remove
 `<data>/projects/.mirrors/`, and start it again.
+
+### Chat starts no longer wait for a replica's copy of the origin to fill
+
+What changes: on a Work server whose origins keep their packs in Postgres or
+a bucket, a replica with an empty copy of a project's origin (a deploy with
+no persistent data directory, or another replica's compaction) fills that
+copy in the background, reading at most two packs and four parts at once,
+and a chat start never waits for it (ADR 0383). Meanwhile a start fetches
+its base from the code host and stores in the origin what it cannot show the
+origin holds already: a pull request's files, once per new head.
+
+What to do: nothing. The origin store grows by those copies until the next
+compaction removes them.
