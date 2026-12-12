@@ -161,7 +161,10 @@ class ObjectReader {
    */
   retire(): void {
     this.retired = true;
-    if (this.waiting.length === 0) return this.stop();
+    if (this.waiting.length === 0) {
+      this.stop();
+      return;
+    }
     clearTimeout(this.idle);
     this.child.stdin.end();
   }
