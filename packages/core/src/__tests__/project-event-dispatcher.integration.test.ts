@@ -25,6 +25,7 @@ import {
   ProjectEventsService,
 } from "../services/project-events-service.js";
 import type { TriggersService } from "../services/triggers-service.js";
+import { WaitedEventsService } from "../services/waited-events.js";
 import {
   AUTOMATION_SUSPENDED_EVENT,
   WorkflowEnablementsService,
@@ -531,12 +532,19 @@ describe("a waited event whose wait has ended (ADR 0381)", () => {
   });
 
   it("cancels a run of it that is still going, and tries again when a cancel fails", async () => {
+    const { enablementId } = await automation({
+      workflowName: "prepareRetried",
+      status: "active",
+      owner: "project",
+    });
+    await stop(enablementId);
     const eventId = await emit({ waited: true });
     const run = await db
       .insertInto("workflow_runs")
       .values({
         project_id: projectId,
-        workflow_name: "prepareLate",
+        workflow_name: "prepareRetried",
+        workflow_enablement_id: enablementId,
         provenance: {},
         status: "running",
         event_id: eventId,
@@ -554,5 +562,90 @@ describe("a waited event whose wait has ended (ADR 0381)", () => {
     // Asked to stop once it worked: nothing more is asked of it.
     await dispatcher.dispatch();
     expect(cancels).toHaveLength(2);
+  });
+
+  it("leaves a member's own automation alone: its held delivery runs on resume, and its run goes on", async () => {
+    const own = await automation({
+      workflowName: "watchSetupLate",
+      status: "suspended",
+      owner: "member",
+    });
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("review"));
+    const waited = await emit({ waited: true });
+    expect(await dispatcher.dispatch()).toBe(0);
+    // The emitter stops waiting; nothing ever waited for the member's run.
+    await endWait(waited, "Setup failed");
+    const next = await emit();
+    expect(await dispatcher.dispatch()).toBe(2);
+    expect(delivered).toEqual([waited, next]);
+    expect(await delivery({ ...own, eventId: waited })).toMatchObject({
+      status: "completed",
+      error: null,
+    });
+    await stop(own.enablementId);
+  });
+
+  it("cancels only a project automation's run of it, by the emitter and the sweep alike", async () => {
+    const project = await automation({
+      workflowName: "prepareShared",
+      status: "active",
+      owner: "project",
+    });
+    const member = await automation({
+      workflowName: "watchShared",
+      status: "active",
+      owner: "member",
+    });
+    await stop(project.enablementId, member.enablementId);
+    const eventId = await emit({ waited: true });
+    const runOf = async (enablementId: string) =>
+      (
+        await db
+          .insertInto("workflow_runs")
+          .values({
+            project_id: projectId,
+            workflow_name: "prepareShared",
+            workflow_enablement_id: enablementId,
+            provenance: {},
+            status: "running",
+            event_id: eventId,
+          })
+          .returning("id")
+          .executeTakeFirstOrThrow()
+      ).id;
+    const ours = await runOf(project.enablementId);
+    const theirs = await runOf(member.enablementId);
+    const runIds = [ours, theirs];
+    // The emitter ends its wait: the project automation's run is cancelled.
+    await new WaitedEventsService({
+      db,
+      triggers: {} as unknown as TriggersService,
+      cancelRun: async ({ runId, reason }) => {
+        cancels.push({ runId, reason });
+      },
+    }).end({
+      tenantId,
+      event: { id: eventId, projectId },
+      reason: "Setup failed",
+    });
+    expect([...cancels]).toEqual([{ runId: ours, reason: "Setup failed" }]);
+    // The sweep cancels it too (its cancel above changed nothing), never
+    // the member's.
+    cancels.length = 0;
+    await dispatcher.dispatch();
+    expect([...cancels]).toEqual([{ runId: ours, reason: "Setup failed" }]);
+    expect(
+      await db
+        .selectFrom("workflow_runs")
+        .select(["id", "status"])
+        .where("id", "in", runIds)
+        .orderBy("id")
+        .execute(),
+    ).toEqual(
+      [
+        { id: ours, status: "canceled" },
+        { id: theirs, status: "running" },
+      ].sort((a, b) => a.id.localeCompare(b.id)),
+    );
   });
 });

@@ -288,10 +288,12 @@ export class WaitedEventsService {
   /**
    * End the wait for `event` (ADR 0381): nobody waits for its runs any
    * more, so none outlives it. From the moment it is recorded the
-   * dispatcher starts no run for the event, and each run it started that
-   * has not ended is cancelled: here, and by the dispatcher for one whose
-   * cancel fails here or that a delivery started late, until it ends. The
-   * first reason given stands. Ending it again changes nothing more.
+   * dispatcher starts no run of a project automation for the event, and
+   * each such run it started that has not ended is cancelled: here, and by
+   * the dispatcher for one whose cancel fails here or that a delivery
+   * started late, until it ends. A member's own automation was never
+   * waited for, so its runs and deliveries go on as they would. The first
+   * reason given stands. Ending it again changes nothing more.
    */
   async end(input: {
     tenantId: string;
@@ -305,11 +307,17 @@ export class WaitedEventsService {
       .where("wait_ended_at", "is", null)
       .execute();
     const runs = await this.deps.db
-      .selectFrom("workflow_runs")
-      .select("id")
-      .where("project_id", "=", input.event.projectId)
-      .where("event_id", "=", input.event.id)
-      .where("status", "not in", [...ENDED])
+      .selectFrom("workflow_runs as run")
+      .innerJoin(
+        "workflow_enablements as enablement",
+        "enablement.id",
+        "run.workflow_enablement_id",
+      )
+      .select("run.id")
+      .where("run.project_id", "=", input.event.projectId)
+      .where("run.event_id", "=", input.event.id)
+      .where("run.status", "not in", [...ENDED])
+      .where("enablement.owner_kind", "=", "project")
       .execute();
     const left: string[] = [];
     for (const run of runs) {

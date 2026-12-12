@@ -1839,10 +1839,18 @@ describeIf("workflows run commands in a chat's workspace (ADR 0324)", () => {
       .set({ setup_run: setupRun({ event: earlier, deadlineMs: 600_000 }) })
       .where("id", "=", sessionId)
       .execute();
+    const ended = vi.spyOn(exec(), "endSetup");
     startWorkers();
     const dispatcher = startEventDispatcher({ core, pollEveryMs: 25 });
     try {
       await sessions().sendMessage(root, projectId, sessionId, "Review it");
+      // What its runs started in the workspace stops, and a widening it may
+      // hold is undone, before the new setup's first command.
+      expect(ended.mock.calls[0]?.[0]).toMatchObject({
+        sessionId,
+        event: earlier,
+        network: true,
+      });
       expect(
         await db
           .selectFrom("workflow_runs")
@@ -1858,6 +1866,45 @@ describeIf("workflows run commands in a chat's workspace (ADR 0324)", () => {
         wait_end_reason: "A newer setup of this workspace replaced it",
       });
     } finally {
+      ended.mockRestore();
+      await dispatcher.stop();
+      await core.runs.stopWorkers();
+    }
+  }, 180_000);
+
+  it("lets go of a setup and stops its commands even when ending its wait fails (ADR 0381)", async () => {
+    await listeningForSetup();
+    const sessionId = (await sessions().create(root, projectId)).id;
+    const failed = vi
+      .spyOn(core.waitedEvents, "end")
+      .mockRejectedValue(new Error("the database went away"));
+    const ended = vi.spyOn(exec(), "endSetup");
+    startWorkers();
+    const dispatcher = startEventDispatcher({ core, pollEveryMs: 25 });
+    try {
+      // The preparation fails with it; that is not what is asked here.
+      await sessions()
+        .sendMessage(root, projectId, sessionId, "Review it")
+        .catch(() => undefined);
+      const [event] = await setupEventsOf(sessionId);
+      if (!event) throw new Error("No setup event was recorded");
+      expect(failed).toHaveBeenCalled();
+      // The chat no longer names it: no late run counts as its setup.
+      expect(
+        (
+          await db
+            .selectFrom("agent_sessions")
+            .select("setup_run")
+            .where("id", "=", sessionId)
+            .executeTakeFirstOrThrow()
+        ).setup_run,
+      ).toBeNull();
+      expect(ended.mock.calls.map(([input]) => input.event)).toContain(
+        event.id,
+      );
+    } finally {
+      failed.mockRestore();
+      ended.mockRestore();
       await dispatcher.stop();
       await core.runs.stopWorkers();
     }

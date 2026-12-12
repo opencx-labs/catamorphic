@@ -30,20 +30,31 @@ before it ended it, and a cancel that failed and was only logged.
 `wait_end_reason` record the end of a waited event's wait. Its emitter ends it
 however the wait ended, succeeded, failed, timed out or stopped:
 `WaitedEventsService.end` (in place of `cancel`) records the end once, then
-cancels each of the event's runs that has not ended. A workspace's setup ends
-its event in `runSetupHook`'s `finally`, before the chat stops naming it in
-`agent_sessions.setup_run`; a result check ends its event too (ADR 0359).
+cancels each run of the event's project automations that has not ended. A
+workspace's setup ends its event in `runSetupHook`'s `finally`; then the chat
+stops naming it in `agent_sessions.setup_run` and what its runs started in
+the workspace stops, even when ending the wait failed. A result check ends
+its event too (ADR 0359).
 
-**Nothing starts after it.** The dispatcher starts no run for a delivery of
-an event whose wait has ended: it completes the delivery with no run and the
-emitter's reason. After each pass it cancels any run of an ended wait not yet
-asked to stop: one a delivery started in the moment the wait ended, or one
-whose cancel failed. A cancel that fails again is tried at its next pass, so
-a failed cancel is retried until it holds, not only logged.
+Only what was waited for ends: the runs of project automations. A member's
+own automation hears the event too and is never waited for (ADR 0355), so
+its delivery, held while it is suspended or made late, still starts its run
+(ADR 0368), and its run goes on.
+
+**Nothing starts after it.** The dispatcher starts no project automation's
+run for a delivery of an event whose wait has ended: it completes the
+delivery with no run and the emitter's reason. After each pass it cancels any
+project automation's run of an ended wait not yet asked to stop: one a
+delivery started in the moment the wait ended, or one whose cancel failed. A
+cancel that fails again is tried at its next pass, so a failed cancel is
+retried, not only logged, for a day after its wait ended: the sweep reads
+only those waits.
 
 **A setup replaced is ended.** Recording a chat's setup replaces whatever
 `setup_run` held, under the chat's row lock; a different event found there
-is ended ("A newer setup of this workspace replaced it").
+is ended ("A newer setup of this workspace replaced it"), and what its runs
+started in the workspace stops, a widening it held undone, before anything
+of the new setup starts.
 
 **The refusal comes first.** A run of a chat's setup event that asks for a
 command `in: "setup"` after that setup ended gets `SetupEndedError`, a

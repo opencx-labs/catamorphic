@@ -151,8 +151,10 @@ export class ProjectEventDispatcher {
       for (const row of rows) {
         try {
           // Nobody waits for this event any more (ADR 0381): it starts no
-          // run, and its emitter's reason is the delivery's record.
-          if (row.wait_ended_at !== null) {
+          // run of a project automation, and its emitter's reason is the
+          // delivery's record. A member's own automation was never waited
+          // for: its delivery goes on, held or late, as any other's.
+          if (row.wait_ended_at !== null && row.owner_kind === "project") {
             await this.db
               .updateTable("project_event_deliveries")
               .set({
@@ -324,18 +326,27 @@ export class ProjectEventDispatcher {
   }
 
   /**
-   * Cancel the runs of waited events whose wait has ended (ADR 0381) that
-   * nobody asked to stop yet: one a delivery started after its emitter
-   * stopped waiting, or one whose cancel failed when the wait ended. A
-   * cancel that fails again is tried at the next pass.
+   * Cancel the runs of project automations for waited events whose wait has
+   * ended (ADR 0381) that nobody asked to stop yet: one a delivery started
+   * after its emitter stopped waiting, or one whose cancel failed when the
+   * wait ended. A cancel that fails again is tried at the next pass, for a
+   * day: a delivery that could still start one does so within minutes, and
+   * a run whose cancel fails that long is beyond what retrying mends. A
+   * member's own automation's runs were never waited for, and go on.
    */
   private async endRunsOfEndedWaits(input: { limit: number }): Promise<void> {
     const runs = await this.db
       .selectFrom("workflow_runs as run")
       .innerJoin("project_events as event", "event.id", "run.event_id")
       .innerJoin("projects", "projects.id", "run.project_id")
+      .innerJoin(
+        "workflow_enablements as enablement",
+        "enablement.id",
+        "run.workflow_enablement_id",
+      )
       .select(["run.id", "projects.tenant_id", "event.wait_end_reason"])
-      .where("event.wait_ended_at", "is not", null)
+      .where("event.wait_ended_at", ">", sql<Date>`now() - interval '1 day'`)
+      .where("enablement.owner_kind", "=", "project")
       .where("run.status", "not in", ["completed", "failed", "canceled"])
       .where("run.cancel_requested_at", "is", null)
       .limit(input.limit)
