@@ -12,9 +12,9 @@ import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import { ProjectManager } from "../project-manager.js";
 import {
   buildSeedPack,
-  fetchIntoMirror,
   mirrorChangedFiles,
   parseWorkspaceRef,
+  pinInMirror,
   seedPackInstallScript,
 } from "../workspace-mirror.js";
 import { saveSession, sessionFile } from "./session-saves.js";
@@ -89,7 +89,8 @@ describe("workspace refs (ADR 0178)", () => {
     });
     if (!mirrorPath) throw new Error("expected a mirror");
     const pin = "refs/sessions/s1";
-    const fetched = await fetchIntoMirror({
+    const fetched = await pinInMirror({
+      keep: async () => {},
       mirrorPath,
       url: upstream,
       ref: "refs/pull/42/head",
@@ -142,7 +143,8 @@ describe("workspace refs (ADR 0178)", () => {
       upstream,
       "HEAD:refs/pull/42/head",
     ]);
-    const refetched = await fetchIntoMirror({
+    const refetched = await pinInMirror({
+      keep: async () => {},
       mirrorPath,
       url: upstream,
       ref: "refs/pull/42/head",
@@ -194,7 +196,8 @@ describe("workspace refs (ADR 0178)", () => {
     if (!mirrorPath) throw new Error("expected a mirror");
     const pin = "refs/work/base/s2";
     const args = { tenantId: TENANT, projectId: PROJECT, sessionId: "s2" };
-    await fetchIntoMirror({
+    await pinInMirror({
+      keep: async () => {},
       mirrorPath,
       url: upstream,
       ref: "refs/pull/7/head",
@@ -216,7 +219,8 @@ describe("workspace refs (ADR 0178)", () => {
 
     const second = await commit({ [readme]: "hello again\n" }, "Second");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
-    await fetchIntoMirror({
+    await pinInMirror({
+      keep: async () => {},
       mirrorPath,
       url: upstream,
       ref: "refs/pull/7/head",
@@ -253,7 +257,8 @@ describe("workspace refs (ADR 0178)", () => {
 
     const third = await commit({ [readme]: "upstream edit\n" }, "Third");
     await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/7/head"]);
-    await fetchIntoMirror({
+    await pinInMirror({
+      keep: async () => {},
       mirrorPath,
       url: upstream,
       ref: "refs/pull/7/head",
@@ -305,10 +310,202 @@ describe("workspace refs (ADR 0178)", () => {
     expect(await sessionFile({ manager, args, path: "notes.md" })).toBeNull();
   });
 
+  it("writes a pin only once the origin keeps its commit, and leaves it as it was when that fails (ADR 0380)", async () => {
+    const mirror = path.join(dir, "mirror.git");
+    const pin = "refs/work/base/one";
+    const read = async (ref: string) =>
+      (
+        await nativeGit(mirror, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          ref,
+        ]).catch(() => "")
+      ).trim();
+    const kept: string[] = [];
+    const first = await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: "main",
+      pin,
+      history: "whole",
+      keep: async (commit) => {
+        // Asked before the pin exists.
+        expect(await read(pin)).toBe("");
+        kept.push(commit);
+      },
+    });
+    expect(kept).toEqual([first.commit]);
+    expect(await read(pin)).toBe(first.commit);
+
+    const next = await commit({ "app.ts": "two\n" }, "Next");
+    await nativeGit(work, ["push", "-q", upstream, "main"]);
+    await expect(
+      pinInMirror({
+        mirrorPath: mirror,
+        url: upstream,
+        ref: "main",
+        pin,
+        history: "whole",
+        keep: async () => {
+          throw new Error("The origin is unavailable");
+        },
+      }),
+    ).rejects.toThrow("The origin is unavailable");
+    // As it was; and no other ref names the commit that arrived.
+    expect(await read(pin)).toBe(first.commit);
+    expect(
+      await nativeGit(mirror, ["for-each-ref", "--contains", next, "refs/"]),
+    ).toBe("");
+  });
+
+  it("ends a snapshot's history at the pinned commit, however the mirror came to hold it (ADR 0380)", async () => {
+    const mirror = path.join(dir, "mirror.git");
+    const parent = (await nativeGit(work, ["rev-parse", "HEAD"])).trim();
+    await commit({ "app.ts": "two\n" }, "Next");
+    await nativeGit(work, ["push", "-q", upstream, "main"]);
+    // A pin with the whole history: the parent is known to the mirror.
+    await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: "main",
+      pin: "refs/work/base/whole",
+      history: "whole",
+      keep: async () => {},
+    });
+    const shallow = path.join(mirror, "shallow");
+    expect(await fs.readFile(shallow, "utf8").catch(() => "")).toBe("");
+    // A chat on a followed repository pins that parent by its id.
+    const pinned = await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: parent,
+      pin: "refs/work/base/snapshot",
+      history: "none",
+      keep: async () => {},
+    });
+    expect(pinned.commit).toBe(parent);
+    expect((await fs.readFile(shallow, "utf8")).split("\n")).toContain(parent);
+  });
+
+  it("never reads a pin's earlier commit to fetch its next one (ADR 0380)", async () => {
+    // The mirror borrows a lender's objects, as it borrows the origin's.
+    const lender = path.join(dir, "lender.git");
+    await execute("git", ["clone", "-q", "--bare", upstream, lender]);
+    const mirror = path.join(dir, "mirror.git");
+    await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: "main",
+      pin: "refs/work/base/other",
+      history: "whole",
+      keep: async () => {},
+    });
+    await fs.writeFile(
+      path.join(mirror, "objects", "info", "alternates"),
+      `${path.join(lender, "objects")}\n`,
+    );
+    // A pull request's head on a parent only the lender holds.
+    const parent = await commit({ "app.ts": "parent\n" }, "Parent");
+    await nativeGit(work, ["push", "-q", lender, "HEAD:refs/heads/parent"]);
+    const head = await commit({ "app.ts": "head\n" }, "Head");
+    await nativeGit(work, ["push", "-q", upstream, "HEAD:refs/pull/1/head"]);
+    const pin = "refs/work/move/one";
+    const pinned = await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: "refs/pull/1/head",
+      pin,
+      history: "whole",
+      keep: async () => {},
+    });
+    expect(pinned.commit).toBe(head);
+    // The lender lets the parent go (a compaction, a cache renewed).
+    await fs.rm(lender, { recursive: true, force: true });
+    await fs.mkdir(path.join(lender, "objects"), { recursive: true });
+    await expect(
+      nativeGit(mirror, ["cat-file", "-e", `${parent}^{commit}`]),
+    ).rejects.toThrow();
+    // The author force-pushes.
+    await nativeGit(work, ["checkout", "-q", "--orphan", "rewritten"]);
+    const rewritten = await commit({ "app.ts": "rewritten\n" }, "Rewritten");
+    await nativeGit(work, [
+      "push",
+      "-q",
+      "--force",
+      upstream,
+      "rewritten:refs/pull/1/head",
+    ]);
+
+    const { commit: next } = await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: "refs/pull/1/head",
+      pin,
+      history: "whole",
+      keep: async () => {},
+    });
+    expect(next).toBe(rewritten);
+  });
+
+  it("names the pin that reaches an object it misses, and repairs nothing (ADR 0380)", async () => {
+    const lender = path.join(dir, "lender.git");
+    await execute("git", ["init", "-q", "--bare", lender]);
+    const mirror = path.join(dir, "mirror.git");
+    await pinInMirror({
+      mirrorPath: mirror,
+      url: upstream,
+      ref: "main",
+      pin: "refs/work/base/one",
+      history: "whole",
+      keep: async () => {},
+    });
+    await fs.writeFile(
+      path.join(mirror, "objects", "info", "alternates"),
+      `${path.join(lender, "objects")}\n`,
+    );
+    // A pin whose commit only the lender held, and the lender lost.
+    await nativeGit(work, ["checkout", "-q", "--orphan", "elsewhere"]);
+    const gone = await commit({ "app.ts": "elsewhere\n" }, "Elsewhere");
+    await nativeGit(work, ["push", "-q", lender, "elsewhere"]);
+    await nativeGit(mirror, ["update-ref", "refs/work/move/left", gone]);
+    await fs.rm(lender, { recursive: true, force: true });
+    await fs.mkdir(path.join(lender, "objects"), { recursive: true });
+    await nativeGit(work, ["checkout", "-q", "main"]);
+    await commit({ "app.ts": "next\n" }, "Next");
+    await nativeGit(work, ["push", "-q", upstream, "main"]);
+
+    const logged: string[] = [];
+    const error = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      await expect(
+        pinInMirror({
+          mirrorPath: mirror,
+          url: upstream,
+          ref: "main",
+          pin: "refs/work/base/two",
+          history: "whole",
+          keep: async () => {},
+        }),
+      ).rejects.toThrow(/Could not fetch 'main'/);
+    } finally {
+      console.error = error;
+    }
+    expect(logged.join("\n")).toContain("refs/work/move/left");
+    // Nothing repaired: the pin is where it was.
+    expect(
+      (await nativeGit(mirror, ["rev-parse", "refs/work/move/left"])).trim(),
+    ).toBe(gone);
+  });
+
   it("drops, once, the pins a mirror made before its origin kept them", async () => {
     const mirror = path.join(dir, "mirror.git");
     const fetch = (pin: string) =>
-      fetchIntoMirror({
+      pinInMirror({
+        keep: async () => {},
         mirrorPath: mirror,
         url: upstream,
         ref: "main",
@@ -340,11 +537,11 @@ describe("workspace refs (ADR 0178)", () => {
     expect(await listed()).toEqual([...pins].sort());
 
     // A mirror from before: no mark that its pins are kept in the origin.
+    // Every session's pin goes, a base and a move too: a move that settled
+    // is no root in the database, and none was kept in the origin then.
     await fs.rm(path.join(mirror, "work-pins-kept-in-origin"));
     await fetch("refs/sessions/two");
-    expect(await listed()).toEqual(
-      [`refs/work/base/${session}`, `refs/work/move/${session}`].sort(),
-    );
+    expect(await listed()).toEqual([]);
 
     // Once: a pin made since stays.
     await fetch(`refs/work/compared/${session}`);

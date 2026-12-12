@@ -2,11 +2,11 @@ import type { DB, Json } from "@catamorphic/db";
 import {
   type BaseHistory,
   borrowFromMirror,
-  fetchIntoMirror,
   type GitCredentials,
   mirrorChangedFiles,
-  nativeGit,
+  mirrorPins,
   type ProjectManager,
+  pinInMirror,
   unpinMirrorRef,
 } from "@catamorphic/git";
 import { getTracer, withSpan } from "@catamorphic/otel";
@@ -319,46 +319,65 @@ export class SessionWorkspaces {
   }
 
   /**
-   * Forget from this replica's mirror the pins of chats that closed, and of
-   * chats with no record that no start here holds. A chat is released on
-   * the replica that closed it; another replica's mirror keeps its pins
-   * until this, as it keeps those of a start that stopped with its process,
-   * and a pin whose objects the origin no longer keeps would break the
-   * mirror's next fetch. A chat pins its base before it is recorded: its
-   * start holds the pins until then, and its record after.
+   * Forget from this replica's mirror every pin the project's origin no
+   * longer keeps at the commit it names (ADR 0380): a chat moved on, or
+   * released, by another replica, whose pins here would name objects a
+   * compaction removes. And the pins of chats that closed, and of chats
+   * with no record that no start here holds (one a stopped process left).
+   * A chat pins its base before it is recorded: its start holds the pins
+   * until then, and its record after. The mirror's pins are read before
+   * the origin's: a pin this process writes meanwhile is kept in the
+   * origin first, and is dropped only from the value read.
    */
-  private async forgetClosedPins(mirrorPath: string): Promise<void> {
-    const recordsOf = this.deps.recordedSessions;
-    if (!recordsOf) return;
-    const refs = await nativeGit(mirrorPath, [
-      "for-each-ref",
-      "--format=%(refname)",
-      "refs/work/base/",
-      "refs/work/move/",
-      "refs/work/previous/",
-      "refs/work/compared/",
-    ]).then(
-      (output) => output.split("\n").filter(Boolean),
-      () => [],
-    );
-    const sessionOf = (ref: string) => {
-      const id = ref.slice(ref.lastIndexOf("/") + 1);
+  private async forgetUnkeptPins(input: {
+    tenantId: string;
+    projectId: string;
+    mirrorPath: string;
+  }): Promise<void> {
+    const pins = await mirrorPins({
+      mirrorPath: input.mirrorPath,
+      prefixes: [
+        "refs/work/base/",
+        "refs/work/move/",
+        "refs/work/previous/",
+        "refs/work/compared/",
+      ],
+    });
+    const sessionOf = (pin: string) => {
+      const id = pin.slice(pin.lastIndexOf("/") + 1);
       return SESSION_ID.test(id) ? id : null;
     };
     const sessionIds = [
-      ...new Set(refs.flatMap((ref) => sessionOf(ref) ?? [])),
+      ...new Set(pins.flatMap(({ pin }) => sessionOf(pin) ?? [])),
     ];
     if (sessionIds.length === 0) return;
+    const kept = await this.deps.projectManager.originRefs({
+      tenantId: input.tenantId,
+      projectId: input.projectId,
+      prefix: "refs/work/pins/",
+    });
     // The starts held now, read before the records: a start that ends
     // after this has a committed record by then, or gave its pins back.
     const starting = new Set(this.starting);
-    const records = await recordsOf({ sessionIds });
-    for (const ref of refs) {
-      const id = sessionOf(ref);
+    const records = this.deps.recordedSessions
+      ? await this.deps.recordedSessions({ sessionIds })
+      : null;
+    for (const { pin, commit } of pins) {
+      const id = sessionOf(pin);
       if (!id) continue;
-      const record = records.get(id);
-      if (record === "closed" || (!record && !starting.has(id)))
-        await unpinMirrorRef({ mirrorPath, pin: ref });
+      const record = records?.get(id);
+      const gone =
+        records !== null &&
+        (record === "closed" || (!record && !starting.has(id)));
+      const unkept =
+        kept !== null &&
+        kept.get(originPin({ sessionId: id, pin, commit })) !== commit;
+      if (gone || unkept)
+        await unpinMirrorRef({
+          mirrorPath: input.mirrorPath,
+          pin,
+          expected: commit,
+        });
     }
   }
 
@@ -438,8 +457,12 @@ export class SessionWorkspaces {
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
         });
-        await this.forgetClosedPins(mirrorPath);
-        const { commit } = await fetchIntoMirror({
+        await this.forgetUnkeptPins({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+          mirrorPath,
+        });
+        const { commit } = await pinInMirror({
           mirrorPath,
           url: origin.url,
           ...(credentials ? { credentials } : {}),
@@ -452,28 +475,22 @@ export class SessionWorkspaces {
             tenantId: input.identity.tenantId,
             projectId: input.projectId,
           }),
-        });
-        // The origin keeps what the pin reaches, as a ref of the session's:
-        // the mirror reads through the origin whatever it already held. A
-        // pin the origin could not keep goes: it may name objects only the
-        // origin held, which nothing then keeps, and would break this
-        // mirror's next fetch once they are gone.
-        await this.deps.projectManager
-          .keepInOrigin({
-            tenantId: input.identity.tenantId,
-            projectId: input.projectId,
-            from: mirrorPath,
-            commit,
-            ref: originPin({
-              sessionId: input.sessionId,
-              pin: input.pin,
+          // The origin keeps what the pin reaches, as a ref of the
+          // session's, before the pin is written (ADR 0380): the mirror
+          // reads through the origin whatever it already held.
+          keep: (commit) =>
+            this.deps.projectManager.keepInOrigin({
+              tenantId: input.identity.tenantId,
+              projectId: input.projectId,
+              from: mirrorPath,
               commit,
+              ref: originPin({
+                sessionId: input.sessionId,
+                pin: input.pin,
+                commit,
+              }),
             }),
-          })
-          .catch(async (error: unknown) => {
-            await unpinMirrorRef({ mirrorPath, pin: input.pin });
-            throw error;
-          });
+        });
         return { ref: input.ref, commit };
       },
     );
@@ -620,22 +637,53 @@ export class SessionWorkspaces {
     });
   }
 
-  /** Forget a closed session's pins, in the mirror and in the origin. */
+  /**
+   * Forget the pin of a move that settled (ADR 0380), in the mirror and
+   * then in the origin, where it still names that move's commit: nothing
+   * reads it again, and the origin need not keep it for the chat's life.
+   */
+  async forgetMove(input: {
+    tenantId: string;
+    projectId: string;
+    sessionId: string;
+    commit: string;
+  }): Promise<void> {
+    const pin = movePin(input.sessionId);
+    const mirrorPath = this.deps.projectManager.mirrorPath(input);
+    if (mirrorPath)
+      await unpinMirrorRef({ mirrorPath, pin, expected: input.commit });
+    await this.deps.projectManager.dropRefFromOrigin({
+      tenantId: input.tenantId,
+      projectId: input.projectId,
+      ref: originPin({
+        sessionId: input.sessionId,
+        pin,
+        commit: input.commit,
+      }),
+      expected: input.commit,
+    });
+  }
+
+  /**
+   * Forget a closed session's pins, in the mirror and then in the origin:
+   * a mirror pin never outlives the origin's (ADR 0380).
+   */
   async release(input: {
     tenantId: string;
     projectId: string;
     sessionId: string;
   }): Promise<void> {
+    const mirrorPath = this.deps.projectManager.mirrorPath(input);
+    if (mirrorPath) {
+      await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });
+      await unpinMirrorRef({ mirrorPath, pin: movePin(input.sessionId) });
+      await unpinMirrorRef({ mirrorPath, pin: previousPin(input.sessionId) });
+      await unpinMirrorRef({ mirrorPath, pin: comparedPin(input.sessionId) });
+    }
     await this.deps.projectManager.dropFromOrigin({
       tenantId: input.tenantId,
       projectId: input.projectId,
       prefix: originPins(input.sessionId),
     });
-    const mirrorPath = this.deps.projectManager.mirrorPath(input);
-    if (!mirrorPath) return;
-    await unpinMirrorRef({ mirrorPath, pin: basePin(input.sessionId) });
-    await unpinMirrorRef({ mirrorPath, pin: movePin(input.sessionId) });
-    await unpinMirrorRef({ mirrorPath, pin: previousPin(input.sessionId) });
-    await unpinMirrorRef({ mirrorPath, pin: comparedPin(input.sessionId) });
   }
 }

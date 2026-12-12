@@ -154,6 +154,33 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
     });
     return before;
   };
+  /**
+   * A chat keeps no move pin once its move settled: not in the mirror, and
+   * then not in the origin that kept it (ADR 0380).
+   */
+  const expectNoMovePin = async (sessionId: string) => {
+    const mirror = projectManager.mirrorPath({
+      tenantId: identity.tenantId,
+      projectId: linked,
+    });
+    if (!mirror) throw new Error("No mirror");
+    expect(
+      await git(mirror, [
+        "for-each-ref",
+        "--format=%(refname)",
+        `refs/work/move/${sessionId}`,
+      ]),
+    ).toBe("");
+    expect([
+      ...((
+        await projectManager.originRefs({
+          tenantId: identity.tenantId,
+          projectId: linked,
+          prefix: `refs/work/pins/${sessionId}/move`,
+        })
+      )?.keys() ?? []),
+    ]).toEqual([]);
+  };
   const upstream = async (file: string, content: string, message: string) => {
     await fs.writeFile(path.join(seed, file), content);
     await git(seed, ["add", "-A"]);
@@ -679,6 +706,9 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
       log: ["Topic two"],
       status: [],
     });
+    // The move settled: its pin goes, in the mirror and the origin (ADR
+    // 0380). Its base stays pinned in both.
+    await expectNoMovePin(review.id);
     await git(seed, ["checkout", "-q", "trunk"]);
 
     // A chat on the default branch, with a commit and an uncommitted file.
@@ -712,5 +742,6 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
       ref: "trunk",
       commit: third,
     });
+    await expectNoMovePin(chat.id);
   }, 120_000);
 });

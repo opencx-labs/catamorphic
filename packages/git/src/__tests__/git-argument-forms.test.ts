@@ -9,7 +9,7 @@ import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { NativeProjectRepo } from "../native-project-repo.js";
 import { ProjectManager } from "../project-manager.js";
 import { revisionThenPaths } from "../ref-names.js";
-import { fetchIntoMirror, moveCheckoutBase } from "../workspace-mirror.js";
+import { moveCheckoutBase, pinInMirror } from "../workspace-mirror.js";
 import { saveSession, sessionFile } from "./session-saves.js";
 
 /**
@@ -164,7 +164,8 @@ describe("a revision given to checkout and reset", () => {
   it("moves a chat's workspace to a new base without the marker", async () => {
     const mirrorPath = path.join(directory, "mirror.git");
     const pin = `refs/sessions/${SESSION}`;
-    const { commit } = await fetchIntoMirror({
+    const { commit } = await pinInMirror({
+      keep: async () => {},
       mirrorPath,
       url: work,
       ref: "main",

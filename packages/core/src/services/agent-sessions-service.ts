@@ -9474,9 +9474,10 @@ export class AgentSessionsService {
     const { identity, projectId, session, move } = input;
     const workspaces = this.requireWorkspaces();
     // Settle only the move this call applies: a delivery that asked for
-    // another base meanwhile keeps its move for the next turn.
-    const settleMove = (workspace?: SessionWorkspaceBase): Promise<unknown> =>
-      this.db
+    // another base meanwhile keeps its move for the next turn. With none
+    // pending, the move's pin goes (ADR 0380): nothing reads it again.
+    const settleMove = async (workspace?: SessionWorkspaceBase) => {
+      const settled = await this.db
         .updateTable("agent_sessions")
         .set({
           ...(workspace ? { workspace: workspaceJson(workspace) } : {}),
@@ -9485,7 +9486,23 @@ export class AgentSessionsService {
           )}::jsonb then null else workspace_move end`,
         })
         .where("id", "=", session.id)
-        .execute();
+        .returning("workspace_move")
+        .executeTakeFirst();
+      if (settled && settled.workspace_move === null)
+        await workspaces
+          .forgetMove({
+            tenantId: identity.tenantId,
+            projectId,
+            sessionId: session.id,
+            commit: move.commit,
+          })
+          .catch((error: unknown) =>
+            console.warn(
+              `[catamorphic] The pin of a settled move of session ${session.id} stays until the chat closes`,
+              error,
+            ),
+          );
+    };
     if (input.native && !input.native.checkout?.owned) {
       await settleMove();
       return workspaceMoveRefusedNote({ to: move });

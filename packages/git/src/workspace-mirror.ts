@@ -102,6 +102,37 @@ async function withMirrorLock<T>(
 }
 
 /**
+ * Replica memory (a), ADR 0193: one writer of each pin of a mirror at a
+ * time, in this process, from the fetch through the origin keeping it to
+ * the pin's write (ADR 0380). The mirror is this process's own.
+ */
+const pinLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * One writer of `pin` of the mirror at a time, in this process. Taken
+ * before the mirror's lock, never inside it.
+ */
+async function withPinLock<T>(
+  mirrorPath: string,
+  pin: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const key = `${mirrorPath}\0${pin}`;
+  const previous = pinLocks.get(key) ?? Promise.resolve();
+  const next = previous.then(work, work);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  pinLocks.set(key, settled);
+  try {
+    return await next;
+  } finally {
+    if (pinLocks.get(key) === settled) pinLocks.delete(key);
+  }
+}
+
+/**
  * Empty the mirror when `gone` says its lender is gone, under the mirror's
  * lock, so no fetch or pin in this process is under way while it goes.
  */
@@ -130,13 +161,16 @@ export function prepareMirror(mirrorPath: string): Promise<void> {
 const PINS_KEPT_IN_ORIGIN = "work-pins-kept-in-origin";
 
 /**
- * The pins of a mirror made before the origin kept sessions' pins that
- * no other root keeps: the base a session moved off, and a commit it
- * compared (`refs/work/previous/<session>`, `refs/work/compared/<session>`
- * of core's session workspaces). A session's base and a move it was asked
- * for are roots in Work's database.
+ * Where core's session workspaces pin in a mirror: a session's base, a
+ * move it was asked for, the base it moved off, and a commit it compared
+ * (`refs/work/{base,move,previous,compared}/<session>`).
  */
-const PINS_NOT_KEPT_BEFORE = ["refs/work/previous/", "refs/work/compared/"];
+const SESSION_PINS = [
+  "refs/work/base/",
+  "refs/work/move/",
+  "refs/work/previous/",
+  "refs/work/compared/",
+];
 
 async function ensureMirror(mirrorPath: string): Promise<void> {
   const exists = await fs.access(path.join(mirrorPath, "HEAD")).then(
@@ -148,14 +182,14 @@ async function ensureMirror(mirrorPath: string): Promise<void> {
     // A mirror made before Work marked its repositories is marked now.
     await markManagedRepository(mirrorPath);
     if (await fs.access(marker).then(() => true, missingIsFalse)) return;
-    // A mirror from before borrows from packs a compaction may have
-    // removed, for pins no root of the origin kept: those go, once, and
-    // are fetched again when a session needs them.
+    // A mirror from before may pin what its origin never kept: a move that
+    // settled, or a history deeper than the origin's. Every session's pin
+    // goes, once, and is fetched again, kept, when a session needs it.
     const refs = (
       await nativeGit(mirrorPath, [
         "for-each-ref",
         "--format=%(refname)",
-        ...PINS_NOT_KEPT_BEFORE,
+        ...SESSION_PINS,
       ])
     )
       .split("\n")
@@ -187,164 +221,315 @@ function missingIsFalse(error: unknown): false {
 }
 
 /**
- * Fetch `ref` from a network remote into the host's bare mirror of it and
- * pin the commit under `pin` (for example `refs/sessions/<id>`). With
- * `history: "none"` one commit arrives (ADR 0371): the code host keeps the
- * past, and a chat stands on a snapshot. The fetch is incremental either
- * way: the mirror keeps what earlier sessions fetched and borrows what the
- * origin holds, so a pull request head costs the files that differ.
- * Credentials are sent as a header for this one command and never written
- * to the mirror's configuration.
+ * Pin under `pin` (for example `refs/work/base/<session>`) the commit `ref`
+ * names on a network remote, in the host's bare mirror of it, once the
+ * project's origin keeps it (ADR 0380): the commit arrives in the mirror,
+ * `keep` keeps it in the origin, and only then is the pin written, from
+ * the value it had when the commit arrived. When anything fails, the pin is
+ * as it was. A mirror ref therefore never names what the origin does not
+ * keep, with a history that ends where the origin's does: with `history:
+ * "none"` one commit arrives (ADR 0371), and a commit the mirror already
+ * held is a snapshot there too. The fetch is incremental: the mirror keeps
+ * what earlier sessions fetched and borrows what the origin holds, so a
+ * pull request head costs the files that differ. Credentials are sent as a
+ * header for this one command and never written to the mirror's
+ * configuration.
  */
-export async function fetchIntoMirror(opts: {
+export async function pinInMirror(opts: {
   mirrorPath: string;
   url: string;
   credentials?: GitCredentials;
   ref: string;
   pin: string;
   history: BaseHistory;
+  /**
+   * Keep `commit` in the project's origin, under the origin's ref for this
+   * pin (ADR 0376). Called before the pin is written.
+   */
+  keep: (commit: string) => Promise<void>;
 }): Promise<{ commit: string }> {
   const ref = parseWorkspaceRef(opts.ref);
   assertPinRef(opts.pin);
-  return withMirrorLock(opts.mirrorPath, async () => {
-    await ensureMirror(opts.mirrorPath);
-    // A commit id is known only when one of the mirror's own refs holds
-    // it. That the object can be read is not enough: the mirror borrows
-    // the project's origin (ADR 0356), where other chats' checkpoints and
-    // members' drafts are too, and none of those is the repository's.
-    const known =
-      isCommitId(ref) &&
-      (await nativeGit(opts.mirrorPath, [
-        "rev-list",
-        "--max-count=1",
-        ref,
-        "--not",
-        "--all",
-      ]).then(
-        (beyond) => beyond.trim() === "",
-        () => false,
-      ));
-    const auth = opts.credentials
-      ? { ...opts.credentials, url: opts.url }
-      : undefined;
-    const refused = (error: unknown) =>
-      new Error(
-        `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
-      );
-    // A commit id the mirror can read but none of its refs holds may have
-    // come from what it borrows. Fetching it here would ask the remote
-    // nothing: Git sends no request for an object it can already read. So
-    // the remote is asked from a repository that holds nothing, and only
-    // a commit it serves is pinned.
-    const readable =
-      !known &&
-      isCommitId(ref) &&
-      (await nativeGit(opts.mirrorPath, [
-        "cat-file",
-        "-e",
-        `${ref}^{commit}`,
-      ]).then(
-        () => true,
-        () => false,
-      ));
-    if (readable) {
-      const probe = await makeScratch("probe");
-      try {
-        await initManagedRepository({
-          path: probe,
-          bare: true,
-          objectFormat: ref.length === 64 ? "sha256" : "sha1",
-        });
-        await nativeGit(
-          probe,
-          [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            // The commit alone where the remote can leave the rest out.
-            "--depth=1",
-            "--filter=tree:0",
-            "--end-of-options",
-            opts.url,
-            ref,
-          ],
-          auth,
-          { timeoutMs: TRANSFER_TIMEOUT_MS },
-        ).catch((error: unknown) => {
-          throw refused(error);
-        });
-      } finally {
-        await fs.rm(probe, { recursive: true, force: true });
-      }
-    }
-    if (known || readable) {
-      // A commit read through what the mirror borrows comes without where
-      // its history ends: the mirror is told before it keeps a ref to it.
-      if (readable)
-        await learnBorrowedBoundary({
-          repoPath: opts.mirrorPath,
-          commits: [ref],
-        });
-      await nativeGit(opts.mirrorPath, [
+  return withPinLock(opts.mirrorPath, opts.pin, async () => {
+    const arrived = await withMirrorLock(opts.mirrorPath, async () => {
+      await ensureMirror(opts.mirrorPath);
+      const previous = await refValue(opts.mirrorPath, opts.pin);
+      const commit = await arrive({ ...opts, ref });
+      return { previous, commit };
+    });
+    await opts.keep(arrived.commit);
+    await withMirrorLock(opts.mirrorPath, () =>
+      nativeGit(opts.mirrorPath, [
         "update-ref",
         "--end-of-options",
         opts.pin,
-        ref,
-      ]);
-    } else {
-      // A fetch that ends history at what it fetches rewrites the
-      // mirror's record of where its history ends, and so takes its turn
-      // with every other writer of it.
-      await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), () =>
-        nativeGit(
-          opts.mirrorPath,
-          [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            ...(opts.history === "none" ? ["--depth=1"] : []),
-            "--end-of-options",
-            opts.url,
-            `+${ref}:${opts.pin}`,
-          ],
-          auth,
-          { timeoutMs: TRANSFER_TIMEOUT_MS },
-        ),
-      ).catch((error: unknown) => {
-        throw refused(error);
-      });
-    }
-    const commit = (
-      await nativeGit(opts.mirrorPath, [
-        "rev-parse",
-        "--verify",
-        `${opts.pin}^{commit}`,
-      ])
-    ).trim();
-    return { commit };
+        arrived.commit,
+        // Created only where there was none, moved only from where it was.
+        arrived.previous ?? "",
+      ]),
+    );
+    return { commit: arrived.commit };
   });
 }
 
-/** Drop a pin (a closed session's base). Missing is a no-op. */
+/** The commit a ref of the repository names, or null where there is none. */
+async function refValue(repoPath: string, ref: string): Promise<string | null> {
+  const value = (
+    await nativeGit(repoPath, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      `${ref}^{commit}`,
+    ]).catch(() => "")
+  ).trim();
+  return COMMIT.test(value) ? value : null;
+}
+
+/**
+ * Make the commit `ref` names readable in the mirror, with where its
+ * history ends there, and return it. Writes no ref. Under the mirror's lock.
+ */
+async function arrive(opts: {
+  mirrorPath: string;
+  url: string;
+  credentials?: GitCredentials;
+  ref: string;
+  pin: string;
+  history: BaseHistory;
+}): Promise<string> {
+  const { ref } = opts;
+  // A commit id is known only when one of the mirror's own refs holds
+  // it. That the object can be read is not enough: the mirror borrows
+  // the project's origin (ADR 0356), where other chats' checkpoints and
+  // members' drafts are too, and none of those is the repository's.
+  const known =
+    isCommitId(ref) &&
+    (await nativeGit(opts.mirrorPath, [
+      "rev-list",
+      "--max-count=1",
+      ref,
+      "--not",
+      "--all",
+    ]).then(
+      (beyond) => beyond.trim() === "",
+      () => false,
+    ));
+  const auth = opts.credentials
+    ? { ...opts.credentials, url: opts.url }
+    : undefined;
+  const refused = async (error: unknown) => {
+    await reportMissing({ mirrorPath: opts.mirrorPath, error });
+    return new Error(
+      `Could not fetch '${ref}' from the project's remote: ${gitErrorText(error)}`,
+    );
+  };
+  // A commit id the mirror can read but none of its refs holds may have
+  // come from what it borrows. Fetching it here would ask the remote
+  // nothing: Git sends no request for an object it can already read. So
+  // the remote is asked from a repository that holds nothing, and only
+  // a commit it serves is pinned.
+  const readable =
+    !known &&
+    isCommitId(ref) &&
+    (await nativeGit(opts.mirrorPath, [
+      "cat-file",
+      "-e",
+      `${ref}^{commit}`,
+    ]).then(
+      () => true,
+      () => false,
+    ));
+  if (readable) {
+    const probe = await makeScratch("probe");
+    try {
+      await initManagedRepository({
+        path: probe,
+        bare: true,
+        objectFormat: ref.length === 64 ? "sha256" : "sha1",
+      });
+      await nativeGit(
+        probe,
+        [
+          "fetch",
+          "--quiet",
+          "--no-tags",
+          "--no-write-fetch-head",
+          // The commit alone where the remote can leave the rest out.
+          "--depth=1",
+          "--filter=tree:0",
+          "--end-of-options",
+          opts.url,
+          ref,
+        ],
+        auth,
+        { timeoutMs: TRANSFER_TIMEOUT_MS },
+      ).catch(async (error: unknown) => {
+        throw await refused(error);
+      });
+    } finally {
+      await fs.rm(probe, { recursive: true, force: true });
+    }
+  }
+  if (known || readable) {
+    // A commit read through what the mirror borrows comes without where
+    // its history ends: the mirror is told before it keeps a ref to it.
+    if (readable)
+      await learnBorrowedBoundary({
+        repoPath: opts.mirrorPath,
+        commits: [ref],
+      });
+    // A snapshot is a snapshot here too, however the mirror came to hold
+    // it: its history ends at it, as the origin's does once it keeps it.
+    if (opts.history === "none")
+      await addBoundary({
+        file: path.join(opts.mirrorPath, "shallow"),
+        commits: [ref],
+      });
+    return ref;
+  }
+  // What the remote is told the mirror has: the project's main, or
+  // nothing in a mirror that never borrowed it. No pin is read to fetch
+  // another, so none can stop a fetch it is not part of.
+  const main = await refValue(opts.mirrorPath, "refs/work/origin/main");
+  // The commit arrives as `FETCH_HEAD`, never as a ref: until the origin
+  // keeps it, no ref of the mirror names it. A fetch that ends history at
+  // what it fetches rewrites the mirror's record of where its history
+  // ends, and so takes its turn with every other writer of it.
+  await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), () =>
+    nativeGit(
+      opts.mirrorPath,
+      [
+        // Whether an update would be forced is never asked: no ref is
+        // updated, and the walk it takes is one Work never reads.
+        "-c",
+        "fetch.showForcedUpdates=false",
+        ...(main ? [] : ["-c", "fetch.negotiationAlgorithm=noop"]),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        ...(opts.history === "none" ? ["--depth=1"] : []),
+        ...(main ? ["--negotiation-tip=refs/work/origin/main"] : []),
+        "--end-of-options",
+        opts.url,
+        ref,
+      ],
+      auth,
+      { timeoutMs: TRANSFER_TIMEOUT_MS },
+    ),
+  ).catch(async (error: unknown) => {
+    throw await refused(error);
+  });
+  const fetched = await refValue(opts.mirrorPath, "FETCH_HEAD");
+  if (!fetched)
+    throw new Error(`The project's remote sent no commit for '${ref}'`);
+  return fetched;
+}
+
+/**
+ * Say which of the mirror's refs reach an object that `error` (Git's) says
+ * is missing, so a pin that outlived what the origin keeps is named where
+ * it fails (ADR 0380). Nothing is repaired: a missing object is a fault.
+ */
+async function reportMissing(input: {
+  mirrorPath: string;
+  error: unknown;
+}): Promise<void> {
+  const text = gitErrorText(input.error);
+  const objects = new Set(
+    [
+      ...text.matchAll(
+        /\b(?:read|commit|object) ([0-9a-f]{40}|[0-9a-f]{64})\b/g,
+      ),
+    ]
+      .map((match) => match[1] ?? "")
+      .filter(Boolean),
+  );
+  const named = [...text.matchAll(/bad object (refs\/[^\s]+)/g)].map(
+    (match) => match[1] ?? "",
+  );
+  if (objects.size === 0 && named.length === 0) return;
+  const holding = new Set(named);
+  const refs = await nativeGit(input.mirrorPath, [
+    "for-each-ref",
+    "--format=%(refname)",
+    "refs/",
+  ]).then(
+    (output) => output.split("\n").filter(Boolean),
+    () => [],
+  );
+  for (const ref of refs) {
+    if (holding.has(ref) || objects.size === 0) continue;
+    const listed = await nativeGit(input.mirrorPath, [
+      "rev-list",
+      "--objects",
+      "--missing=print",
+      "--end-of-options",
+      ref,
+    ]).catch(() => null);
+    if (listed === null) holding.add(ref);
+    else if (
+      listed
+        .split("\n")
+        .some((line) => line.startsWith("?") && objects.has(line.slice(1)))
+    )
+      holding.add(ref);
+  }
+  console.error(
+    `[catamorphic] The project mirror at ${input.mirrorPath} misses ${[...objects].map((sha) => sha.slice(0, 12)).join(", ") || "objects"}, which ${holding.size > 0 ? [...holding].join(", ") : "none of its refs"} reach`,
+  );
+}
+
+/**
+ * Drop a pin of the mirror: only while it names `expected`, when given.
+ * Missing is a no-op.
+ */
 export async function unpinMirrorRef(opts: {
   mirrorPath: string;
   pin: string;
+  expected?: string;
 }): Promise<void> {
   assertPinRef(opts.pin);
+  if (opts.expected !== undefined && !COMMIT.test(opts.expected))
+    throw new Error("A pin is dropped from a full commit id");
   const exists = await fs.access(path.join(opts.mirrorPath, "HEAD")).then(
     () => true,
     () => false,
   );
   if (!exists) return;
-  await withMirrorLock(opts.mirrorPath, () =>
-    nativeGit(opts.mirrorPath, [
-      "update-ref",
-      "-d",
-      "--end-of-options",
-      opts.pin,
-    ]).catch(() => ""),
+  await withPinLock(opts.mirrorPath, opts.pin, () =>
+    withMirrorLock(opts.mirrorPath, () =>
+      nativeGit(opts.mirrorPath, [
+        "update-ref",
+        "-d",
+        "--end-of-options",
+        opts.pin,
+        ...(opts.expected ? [opts.expected] : []),
+      ]).catch(() => ""),
+    ),
+  );
+}
+
+/** The mirror's refs under `prefixes`, and the commit each names. */
+export async function mirrorPins(opts: {
+  mirrorPath: string;
+  prefixes: readonly string[];
+}): Promise<{ pin: string; commit: string }[]> {
+  for (const prefix of opts.prefixes) assertPinRef(prefix.replace(/\/$/, ""));
+  return nativeGit(opts.mirrorPath, [
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+    ...opts.prefixes,
+  ]).then(
+    (output) =>
+      output
+        .split("\n")
+        .filter(Boolean)
+        .flatMap((line) => {
+          const [pin = "", commit = ""] = line.split(" ");
+          return COMMIT.test(commit) ? [{ pin, commit }] : [];
+        }),
+    () => [],
   );
 }
 
