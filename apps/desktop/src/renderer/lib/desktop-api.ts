@@ -973,6 +973,14 @@ export interface ThemeBackground {
   pixelate: number;
 }
 
+/** A theme the user (or an agent for them) kept: a preset with colors on top. */
+export interface CustomTheme {
+  id: string;
+  label: string;
+  base: string;
+  colors: Partial<ThemeColors>;
+}
+
 export interface ThemeConfig {
   selection: string;
   overrides: Partial<ThemeColors>;
@@ -980,6 +988,8 @@ export interface ThemeConfig {
   backgrounds?: Partial<Record<ThemeSurface, ThemeBackground>>;
   /** How much noise the sidebar color carries, 0 (none) through 1. */
   grain?: number;
+  /** The user's own themes, selectable like presets. */
+  custom?: CustomTheme[];
 }
 
 export interface ResolvedTheme extends ThemeConfig {

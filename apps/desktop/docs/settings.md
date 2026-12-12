@@ -215,6 +215,11 @@ Just for me. Sparse file resolution and reset behavior are unchanged. Each edit
 builds on the latest authored values, including an in-flight save; color and font
 changes preserve theme backgrounds.
 
+Custom themes (`custom` in the profile theme file, each an `id`, `label`,
+`base` preset and `colors`) are listed under Your themes and selected like
+presets, from any scope. Color edits in effect can be saved as a named theme;
+choosing a theme while edits are in effect keeps them as one first.
+
 The picker can start a theme customization chat. If the profile needs an agent,
 the existing setup flow opens in a separate tab before the normal chat begins.
 The Tutorial tab keeps its step throughout.

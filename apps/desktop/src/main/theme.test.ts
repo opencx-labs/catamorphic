@@ -160,6 +160,127 @@ describe("desktop theme", () => {
     expect(() => validateThemeConfig({ grain: 0.5 })).not.toThrow();
   });
 
+  it("saves custom themes and grain whole, so removing the last one clears it", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cat-theme-"));
+    temporaryDirectories.push(directory);
+    const file = path.join(directory, "theme.json");
+    const store = new ThemeStore(file);
+    store.save({
+      selection: "sea",
+      overrides: {},
+      grain: 0.3,
+      custom: [
+        {
+          id: "sea",
+          label: "Sea",
+          base: "dark",
+          colors: { accent: "#00aaff" },
+        },
+      ],
+    });
+    expect(store.resolved().colors.accent).toBe("#00aaff");
+    store.save({ selection: "dark", overrides: {} });
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(saved.custom).toBeUndefined();
+    expect(saved.grain).toBeUndefined();
+  });
+
+  it("selects a custom theme like a preset: its base with its colors on top", () => {
+    const config = normalizeTheme({
+      selection: "sunset",
+      overrides: { info: "#000001" },
+      custom: [
+        {
+          id: "sunset",
+          label: " Sunset ",
+          base: "light",
+          colors: { accent: "#ff7a45", nonsense: "#fff", bg: "no color!" },
+        },
+      ],
+    });
+    expect(config.selection).toBe("sunset");
+    expect(config.custom).toEqual([
+      {
+        id: "sunset",
+        label: "Sunset",
+        base: "light",
+        colors: { accent: "#ff7a45" },
+      },
+    ]);
+    const theme = resolveTheme(config);
+    expect(theme.preset).toBe("light");
+    expect(theme.colors.accent).toBe("#ff7a45");
+    expect(theme.colors.bg).toBe(
+      resolveTheme(normalizeTheme({ selection: "light" })).colors.bg,
+    );
+    expect(theme.colors.info).toBe("#000001");
+    expect(theme.appearance).toBe("light");
+  });
+
+  it("drops custom themes with bad ids, keeps the last of an id, and forgets an unknown selection", () => {
+    const config = normalizeTheme({
+      selection: "gone",
+      custom: [
+        { id: "dark", colors: {} },
+        { id: "system" },
+        { id: "Bad Id" },
+        { id: "mine", label: "One", base: "nope" },
+        { id: "mine", label: "Two" },
+      ],
+    });
+    expect(config.custom).toEqual([
+      { id: "mine", label: "Two", base: "dark", colors: {} },
+    ]);
+    expect(config.selection).toBe("dark");
+  });
+
+  it("lets a project layer select a custom theme the profile keeps", () => {
+    const theme = resolveThemeLayers([
+      {
+        selection: "light",
+        custom: [{ id: "sea", base: "dark", colors: { accent: "#00aaff" } }],
+      },
+      { selection: "sea" },
+    ]);
+    expect(theme.selection).toBe("sea");
+    expect(theme.colors.accent).toBe("#00aaff");
+    expect(theme.custom?.map((custom) => custom.id)).toEqual(["sea"]);
+  });
+
+  it("validates custom themes, and lets only project files select one they do not hold", () => {
+    expect(() =>
+      validateThemeConfig({
+        selection: "sea",
+        custom: [
+          {
+            id: "sea",
+            label: "Sea",
+            base: "dark",
+            colors: { accent: "#00aaff" },
+          },
+        ],
+      }),
+    ).not.toThrow();
+    expect(() => validateThemeConfig({ selection: "sea" })).toThrow(
+      /selection/,
+    );
+    expect(() =>
+      validateThemeConfig({ selection: "sea" }, { customFromParents: true }),
+    ).not.toThrow();
+    expect(() => validateThemeConfig({ custom: {} })).toThrow(/array/);
+    expect(() => validateThemeConfig({ custom: [{ id: "nord" }] })).toThrow(
+      /id/,
+    );
+    expect(() =>
+      validateThemeConfig({ custom: [{ id: "a", base: "x" }] }),
+    ).toThrow(/base/);
+    expect(() =>
+      validateThemeConfig({
+        custom: [{ id: "a", colors: { accent: "nope!" } }],
+      }),
+    ).toThrow(/color accent/);
+  });
+
   it("keeps https backgrounds per surface, fills defaults and drops the rest", () => {
     expect(
       normalizeTheme({

@@ -21,6 +21,9 @@ import { ConfigFile, readConfigObject } from "./config-file.js";
  * sidebar or the chat, fading into the surface's own color (ADR 0263).
  * Optional `grain`, 0 through 1, works a fine noise into the sidebar color:
  * the window frame and both sidebars.
+ * Optional `custom` keeps the user's own themes, each a built-in `base` with
+ * `colors` on top, which a selection names like a preset. Picking another
+ * theme then no longer loses a theme someone (or an agent) made.
  */
 export { THEME_TOKENS, type ThemeToken } from "../shared/theme-tokens.js";
 
@@ -67,6 +70,16 @@ const BACKGROUND_RANGES = {
   pixelate: [1, 32],
 } as const;
 
+/** A theme the user (or an agent for them) made and kept: a preset with colors on top. */
+export interface CustomTheme {
+  /** Lowercase letters, digits and dashes; never a preset's id or "system". */
+  id: string;
+  label: string;
+  /** The built-in preset it starts from. */
+  base: string;
+  colors: Partial<ThemeColors>;
+}
+
 export interface ThemeConfig {
   selection: string;
   overrides: Partial<ThemeColors>;
@@ -74,6 +87,8 @@ export interface ThemeConfig {
   backgrounds?: Partial<Record<ThemeSurface, ThemeBackground>>;
   /** How much noise the sidebar color carries, 0 (none) through 1. */
   grain?: number;
+  /** The user's own themes, selectable like presets. */
+  custom?: CustomTheme[];
 }
 
 export interface ResolvedTheme extends ThemeConfig {
@@ -368,6 +383,57 @@ function presetById(id: string): ThemePreset {
   );
 }
 
+const CUSTOM_THEME_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const MAX_CUSTOM_THEMES = 64;
+
+function isPresetId(id: unknown): boolean {
+  return THEME_PRESETS.some((preset) => preset.id === id);
+}
+
+/** An id a custom theme may take: a slug that no preset (or "system") has. */
+export function isCustomThemeId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    CUSTOM_THEME_ID.test(id) &&
+    id !== "system" &&
+    !isPresetId(id)
+  );
+}
+
+/** Valid custom themes, the last of each id kept, colors trimmed to known tokens. */
+function normalizeCustomThemes(raw: unknown): CustomTheme[] {
+  if (!Array.isArray(raw)) return [];
+  const themes = new Map<string, CustomTheme>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (!isCustomThemeId(record.id)) continue;
+    const colors: Partial<ThemeColors> = {};
+    if (typeof record.colors === "object" && record.colors !== null)
+      for (const token of THEME_TOKENS) {
+        const value = Reflect.get(record.colors, token);
+        if (isValidColor(value)) colors[token] = value.trim();
+      }
+    const label =
+      typeof record.label === "string" && record.label.trim()
+        ? record.label.trim().slice(0, 60)
+        : record.id;
+    themes.delete(record.id);
+    themes.set(record.id, {
+      id: record.id,
+      label,
+      base: isPresetId(record.base) ? (record.base as string) : "dark",
+      colors,
+    });
+  }
+  return [...themes.values()].slice(-MAX_CUSTOM_THEMES);
+}
+
+/** A custom theme's full colors: its base preset with its own on top. */
+export function customThemeColors(theme: CustomTheme): ThemeColors {
+  return { ...presetById(theme.base).colors, ...theme.colors };
+}
+
 /** Hex colors, functional notation (rgb/hsl/oklch/color), or keywords. */
 const COLOR_PATTERN =
   /^(#[0-9a-f]{3,8}|(rgb|rgba|hsl|hsla|oklch|color)\([^;{}<>]{1,80}\)|[a-z]{3,25})$/i;
@@ -425,10 +491,13 @@ export function normalizeTheme(raw: unknown): ThemeConfig {
       : typeof record.preset === "string"
         ? record.preset
         : DEFAULT_THEME.selection;
+  const custom = normalizeCustomThemes(record.custom);
   const selection =
     requestedSelection === "system"
       ? "system"
-      : presetById(requestedSelection).id;
+      : custom.some((theme) => theme.id === requestedSelection)
+        ? requestedSelection
+        : presetById(requestedSelection).id;
   const overrides: Partial<ThemeColors> = {};
   const rawOverrides =
     typeof record.overrides === "object" && record.overrides !== null
@@ -461,6 +530,7 @@ export function normalizeTheme(raw: unknown): ThemeConfig {
     ...(Object.keys(fonts).length > 0 ? { fonts } : {}),
     ...(Object.keys(backgrounds).length > 0 ? { backgrounds } : {}),
     ...(grain !== undefined ? { grain } : {}),
+    ...(custom.length > 0 ? { custom } : {}),
   };
 }
 
@@ -473,18 +543,23 @@ function normalizeGrain(value: unknown): number | undefined {
 /** Preserve omitted settings so a personal edit does not freeze its parents. */
 export function normalizeThemeLayer(raw: unknown): Partial<ThemeConfig> {
   const next = normalizeTheme(raw);
+  // A project layer may select a custom theme the profile keeps, so any
+  // custom id is kept here and resolved against every layer's themes.
+  const selection =
+    typeof raw === "object" && raw !== null && "selection" in raw
+      ? raw.selection
+      : undefined;
   const hasSelection =
-    typeof raw === "object" &&
-    raw !== null &&
-    "selection" in raw &&
-    (raw.selection === "system" ||
-      THEME_PRESETS.some((preset) => preset.id === raw.selection));
+    selection === "system" ||
+    isPresetId(selection) ||
+    isCustomThemeId(selection);
   return {
-    ...(hasSelection ? { selection: next.selection } : {}),
+    ...(hasSelection ? { selection: selection as string } : {}),
     overrides: next.overrides,
     ...(next.fonts ? { fonts: next.fonts } : {}),
     ...(next.backgrounds ? { backgrounds: next.backgrounds } : {}),
     ...(next.grain !== undefined ? { grain: next.grain } : {}),
+    ...(next.custom ? { custom: next.custom } : {}),
   };
 }
 
@@ -505,6 +580,15 @@ export function resolveThemeLayers(
       backgrounds: { ...current.backgrounds, ...next.backgrounds },
       ...((next.grain ?? current.grain) !== undefined
         ? { grain: next.grain ?? current.grain }
+        : {}),
+      // Custom themes gather from every layer; a later one replaces an id.
+      ...(current.custom || next.custom
+        ? {
+            custom: normalizeCustomThemes([
+              ...(current.custom ?? []),
+              ...(next.custom ?? []),
+            ]),
+          }
         : {}),
     };
   }, DEFAULT_THEME);
@@ -531,10 +615,20 @@ export function resolveTheme(
   config: ThemeConfig,
   systemAppearance: ThemeAppearance = "dark",
 ): ResolvedTheme {
+  const custom = config.custom?.find((theme) => theme.id === config.selection);
+  // A custom theme resolves through its base, which stays the concrete preset.
   const preset = presetById(
-    config.selection === "system" ? systemAppearance : config.selection,
+    custom
+      ? custom.base
+      : config.selection === "system"
+        ? systemAppearance
+        : config.selection,
   );
-  const colors = { ...preset.colors, ...config.overrides };
+  const colors = {
+    ...preset.colors,
+    ...custom?.colors,
+    ...config.overrides,
+  };
   // Appearance follows the actual background, not the preset: a dark preset
   // with the bg overridden to white must still get light scrollbars etc.
   const luminance = hexLuminance(colors.bg) ?? hexLuminance(preset.colors.bg);
@@ -548,6 +642,7 @@ export function resolveTheme(
       ? { backgrounds: config.backgrounds }
       : {}),
     grain: config.grain ?? 0,
+    ...(config.custom?.length ? { custom: config.custom } : {}),
     appearance: luminance !== null && luminance >= 0.5 ? "light" : "dark",
   };
 }
@@ -559,13 +654,55 @@ export function windowBackgroundColor(theme: ResolvedTheme): string {
     : presetById(theme.preset).colors.bg;
 }
 
-export function validateThemeConfig(raw: Record<string, unknown>): void {
+/**
+ * `customFromParents` lets a project file select a custom theme the profile
+ * keeps; the profile file may only select one of its own.
+ */
+export function validateThemeConfig(
+  raw: Record<string, unknown>,
+  { customFromParents = false }: { customFromParents?: boolean } = {},
+): void {
+  const custom = raw.custom;
+  if (custom !== undefined) {
+    if (!Array.isArray(custom))
+      throw new Error("Theme custom must be a JSON array");
+    for (const item of custom) {
+      const record = item as Record<string, unknown> | null;
+      if (!record || typeof record !== "object" || Array.isArray(record))
+        throw new Error("Each custom theme must be a JSON object");
+      if (!isCustomThemeId(record.id))
+        throw new Error(
+          `Custom theme id ${JSON.stringify(record.id)} must be lowercase letters, digits and dashes, and not a preset's id`,
+        );
+      if (record.label !== undefined && typeof record.label !== "string")
+        throw new Error(`Custom theme ${record.id} label must be text`);
+      if (record.base !== undefined && !isPresetId(record.base))
+        throw new Error(`Custom theme ${record.id} base must be a preset`);
+      const colors = record.colors;
+      if (colors === undefined) continue;
+      if (!colors || typeof colors !== "object" || Array.isArray(colors))
+        throw new Error(
+          `Custom theme ${record.id} colors must be a JSON object`,
+        );
+      for (const [key, value] of Object.entries(colors))
+        if (
+          !THEME_TOKENS.some((token) => token === key) ||
+          !isValidColor(value)
+        )
+          throw new Error(`Invalid custom theme ${record.id} color ${key}`);
+    }
+  }
+  const ownCustom = Array.isArray(custom)
+    ? custom.map((item) => (item as Record<string, unknown>).id)
+    : [];
   for (const key of ["selection", "preset"]) {
     const value = raw[key];
     if (
       value !== undefined &&
       value !== "system" &&
-      !THEME_PRESETS.some((preset) => preset.id === value)
+      !isPresetId(value) &&
+      !ownCustom.includes(value) &&
+      !(customFromParents && isCustomThemeId(value))
     )
       throw new Error(`Unknown theme ${key}`);
   }
@@ -629,6 +766,16 @@ export function validateThemeConfig(raw: Record<string, unknown>): void {
   }
 }
 
+/** Keys a save writes whole; others in the file (such as backgrounds) carry over when omitted. */
+export const MANAGED_THEME_KEYS = [
+  "selection",
+  "preset",
+  "overrides",
+  "fonts",
+  "grain",
+  "custom",
+];
+
 export class ThemeStore {
   private watcher: fs.FSWatcher | undefined;
   private debounce: ReturnType<typeof setTimeout> | undefined;
@@ -651,7 +798,7 @@ export class ThemeStore {
   save(config: ThemeConfig): void {
     const extras = Object.fromEntries(
       Object.entries(readConfigObject(this.file)).filter(
-        ([key]) => !["selection", "preset", "overrides", "fonts"].includes(key),
+        ([key]) => !MANAGED_THEME_KEYS.includes(key),
       ),
     );
     this.config.write({ ...extras, ...config });

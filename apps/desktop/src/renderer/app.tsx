@@ -7672,7 +7672,7 @@ export function App({
     if (request.ready) return;
     setThemeCustomization(null);
     themeHandoffRef.current.sendToAgent(
-      "Help me make a theme for Work. Ask me about the colors and style I have in mind, then customize my theme.",
+      "Help me make a theme for Work. Ask me about the colors and style I have in mind, then make it and keep it as a named theme in my theme list.",
       "tab",
     );
   }, [
