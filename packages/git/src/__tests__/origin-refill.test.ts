@@ -323,6 +323,8 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
       commit,
       ref: "refs/work/pins/s1/base",
     });
+    // A chat's start sets the copy filling, and a later one lends.
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
     gated.open();
     await backend.warmed(TENANT, PROJECT);
     await manager.lendToMirror(args);

@@ -302,7 +302,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
       bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
       cache: this.cache(tenantId, projectId, signal),
-      ready: () => this.readyToLend(tenantId, projectId),
+      ready: () => this.cacheReady(tenantId, projectId),
       ...(signal ? { signal } : {}),
     });
   }
@@ -322,8 +322,47 @@ export class ObjectRemoteBackend implements RemoteBackend {
     const cache = this.cache(tenantId, projectId);
     if ((!main || (await cache.has(main))) && (await cache.upToDate()))
       return true;
-    // Brought up to the store's last compaction, every listed pack read,
-    // and main gathered: in the background, never by a chat's start.
+    this.warm({ key, projectId, cache, main });
+    return false;
+  }
+
+  /**
+   * Whether a save may read this machine's copy of the origin (ADR 0383):
+   * it holds `main` and is at the store's last compaction. A copy behind
+   * the store is brought up to it in the background; an empty one is
+   * filled only for a chat's start ({@link readyToLend}), and a save on it
+   * answers from the store alone.
+   */
+  private async cacheReady(
+    tenantId: string,
+    projectId: string,
+  ): Promise<boolean> {
+    const key = this.basePath(tenantId, projectId);
+    if (this.warming.has(key)) return false;
+    const cache = this.cache(tenantId, projectId);
+    const main = await this.origin(tenantId, projectId).resolveRef(
+      "refs/heads/main",
+    );
+    if (!(await cache.upToDate())) {
+      this.warm({ key, projectId, cache, main });
+      return false;
+    }
+    return !main || (await cache.has(main));
+  }
+
+  /**
+   * Bring a copy up to the store's last compaction, read every listed
+   * pack, and gather `main`: in the background, once per project in this
+   * process, never by a chat's start.
+   */
+  private warm(input: {
+    key: string;
+    projectId: string;
+    cache: ObjectOriginCache;
+    main: string | null;
+  }): void {
+    const { key, cache, main } = input;
+    if (this.warming.has(key)) return;
     const warm = (async () => {
       await cache.renew();
       await cache.refreshPacks();
@@ -331,13 +370,12 @@ export class ObjectRemoteBackend implements RemoteBackend {
     })()
       .catch((error: unknown) =>
         console.warn(
-          `[catamorphic] Bringing the origin of project ${projectId} to this machine failed; the next chat start tries again`,
+          `[catamorphic] Bringing the origin of project ${input.projectId} to this machine failed; the next chat start tries again`,
           error,
         ),
       )
       .finally(() => this.warming.delete(key));
     this.warming.set(key, warm);
-    return false;
   }
 
   /** The refill {@link readyToLend} started for a project, if one runs. */

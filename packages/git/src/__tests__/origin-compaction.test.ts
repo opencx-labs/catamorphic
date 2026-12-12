@@ -649,6 +649,9 @@ describe("compacting an object-store origin", () => {
       commit: next,
       ref: "refs/sessions/n",
     });
+    // The save brings the cache up to the store in the background (ADR
+    // 0383), never in its way.
+    await other.warmed(TENANT, PROJECT);
 
     expect(await holds(other, gone)).toBe(false);
   });
@@ -875,7 +878,8 @@ describe("what a replica's cache may answer after a compaction", () => {
     skew += 2 * DAY;
     await compact(backend);
 
-    // The replica's next save brings its cache up to the store.
+    // The replica's next save brings its cache up to the store, in the
+    // background (ADR 0383).
     const small = await repo.commit({
       files: { "small.md": "small\n" },
       message: "Small",
@@ -887,6 +891,7 @@ describe("what a replica's cache may answer after a compaction", () => {
       commit: small,
       ref: "refs/sessions/s",
     });
+    await other.backend.warmed(TENANT, PROJECT);
 
     expect(await fs.readFile(path.join(other.folder, "current"), "utf8")).toBe(
       generation,

@@ -47,7 +47,11 @@ minutes after a deploy wait for that copy to fill.
   - for `"whole"`, what it reaches beyond the origin's `main` when that
     repository holds `main`, else all it reaches.
 
-  The save then renews the copy in the background, as a refill.
+  A save on a copy behind the store (another replica compacted) renews it
+  in the background; an empty copy is filled only for a chat's start, and
+  saves on it answer from the store meanwhile. A renewal retires the Git
+  processes reading the copy: they answer what they were asked, and the
+  next question goes to a new one.
 - **A mark never cuts a commit the origin holds whole.** A cold save cannot
   tell a commit the origin has never seen (every new pull request head)
   from one it holds whole in a pack this machine has not read. Telling

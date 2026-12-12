@@ -12,6 +12,7 @@ import {
   type ObjectAnswer,
   objectContent,
   objectHeader,
+  retireObjectReaders,
   writeWrappedObject,
 } from "./git-objects.js";
 import {
@@ -457,7 +458,7 @@ export class ObjectOriginCache {
     await withCacheLock(directory, () =>
       removeBoundary({ file: path.join(directory, "shallow"), commits }),
     );
-    closeObjectReaders(directory);
+    retireObjectReaders(directory);
   }
 
   manifestKey(id: string): string {
@@ -621,8 +622,9 @@ export class ObjectOriginCache {
       }
       await fs.writeFile(path.join(present, "work-epoch"), `${epoch}\n`);
     });
-    // Readers this process keeps open reopen what is there now.
-    closeObjectReaders(present);
+    // Readers this process keeps open reopen what is there now, once they
+    // have answered what they were asked.
+    retireObjectReaders(present);
     return epoch;
   }
 
@@ -1017,7 +1019,7 @@ export class ObjectOriginCache {
           );
       }
     });
-    closeObjectReaders(directory);
+    retireObjectReaders(directory);
   }
 
   private async markInstalled(input: {
