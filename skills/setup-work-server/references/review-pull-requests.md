@@ -163,7 +163,10 @@ scope them to the project's review chat keys. Its `spares` option with
 `onDemand` with a maximum and the project's principal. Each policy owns its
 machines' lifecycle: `onePerChatKey({ stopWhenQuietMinutes: 30,
 destroyStoppedAfterDays: 3 })` stops a quiet review machine, keeping its
-disk, and destroys it after three stopped days; `onDemand` drops one quiet
+disk, and destroys it after three stopped days. Stopped machines count
+toward `max`, so at the cap a new pull request's chat takes the place of
+the machine stopped longest, which is destroyed; running machines are never
+given up, and with none stopped the chat waits. `onDemand` drops one quiet
 for its `idleMinutes`. Neither reaches people's own machines planned beside
 them. Use `machines-ec2` or `machines-hetzner` for the platform verbs
 and `machines-install` with `sandbox: "container"` for the worker image.
@@ -300,8 +303,9 @@ permission and a role whose `documents` include
 the repository every minute and records the same pull request and comment
 events the webhook would deliver (ADR 0326), so the review workflows above
 run unchanged; skip the webhook URL and `GITHUB_WEBHOOK_SECRET`. Events
-arrive up to a minute late, and the first poll records nothing: it remembers
-the open pull requests as they are.
+arrive up to a minute late, and the first polls record nothing: they
+remember every open pull request as it is, a page of 20 a poll, before
+polling goes live.
 
 ## 6. Verify
 

@@ -20,7 +20,7 @@ never know the difference.
 | Kind | When | Event id |
 | --- | --- | --- |
 | `github.pull_request` `opened` | A pull request created after polling began | `pull_request:<number>:opened` |
-| `github.pull_request` `synchronize` | A known open pull request's head changed (`before` and `after` set) | `pull_request:<number>:synchronize:<head sha>` |
+| `github.pull_request` `synchronize` | A known open pull request's head changed (`before` and `after` set), or an older open pull request the baseline missed changed (no `before`: its current head is new) | `pull_request:<number>:synchronize:<head sha>` |
 | `github.pull_request` `ready_for_review` | A known draft is no longer a draft | `pull_request:<number>:ready_for_review:<head sha>` |
 | `github.pull_request` `reopened` | A known closed pull request is open again | `pull_request:<number>:reopened:<when it had closed>` |
 | `github.pull_request` `closed` | A known open pull request closed or merged (`merged` says which) | `pull_request:<number>:closed:<closed_at>` |
@@ -58,16 +58,35 @@ declares its folder in `documents` (`store/github-polling/`, write, ADR
 else of the store, so keep `CURSOR_PATH` under it. It holds:
 
 - `baselineAt`: when polling began. Nothing created before it becomes an
-  event. **The first poll records nothing**: it remembers the most recently
-  updated pull requests (one page) with their heads, so the existing
-  backlog never floods the reviews.
-- `pulls.known`: each remembered pull request's head, state, draft flag and
-  title, which is how a push, a reopen or a close is told apart from a
-  comment that only touched `updated_at`. A pull request older than the
-  baseline that was not on the first page is learned silently the first
-  time it changes; that first change is not recorded. Closed pull requests
-  are forgotten after `KEEP_CLOSED_DAYS`, so a reopen after that is not
-  recorded.
+  `opened` event. **The baseline records nothing**: the first poll
+  remembers the most recently updated pull requests (one page, open and
+  closed) and the first page of open pull requests, and each poll after it
+  reads the next page of open ones, oldest created first, `PULL_PAGE` a
+  poll, until a page is short. So every open pull request is known with
+  its head and draft flag, and the existing backlog never floods the
+  reviews. Until then nothing else is asked of GitHub and nothing is
+  recorded; once it is complete, polling goes live and reads the changes
+  and comments made since `baselineAt`. A change made to a pull request
+  before the baseline read it is part of the baseline; one made after is
+  recorded. A pull request opened during the baseline is recorded as
+  `opened`.
+- `pulls.openPage`: the page of open pull requests the baseline reads
+  next; null once it is complete. A cursor written before this field
+  existed reads every open pull request once, from page 1, then goes on.
+  Delete the document to take the whole baseline again.
+- `pulls.known`: each remembered pull request's head, state, draft flag,
+  title and when it last changed (and closed), which is how a push, a
+  reopen or a close is told apart from a comment that only touched
+  `updated_at`. The cursor travels in each poll's carried state, which is
+  at most 256 KiB, so a snapshot keeps only these; a repository with more
+  than about a thousand open pull requests outgrows it. An open pull
+  request older than `baselineAt` that the cursor does not know (one that
+  moved between the pages the baseline read, or reopened after it was
+  forgotten) is recorded the first time it changes as a `synchronize` of
+  its current head without `before`: the review reads it as the whole
+  change. Its id is the same a push to that head would have, so it is
+  recorded once. Closed pull requests are forgotten after
+  `KEEP_CLOSED_DAYS`.
 - `pulls.since`, `pulls.page`, `pulls.sweepTop`: pull requests are read newest
   change first, `PULL_PAGE` at a time. When a whole page is newer than
   `since`, the next poll reads the next page until it reaches what was
@@ -77,15 +96,17 @@ else of the store, so keep `CURSOR_PATH` under it. It holds:
   sweep is behind they stay where they are: a comment on a pull request the
   sweep has not reached was skipped, and is recorded once it has.
 
-To start over, delete the document: the next poll is a baseline again.
+To start over, delete the document: the next poll begins a baseline again.
 
 Everything compared comes from one source, GitHub's REST API through the
 connection's `get`, so text never differs between sources.
 
 ## The interval
 
-The schedule polls every minute (`cron: "* * * * *"`). Each poll is one run
-of four GitHub requests. A shorter interval is not possible with cron; a
+The schedule polls every minute (`cron: "* * * * *"`). Each live poll is
+one run of three GitHub requests (pull requests, conversation comments,
+review comments); a baseline poll asks only for its page of open pull
+requests, and the first one also for the recent changes. A shorter interval is not possible with cron; a
 longer one (`*/5 * * * *`) costs a fifth of the runs and requests and delays
 every event by up to five minutes. GitHub's rate limit for an App
 installation is far above a poll a minute. Events are at most one interval
@@ -103,8 +124,9 @@ late and arrive in the order the poll finds them, not GitHub's.
   GitHub's webhook; with both, filter on `origin` to avoid acting twice.
 - `.work/workflows/src/github-polling.ts`: `REPOSITORY` and `CURSOR_PATH` at
   the top, `planPoll` (pure: the comparison and the events), and the
-  workflow's steps (read the cursor, list pull requests, conversation and
-  review comments, record, advance the cursor).
+  workflow's steps (read the cursor, list pull requests, list open pull
+  requests while the baseline reads them, conversation and review
+  comments, record, advance the cursor).
 
 ## Turn it on and check it
 
@@ -119,7 +141,8 @@ late and arrive in the order the poll finds them, not GitHub's.
    `{ "path": "store/**", "access": "write" }`. A plain `"store/**"` entry
    only reads, and the consent is refused.
 3. After the first run, the cursor document exists and no event was
-   recorded. Open a pull request: within two polls an event
+   recorded. Once its `pulls.openPage` is null (one poll for every 20 open
+   pull requests), polling is live. Open a pull request: within two polls an event
    `pull_request:<number>:opened:<sha>` exists and the workflows bound to
    `github.pull_request` start.
 

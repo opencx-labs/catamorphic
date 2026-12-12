@@ -110,6 +110,7 @@ async function polls(sequence: Poll[]): Promise<PollResult[]> {
             const asc = (a, b) => a.updated_at.localeCompare(b.updated_at);
             if (args.path.endsWith("/issues/comments")) return page(poll.world.issueComments.filter(since), args.query, asc);
             if (args.path.endsWith("/pulls/comments")) return page(poll.world.reviewComments.filter(since), args.query, asc);
+            if (args.query.state === "open") return page(poll.world.pulls.filter((pull) => pull.state === "open"), args.query, (a, b) => a.created_at.localeCompare(b.created_at) || a.number - b.number);
             return page(poll.world.pulls, args.query, (a, b) => b.updated_at.localeCompare(a.updated_at));
           }
           if (call === "events.record")
@@ -589,4 +590,147 @@ it("sweeps older pages while a whole page is newer than the cursor", async () =>
     "2",
     "1",
   ]);
+});
+
+it("learns every open pull request before polling goes live, so the first change to an older one beyond the first page is recorded", async () => {
+  // Forty open pull requests from before polling began, created in order;
+  // #30 and #31 changed least recently, so neither is on the first page
+  // of recent changes, and neither is on the first page of open ones.
+  const older = Array.from({ length: 40 }, (_, index) => {
+    const number = index + 1;
+    return pull({
+      number,
+      head: `h${number}`,
+      created: `T-${90_000 - number * 60}`,
+      updated:
+        number === 30 || number === 31
+          ? `T-${80_000 - number}`
+          : `T-${40_000 - number}`,
+      draft: number === 31,
+    });
+  });
+  const created = pull({
+    number: 50,
+    head: "n1",
+    created: "T+10",
+    updated: "T+10",
+  });
+  const comment = issueComment({ id: 700, number: 30, at: "T+5" });
+  const baseline = { pulls: older, issueComments: [], reviewComments: [] };
+  const during = {
+    pulls: [...older, created],
+    issueComments: [comment],
+    reviewComments: [],
+  };
+  const changed = {
+    pulls: [
+      ...older.map((entry) =>
+        entry.number === 30
+          ? {
+              ...entry,
+              head: { ...entry.head, sha: "h30b" },
+              updated_at: "T+20",
+            }
+          : entry.number === 31
+            ? { ...entry, draft: false, updated_at: "T+21" }
+            : entry,
+      ),
+      created,
+    ],
+    issueComments: [comment],
+    reviewComments: [],
+  };
+  const results = await polls([
+    { world: baseline },
+    { world: during },
+    { world: during },
+    { world: changed },
+    { world: changed },
+  ]);
+  expect(results.map((result) => result.error)).toEqual(
+    results.map(() => undefined),
+  );
+  // One page of open pull requests a poll until a page is short; nothing
+  // else is asked while the baseline reads them.
+  expect(
+    results.map((result) =>
+      result.requests.map((request) =>
+        [request.path, request.query.state, request.query.page]
+          .filter(Boolean)
+          .join(" "),
+      ),
+    ),
+  ).toEqual([
+    ["/repos/acme/web/pulls all 1", "/repos/acme/web/pulls open 1"],
+    ["/repos/acme/web/pulls open 2"],
+    ["/repos/acme/web/pulls open 3"],
+    [
+      "/repos/acme/web/pulls all 1",
+      "/repos/acme/web/issues/comments",
+      "/repos/acme/web/pulls/comments",
+    ],
+    [
+      "/repos/acme/web/pulls all 1",
+      "/repos/acme/web/issues/comments",
+      "/repos/acme/web/pulls/comments",
+    ],
+  ]);
+  // Live: the push and the draft made ready are recorded, the pull request
+  // opened during the baseline is opened, and the comment made during it on
+  // a known pull request arrives; each once.
+  expect(
+    results.map((result) => result.recorded.map((event) => event.id).sort()),
+  ).toEqual([
+    [],
+    [],
+    [],
+    [
+      "issue_comment:700",
+      "pull_request:30:synchronize:h30b",
+      "pull_request:31:ready_for_review:h31",
+      "pull_request:50:opened",
+    ],
+    [],
+  ]);
+  const push = results[3]?.recorded.find(
+    (event) => event.id === "pull_request:30:synchronize:h30b",
+  );
+  expect(push?.payload).toMatchObject({
+    body: { action: "synchronize", before: "h30", after: "h30b" },
+  });
+});
+
+it("records the current head of an older open pull request the baseline missed, once", async () => {
+  // #7 existed before polling began but was on no page the baseline read
+  // (it moved between them): its first change is recorded as its head.
+  const missed = pull({
+    number: 7,
+    head: "m1",
+    created: "T-7200",
+    updated: "T+10",
+  });
+  const pushed = {
+    ...missed,
+    head: { ...missed.head, sha: "m2" },
+    updated_at: "T+20",
+  };
+  const results = await polls([
+    { world: { pulls: [], issueComments: [], reviewComments: [] } },
+    { world: { pulls: [missed], issueComments: [], reviewComments: [] } },
+    { world: { pulls: [missed], issueComments: [], reviewComments: [] } },
+    { world: { pulls: [pushed], issueComments: [], reviewComments: [] } },
+  ]);
+  expect(
+    results.map((result) => result.recorded.map((event) => event.id)),
+  ).toEqual([
+    [],
+    ["pull_request:7:synchronize:m1"],
+    [],
+    ["pull_request:7:synchronize:m2"],
+  ]);
+  // No `before`: the review reads it as the whole change.
+  expect(results[1]?.recorded[0]?.payload).toMatchObject({
+    body: { action: "synchronize", pull_request: { head: { sha: "m1" } } },
+  });
+  expect(results[1]?.recorded[0]?.payload.body).not.toHaveProperty("before");
 });
