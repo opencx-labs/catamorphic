@@ -409,8 +409,10 @@ interpreted; every `@` stops notifying, except in a link's destination and
 in an autolink such as `<name@example.com>`; links drop their titles,
 images become links, link reference and footnote definitions show as text,
 and invisible characters are written out as `\u{…}`. A body is cut to fit
-GitHub after this, and one over 16 KB, or nested deeper than any review
-needs, is escaped whole, its formatting shown as text. The markers and
+GitHub after this, and one the parser would be slow to read is escaped
+whole, its formatting shown as text: one over 16 KB, nested deeper than
+any review needs, or holding more table cells, list items, or brackets
+and emphasis marks in one paragraph than a review needs. The markers and
 stamp a body carries follow it as written.
 
 Updating an installed pack: this file reads Markdown with three packages,
