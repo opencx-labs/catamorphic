@@ -978,6 +978,8 @@ export interface ThemeConfig {
   overrides: Partial<ThemeColors>;
   fonts?: Partial<ThemeFonts>;
   backgrounds?: Partial<Record<ThemeSurface, ThemeBackground>>;
+  /** How much noise the sidebar color carries, 0 (none) through 1. */
+  grain?: number;
 }
 
 export interface ResolvedTheme extends ThemeConfig {

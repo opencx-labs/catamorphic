@@ -447,6 +447,50 @@ function ThemeEditor({
             ))}
           </div>
 
+          <div
+            className="mt-4 flex flex-col gap-2"
+            data-setting-id="theme.grain"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-medium">Grain</h3>
+              {config.grain !== undefined && (
+                <button
+                  type="button"
+                  className="cursor-pointer text-xs text-fg-muted hover:text-fg"
+                  onClick={() =>
+                    void saveTheme((current) => ({
+                      ...current,
+                      grain: undefined,
+                    }))
+                  }
+                >
+                  Reset grain
+                </button>
+              )}
+            </div>
+            <label className="flex h-8 items-center gap-3 rounded-md border border-border bg-bg-raised/40 px-2.5 text-xs">
+              <span className="shrink-0">Sidebar and window frame</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={config.grain ?? theme.grain ?? 0}
+                onChange={(event) =>
+                  void saveTheme((current) => ({
+                    ...current,
+                    grain: Number(event.target.value),
+                  }))
+                }
+                aria-label="Grain"
+                className="min-w-0 flex-1 cursor-pointer accent-[var(--color-accent)]"
+              />
+              <span className="w-9 shrink-0 text-right font-mono text-[11px] text-fg-faint">
+                {Math.round((config.grain ?? theme.grain ?? 0) * 100)}%
+              </span>
+            </label>
+          </div>
+
           <div className="mt-4 flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-medium">Fonts</h3>

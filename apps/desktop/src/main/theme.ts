@@ -19,6 +19,8 @@ import { ConfigFile, readConfigObject } from "./config-file.js";
  * Optional `fonts.sans` and `fonts.mono` override the desktop font stacks.
  * Optional `backgrounds.left`, `.right` and `.chat` put a picture behind a
  * sidebar or the chat, fading into the surface's own color (ADR 0263).
+ * Optional `grain`, 0 through 1, works a fine noise into the sidebar color:
+ * the window frame and both sidebars.
  */
 export { THEME_TOKENS, type ThemeToken } from "../shared/theme-tokens.js";
 
@@ -70,6 +72,8 @@ export interface ThemeConfig {
   overrides: Partial<ThemeColors>;
   fonts?: Partial<ThemeFonts>;
   backgrounds?: Partial<Record<ThemeSurface, ThemeBackground>>;
+  /** How much noise the sidebar color carries, 0 (none) through 1. */
+  grain?: number;
 }
 
 export interface ResolvedTheme extends ThemeConfig {
@@ -450,12 +454,20 @@ export function normalizeTheme(raw: unknown): ThemeConfig {
       if (value) backgrounds[surface] = value;
     }
   }
+  const grain = normalizeGrain(record.grain);
   return {
     selection,
     overrides,
     ...(Object.keys(fonts).length > 0 ? { fonts } : {}),
     ...(Object.keys(backgrounds).length > 0 ? { backgrounds } : {}),
+    ...(grain !== undefined ? { grain } : {}),
   };
+}
+
+/** A grain strength, 0 through 1 in steps of 0.05, or none. */
+function normalizeGrain(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.round(Math.min(1, Math.max(0, value)) * 20) / 20;
 }
 
 /** Preserve omitted settings so a personal edit does not freeze its parents. */
@@ -472,6 +484,7 @@ export function normalizeThemeLayer(raw: unknown): Partial<ThemeConfig> {
     overrides: next.overrides,
     ...(next.fonts ? { fonts: next.fonts } : {}),
     ...(next.backgrounds ? { backgrounds: next.backgrounds } : {}),
+    ...(next.grain !== undefined ? { grain: next.grain } : {}),
   };
 }
 
@@ -490,6 +503,9 @@ export function resolveThemeLayers(
       },
       fonts: { ...current.fonts, ...next.fonts },
       backgrounds: { ...current.backgrounds, ...next.backgrounds },
+      ...((next.grain ?? current.grain) !== undefined
+        ? { grain: next.grain ?? current.grain }
+        : {}),
     };
   }, DEFAULT_THEME);
   return resolveTheme(config, systemAppearance);
@@ -531,6 +547,7 @@ export function resolveTheme(
     ...(config.backgrounds && Object.keys(config.backgrounds).length > 0
       ? { backgrounds: config.backgrounds }
       : {}),
+    grain: config.grain ?? 0,
     appearance: luminance !== null && luminance >= 0.5 ? "light" : "dark",
   };
 }
@@ -566,6 +583,11 @@ export function validateThemeConfig(raw: Record<string, unknown>): void {
         throw new Error(`Invalid theme ${family}.${key}`);
     }
   }
+  if (
+    raw.grain !== undefined &&
+    !(typeof raw.grain === "number" && raw.grain >= 0 && raw.grain <= 1)
+  )
+    throw new Error("Theme grain must be 0 through 1");
   const backgrounds = raw.backgrounds;
   if (backgrounds === undefined) return;
   if (

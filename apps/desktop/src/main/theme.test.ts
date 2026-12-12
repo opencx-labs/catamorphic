@@ -10,6 +10,7 @@ import {
   DEFAULT_THEME,
   normalizeTheme,
   resolveTheme,
+  resolveThemeLayers,
   ThemeStore,
   validateThemeConfig,
 } from "./theme.js";
@@ -132,6 +133,31 @@ describe("desktop theme", () => {
       selection: "paper",
       overrides: {},
     });
+  });
+
+  it("keeps a grain from 0 through 1 in steps, and drops the rest", () => {
+    expect(normalizeTheme({ grain: 0.42 }).grain).toBe(0.4);
+    expect(normalizeTheme({ grain: 3 }).grain).toBe(1);
+    expect(normalizeTheme({ grain: -1 }).grain).toBe(0);
+    expect(normalizeTheme({ grain: "lots" }).grain).toBeUndefined();
+    expect(normalizeTheme({}).grain).toBeUndefined();
+    expect(resolveTheme(normalizeTheme({})).grain).toBe(0);
+    expect(resolveTheme(normalizeTheme({ grain: 0.3 })).grain).toBe(0.3);
+  });
+
+  it("lets a later layer's grain replace an earlier one's, and keeps it otherwise", () => {
+    expect(resolveThemeLayers([{ grain: 0.5 }, {}]).grain).toBe(0.5);
+    expect(resolveThemeLayers([{ grain: 0.5 }, { grain: 0 }]).grain).toBe(0);
+    // A selection replaces color edits, not the grain.
+    expect(
+      resolveThemeLayers([{ grain: 0.25 }, { selection: "light" }]).grain,
+    ).toBe(0.25);
+  });
+
+  it("refuses a grain outside 0 through 1", () => {
+    expect(() => validateThemeConfig({ grain: 1.5 })).toThrow(/grain/);
+    expect(() => validateThemeConfig({ grain: "x" })).toThrow(/grain/);
+    expect(() => validateThemeConfig({ grain: 0.5 })).not.toThrow();
   });
 
   it("keeps https backgrounds per surface, fills defaults and drops the rest", () => {
