@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { PROJECT_WORKSPACE_ROOT } from "@catamorphic/workflow/project-layout";
+import { parseCommit, unwrapObject } from "./git-object-codec.js";
 import {
   nativeGit,
   nativeGitLines,
@@ -345,6 +346,38 @@ export async function compactObjectOrigin(
   }
 }
 
+/**
+ * Of `commits`, those the origin holds with every parent (in a pack this
+ * cache installed, or one at a time), with their parents: whole, whatever
+ * a mark says about where their history ends (ADR 0383).
+ */
+async function wholeInOrigin(input: {
+  cache: ObjectOriginCache;
+  bytes: ObjectStore;
+  commits: readonly string[];
+}): Promise<Map<string, string[]>> {
+  const { cache, bytes } = input;
+  const stored = async (sha: string) =>
+    (await cache.has(sha)) || (await bytes.has(cache.objectKey(sha)));
+  const whole = new Map<string, string[]>();
+  for (const commit of input.commits) {
+    const packed = await cache.read(commit);
+    const single = packed ? null : await bytes.get(cache.objectKey(commit));
+    const object = packed ?? (single ? unwrapObject(single.data) : null);
+    if (object?.type !== "commit") continue;
+    const { parents } = parseCommit(object.data);
+    if (parents.length === 0) continue;
+    let all = true;
+    for (const parent of parents)
+      if (!(await stored(parent))) {
+        all = false;
+        break;
+      }
+    if (all) whole.set(commit, parents);
+  }
+  return whole;
+}
+
 /** Every commit a ref or a record of `main` names, with what names it. */
 async function requiredRoots(input: {
   store: ObjectStore;
@@ -430,6 +463,21 @@ async function compactFound(
   const marked = new Set(
     markEntries.map((entry) => entry.key.slice(marksPrefix.length)),
   );
+  // A mark never cuts a commit the origin holds whole (ADR 0383): a save on
+  // a cold copy, which could not tell, may have written one for a commit
+  // whose parents are stored. Its history is gathered and goes into this
+  // pack, and its mark goes once the pack is listed.
+  const heldWhole = await wholeInOrigin({
+    cache,
+    bytes,
+    commits: [...marked],
+  });
+  const cured = [...heldWhole.keys()];
+  for (const [sha, parents] of heldWhole) {
+    marked.delete(sha);
+    for (const parent of parents) await cache.materialize(parent);
+  }
+  await cache.forgetEnds(cured);
   const live = new Set<string>();
   const singles = new Set(
     objectEntries.map((entry) => entry.key.slice(objectsPrefix.length)),
@@ -467,6 +515,10 @@ async function compactFound(
       now: started,
       rootsDigest,
     });
+  }
+  for (const sha of cured) {
+    input.signal?.throwIfAborted();
+    await store.delete(cache.boundaryKey(sha));
   }
 
   // 4. Older packs off the list: the record first, with the description
@@ -523,6 +575,7 @@ async function compactFound(
   let marksRemoved = 0;
   for (const entry of markEntries) {
     const commit = entry.key.slice(marksPrefix.length);
+    if (cured.includes(commit)) continue;
     const body = async () => {
       const stored = await store.get(entry.key);
       return stored ? new TextDecoder().decode(stored.data).trim() : null;
