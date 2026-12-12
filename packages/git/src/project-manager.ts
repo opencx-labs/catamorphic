@@ -825,6 +825,54 @@ export class ProjectManager {
     });
   }
 
+  /**
+   * The refs {@link keepInOrigin} made under `prefix`, and the commit each
+   * names; null for a project whose origin keeps none (a person's own
+   * folder, or a host with no origin), where nothing is compared with them.
+   */
+  async originRefs(args: {
+    tenantId: string;
+    projectId: string;
+    prefix: string;
+  }): Promise<ReadonlyMap<string, string> | null> {
+    const remote = this.remote;
+    if (!remote || (await this.localPath(args))) return null;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return null;
+    return remote.withOrigin(
+      args.tenantId,
+      args.projectId,
+      async (origin) =>
+        new Map(
+          (await origin.listRefs(args.prefix)).map(({ ref, sha }) => [
+            ref,
+            sha,
+          ]),
+        ),
+    );
+  }
+
+  /**
+   * Remove one ref {@link keepInOrigin} made, while it still names
+   * `expected`: one moved since is somebody else's to keep.
+   */
+  async dropRefFromOrigin(args: {
+    tenantId: string;
+    projectId: string;
+    ref: string;
+    expected: string;
+  }): Promise<void> {
+    const remote = this.remote;
+    if (!remote || (await this.localPath(args))) return;
+    if (!(await remote.exists(args.tenantId, args.projectId))) return;
+    await remote.withOrigin(args.tenantId, args.projectId, (origin) =>
+      origin
+        .deleteRef({ ref: args.ref, expected: args.expected })
+        .catch((error: unknown) => {
+          if (!(error instanceof RefMovedError)) throw error;
+        }),
+    );
+  }
+
   /** Remove the refs {@link keepInOrigin} made under `prefix`. */
   async dropFromOrigin(args: {
     tenantId: string;

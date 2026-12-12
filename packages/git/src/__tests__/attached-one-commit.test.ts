@@ -25,7 +25,7 @@ import {
   ProjectManager,
 } from "../project-manager.js";
 import type { RemoteBackend } from "../types.js";
-import { type BaseHistory, fetchIntoMirror } from "../workspace-mirror.js";
+import { type BaseHistory, pinInMirror } from "../workspace-mirror.js";
 import { inSession, saveSession, sessionFile } from "./session-saves.js";
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -1134,7 +1134,8 @@ describe.each<Kind>(["filesystem", "object-store"])(
       if (!mirrorPath) throw new Error("no mirror");
       const pin = input.pin ?? `refs/sessions/${input.sessionId}`;
       await input.on.lendToMirror(args);
-      const { commit } = await fetchIntoMirror({
+      const { commit } = await pinInMirror({
+        keep: async () => {},
         mirrorPath,
         url: fixture.host.url,
         ref: input.ref,
