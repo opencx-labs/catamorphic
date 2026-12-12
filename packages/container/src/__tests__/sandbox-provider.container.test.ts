@@ -23,6 +23,7 @@ import {
   ContainerSandboxProvider,
 } from "../sandbox-provider.js";
 import { type ContainerRuntime, probeContainerSupport } from "../support.js";
+import { startTlsOrigin, TLS_LOAD_SCRIPT } from "./tls-load.js";
 
 // Real containers: WORK_TEST_CONTAINER=1 with a Docker daemon, ideally with
 // a `runsc` runtime registered with --host-uds=open --net-raw
@@ -387,6 +388,50 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       expect(outside.result).toBe("allowed /outside");
     },
     10 * MINUTES,
+  );
+
+  /** Write `content` to `file` inside a sandbox. */
+  const writeIn = async (
+    sandboxProvider: ContainerSandboxProvider,
+    id: string,
+    file: string,
+    content: string,
+  ) => {
+    const written = await sandboxProvider.executeCommand(
+      id,
+      `printf '%s' '${Buffer.from(content).toString("base64")}' | base64 -d > ${file}`,
+    );
+    expect(written.exitCode, written.result).toBe(0);
+  };
+
+  it(
+    "carries many concurrent TLS connections through its forwarder and proxy, none reset",
+    async () => {
+      const origin = await startTlsOrigin({ host: hostIp, directory: root });
+      try {
+        const sandboxProvider = provider({ setupCommand: "" });
+        const id = await created(sandboxProvider, {
+          egress: { mode: "allowlist", allow: [`${hostIp}:${origin.port}`] },
+        });
+        await writeIn(sandboxProvider, id, "/tmp/load.mjs", TLS_LOAD_SCRIPT);
+        await writeIn(sandboxProvider, id, "/tmp/ca.pem", origin.ca);
+        const tries = 1500;
+        const loaded = await sandboxProvider.executeCommand(
+          id,
+          `bun /tmp/load.mjs 127.0.0.1:3128 ${hostIp}:${origin.port} /tmp/ca.pem ${tries} 16`,
+          { timeout: 600 },
+        );
+        expect(loaded.exitCode, loaded.result).toBe(0);
+        expect(
+          JSON.parse(loaded.result),
+          JSON.stringify(origin.problems),
+        ).toEqual({ outcomes: { "200": tries }, failures: [] });
+        expect(origin.problems).toEqual([]);
+      } finally {
+        await origin.close();
+      }
+    },
+    15 * MINUTES,
   );
 
   it(
