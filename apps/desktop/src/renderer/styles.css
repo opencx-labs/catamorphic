@@ -8,6 +8,10 @@
  * resolved profile theme is then applied as inline tokens by ThemeProvider.
  */
 :root {
+  /* The theme's grain (0 through 1, lib/theme.tsx) and the noise it works
+     into the sidebar color: one tile, drawn once from an inline SVG. */
+  --theme-grain: 0;
+  --grain-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='g' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.75' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='.33 .33 .33 0 0 .33 .33 .33 0 0 .33 .33 .33 0 0 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='3' intercept='-1'/%3E%3CfeFuncG type='linear' slope='3' intercept='-1'/%3E%3CfeFuncB type='linear' slope='3' intercept='-1'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
   color-scheme: light dark;
   /* Pre-JS defaults, mirrored in shared/theme-fonts.ts. */
   --font-sans: "Inter", system-ui, -apple-system, sans-serif;
@@ -2605,6 +2609,27 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   }
 }
 
+/* The sidebar color with the theme's grain worked in: the noise blends into
+   the color (overlay keeps its average), and a veil of the plain color over
+   it lets through as much as the grain asks. At 0 the veil is opaque and
+   the surface is the plain color. Painted with the surface's own
+   background, so nothing stacks or composites differently. */
+.sidebar-grain,
+.sidebar-inner {
+  --grain-veil: color-mix(
+    in srgb,
+    var(--color-sidebar) calc(100% - var(--theme-grain) * 100%),
+    transparent
+  );
+  background-color: var(--color-sidebar);
+  background-image:
+    linear-gradient(var(--grain-veil), var(--grain-veil)), var(--grain-texture);
+  background-size:
+    auto,
+    180px 180px;
+  background-blend-mode: normal, overlay;
+}
+
 /* Bare icon tabs. Both sidebars share the same quiet chrome and motion: the
    panel slides with a transform (closing from open, once its items have
    started to leave), and the aside
@@ -2626,7 +2651,6 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--color-sidebar);
   /* The theme's picture (ThemeBackdrop) sits between this and the items. */
   isolation: isolate;
   /* Under reduced motion the global near-zero duration still ends the slide

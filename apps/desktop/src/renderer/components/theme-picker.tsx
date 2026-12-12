@@ -1,4 +1,4 @@
-import { ChevronDown, Monitor, RotateCcw, Sparkles } from "lucide-react";
+import { ChevronDown, Monitor, RotateCcw, Sparkles, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import type { SettingsScope } from "../../shared/settings.js";
 import type { SettingsDestination } from "../../shared/settings-catalog.js";
@@ -7,8 +7,11 @@ import {
   isValidFontStack,
 } from "../../shared/theme-fonts.js";
 import { TOKEN_LABELS } from "../../shared/theme-tokens.js";
+import { customThemeId, nextCustomLabel } from "../lib/custom-themes.js";
 import {
+  type CustomTheme,
   desktopApi,
+  type ThemeColors,
   type ThemePreset,
   type ThemeToken,
 } from "../lib/desktop-api.js";
@@ -163,6 +166,7 @@ function ThemeEditor({
     };
   }, [projectId, scope, reload]);
   const [editing, setEditing] = useState(false);
+  const [themeName, setThemeName] = useState("");
   const disclosureId = useId();
   useEffect(() => {
     if (destination && destination.id !== "theme.selection") setEditing(true);
@@ -217,6 +221,173 @@ function ThemeEditor({
     );
 
   const overridden = Object.keys(config.overrides ?? {}).length > 0;
+  // Color edits in effect here, this scope's own or inherited: what a choice
+  // would otherwise hide, so they are what gets kept.
+  const edited = Object.keys(theme.overrides ?? {}).length > 0;
+  const customThemes = theme.custom ?? [];
+  const selectedCustom = customThemes.find(
+    (custom) => custom.id === theme.selection,
+  );
+  const colorsOf = (custom: CustomTheme): ThemeColors | undefined => {
+    const base = presets.find((preset) => preset.id === custom.base);
+    return base && { ...base.colors, ...custom.colors };
+  };
+  // This scope's color edits, kept as a theme of their own.
+  const keepEdits = (label: string): CustomTheme => ({
+    id: customThemeId(
+      label,
+      new Set([
+        ...presets.map((preset) => preset.id),
+        ...customThemes.map((custom) => custom.id),
+      ]),
+    ),
+    label,
+    base: theme.preset,
+    colors: { ...selectedCustom?.colors, ...theme.overrides },
+  });
+  // Custom themes live in the profile, whichever scope is being edited.
+  const updateProfileThemes = (
+    update: (themes: CustomTheme[]) => CustomTheme[],
+  ) =>
+    desktopApi
+      .themeConfig(undefined, "profile")
+      .then((profile) =>
+        desktopApi.setTheme(
+          { ...profile, custom: update(profile.custom ?? []) },
+          undefined,
+          "profile",
+        ),
+      );
+  /** Select a theme; unsaved color edits are kept as a theme first, never dropped. */
+  const choose = (selection: string, kept?: CustomTheme) => {
+    if (!kept && edited) kept = keepEdits(nextCustomLabel(customThemes));
+    if (!kept)
+      return void saveTheme((current) => ({
+        ...current,
+        selection,
+        overrides: {},
+      }));
+    const keptTheme = kept;
+    if (scope === "profile")
+      return void saveTheme((current) => ({
+        ...current,
+        custom: [...(current.custom ?? []), keptTheme],
+        selection,
+        overrides: {},
+      }));
+    void updateProfileThemes((themes) => [...themes, keptTheme])
+      .then(() =>
+        saveTheme((current) => ({ ...current, selection, overrides: {} })),
+      )
+      .catch((error) => setSaveError(String(error)));
+  };
+  const saveAsTheme = () => {
+    const label = themeName.trim() || nextCustomLabel(customThemes);
+    const kept = keepEdits(label);
+    setThemeName("");
+    choose(kept.id, kept);
+  };
+  const removeTheme = (custom: CustomTheme) => {
+    const fallback = (selection: string) =>
+      selection === custom.id ? custom.base : selection;
+    if (scope === "profile")
+      return void saveTheme((current) => ({
+        ...current,
+        selection: fallback(current.selection ?? theme.selection),
+        custom: (current.custom ?? []).filter((kept) => kept.id !== custom.id),
+      }));
+    void updateProfileThemes((themes) =>
+      themes.filter((kept) => kept.id !== custom.id),
+    )
+      .then(() => {
+        if (config.selection === custom.id)
+          saveTheme((current) => ({ ...current, selection: custom.base }));
+      })
+      .catch((error) => setSaveError(String(error)));
+  };
+  const themeCard = (
+    item: { id: string; label: string; colors: ThemeColors },
+    custom?: CustomTheme,
+  ) => {
+    const active = item.id === theme.selection;
+    const card = (
+      <button
+        key={item.id}
+        type="button"
+        aria-label={item.label}
+        aria-pressed={active}
+        data-theme-preset={item.id}
+        onClick={() => choose(item.id)}
+        className={`flex w-full min-w-0 cursor-pointer flex-col gap-2 rounded-lg border p-2.5 text-left transition-colors duration-150 ${
+          active
+            ? "border-accent bg-accent/10"
+            : "border-border bg-bg-raised/40 hover:border-border-strong"
+        }`}
+      >
+        <span
+          aria-hidden="true"
+          className="flex h-12 w-full gap-1.5 overflow-hidden rounded-md border p-1.5"
+          style={{
+            background: item.colors.sidebar,
+            borderColor: item.colors.border,
+          }}
+        >
+          <span className="flex w-1/4 flex-col gap-1 pt-1">
+            <span
+              className="h-1 w-3 rounded-sm"
+              style={{ background: item.colors["fg-muted"] }}
+            />
+            <span
+              className="mt-1 h-2 rounded-sm"
+              style={{ background: item.colors.accent }}
+            />
+            <span
+              className="h-1 w-3/4 rounded-sm"
+              style={{ background: item.colors["fg-muted"] }}
+            />
+          </span>
+          <span
+            className="flex min-w-0 flex-1 flex-col gap-1.5 rounded-sm p-2"
+            style={{ background: item.colors.bg }}
+          >
+            <span
+              className="h-1 w-2/3 rounded-sm"
+              style={{ background: item.colors.fg }}
+            />
+            <span
+              className="h-1 w-full rounded-sm"
+              style={{ background: item.colors["fg-muted"] }}
+            />
+            <span
+              className="mt-auto h-2.5 w-1/3 rounded-sm"
+              style={{ background: item.colors.accent }}
+            />
+          </span>
+        </span>
+        <span className="w-full min-w-0">
+          <span
+            className={`block text-[13px] ${custom ? "truncate pr-5" : ""}`}
+          >
+            {item.label}
+          </span>
+        </span>
+      </button>
+    );
+    if (!custom) return card;
+    return (
+      <div key={item.id} className="group relative min-w-0">
+        {card}
+        <button
+          type="button"
+          aria-label={`Remove ${item.label}`}
+          onClick={() => removeTheme(custom)}
+          className="row-reveal absolute right-1.5 bottom-2 grid size-6 cursor-pointer place-items-center rounded-md text-fg-faint hover:bg-bg-overlay hover:text-fg"
+        >
+          <X className="size-3.5" />
+        </button>
+      </div>
+    );
+  };
   const dark = presets.find((preset) => preset.id === "dark");
   const light = presets.find((preset) => preset.id === "light");
   const systemSelected = theme.selection === "system";
@@ -272,28 +443,46 @@ function ThemeEditor({
           {saveError}
         </p>
       )}
-      {overridden && (
-        <button
-          type="button"
-          onClick={() =>
-            void saveTheme((current) => ({ ...current, overrides: {} }))
-          }
-          className="mb-3 flex cursor-pointer items-center gap-1 text-xs text-fg-muted hover:text-fg"
-        >
-          <RotateCcw className="size-3" />
-          Clear color edits
-        </button>
+      {edited && (
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <form
+            className="flex min-w-0 flex-1 items-center gap-2"
+            data-setting-id="theme.custom"
+            onSubmit={(event) => {
+              event.preventDefault();
+              saveAsTheme();
+            }}
+          >
+            <input
+              aria-label="Theme name"
+              placeholder={`Name these colors (${nextCustomLabel(customThemes)})`}
+              value={themeName}
+              maxLength={60}
+              onChange={(event) => setThemeName(event.target.value)}
+              className="field h-8 min-w-0 flex-1 rounded-md px-2.5 text-xs"
+            />
+            <button type="submit" className="button-secondary h-8 shrink-0">
+              Save as theme
+            </button>
+          </form>
+          {overridden && (
+            <button
+              type="button"
+              onClick={() =>
+                void saveTheme((current) => ({ ...current, overrides: {} }))
+              }
+              className="flex cursor-pointer items-center gap-1 text-xs text-fg-muted hover:text-fg"
+            >
+              <RotateCcw className="size-3" />
+              Clear color edits
+            </button>
+          )}
+        </div>
       )}
 
       <button
         type="button"
-        onClick={() =>
-          void saveTheme((current) => ({
-            ...current,
-            selection: "system",
-            overrides: {},
-          }))
-        }
+        onClick={() => choose("system")}
         data-setting-control
         aria-pressed={systemSelected}
         className={`mb-2 flex w-full cursor-pointer items-center gap-2.5 rounded-lg border p-2.5 text-left transition-colors duration-150 ${
@@ -323,75 +512,22 @@ function ThemeEditor({
         </span>
       </button>
 
+      {customThemes.length > 0 && (
+        <>
+          <h3 className="mt-3 mb-2 text-xs font-medium text-fg-muted">
+            Your themes
+          </h3>
+          <div className="mb-3 grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2">
+            {customThemes.map((custom) => {
+              const colors = colorsOf(custom);
+              return colors && themeCard({ ...custom, colors }, custom);
+            })}
+          </div>
+          <h3 className="mb-2 text-xs font-medium text-fg-muted">Built in</h3>
+        </>
+      )}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-2">
-        {presets.map((preset) => {
-          const active = preset.id === theme.selection;
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              aria-label={preset.label}
-              aria-pressed={active}
-              data-theme-preset={preset.id}
-              onClick={() =>
-                void saveTheme((current) => ({
-                  ...current,
-                  selection: preset.id,
-                  overrides: {},
-                }))
-              }
-              className={`flex min-w-0 cursor-pointer flex-col gap-2 rounded-lg border p-2.5 text-left transition-colors duration-150 ${
-                active
-                  ? "border-accent bg-accent/10"
-                  : "border-border bg-bg-raised/40 hover:border-border-strong"
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className="flex h-12 w-full gap-1.5 overflow-hidden rounded-md border p-1.5"
-                style={{
-                  background: preset.colors.sidebar,
-                  borderColor: preset.colors.border,
-                }}
-              >
-                <span className="flex w-1/4 flex-col gap-1 pt-1">
-                  <span
-                    className="h-1 w-3 rounded-sm"
-                    style={{ background: preset.colors["fg-muted"] }}
-                  />
-                  <span
-                    className="mt-1 h-2 rounded-sm"
-                    style={{ background: preset.colors.accent }}
-                  />
-                  <span
-                    className="h-1 w-3/4 rounded-sm"
-                    style={{ background: preset.colors["fg-muted"] }}
-                  />
-                </span>
-                <span
-                  className="flex min-w-0 flex-1 flex-col gap-1.5 rounded-sm p-2"
-                  style={{ background: preset.colors.bg }}
-                >
-                  <span
-                    className="h-1 w-2/3 rounded-sm"
-                    style={{ background: preset.colors.fg }}
-                  />
-                  <span
-                    className="h-1 w-full rounded-sm"
-                    style={{ background: preset.colors["fg-muted"] }}
-                  />
-                  <span
-                    className="mt-auto h-2.5 w-1/3 rounded-sm"
-                    style={{ background: preset.colors.accent }}
-                  />
-                </span>
-              </span>
-              <span className="w-full min-w-0">
-                <span className="block text-[13px]">{preset.label}</span>
-              </span>
-            </button>
-          );
-        })}
+        {presets.map((preset) => themeCard(preset))}
       </div>
 
       <button
@@ -445,6 +581,50 @@ function ThemeEditor({
                 </span>
               </div>
             ))}
+          </div>
+
+          <div
+            className="mt-4 flex flex-col gap-2"
+            data-setting-id="theme.grain"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-medium">Grain</h3>
+              {config.grain !== undefined && (
+                <button
+                  type="button"
+                  className="cursor-pointer text-xs text-fg-muted hover:text-fg"
+                  onClick={() =>
+                    void saveTheme((current) => ({
+                      ...current,
+                      grain: undefined,
+                    }))
+                  }
+                >
+                  Reset grain
+                </button>
+              )}
+            </div>
+            <label className="flex h-8 items-center gap-3 rounded-md border border-border bg-bg-raised/40 px-2.5 text-xs">
+              <span className="shrink-0">Sidebar and window frame</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={config.grain ?? theme.grain ?? 0}
+                onChange={(event) =>
+                  void saveTheme((current) => ({
+                    ...current,
+                    grain: Number(event.target.value),
+                  }))
+                }
+                aria-label="Grain"
+                className="min-w-0 flex-1 cursor-pointer accent-[var(--color-accent)]"
+              />
+              <span className="w-9 shrink-0 text-right font-mono text-[11px] text-fg-faint">
+                {Math.round((config.grain ?? theme.grain ?? 0) * 100)}%
+              </span>
+            </label>
           </div>
 
           <div className="mt-4 flex flex-col gap-2">

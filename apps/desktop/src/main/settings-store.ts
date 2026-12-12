@@ -25,7 +25,9 @@ export function validateSettingsFile(
       Array.isArray(value.theme)
     )
       throw new Error("Theme must be a JSON object");
-    validateThemeConfig(Object.fromEntries(Object.entries(value.theme)));
+    validateThemeConfig(Object.fromEntries(Object.entries(value.theme)), {
+      customFromParents: true,
+    });
   }
 }
 
