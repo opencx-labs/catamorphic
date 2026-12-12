@@ -1707,7 +1707,13 @@ export function BrowserScreen({
     >
       {!sidebarToolbar && navigation}
 
-      <div data-address-field className="relative min-w-0 flex-1">
+      {/* The page's full address, whatever the field shows at rest (a
+          sidebar's field shows only the site). */}
+      <div
+        data-address-field
+        data-page-url={pageUrl}
+        className="relative min-w-0 flex-1"
+      >
         <input
           ref={inputRef}
           value={displayValue}
