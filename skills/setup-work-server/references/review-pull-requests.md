@@ -165,8 +165,10 @@ machines' lifecycle: `onePerChatKey({ stopWhenQuietMinutes: 30,
 destroyStoppedAfterDays: 3 })` stops a quiet review machine, keeping its
 disk, and destroys it after three stopped days. Stopped machines count
 toward `max`, so at the cap a new pull request's chat takes the place of
-the machine stopped longest, which is destroyed; running machines are never
-given up, and with none stopped the chat waits. `onDemand` drops one quiet
+the machine stopped longest (10 minutes or more), which is destroyed;
+running machines are never given up, and with none stopped the chat waits.
+Pass `keep` as whether the pull request is still open, so closed pull
+requests' machines go first. `onDemand` drops one quiet
 for its `idleMinutes`. Neither reaches people's own machines planned beside
 them. Use `machines-ec2` or `machines-hetzner` for the platform verbs
 and `machines-install` with `sandbox: "container"` for the worker image.

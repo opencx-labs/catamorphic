@@ -383,9 +383,12 @@ plan: compose(
 
 Stopped machines count toward `onePerChatKey`'s `max`. At the cap, a chat
 for a key with no machine takes the place of the machine stopped longest
-(one that holds no live workspace and no waiting work wants): the plan drops
+(stopped 10 minutes or more, holding no live workspace, wanted by no
+waiting work): the plan drops
 it and Work destroys it, so stopped review machines never keep a new pull
-request waiting for their days to pass. A running machine is never given up.
+request waiting for their days to pass. A running machine is never given
+up. Give it `keep` (is the key's pull request still open?) so machines of
+closed pull requests go first.
 
 `replaceNeverEnrolled` replaces a machine that never connected once
 (`attempts`, default 1), whatever `minutes` is. When its replacement does not connect either, it is

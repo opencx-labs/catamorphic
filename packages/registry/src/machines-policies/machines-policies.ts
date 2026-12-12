@@ -125,6 +125,13 @@ export function takes(
   });
 }
 
+/**
+ * Minutes a machine has been stopped before a waiting chat may take its
+ * place: one stopped moments ago is the likeliest to have a chat that is
+ * about to work again, and giving it up at once would churn machines.
+ */
+const GIVE_UP_STOPPED_AFTER_MINUTES = 10;
+
 function minutesSince(now: string, since: string | null): number {
   return since === null ? 0 : (Date.parse(now) - Date.parse(since)) / 60_000;
 }
@@ -376,8 +383,8 @@ export function onDemand(
  * At `max`, a waiting chat whose key has no machine takes the place of the
  * machine that has been stopped longest: that one is dropped from the plan,
  * and Work destroys it, so stopped machines never keep new chats waiting.
- * One is given up per waiting chat, and only one that is stopped, holds no
- * live workspace and no waiting work wants. A stopped workspace on it goes
+ * One is given up per waiting chat, and only one that has been stopped for
+ * 10 minutes, holds no live workspace and no waiting work wants. A stopped workspace on it goes
  * with it, as with `destroyStoppedAfterDays`: its chat continues from the
  * save made when it stopped. A running machine is never given up, and a
  * spare never takes a stopped machine's place.
@@ -403,8 +410,8 @@ export function onePerChatKey(
     keep?: (key: string) => boolean | Promise<boolean>;
     /**
      * At most this many machines, spares included (default 50). At the cap, a
-     * new key takes the place of the longest stopped machine; with none
-     * stopped, it waits.
+     * new key takes the place of the longest stopped machine (stopped 10
+     * minutes or more); with none, it waits.
      */
     max?: number;
     /** Stop a machine once nothing on it has been in use this long. */
@@ -470,8 +477,9 @@ export function onePerChatKey(
       reason: `For ${key}`,
     });
     /**
-     * Stopped machines a waiting chat may take the place of at `max`: none
-     * holds a live workspace or is wanted now. Longest stopped first.
+     * Stopped machines a waiting chat may take the place of at `max`: each
+     * stopped for a while, none holding a live workspace or wanted now.
+     * Longest stopped first.
      */
     const displaceable: MachineFacts[] = [];
     const spare = (
@@ -521,6 +529,8 @@ export function onePerChatKey(
       if (
         !wantedNow &&
         machine.state === "stopped" &&
+        minutesSince(facts.now, machine.since) >=
+          GIVE_UP_STOPPED_AFTER_MINUTES &&
         machine.holding.workspaces === 0
       )
         displaceable.push(machine);

@@ -43,12 +43,15 @@ machine quiet for `idleMinutes`, keeping the most recently quiet up to
 included. Stopped machines count toward it, so at the cap a new key's chat
 takes the place of the machine that has been stopped longest: that machine
 is dropped from the plan and Work destroys it, one for each waiting chat.
-Only a stopped machine that holds no live workspace and that no waiting
-work wants gives up its place; a stopped workspace on it goes with it, as
+Only a machine stopped for 10 minutes or more that holds no live workspace
+and that no waiting work wants gives up its place; a stopped workspace on it goes with it, as
 with `destroyStoppedAfterDays`, and its chat continues from the save made
 when it stopped. A running machine is never given up: with none stopped,
 further keys wait. Spares fill free room only and never take a stopped
-machine's place.
+machine's place. Set `keep` to whether the key's pull request is still
+open, so a closed pull request's machine goes as soon as it holds nothing,
+and the places given up are those of open pull requests nobody is working
+on.
 
 Work that must run on one machine names it in `work.machine` (a sign-in made
 on that machine, a workspace kept stopped there). Every policy plans that

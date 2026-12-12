@@ -38,6 +38,14 @@ const COMMENT_PAGE = 50;
 /** How long a closed pull request is remembered, to tell a reopen apart. */
 const KEEP_CLOSED_DAYS = 30;
 
+/**
+ * The most the cursor's remembered pull requests take, in bytes of JSON.
+ * The cursor travels in each poll's carried state, which holds at most
+ * 256 KiB; past this, closed pull requests are forgotten first, then the
+ * open ones that changed least recently (see `withinBudget`).
+ */
+const KNOWN_BYTES = 192 * 1024;
+
 interface GithubUser {
   login: string;
   type: string;
@@ -82,8 +90,7 @@ interface RestReviewComment extends RestComment {
 
 /**
  * What the poller remembers of a pull request. Kept small: the cursor
- * travels in a poll's carried state, at most 256 KiB, with every open pull
- * request in it.
+ * travels in a poll's carried state with every pull request it knows.
  */
 interface PullSnapshot {
   head: string;
@@ -190,30 +197,81 @@ function delivery<Body extends object>(event: string, id: string, body: Body) {
   };
 }
 
+/** Bytes of a value as JSON, as carried state is measured. */
+const bytesOf = (value: unknown) =>
+  new TextEncoder().encode(JSON.stringify(value)).length;
+
 /**
- * Remember the open pull requests a baseline page read, created before
- * polling began. One the cursor knows keeps what it knew, so a change made
- * since is still found; one created since is left to be found as opened.
+ * The remembered pull requests, within `KNOWN_BYTES`. Past it, closed pull
+ * requests are forgotten first, longest closed first, then open ones that
+ * changed least recently. A forgotten one that reopens or changes is
+ * recorded as a pull request the baseline missed: its current head as new.
+ */
+function withinBudget({
+  known,
+}: {
+  known: Record<string, PullSnapshot>;
+}): Record<string, PullSnapshot> {
+  const total = bytesOf(known);
+  if (total <= KNOWN_BYTES) return known;
+  const since = (pull: PullSnapshot) => pull.closedAt ?? pull.updatedAt;
+  const forgetting = Object.entries(known).sort(
+    ([, left], [, right]) =>
+      Number(left.state === "open") - Number(right.state === "open") ||
+      since(left).localeCompare(since(right)),
+  );
+  const kept = { ...known };
+  let over = total - KNOWN_BYTES;
+  for (const [number, pull] of forgetting) {
+    if (over <= 0) break;
+    delete kept[number];
+    // The entry, its key and the comma between entries.
+    over -= bytesOf(number) + bytesOf(pull) + 2;
+  }
+  return kept;
+}
+
+/**
+ * Remember the open pull requests a baseline page read. Only one created
+ * before polling began and unchanged since the cursor's `since` is
+ * remembered as it is now, and one the cursor knows keeps what it knew. One
+ * changed since is left unknown: the first live sweep finds that change and
+ * records it as a pull request the baseline missed, never folding it into
+ * the baseline.
  */
 function learnOpen(args: {
   known: Record<string, PullSnapshot>;
   open: readonly OpenPull[];
   baselineAt: string;
+  since: string;
 }): Record<string, PullSnapshot> {
   const known = { ...args.known };
   for (const pull of args.open)
-    if (pull.createdAt < args.baselineAt && !known[String(pull.number)])
+    if (
+      pull.createdAt < args.baselineAt &&
+      pull.snapshot.updatedAt < args.since &&
+      !known[String(pull.number)]
+    )
       known[String(pull.number)] = pull.snapshot;
-  return known;
+  return withinBudget({ known });
 }
 
 /** The page of open pull requests to read after this one, if any. */
-const nextOpenPage = (open: readonly OpenPull[], page: number) =>
-  open.length === PULL_PAGE ? page + 1 : null;
+const nextOpenPage = ({
+  open,
+  page,
+}: {
+  open: readonly OpenPull[];
+  page: number;
+}) => (open.length === PULL_PAGE ? page + 1 : null);
+
+/** Whether a cursor has learned every open pull request. */
+const isLive = (cursor: PollCursor | null) =>
+  cursor !== null && cursor.pulls.openPage === null;
 
 /**
- * The events a poll found and the cursor after it. Pure: everything it
- * compares comes from GitHub's REST API.
+ * The pull request events a poll found and the cursor after them. Pure:
+ * everything it compares comes from GitHub's REST API.
  *
  * Polling starts with a baseline that records nothing: the first poll
  * remembers the most recently changed pull requests and the first page of
@@ -222,14 +280,13 @@ const nextOpenPage = (open: readonly OpenPull[], page: number) =>
  * live, comparing each change with what was remembered, so the first
  * change to a pull request older than polling is found like any other.
  */
-export function planPoll(args: {
+export function planPulls(args: {
   cursor: PollCursor | null;
   startedAt: string;
+  /** The page of pull requests by recent change, while live or first. */
   pulls: RestPull[];
   /** A page of open pull requests, while the baseline reads them. */
   open: OpenPull[];
-  issueComments: RestIssueComment[];
-  reviewComments: RestReviewComment[];
 }): { events: GithubEvent[]; next: PollCursor } {
   const newest = latest(
     args.pulls.map((pull) => pull.updated_at),
@@ -245,7 +302,7 @@ export function planPoll(args: {
           since: newest,
           page: 1,
           sweepTop: newest,
-          openPage: nextOpenPage(args.open, 1),
+          openPage: nextOpenPage({ open: args.open, page: 1 }),
           known: learnOpen({
             known: Object.fromEntries(
               args.pulls.map((pull) => [
@@ -255,6 +312,7 @@ export function planPoll(args: {
             ),
             open: args.open,
             baselineAt: args.startedAt,
+            since: newest,
           }),
         },
         issueComments: { since: args.startedAt },
@@ -272,11 +330,15 @@ export function planPoll(args: {
         ...cursor,
         pulls: {
           ...cursor.pulls,
-          openPage: nextOpenPage(args.open, cursor.pulls.openPage),
+          openPage: nextOpenPage({
+            open: args.open,
+            page: cursor.pulls.openPage,
+          }),
           known: learnOpen({
             known: cursor.pulls.known,
             open: args.open,
             baselineAt: cursor.baselineAt,
+            since: cursor.pulls.since,
           }),
         },
       },
@@ -322,8 +384,9 @@ export function planPoll(args: {
         recordPull("closed", pull.closed_at ?? pull.updated_at);
     } else if (!before) {
       // Opened since polling began: a pull request opens once. An older one
-      // the baseline missed (it moved between the pages it read, or it
-      // reopened after being forgotten) has its current head as new.
+      // the cursor does not know (it changed before the baseline read it,
+      // moved between the pages it read, or was forgotten) has its current
+      // head as new, whatever changed.
       if (isNew) recordPull("opened", null);
       else recordPull("synchronize", pull.head.sha);
     } else if (before.state === "closed") {
@@ -351,14 +414,60 @@ export function planPoll(args: {
     ? { since: cursor.pulls.since, page: cursor.pulls.page + 1, sweepTop }
     : { since: sweepTop, page: 1, sweepTop };
 
-  // Comments created since polling began, by people. A comment is recorded
-  // only on a pull request the poller knows: GitHub's comment lists do not
-  // say whether an issue is a pull request, or its state.
-  const human = (comment: RestComment) =>
-    comment.user.type !== "Bot" && comment.created_at >= cursor.baselineAt;
-  for (const comment of args.issueComments.filter(human)) {
+  // Forget pull requests closed long ago.
+  const forgetBefore = new Date(
+    Date.parse(args.startedAt) - KEEP_CLOSED_DAYS * 86_400_000,
+  ).toISOString();
+  for (const [number, pull] of Object.entries(known))
+    if (pull.state === "closed" && pull.updatedAt < forgetBefore)
+      delete known[number];
+
+  return {
+    events,
+    next: {
+      ...cursor,
+      pulls: { ...pulls, openPage: null, known: withinBudget({ known }) },
+    },
+  };
+}
+
+/** Comments created since polling began, by people. */
+const human = (cursor: PollCursor) => (comment: RestComment) =>
+  comment.user.type !== "Bot" && comment.created_at >= cursor.baselineAt;
+
+/**
+ * Where a comment list reads from next. While a pull request sweep is
+ * behind (its next page is not the first), a comment may be on a pull
+ * request it has not reached yet, which was skipped: the same comments are
+ * read again until the sweep ends (the ones recorded are not recorded twice).
+ */
+const commentsSince = (args: {
+  cursor: PollCursor;
+  since: string;
+  comments: readonly RestComment[];
+}) =>
+  args.cursor.pulls.page !== 1
+    ? args.since
+    : latest(
+        args.comments.map((comment) => comment.updated_at),
+        args.since,
+      );
+
+/**
+ * The conversation comment events on known pull requests and the cursor
+ * after them. A comment is recorded only on a pull request the poller
+ * knows: GitHub's comment lists do not say whether an issue is a pull
+ * request, or its state.
+ */
+export function planIssueComments(args: {
+  cursor: PollCursor;
+  comments: RestIssueComment[];
+}): { events: GithubEvent[]; next: PollCursor } {
+  const { cursor } = args;
+  const events: GithubEvent[] = [];
+  for (const comment of args.comments.filter(human(cursor))) {
     const number = numberOf(comment.issue_url);
-    const pull = known[number];
+    const pull = cursor.pulls.known[number];
     if (!pull) continue;
     const eventId = `issue_comment:${comment.id}`;
     events.push({
@@ -382,14 +491,36 @@ export function planPoll(args: {
           html_url: comment.html_url,
           user: comment.user,
         },
-        repository,
+        repository: { full_name: REPOSITORY },
         sender: comment.user,
       }),
     });
   }
-  for (const comment of args.reviewComments.filter(human)) {
+  return {
+    events,
+    next: {
+      ...cursor,
+      issueComments: {
+        since: commentsSince({
+          cursor,
+          since: cursor.issueComments.since,
+          comments: args.comments,
+        }),
+      },
+    },
+  };
+}
+
+/** The review comment events on known pull requests and the cursor after them. */
+export function planReviewComments(args: {
+  cursor: PollCursor;
+  comments: RestReviewComment[];
+}): { events: GithubEvent[]; next: PollCursor } {
+  const { cursor } = args;
+  const events: GithubEvent[] = [];
+  for (const comment of args.comments.filter(human(cursor))) {
     const number = numberOf(comment.pull_request_url);
-    const pull = known[number];
+    const pull = cursor.pulls.known[number];
     if (!pull) continue;
     const eventId = `pull_request_review_comment:${comment.id}`;
     events.push({
@@ -412,45 +543,112 @@ export function planPoll(args: {
           line: comment.line,
           user: comment.user,
         },
-        repository,
+        repository: { full_name: REPOSITORY },
         sender: comment.user,
       }),
     });
   }
-
-  // Forget pull requests closed long ago.
-  const forgetBefore = new Date(
-    Date.parse(args.startedAt) - KEEP_CLOSED_DAYS * 86_400_000,
-  ).toISOString();
-  for (const [number, pull] of Object.entries(known))
-    if (pull.state === "closed" && pull.updatedAt < forgetBefore)
-      delete known[number];
-
   return {
     events,
     next: {
       ...cursor,
-      pulls: { ...pulls, openPage: null, known },
-      // While a sweep is behind, a comment may be on a pull request it has
-      // not reached yet, which was skipped: read the same comments again
-      // until the sweep ends (the ones recorded are not recorded twice).
-      issueComments: full
-        ? cursor.issueComments
-        : {
-            since: latest(
-              args.issueComments.map((comment) => comment.updated_at),
-              cursor.issueComments.since,
-            ),
-          },
-      reviewComments: full
-        ? cursor.reviewComments
-        : {
-            since: latest(
-              args.reviewComments.map((comment) => comment.updated_at),
-              cursor.reviewComments.since,
-            ),
-          },
+      reviewComments: {
+        since: commentsSince({
+          cursor,
+          since: cursor.reviewComments.since,
+          comments: args.comments,
+        }),
+      },
     },
+  };
+}
+
+/** A plain object, as JSON gives one. */
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A remembered pull request, or undefined when the entry is not one. */
+function snapshotFrom({ value }: { value: unknown }): PullSnapshot | undefined {
+  if (!isRecord(value)) return undefined;
+  const { head, state, draft, title, updatedAt, closedAt } = value;
+  if (
+    typeof head !== "string" ||
+    (state !== "open" && state !== "closed") ||
+    typeof draft !== "boolean" ||
+    typeof title !== "string" ||
+    typeof updatedAt !== "string"
+  )
+    return undefined;
+  return {
+    head,
+    state,
+    draft,
+    title,
+    updatedAt,
+    ...(typeof closedAt === "string" ? { closedAt } : {}),
+  };
+}
+
+/** A `{ since }` position of the cursor, or why it is not one. */
+function sinceFrom({ value, what }: { value: unknown; what: string }): {
+  since: string;
+} {
+  if (isRecord(value) && typeof value.since === "string")
+    return { since: value.since };
+  throw new Error(
+    `The cursor document has no ${what}: delete it, and the next poll begins a baseline again`,
+  );
+}
+
+/**
+ * The cursor document's text as a cursor, or why it is not one. One written
+ * before the baseline read open pull requests (no `pulls.openPage`) reads
+ * them first, from the first page; one larger than `KNOWN_BYTES` forgets
+ * as `withinBudget` says.
+ */
+function cursorOf({ text }: { text: string }): PollCursor {
+  const value: unknown = JSON.parse(text);
+  const pulls = isRecord(value) ? value.pulls : undefined;
+  if (
+    !isRecord(value) ||
+    typeof value.repository !== "string" ||
+    typeof value.baselineAt !== "string" ||
+    !isRecord(pulls) ||
+    typeof pulls.page !== "number" ||
+    typeof pulls.sweepTop !== "string" ||
+    !isRecord(pulls.known)
+  )
+    throw new Error(
+      "The cursor document is not a cursor: delete it, and the next poll begins a baseline again",
+    );
+  const known: Record<string, PullSnapshot> = {};
+  for (const [number, entry] of Object.entries(pulls.known)) {
+    const snapshot = snapshotFrom({ value: entry });
+    if (snapshot) known[number] = snapshot;
+  }
+  return {
+    repository: value.repository,
+    baselineAt: value.baselineAt,
+    pulls: {
+      ...sinceFrom({ value: pulls, what: "pulls.since" }),
+      page: pulls.page,
+      sweepTop: pulls.sweepTop,
+      openPage:
+        pulls.openPage === undefined
+          ? 1
+          : typeof pulls.openPage === "number"
+            ? pulls.openPage
+            : null,
+      known: withinBudget({ known }),
+    },
+    issueComments: sinceFrom({
+      value: value.issueComments,
+      what: "issueComments.since",
+    }),
+    reviewComments: sinceFrom({
+      value: value.reviewComments,
+      what: "reviewComments.since",
+    }),
   };
 }
 
@@ -462,20 +660,35 @@ interface Poll {
 }
 
 /**
- * The cursor document's text as a cursor. One written before the baseline
- * read open pull requests reads them first, from the first page.
+ * What each step carries after the pull requests are compared: the cursor
+ * so far and how many events were recorded. GitHub's lists are never
+ * carried: each arrives as the `result` of the step that reads it, so the
+ * carried state stays within its 256 KiB however large they are.
  */
-function cursorOf({ text }: { text: string }): PollCursor {
-  const cursor = JSON.parse(text) as PollCursor;
-  return { ...cursor, pulls: { openPage: 1, ...cursor.pulls } };
+interface Carried {
+  next: PollCursor;
+  version: number;
+  /** The poll began with every open pull request known: it reads comments. */
+  live: boolean;
+  recorded: number;
 }
 
-/** Whether a poll compares and records: its baseline is complete. */
-const live = (poll: Poll) =>
-  poll.cursor !== null && poll.cursor.pulls.openPage === null;
+/** Events recorded by the step before, added to what was carried. */
+const counted = (args: {
+  result: { events: { created: boolean }[] };
+  state: Carried;
+}): Carried => ({
+  ...args.state,
+  recorded:
+    args.state.recorded +
+    args.result.events.filter((event) => event.created).length,
+});
 
 /** What a step that asks GitHub nothing this poll hands on: an empty list. */
 const NOTHING_LISTED = { status: 200, body: [] };
+
+/** What a step that records nothing hands on. */
+const NOTHING_RECORDED: { events: RecordedEvent[] } = { events: [] };
 
 /** @displayname Poll GitHub */
 export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
@@ -501,7 +714,7 @@ export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
           ? documents.read({ path: CURSOR_PATH })
           : { version: 0 },
     }),
-    /** @displayname List pull requests */
+    /** @displayname List open pull requests */
     defineBoundary({
       run: ({
         input,
@@ -512,35 +725,8 @@ export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
           version: input.version ?? 0,
           startedAt: new Date().toISOString(),
         };
-        // While the baseline reads open pull requests, changes wait for it.
-        if (poll.cursor !== null && !live(poll))
-          return { result: NOTHING_LISTED, state: poll };
-        return connections.github.get(
-          {
-            path: `/repos/${REPOSITORY}/pulls`,
-            query: {
-              state: "all",
-              sort: "updated",
-              direction: "desc",
-              per_page: String(PULL_PAGE),
-              page: String(poll.cursor?.pulls.page ?? 1),
-            },
-          },
-          { state: poll },
-        );
-      },
-    }),
-    /** @displayname List open pull requests */
-    defineBoundary({
-      run: ({
-        input,
-        connections,
-      }: BoundaryContext<{ result: unknown; state: Poll }>) => {
-        const poll = input.state;
-        const pulls = listOf<RestPull>(input.result, "pull requests");
         // Only while the baseline reads them, a page a poll.
-        if (live(poll))
-          return { result: NOTHING_LISTED, state: { poll, pulls } };
+        if (isLive(poll.cursor)) return { result: NOTHING_LISTED, state: poll };
         return connections.github.get(
           {
             path: `/repos/${REPOSITORY}/pulls`,
@@ -552,20 +738,17 @@ export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
               page: String(poll.cursor?.pulls.openPage ?? 1),
             },
           },
-          { state: { poll, pulls } },
+          { state: poll },
         );
       },
     }),
-    /** @displayname List conversation comments */
+    /** @displayname List pull requests */
     defineBoundary({
       run: ({
         input,
         connections,
-      }: BoundaryContext<{
-        result: unknown;
-        state: { poll: Poll; pulls: RestPull[] };
-      }>) => {
-        const { poll, pulls } = input.state;
+      }: BoundaryContext<{ result: unknown; state: Poll }>) => {
+        const poll = input.state;
         // Carried as snapshots: GitHub's list items are large.
         const open = listOf<RestPull>(input.result, "open pull requests").map(
           (pull): OpenPull => ({
@@ -574,20 +757,90 @@ export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
             snapshot: snapshotOf({ pull }),
           }),
         );
-        if (!live(poll))
-          return { result: NOTHING_LISTED, state: { poll, pulls, open } };
+        // While the baseline reads open pull requests, changes wait for it.
+        if (poll.cursor !== null && !isLive(poll.cursor))
+          return { result: NOTHING_LISTED, state: { poll, open } };
+        return connections.github.get(
+          {
+            path: `/repos/${REPOSITORY}/pulls`,
+            query: {
+              state: "all",
+              sort: "updated",
+              direction: "desc",
+              per_page: String(PULL_PAGE),
+              page: String(poll.cursor?.pulls.page ?? 1),
+            },
+          },
+          { state: { poll, open } },
+        );
+      },
+    }),
+    /** @displayname Record pull request changes */
+    defineBoundary({
+      run: ({
+        input,
+        host,
+      }: BoundaryContext<{
+        result: unknown;
+        state: { poll: Poll; open: OpenPull[] };
+      }>) => {
+        const { poll, open } = input.state;
+        const { events, next } = planPulls({
+          cursor: poll.cursor,
+          startedAt: poll.startedAt,
+          pulls: listOf<RestPull>(input.result, "pull requests"),
+          open,
+        });
+        const state: Carried = {
+          next,
+          version: poll.version,
+          live: isLive(poll.cursor),
+          recorded: 0,
+        };
+        return events.length > 0
+          ? host["catamorphic.events"].record({ events }, { state })
+          : { result: NOTHING_RECORDED, state };
+      },
+    }),
+    /** @displayname List conversation comments */
+    defineBoundary({
+      run: ({
+        input,
+        connections,
+      }: BoundaryContext<{
+        result: { events: { created: boolean }[] };
+        state: Carried;
+      }>) => {
+        const state = counted(input);
+        if (!state.live) return { result: NOTHING_LISTED, state };
         return connections.github.get(
           {
             path: `/repos/${REPOSITORY}/issues/comments`,
             query: {
-              since: poll.cursor?.issueComments.since ?? poll.startedAt,
+              since: state.next.issueComments.since,
               sort: "updated",
               direction: "asc",
               per_page: String(COMMENT_PAGE),
             },
           },
-          { state: { poll, pulls, open } },
+          { state },
         );
+      },
+    }),
+    /** @displayname Record conversation comments */
+    defineBoundary({
+      run: ({
+        input,
+        host,
+      }: BoundaryContext<{ result: unknown; state: Carried }>) => {
+        const { events, next } = planIssueComments({
+          cursor: input.state.next,
+          comments: listOf<RestIssueComment>(input.result, "comments"),
+        });
+        const state: Carried = { ...input.state, next };
+        return events.length > 0
+          ? host["catamorphic.events"].record({ events }, { state })
+          : { result: NOTHING_RECORDED, state };
       },
     }),
     /** @displayname List review comments */
@@ -596,64 +849,39 @@ export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
         input,
         connections,
       }: BoundaryContext<{
-        result: unknown;
-        state: { poll: Poll; pulls: RestPull[]; open: OpenPull[] };
+        result: { events: { created: boolean }[] };
+        state: Carried;
       }>) => {
-        const { poll } = input.state;
-        const issueComments = listOf<RestIssueComment>(
-          input.result,
-          "comments",
-        );
-        if (!live(poll))
-          return {
-            result: NOTHING_LISTED,
-            state: { ...input.state, issueComments },
-          };
+        const state = counted(input);
+        if (!state.live) return { result: NOTHING_LISTED, state };
         return connections.github.get(
           {
             path: `/repos/${REPOSITORY}/pulls/comments`,
             query: {
-              since: poll.cursor?.reviewComments.since ?? poll.startedAt,
+              since: state.next.reviewComments.since,
               sort: "updated",
               direction: "asc",
               per_page: String(COMMENT_PAGE),
             },
           },
-          { state: { ...input.state, issueComments } },
+          { state },
         );
       },
     }),
-    /** @displayname Record what changed */
+    /** @displayname Record review comments */
     defineBoundary({
       run: ({
         input,
         host,
-      }: BoundaryContext<{
-        result: unknown;
-        state: {
-          poll: Poll;
-          pulls: RestPull[];
-          open: OpenPull[];
-          issueComments: RestIssueComment[];
-        };
-      }>) => {
-        const { poll, pulls, open, issueComments } = input.state;
-        const { events, next } = planPoll({
-          cursor: poll.cursor,
-          startedAt: poll.startedAt,
-          pulls,
-          open,
-          issueComments,
-          reviewComments: listOf<RestReviewComment>(
-            input.result,
-            "review comments",
-          ),
+      }: BoundaryContext<{ result: unknown; state: Carried }>) => {
+        const { events, next } = planReviewComments({
+          cursor: input.state.next,
+          comments: listOf<RestReviewComment>(input.result, "review comments"),
         });
-        const state = { next, version: poll.version };
-        const none: { events: RecordedEvent[] } = { events: [] };
+        const state: Carried = { ...input.state, next };
         return events.length > 0
           ? host["catamorphic.events"].record({ events }, { state })
-          : { result: none, state };
+          : { result: NOTHING_RECORDED, state };
       },
     }),
     /** @displayname Advance the cursor */
@@ -663,24 +891,21 @@ export const pollGithub = defineWorkflow(({ defineBoundary }) => ({
         documents,
       }: BoundaryContext<{
         result: { events: { created: boolean }[] };
-        state: { next: PollCursor; version: number };
-      }>) =>
+        state: Carried;
+      }>) => {
+        const state = counted(input);
         // A poll that overlapped another fails here instead of moving the
         // cursor back; the next poll records anything it missed.
-        documents.write(
+        return documents.write(
           {
             path: CURSOR_PATH,
-            text: JSON.stringify(input.state.next),
+            text: JSON.stringify(state.next),
             contentType: "application/json",
-            ifVersion: input.state.version,
+            ifVersion: state.version,
           },
-          {
-            state: {
-              recorded: input.result.events.filter((event) => event.created)
-                .length,
-            },
-          },
-        ),
+          { state: { recorded: state.recorded } },
+        );
+      },
     }),
     /** @displayname Report the poll */
     defineBoundary({

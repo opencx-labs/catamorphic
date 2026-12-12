@@ -408,8 +408,17 @@ describe("onePerChatKey at its max gives a new chat the longest stopped machine'
     expect(sim.machine("pr-pr-1")).toBeUndefined();
     expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
 
-    // The next one takes the other stopped machine's place.
+    // The other stopped only minutes ago: the next chat waits rather than
+    // take the place of a machine whose chat may be about to work again.
+    expect(
+      Date.parse(sim.now) - Date.parse(sim.machine("pr-pr-2")?.since ?? ""),
+    ).toBeLessThan(10 * 60_000);
     const fifth = review(sim, "pr-5");
+    await settle();
+    expect(sim.placedOn(fifth.id)).toBeUndefined();
+    expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
+    // Ten minutes after it stopped, it gives up its place.
+    sim.advance({ minutes: 10 });
     await settle();
     expect(sim.placedOn(fifth.id)).toBe("pr-pr-5");
     expect(sim.machine("pr-pr-2")).toBeUndefined();
@@ -445,6 +454,8 @@ describe("onePerChatKey at its max gives a new chat the longest stopped machine'
     await settle();
     expect(sim.machine("pr-pr-1")).toMatchObject({ state: "stopped" });
     expect(sim.machine("pr-pr-2")).toMatchObject({ state: "stopped" });
+    sim.advance({ minutes: 10 });
+    await settle();
 
     // The first chat works again as a new pull request arrives: its machine
     // is wanted, so the other stopped one gives up its place.
