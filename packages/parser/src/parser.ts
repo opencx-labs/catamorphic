@@ -154,6 +154,8 @@ interface StepDefinition {
     exportName: string;
     modulePath: string;
     policy: Partial<PhysicalBatchStepPolicyDescriptor>;
+    /** Why `batch` could not be read, when it could not (ADR 0382). */
+    policyProblem?: { path: string; reason: string };
   };
 }
 
@@ -1330,18 +1332,20 @@ function collectStepFunctions(
           Node.isMethodDeclaration(run))
       ) {
         const variableStatement = declaration.getVariableStatement();
+        const { texts, problem } = batchStepPolicyTexts(definition);
         map.set(declaration.getName(), {
           fn: run,
           metadataSource: variableStatement,
           batchMetadata: readBatchStepMetadata({
-            definition,
+            texts,
             exported: variableStatement?.isExported() ?? false,
           }),
           batch: {
             exported: variableStatement?.isExported() ?? false,
             exportName: declaration.getName(),
             modulePath: normalizePath(sf.getFilePath()),
-            policy: readBatchStepPolicy(definition),
+            policy: readBatchStepPolicy({ definition, texts }),
+            ...(problem ? { policyProblem: problem } : {}),
           },
         });
       }
@@ -1356,20 +1360,23 @@ function collectStepFunctions(
  * computed value still works there; consts and `as const` resolve to their
  * literals here (ADR 0382) so a policy held in a constant is seen as set.
  */
-function batchStepPolicyTexts(
-  definition: ObjectLiteralExpression,
-): Partial<
+type BatchStepPolicyTexts = Partial<
   Record<"maxItems" | "maxWaitMs" | "maxBytes" | "rateLimits", string>
-> {
+>;
+
+function batchStepPolicyTexts(definition: ObjectLiteralExpression): {
+  texts: BatchStepPolicyTexts;
+  /** Why the policy object itself could not be read, if it could not. */
+  problem?: { path: string; reason: string };
+} {
   const property = findStaticProperty({ object: definition, name: "batch" });
-  const policy =
-    property.ok && property.value
-      ? resolveStaticObject({ node: property.value, path: "batch" })
-      : undefined;
-  if (!policy?.ok) return {};
-  const texts: Partial<
-    Record<"maxItems" | "maxWaitMs" | "maxBytes" | "rateLimits", string>
-  > = {};
+  if (!property.ok) {
+    return { texts: {}, problem: property };
+  }
+  if (!property.value) return { texts: {} };
+  const policy = resolveStaticObject({ node: property.value, path: "batch" });
+  if (!policy.ok) return { texts: {}, problem: policy };
+  const texts: BatchStepPolicyTexts = {};
   for (const name of [
     "maxItems",
     "maxWaitMs",
@@ -1377,20 +1384,24 @@ function batchStepPolicyTexts(
     "rateLimits",
   ] as const) {
     const found = findStaticProperty({ object: policy.value, name });
-    if (!found.ok || !found.value) continue;
+    if (!found.ok) {
+      return { texts, problem: { ...found, path: `batch.${found.path}` } };
+    }
+    if (!found.value) continue;
     const value = evaluateStaticValue({ node: found.value, path: name });
     texts[name] = value.ok
       ? JSON.stringify(value.value)
       : found.value.getText();
   }
-  return texts;
+  return { texts };
 }
 
-function readBatchStepPolicy(
-  definition: ObjectLiteralExpression,
-): Partial<PhysicalBatchStepPolicyDescriptor> {
-  const texts = batchStepPolicyTexts(definition);
-  const partitionByProperty = definition.getProperty("partitionBy");
+function readBatchStepPolicy(args: {
+  definition: ObjectLiteralExpression;
+  texts: BatchStepPolicyTexts;
+}): Partial<PhysicalBatchStepPolicyDescriptor> {
+  const { texts } = args;
+  const partitionByProperty = args.definition.getProperty("partitionBy");
   const partitionBy =
     partitionByProperty && Node.isPropertyAssignment(partitionByProperty)
       ? partitionByProperty.getInitializer()?.getText()
@@ -1405,10 +1416,10 @@ function readBatchStepPolicy(
 }
 
 function readBatchStepMetadata(args: {
-  definition: ObjectLiteralExpression;
+  texts: BatchStepPolicyTexts;
   exported: boolean;
 }): Record<string, string> {
-  const texts = batchStepPolicyTexts(args.definition);
+  const { texts } = args;
   return {
     batchStep: "true",
     batchStepExported: String(args.exported),
@@ -1768,6 +1779,11 @@ function parseTriggerBindings(opts: {
   config: ObjectLiteralExpression;
   workflowName: string;
 }): WorkflowTriggerBinding[] {
+  requireWrittenInPlace({
+    config: opts.config,
+    name: "triggers",
+    step: `Workflow '${opts.workflowName}'`,
+  });
   const triggersProperty = opts.config.getProperty("triggers");
   if (!triggersProperty) return [];
   if (!Node.isPropertyAssignment(triggersProperty)) {
@@ -2107,6 +2123,11 @@ function parseDurableDefinition(
         workflowName: workflow.name,
         topLevelIndex,
       });
+      requireWrittenInPlace({
+        config: configExpression,
+        name: "sink",
+        step: `Workflow '${workflow.name}' batch ${topLevelIndex + 1}`,
+      });
       const sinkProperty = configExpression.getProperty("sink");
       if (sinkProperty && !Node.isPropertyAssignment(sinkProperty)) {
         throw new Error(
@@ -2218,6 +2239,28 @@ function staticPolicyError(args: {
 }): Error {
   return new Error(
     `${args.step} '${args.path}' must be a literal or a const bound to one, so it is known before the workflow runs: ${args.reason}`,
+  );
+}
+
+/**
+ * A property that must be written in the config itself (code, or a value
+ * whose exact source text matters) is refused when it would arrive through a
+ * spread, rather than silently missing.
+ */
+function requireWrittenInPlace(args: {
+  config: ObjectLiteralExpression;
+  name: string;
+  step: string;
+}): void {
+  const found = findStaticProperty({ object: args.config, name: args.name });
+  const direct = args.config.getProperty(args.name);
+  const writtenInPlace =
+    found.ok &&
+    (!found.value ||
+      (direct !== undefined && direct === found.value.getParent()));
+  if (writtenInPlace) return;
+  throw new Error(
+    `${args.step} '${args.name}' must be written in its config, not spread into it${found.ok ? "" : `: ${found.reason}`}`,
   );
 }
 
@@ -2415,9 +2458,10 @@ function boundaryRateLimitDescriptor(args: {
 }
 
 /** Graph metadata mirroring a boundary's resolved retry policy. */
-function boundaryRetryMetadata(
-  retry: BoundaryRetryDescriptor,
-): Record<string, string> {
+function boundaryRetryMetadata(args: {
+  retry: BoundaryRetryDescriptor;
+}): Record<string, string> {
+  const { retry } = args;
   return {
     ...(retry.maxAttemptsExpression
       ? { "retry:maxAttempts": retry.maxAttemptsExpression }
@@ -2542,7 +2586,7 @@ function parseWorkflowSteps(opts: {
       sourceRange: getSourceRange(boundary.call),
       metadata: {
         ...boundary.jsdoc.tags,
-        ...boundaryRetryMetadata(policy.retry),
+        ...boundaryRetryMetadata({ retry: policy.retry }),
       },
       parameters: extractDurableBoundaryParameters(
         boundary.run,
@@ -2658,6 +2702,12 @@ function parseBatchScope(opts: {
     if (!batchStep) return [];
     if (!batchStep.exported) {
       throw new Error(`Batch step '${node.functionName}' must be exported`);
+    }
+    if (batchStep.policyProblem) {
+      throw staticPolicyError({
+        step: `Batch step '${node.functionName}'`,
+        ...batchStep.policyProblem,
+      });
     }
     if (
       !batchStep.policy.maxItemsExpression ||
@@ -2891,10 +2941,22 @@ function buildDefinedWorkflowGraph(
     inputSchema,
     outputSchema,
     triggers: triggerBindings,
-    ...concurrencyOf(definition.config),
-    connections: parseWorkflowConnections(definition.config),
-    permissions: parseWorkflowPermissions(definition.config),
-    documents: parseWorkflowDocuments(definition.config),
+    ...concurrencyOf({
+      config: definition.config,
+      workflowName: workflow.name,
+    }),
+    connections: parseWorkflowConnections({
+      config: definition.config,
+      workflowName: workflow.name,
+    }),
+    permissions: parseWorkflowPermissions({
+      config: definition.config,
+      workflowName: workflow.name,
+    }),
+    documents: parseWorkflowDocuments({
+      config: definition.config,
+      workflowName: workflow.name,
+    }),
     canSuspend,
     nodes: ctx.nodes,
     edges: ctx.edges,
@@ -2904,20 +2966,20 @@ function buildDefinedWorkflowGraph(
   };
 }
 
-function parseWorkflowConnections(
-  config: ObjectLiteralExpression,
-): import("./types.js").WorkflowConnectionRequirement[] {
-  const property = config.getProperty("connections");
-  if (!property) return [];
-  if (!Node.isPropertyAssignment(property)) {
-    throw new Error("Workflow 'connections' must be a constant array property");
-  }
-  const initializer = property.getInitializer();
-  if (!initializer || !Node.isArrayLiteralExpression(initializer)) {
+function parseWorkflowConnections(args: {
+  config: ObjectLiteralExpression;
+  workflowName: string;
+}): import("./types.js").WorkflowConnectionRequirement[] {
+  const entries = readStaticPolicy({
+    config: args.config,
+    name: "connections",
+    step: `Workflow '${args.workflowName}'`,
+  });
+  if (entries === undefined) return [];
+  if (!Array.isArray(entries)) {
     throw new Error("Workflow 'connections' must be a constant array");
   }
-  return initializer.getElements().map((element) => {
-    const value = workflowConnectionLiteral(element);
+  return entries.map((value) => {
     if (typeof value === "string") {
       assertWorkflowConnectionAlias(value);
       return { alias: value };
@@ -2964,7 +3026,13 @@ function parseWorkflowConnections(
               principal as import("./types.js").WorkflowConnectionRequirement["principal"],
           }
         : {}),
-      ...(Array.isArray(capabilities) ? { capabilities } : {}),
+      ...(Array.isArray(capabilities)
+        ? {
+            capabilities: capabilities.filter(
+              (capability) => typeof capability === "string",
+            ),
+          }
+        : {}),
       ...(typeof optional === "boolean" ? { optional } : {}),
     };
   });
@@ -2975,20 +3043,18 @@ const CONCURRENCY_KEY_PATH = /^[A-Za-z_$][\w$-]*(\.[A-Za-z_$][\w$-]*)*$/;
 const CONFLICT_POLICIES = ["queue", "ignore", "restart", "error"] as const;
 
 /** `concurrency` as constant data (ADR 0325), or nothing when undeclared. */
-function concurrencyOf(config: ObjectLiteralExpression): {
+function concurrencyOf(args: {
+  config: ObjectLiteralExpression;
+  workflowName: string;
+}): {
   concurrency?: import("./types.js").WorkflowConcurrency;
 } {
-  const property = config.getProperty("concurrency");
-  if (!property) return {};
-  if (!Node.isPropertyAssignment(property)) {
-    throw new Error(
-      "Workflow 'concurrency' must be a constant object property",
-    );
-  }
-  const initializer = property.getInitializer();
-  const value = initializer
-    ? workflowConnectionLiteral(initializer)
-    : undefined;
+  const value = readStaticPolicy({
+    config: args.config,
+    name: "concurrency",
+    step: `Workflow '${args.workflowName}'`,
+  });
+  if (value === undefined) return {};
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(
       "Workflow 'concurrency' must be a constant object: { key, onConflict }",
@@ -3053,16 +3119,16 @@ function concurrencyOf(config: ObjectLiteralExpression): {
 /** A concrete `thing:action` permission; wildcards are for roles only. */
 const WORKFLOW_PERMISSION = /^[a-z][a-z0-9._-]*:[a-z][a-z0-9._-]*$/;
 
-function parseWorkflowPermissions(config: ObjectLiteralExpression): string[] {
-  const property = config.getProperty("permissions");
-  if (!property) return [];
-  if (!Node.isPropertyAssignment(property)) {
-    throw new Error("Workflow 'permissions' must be a constant array property");
-  }
-  const initializer = property.getInitializer();
-  const value = initializer
-    ? workflowConnectionLiteral(initializer)
-    : undefined;
+function parseWorkflowPermissions(args: {
+  config: ObjectLiteralExpression;
+  workflowName: string;
+}): string[] {
+  const value = readStaticPolicy({
+    config: args.config,
+    name: "permissions",
+    step: `Workflow '${args.workflowName}'`,
+  });
+  if (value === undefined) return [];
   if (!Array.isArray(value)) {
     throw new Error("Workflow 'permissions' must be a constant array");
   }
@@ -3088,10 +3154,16 @@ const DOCUMENT_ENTRY =
  * whose path and access are string literals, so the paths a person
  * consents to are the paths in the source, never computed.
  */
-function parseWorkflowDocuments(
-  config: ObjectLiteralExpression,
-): import("./types.js").WorkflowDocumentAccess[] {
-  const property = config.getProperty("documents");
+function parseWorkflowDocuments(args: {
+  config: ObjectLiteralExpression;
+  workflowName: string;
+}): import("./types.js").WorkflowDocumentAccess[] {
+  requireWrittenInPlace({
+    config: args.config,
+    name: "documents",
+    step: `Workflow '${args.workflowName}'`,
+  });
+  const property = args.config.getProperty("documents");
   if (!property) return [];
   const initializer = Node.isPropertyAssignment(property)
     ? property.getInitializer()
@@ -3155,39 +3227,6 @@ function assertWorkflowConnectionAlias(alias: string): void {
       `Workflow connection alias '${alias}' must use letters, numbers, underscores, and hyphens`,
     );
   }
-}
-
-function workflowConnectionLiteral(node: Node): unknown {
-  const value = unwrapExpression(node);
-  if (
-    Node.isStringLiteral(value) ||
-    Node.isNoSubstitutionTemplateLiteral(value)
-  ) {
-    return value.getLiteralValue();
-  }
-  if (Node.isTrueLiteral(value)) return true;
-  if (Node.isFalseLiteral(value)) return false;
-  if (Node.isArrayLiteralExpression(value)) {
-    return value.getElements().map(workflowConnectionLiteral);
-  }
-  if (Node.isObjectLiteralExpression(value)) {
-    return Object.fromEntries(
-      value.getProperties().map((property) => {
-        if (!Node.isPropertyAssignment(property)) {
-          throw new Error(
-            "Workflow connection metadata must use constant properties",
-          );
-        }
-        const initializer = property.getInitializer();
-        if (!initializer)
-          throw new Error("Workflow connection property is missing a value");
-        return [property.getName(), workflowConnectionLiteral(initializer)];
-      }),
-    );
-  }
-  throw new Error(
-    "Workflow connection metadata must contain constant JSON values",
-  );
 }
 
 /**
@@ -3361,6 +3400,7 @@ export function parseProject(
       errors.push({
         file: wf.filePath,
         message: err instanceof Error ? err.message : String(err),
+        workflowName: getWorkflowName(wf),
       });
     }
   }

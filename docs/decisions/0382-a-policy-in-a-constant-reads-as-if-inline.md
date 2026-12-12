@@ -32,14 +32,31 @@ Anything else that supplies a policy (a call, arithmetic, a `let`, an
 undeclared name, a spread of something unreadable) throws a parse error that
 names the workflow, the step and the property path, for example
 `Workflow 'sync' boundary 1 'retry.maxAttempts' must be a literal or a const
-bound to one, ...: 'base * 2' is computed`. Values are checked for shape
-(`maxAttempts` a positive integer, durations non-empty strings, rate-limit
-numbers positive). Parse errors already surface in the project check, the
-MCP check tool, and at run start, so a policy is never silently defaulted.
+bound to one, ...: 'base * 2' is computed`. Computed keys resolve when they
+are constants; one that cannot be read may set a policy, so it fails the
+same way. Each read has a node budget and memoizes the constants it has
+evaluated, so shared constants cannot make the parse exponential.
 
-A boundary's final failure says how many attempts it made:
-`Failed after 4 attempts: <error>`, or `after 1 attempt` when it never
-retried, so a missing policy cannot be misread again.
+The workflow-level declarations that already wanted constant data,
+`concurrency`, `permissions` and `connections`, use the same reader.
+`triggers`, `documents` (written in place by ADR 0335) and a batch's `sink`
+hold code or exact source text, so they keep their rules and are refused
+when they would arrive through a spread, instead of being silently dropped. Values are checked for shape (`maxAttempts` a
+positive integer, durations non-empty strings, rate-limit numbers positive).
+Parse errors surface in the project check, the MCP check tool, and at run
+start, so a policy is never silently defaulted.
+
+The error belongs to its workflow: run preparation refuses that workflow's
+runs and still prepares the project's others. Errors that are not a
+workflow's own (secrets, trigger kinds, the app contract) still refuse every
+workflow, and trigger registration still fails closed for the whole commit.
+
+A boundary whose policy declared retries says how its run ended:
+`Failed after 4 attempts: <error>` when it used them all, or
+`Not retried (<reason>): <error>` when the coordinator refused a retry it had
+left (its delivery was exhausted, or a call's state was too large). A
+boundary without retries passes its error through unchanged, so a child's
+message is not wrapped again by a parent that never retries.
 
 Physical batch steps (`defineBatchStep`) keep their runtime-evaluated policy;
 the parser resolves constants there too, but only for display and its
@@ -52,7 +69,9 @@ template substitution), which grows without bound for little gain.
 ## Consequences
 
 Policies can be shared across workflows as constants. Code that computed a
-policy now fails the check instead of running once; a boundary config that
-spreads something unreadable fails too, since it may carry a policy. Run
-errors for boundaries gain the attempt prefix. Deploy itself still does not
-parse; an unreadable policy surfaces at check time and when a run starts.
+policy now fails the check instead of running once; a config that spreads
+something unreadable fails too, since it may carry a policy. Run errors for
+boundaries with retries gain a prefix. Deploy itself still does not parse; an
+unreadable policy surfaces at check time and when that workflow's run
+starts. The release note in `docs/releases` tells operators to run the check
+before upgrading.

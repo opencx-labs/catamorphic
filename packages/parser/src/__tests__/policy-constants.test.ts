@@ -296,3 +296,210 @@ export const parent = defineWorkflow(({ defineBoundary }) => ({
     ]);
   });
 });
+
+describe("policy constants: keys, budgets and workflow config", () => {
+  it.each([
+    { name: "a string computed key", retry: `{ ["maxAttempts"]: 4 }` },
+    {
+      name: "a const computed key",
+      retry: "{ [ATTEMPTS_KEY]: 4 }",
+    },
+    {
+      name: "a computed key inside a spread",
+      retry: "{ ...KEYED }",
+    },
+  ])("resolves $name", ({ retry }) => {
+    const graph = parseWorkflow(
+      flowWithRetry({
+        preamble: `const ATTEMPTS_KEY = "maxAttempts";
+const KEYED = { [ATTEMPTS_KEY]: 4 } as const;`,
+        retry,
+      }),
+    );
+    expect(boundary(graph).retry).toEqual({ maxAttemptsExpression: "4" });
+  });
+
+  it("resolves a computed policy key on the boundary config", () => {
+    const graph = parseWorkflow(`${IMPORTS}
+const KEY = "retry";
+const BASE = { [KEY]: { maxAttempts: 4 } } as const;
+export const flow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      ...BASE,
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`);
+    expect(boundary(graph).retry).toEqual({ maxAttemptsExpression: "4" });
+  });
+
+  it("fails when a computed key that cannot be read may set a policy", () => {
+    expect(() =>
+      parseWorkflow(`${IMPORTS}
+declare function policyKey(): string;
+export const flow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      [policyKey()]: { maxAttempts: 4 },
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`),
+    ).toThrow(
+      "Workflow 'flow' boundary 1 'retry' must be a literal or a const bound to one, so it is known before the workflow runs: a computed key may set it",
+    );
+  });
+
+  it("reads constants shared many times over without exponential work", () => {
+    const levels = Array.from(
+      { length: 40 },
+      (_, index) =>
+        `const L${index + 1} = { left: L${index}, right: L${index} } as const;`,
+    ).join("\n");
+    const started = Date.now();
+    const graph = parseWorkflow(
+      flowWithRetry({
+        preamble: `const L0 = { leaf: true } as const;\n${levels}\nconst RETRY = { maxAttempts: 4, shared: L40 } as const;`,
+        retry: "RETRY",
+      }),
+    );
+    expect(boundary(graph).retry).toEqual({ maxAttemptsExpression: "4" });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it.each([
+    {
+      name: "a '__proto__' key",
+      preamble: "",
+      retry: `{ ["__proto__"]: { maxAttempts: 9 }, maxAttempts: 4 }`,
+      message: "'__proto__' is not a policy property",
+    },
+    {
+      name: "a destructured const",
+      preamble:
+        "const POLICIES = { RETRY: { maxAttempts: 4 } };\nconst { RETRY } = POLICIES;",
+      retry: "RETRY",
+      message:
+        "'RETRY' is destructured from another value; declare it as its own const, or import it by name",
+    },
+  ])("explains $name", ({ preamble, retry, message }) => {
+    expect(() => parseWorkflow(flowWithRetry({ preamble, retry }))).toThrow(
+      message,
+    );
+  });
+
+  it("explains a module namespace", () => {
+    const parsed = parseProject({
+      ".work/workflows/src/policies.ts": `export ${RETRY_AS_CONST}`,
+      ".work/workflows/src/flow.ts": flowWithRetry({
+        preamble: `import * as policies from "./policies.js";`,
+        retry: "policies.RETRY",
+      }),
+    });
+    expect(parsed.errors[0]?.message).toContain(
+      "'policies' is a module namespace; import the const by name instead",
+    );
+  });
+
+  it("names a physical batch step whose policy cannot be read", () => {
+    expect(() =>
+      parseWorkflow(`
+declare function makeBatch(): { maxItems: number; maxWaitMs: number };
+export const classify = defineBatchStep({
+  batch: makeBatch(),
+  run: async ({ items }) => items,
+});
+export const flow = defineWorkflow(({ defineBatch }) => ({
+  steps: [
+    defineBatch({
+      source: ({ input }) => input.source,
+      process: async ({ item }) => classify({ item }),
+    }),
+  ],
+}));
+`),
+    ).toThrow(
+      "Batch step 'classify' 'batch' must be a literal or a const bound to one, so it is known before the workflow runs: 'makeBatch()' is not an object",
+    );
+  });
+
+  it("reads concurrency, permissions and connections held in constants", () => {
+    const graph = parseWorkflow(`${IMPORTS}
+const CONCURRENCY = { key: "payload.id", onConflict: "queue" } as const;
+const PERMISSIONS = ["sessions:write"] as const;
+const CRM = { alias: "crm", optional: true } as const;
+const BASE = { permissions: PERMISSIONS } as const;
+export const flow = defineWorkflow(({ defineBoundary }) => ({
+  ...BASE,
+  concurrency: CONCURRENCY,
+  connections: [CRM],
+  steps: [
+    defineBoundary({
+      run: async ({ input }: BoundaryContext<{ payload: { id: string } }>) => input,
+    }),
+  ],
+}));
+`);
+    expect(graph.concurrency).toEqual({
+      key: "payload.id",
+      onConflict: "queue",
+    });
+    expect(graph.permissions).toEqual(["sessions:write"]);
+    expect(graph.connections).toEqual([{ alias: "crm", optional: true }]);
+  });
+
+  it.each([
+    {
+      name: "triggers",
+      config: `...TRIGGERS,`,
+      preamble: `const TRIGGERS = { triggers: [] } as const;`,
+      batch: false,
+    },
+    {
+      name: "documents",
+      config: `...DOCUMENTS,`,
+      preamble: `const DOCUMENTS = { documents: [{ path: "store/notes", access: "read" }] } as const;`,
+      batch: false,
+    },
+    {
+      name: "sink",
+      config: "",
+      preamble: `const SINKS = { sink: { writeBatch: async () => ({}) } };`,
+      batch: true,
+    },
+  ])(
+    "refuses $name spread into a config",
+    ({ name, config, preamble, batch }) => {
+      const source = batch
+        ? `${IMPORTS}
+${preamble}
+export const flow = defineWorkflow(({ defineBatch }) => ({
+  steps: [
+    defineBatch({
+      ...SINKS,
+      source: ({ input }) => input.source,
+      process: async ({ item }) => item,
+    }),
+  ],
+}));
+`
+        : `${IMPORTS}
+${preamble}
+export const flow = defineWorkflow(({ defineBoundary }) => ({
+  ${config}
+  steps: [
+    defineBoundary({
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`;
+      expect(() => parseWorkflow(source)).toThrow(
+        `'${name}' must be written in its config, not spread into it`,
+      );
+    },
+  );
+});

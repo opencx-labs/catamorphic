@@ -297,9 +297,12 @@ defineBoundary({
 The host reads the policy from source, never by running it, so each value must
 be a literal or a \`const\` bound to one. \`retry: makeRetry()\`,
 \`maxAttempts: base * 2\`, a \`let\`, or a spread of something computed fails the
-project check with the step and property named. A run that exhausts its
-attempts fails with "Failed after N attempts: ..."; "after 1 attempt" on a
-boundary you meant to retry means its policy did not apply.
+project check with the step and property named. A boundary that declared
+retries and used them all fails its run with "Failed after N attempts: ...";
+one whose retry was refused says why, as "Not retried (reason): ...". A
+boundary without retries passes its error through unchanged, so a failure
+with neither prefix on a boundary you meant to retry means its policy did
+not apply.
 Transient failures can justify retry; business rejection usually belongs in an
 explicit result branch. Preserve a mutation's key across attempts.
 
