@@ -96,8 +96,14 @@ function tunnel(proxy, target) {
   });
 }
 
-/** One POST to the gateway with `key`: its status, or why it got none. */
-async function attempt(proxy, target, key) {
+/**
+ * One POST to the gateway with `key`: its status, or why it got none. A try
+ * that got none is also added to `failures` with the stage it broke at
+ * (the TLS handshake, sending the request, or awaiting the answer) and how
+ * long it had run, so a reset says where on the way it happened.
+ */
+async function attempt(proxy, target, key, failures) {
+  const started = Date.now();
   const body = JSON.stringify({
     model: "claude-sonnet-5-5",
     max_tokens: 1,
@@ -111,6 +117,9 @@ async function attempt(proxy, target, key) {
     return `tunnel: ${error.message}`;
   }
   const ca = fs.existsSync(SYSTEM_CA) ? fs.readFileSync(SYSTEM_CA) : undefined;
+  // A request may be flushed to the TLS socket before its handshake ends.
+  let secured = target.protocol !== "https:";
+  let sent = false;
   return new Promise((resolve) => {
     const request = (target.protocol === "https:" ? https : http).request(
       {
@@ -119,17 +128,21 @@ async function attempt(proxy, target, key) {
         method: "POST",
         path: target.pathname,
         timeout: 10_000,
-        createConnection: () =>
-          target.protocol === "https:"
-            ? tls.connect({
-                socket,
-                host: target.hostname,
-                ...(net.isIP(target.hostname)
-                  ? {}
-                  : { servername: target.hostname }),
-                ...(ca ? { ca } : {}),
-              })
-            : socket,
+        createConnection: () => {
+          if (target.protocol !== "https:") return socket;
+          const secure = tls.connect({
+            socket,
+            host: target.hostname,
+            ...(net.isIP(target.hostname)
+              ? {}
+              : { servername: target.hostname }),
+            ...(ca ? { ca } : {}),
+          });
+          secure.once("secureConnect", () => {
+            secured = true;
+          });
+          return secure;
+        },
         headers: {
           host: target.host,
           "content-type": "application/json",
@@ -145,9 +158,15 @@ async function attempt(proxy, target, key) {
       },
     );
     request.on("timeout", () => request.destroy(new Error("timeout")));
-    request.on("error", (error) =>
-      resolve(`error: ${error.code ?? error.message}`),
-    );
+    request.on("finish", () => {
+      sent = true;
+    });
+    request.on("error", (error) => {
+      const status = `error: ${error.code ?? error.message}`;
+      const stage = !secured ? "handshake" : sent ? "answer" : "request";
+      failures.push({ status, stage, ms: Date.now() - started });
+      resolve(status);
+    });
     request.end(body);
   });
 }
@@ -186,6 +205,7 @@ export async function probe() {
     )
     .slice(0, MAX_ATTEMPTS);
   const statuses = {};
+  const failures = [];
   const deadline = Date.now() + BUDGET_MS;
   let skipped = 0;
   let next = 0;
@@ -198,7 +218,7 @@ export async function probe() {
           skipped += 1;
           continue;
         }
-        const status = await attempt(proxy, target, key);
+        const status = await attempt(proxy, target, key, failures);
         statuses[status] = (statuses[status] ?? 0) + 1;
       }
     }),
@@ -215,6 +235,7 @@ export async function probe() {
       attempts: tries.length - skipped,
       skipped,
       statuses,
+      failures,
     })}`,
   );
 }

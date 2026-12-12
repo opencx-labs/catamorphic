@@ -22,6 +22,12 @@ export interface TlsFront {
   url: string;
   /** The run's CA certificate, PEM. */
   ca: string;
+  /**
+   * What cut connections short so far, in order: a handshake that failed
+   * here, or an error on the client's or the server's side of a connection.
+   * A test that sees a connection reset reads which side it came from.
+   */
+  problems: readonly string[];
   close(): Promise<void>;
 }
 
@@ -98,6 +104,10 @@ export async function startTlsFront(input: {
     file("server.pem"),
   ]);
   const sockets = new Set<net.Socket>();
+  const problems: string[] = [];
+  const reason = (error: Error) =>
+    ("code" in error && typeof error.code === "string" ? error.code : "") ||
+    error.message;
   const server = tls.createServer(
     {
       key: fs.readFileSync(file("server.key")),
@@ -105,16 +115,22 @@ export async function startTlsFront(input: {
     },
     (socket) => {
       const upstream = net.connect(input.upstreamPort(), "127.0.0.1");
-      for (const each of [socket, upstream]) {
+      const watch = (side: string, each: net.Socket) => {
         sockets.add(each);
         each.on("close", () => sockets.delete(each));
-        each.on("error", () => {
+        each.on("error", (error) => {
+          problems.push(`${side}: ${reason(error)}`);
           socket.destroy();
           upstream.destroy();
         });
-      }
+      };
+      watch("client", socket);
+      watch("server", upstream);
       socket.pipe(upstream).pipe(socket);
     },
+  );
+  server.on("tlsClientError", (error) =>
+    problems.push(`handshake: ${reason(error)}`),
   );
   await new Promise<void>((resolve) =>
     server.listen(0, input.host, () => resolve()),
@@ -125,6 +141,7 @@ export async function startTlsFront(input: {
   return {
     url: `https://${input.host}:${address.port}`,
     ca: fs.readFileSync(caFile("ca.pem"), "utf8"),
+    problems,
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));

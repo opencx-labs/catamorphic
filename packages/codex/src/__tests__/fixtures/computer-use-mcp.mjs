@@ -2,10 +2,20 @@ import { createInterface } from "node:readline";
 
 const send = (value) =>
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
+/** Methods this server answers; any other request is refused as JSON-RPC requires. */
+const METHODS = new Set(["initialize", "tools/list", "tools/call"]);
 let pending;
 let calls = 0;
 createInterface({ input: process.stdin }).on("line", (line) => {
   const req = JSON.parse(line);
+  // A server of the earlier protocol generation answers what it does not
+  // know, `server/discover` included, with "method not found"; a client of
+  // the current generation then falls back to `initialize`.
+  if (req.method && req.id !== undefined && !METHODS.has(req.method))
+    send({
+      id: req.id,
+      error: { code: -32601, message: `Method not found: ${req.method}` },
+    });
   if (req.method === "initialize")
     send({
       id: req.id,
