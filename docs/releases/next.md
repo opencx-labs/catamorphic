@@ -3,8 +3,8 @@
 ### Workflow policies must be readable before a run starts
 
 What changes: a boundary's `retry` and `rateLimits`, a batch's
-`failurePolicy` and a workflow's `controls`, `concurrency`, `permissions` and
-`connections` are read from source, including
+`failurePolicy` and a workflow's `controls` and `concurrency` are read from
+source, including
 from `const` values (in the same file or imported from a project file),
 `as const` and `satisfies` (ADR 0382). A computed value (a call, arithmetic, a
 `let`), or a config that spreads one, fails the project check, naming the
@@ -12,12 +12,13 @@ workflow, step and property. Before, the policy was silently ignored: a step
 whose `retry` was a constant ran once. Values are also checked: `maxAttempts`
 must be a positive integer, rate-limit `capacity`, `refillRatePerSecond` and
 `cost` must be positive, and `failurePolicy.mode` must be `continue` or
-`fail_fast`. A workflow's `triggers` and `documents` and a batch's `sink`
-must be written in the config itself; spreading them into it fails the check
-instead of dropping them.
+`fail_fast`. A workflow's `triggers`, `permissions`, `connections` and
+`documents` and a batch's `sink` must be written in the config itself;
+spreading them into it fails the check instead of dropping them.
 
 A workflow whose policy cannot be read refuses its runs with that message;
-the project's other workflows still run. Trigger registration still fails
+the project's other workflows still run, and an app contract that exposes it
+leaves that entry out and keeps the rest. Trigger registration still fails
 closed for the whole commit while any workflow fails to parse, as it does for
 any other workflow error, so a project's triggers and automations do not
 register at that commit until the workflow is fixed.

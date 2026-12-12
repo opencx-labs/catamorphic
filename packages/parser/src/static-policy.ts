@@ -46,6 +46,8 @@ interface ReadState {
   visited: number;
   /** Const initializers already evaluated in this read. */
   memo: Map<Node, JsonConstant>;
+  /** Values being evaluated or searched now; meeting one again is a cycle. */
+  active: Set<Node>;
 }
 
 /**
@@ -99,7 +101,7 @@ export function isStaticRecord(
 }
 
 function newState(): ReadState {
-  return { visited: 0, memo: new Map() };
+  return { visited: 0, memo: new Map(), active: new Set() };
 }
 
 function resolveObject(args: {
@@ -140,11 +142,19 @@ function findProperty(args: {
           reason: `it may come from the spread '...${property.getExpression().getText()}', and ${spread.reason}`,
         });
       }
+      if (args.state.active.has(spread.value)) {
+        return unreadable({
+          path: args.name,
+          reason: `'...${property.getExpression().getText()}' refers to itself`,
+        });
+      }
+      args.state.active.add(spread.value);
       const found = findProperty({
         ...args,
         object: spread.value,
         depth: args.depth + 1,
       });
+      args.state.active.delete(spread.value);
       if (!found.ok || found.value) return found;
       continue;
     }
@@ -190,7 +200,15 @@ function evaluate(args: {
   const expression = resolved.value;
   const memoized = args.state.memo.get(expression);
   if (memoized !== undefined) return { ok: true, value: memoized };
+  if (args.state.active.has(expression)) {
+    return unreadable({
+      path: args.path,
+      reason: `${describe({ node: args.node })} refers to itself`,
+    });
+  }
+  args.state.active.add(expression);
   const value = evaluateResolved({ ...args, expression });
+  args.state.active.delete(expression);
   if (value.ok && expression !== args.node) {
     args.state.memo.set(expression, value.value);
   }

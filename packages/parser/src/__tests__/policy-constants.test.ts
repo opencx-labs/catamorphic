@@ -4,6 +4,7 @@ import {
   checkProject,
   parseProject,
   parseWorkflow,
+  prepareWorkflowExecution,
   type WorkflowGraph,
 } from "../index.js";
 
@@ -426,16 +427,11 @@ export const flow = defineWorkflow(({ defineBatch }) => ({
     );
   });
 
-  it("reads concurrency, permissions and connections held in constants", () => {
+  it("reads concurrency held in a constant", () => {
     const graph = parseWorkflow(`${IMPORTS}
 const CONCURRENCY = { key: "payload.id", onConflict: "queue" } as const;
-const PERMISSIONS = ["sessions:write"] as const;
-const CRM = { alias: "crm", optional: true } as const;
-const BASE = { permissions: PERMISSIONS } as const;
 export const flow = defineWorkflow(({ defineBoundary }) => ({
-  ...BASE,
   concurrency: CONCURRENCY,
-  connections: [CRM],
   steps: [
     defineBoundary({
       run: async ({ input }: BoundaryContext<{ payload: { id: string } }>) => input,
@@ -447,8 +443,141 @@ export const flow = defineWorkflow(({ defineBoundary }) => ({
       key: "payload.id",
       onConflict: "queue",
     });
-    expect(graph.permissions).toEqual(["sessions:write"]);
-    expect(graph.connections).toEqual([{ alias: "crm", optional: true }]);
+  });
+
+  it("keeps permissions and connections written in place (ADR 0335)", () => {
+    const flow = (config: string) => `${IMPORTS}
+const PERMISSIONS = ["sessions:write"] as const;
+const CRM = { alias: "crm" } as const;
+export const flow = defineWorkflow(({ defineBoundary }) => ({
+  ${config}
+  steps: [
+    defineBoundary({
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`;
+    expect(
+      parseWorkflow(
+        flow(
+          `permissions: ["sessions:write"], connections: [{ alias: "crm", principal: "member" }],`,
+        ),
+      ),
+    ).toMatchObject({
+      permissions: ["sessions:write"],
+      connections: [{ alias: "crm", principal: "member" }],
+    });
+    expect(() => parseWorkflow(flow("permissions: PERMISSIONS,"))).toThrow(
+      "must contain constant JSON values",
+    );
+    expect(() => parseWorkflow(flow("connections: [CRM],"))).toThrow(
+      "Workflow connection metadata must contain constant JSON values",
+    );
+    expect(() =>
+      parseWorkflow(flow("...{ permissions: PERMISSIONS },")),
+    ).toThrow(
+      "Workflow 'flow' 'permissions' must be written in its config, not spread into it",
+    );
+    expect(() =>
+      parseWorkflow(flow(`...{ connections: [{ alias: "crm" }] },`)),
+    ).toThrow(
+      "Workflow 'flow' 'connections' must be written in its config, not spread into it",
+    );
+  });
+
+  it.each([
+    {
+      name: "through spreads",
+      preamble: "const A = { ...B, maxAttempts: 4 };\nconst B = { ...A };",
+      retry: "A",
+    },
+    {
+      name: "through a property",
+      preamble: "const A = { maxAttempts: 4, again: A };",
+      retry: "A",
+    },
+  ])(
+    "fails on a constant that refers to itself $name",
+    ({ preamble, retry }) => {
+      expect(() => parseWorkflow(flowWithRetry({ preamble, retry }))).toThrow(
+        "refers to itself",
+      );
+    },
+  );
+
+  it("fails on constants that refer to each other across modules", () => {
+    const parsed = parseProject({
+      ".work/workflows/src/a.ts": `import { B } from "./b.js";\nexport const A = { ...B, maxAttempts: 4 };`,
+      ".work/workflows/src/b.ts": `import { A } from "./a.js";\nexport const B = { ...A };`,
+      ".work/workflows/src/flow.ts": flowWithRetry({
+        preamble: `import { A } from "./a.js";`,
+        retry: "A",
+      }),
+    });
+    expect(parsed.errors.map((error) => error.message)).toEqual([
+      expect.stringContaining("refers to itself"),
+    ]);
+  });
+
+  it("fails on a boundary config whose spreads refer to each other", () => {
+    expect(() =>
+      parseWorkflow(`${IMPORTS}
+const A = { ...B };
+const B = { ...A };
+export const flow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      ...A,
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`),
+    ).toThrow("refers to itself");
+  });
+
+  it("leaves a workflow that does not parse out of the app contract, keeping the rest", () => {
+    const files = {
+      ".work/workflows/src/flows.ts": `${IMPORTS}
+declare function attempts(): number;
+export const broken = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      retry: { maxAttempts: attempts() },
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+export const healthy = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`,
+      ".work/workflows/src/app-api.ts": `import { broken, healthy } from "./flows.js";
+export const appApi = { broken, healthy };
+`,
+    };
+    const parsed = parseProject(files);
+
+    expect(parsed.appApi?.entries.map((entry) => entry.exposedName)).toEqual([
+      "healthy",
+    ]);
+    expect(parsed.errors).toEqual([
+      expect.objectContaining({ workflowName: "broken" }),
+      {
+        file: ".work/workflows/src/app-api.ts",
+        message:
+          "app-api.ts entry 'broken' names workflow 'broken', which does not parse.",
+        workflowName: "broken",
+      },
+    ]);
+    expect(
+      prepareWorkflowExecution({ files, workflowName: "healthy" })?.graph.name,
+    ).toBe("healthy");
   });
 
   it.each([

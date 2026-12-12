@@ -35,14 +35,20 @@ names the workflow, the step and the property path, for example
 bound to one, ...: 'base * 2' is computed`. Computed keys resolve when they
 are constants; one that cannot be read may set a policy, so it fails the
 same way. Each read has a node budget and memoizes the constants it has
-evaluated, so shared constants cannot make the parse exponential.
+evaluated, so shared constants cannot make the parse exponential, and a
+constant that refers to itself, in one module or across several, fails as
+such instead of recursing.
 
-The workflow-level declarations that already wanted constant data,
-`concurrency`, `permissions` and `connections`, use the same reader.
-`triggers`, `documents` (written in place by ADR 0335) and a batch's `sink`
-hold code or exact source text, so they keep their rules and are refused
-when they would arrive through a spread, instead of being silently dropped. Values are checked for shape (`maxAttempts` a
-positive integer, durations non-empty strings, rate-limit numbers positive).
+A workflow's `concurrency` uses the same reader. What a workflow asks a
+person to approve stays written in place (ADR 0335): `permissions`,
+`connections` and `documents` take literals in the workflow's own config, so
+one edit to a shared constant cannot widen many workflows' requests with
+nothing in their diffs. They, `triggers`, and a batch's `sink` (which hold
+code) keep their rules and are refused when they would arrive through a
+spread, instead of being silently dropped.
+
+Values are checked for shape (`maxAttempts` a positive integer, durations
+non-empty strings, rate-limit numbers positive).
 Parse errors surface in the project check, the MCP check tool, and at run
 start, so a policy is never silently defaulted.
 
@@ -50,6 +56,8 @@ The error belongs to its workflow: run preparation refuses that workflow's
 runs and still prepares the project's others. Errors that are not a
 workflow's own (secrets, trigger kinds, the app contract) still refuse every
 workflow, and trigger registration still fails closed for the whole commit.
+An app contract entry naming a workflow that does not parse is that
+workflow's error: the entry is left out and the rest of the contract holds.
 
 A boundary whose policy declared retries says how its run ended:
 `Failed after 4 attempts: <error>` when it used them all, or

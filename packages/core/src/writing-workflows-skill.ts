@@ -74,14 +74,16 @@ Write each call as its own statement (\`const x = await step(...)\`) or return
 it: a call nested inside an object literal or another call's arguments runs but
 is not drawn on the canvas.
 
-Policies (\`retry\`, \`rateLimits\`, \`controls\`, \`concurrency\`,
-\`permissions\`, \`connections\`, a batch's \`failurePolicy\`) are read from
-source before anything runs. Write them inline, or as a \`const\` bound to
-literals (\`as const\` and imports from project files are fine). A call,
-arithmetic, or a \`let\` fails the project check naming the step and property,
-and only that workflow stops running; see \`durable-workflows\` for retry.
-Write \`triggers\`, \`documents\` and a batch's \`sink\` in the config itself,
-not spread into it.
+Policies (\`retry\`, \`rateLimits\`, \`controls\`, \`concurrency\`, a batch's
+\`failurePolicy\`) are read from source before anything runs. Write them
+inline, or as a \`const\` bound to literals (\`as const\` and imports from
+project files are fine). A call, arithmetic, or a \`let\` fails the project
+check naming the step and property, and only that workflow stops running;
+see \`durable-workflows\` for retry. Reading \`POLICIES.fast\` reads the whole
+\`POLICIES\` object, so keep shared policy constants small and free of
+functions. What a person approves stays in the workflow's own source: write
+\`permissions\`, \`connections\`, \`documents\`, \`triggers\` and a batch's
+\`sink\` in the config itself, with literals, not spread into it.
 
 Add \`@displayname\` to UI-facing workflows, boundaries, steps, and parameter
 metadata. Optional \`@description\` and \`@icon\` explain purpose. Place scope JSDoc

@@ -295,7 +295,8 @@ defineBoundary({
 \`\`\`
 
 The host reads the policy from source, never by running it, so each value must
-be a literal or a \`const\` bound to one. \`retry: makeRetry()\`,
+be a literal or a \`const\` bound to one. Reading \`POLICIES.fast\` reads all of
+\`POLICIES\`, so keep shared policy constants small and free of functions. \`retry: makeRetry()\`,
 \`maxAttempts: base * 2\`, a \`let\`, or a spread of something computed fails the
 project check with the step and property named. A boundary that declared
 retries and used them all fails its run with "Failed after N attempts: ...";

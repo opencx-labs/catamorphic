@@ -2966,20 +2966,32 @@ function buildDefinedWorkflowGraph(
   };
 }
 
+const CONNECTION_PRINCIPALS = ["member", "service", "either"] as const;
+
+/**
+ * `connections` as written in place (ADR 0335): constant literals only, so
+ * the access a person approves is visible in this workflow's source.
+ */
 function parseWorkflowConnections(args: {
   config: ObjectLiteralExpression;
   workflowName: string;
 }): import("./types.js").WorkflowConnectionRequirement[] {
-  const entries = readStaticPolicy({
+  requireWrittenInPlace({
     config: args.config,
     name: "connections",
     step: `Workflow '${args.workflowName}'`,
   });
-  if (entries === undefined) return [];
-  if (!Array.isArray(entries)) {
+  const property = args.config.getProperty("connections");
+  if (!property) return [];
+  if (!Node.isPropertyAssignment(property)) {
+    throw new Error("Workflow 'connections' must be a constant array property");
+  }
+  const initializer = property.getInitializer();
+  if (!initializer || !Node.isArrayLiteralExpression(initializer)) {
     throw new Error("Workflow 'connections' must be a constant array");
   }
-  return entries.map((value) => {
+  return initializer.getElements().map((element) => {
+    const value = workflowConnectionLiteral(element);
     if (typeof value === "string") {
       assertWorkflowConnectionAlias(value);
       return { alias: value };
@@ -2996,10 +3008,10 @@ function parseWorkflowConnections(args: {
     const capabilities =
       "capabilities" in value ? value.capabilities : undefined;
     const optional = "optional" in value ? value.optional : undefined;
-    if (
-      principal !== undefined &&
-      !["member", "service", "either"].includes(String(principal))
-    ) {
+    const knownPrincipal = CONNECTION_PRINCIPALS.find(
+      (candidate) => candidate === principal,
+    );
+    if (principal !== undefined && knownPrincipal === undefined) {
       throw new Error(
         `Workflow connection '${alias}' has an invalid principal`,
       );
@@ -3020,19 +3032,8 @@ function parseWorkflowConnections(args: {
     }
     return {
       alias,
-      ...(typeof principal === "string"
-        ? {
-            principal:
-              principal as import("./types.js").WorkflowConnectionRequirement["principal"],
-          }
-        : {}),
-      ...(Array.isArray(capabilities)
-        ? {
-            capabilities: capabilities.filter(
-              (capability) => typeof capability === "string",
-            ),
-          }
-        : {}),
+      ...(knownPrincipal ? { principal: knownPrincipal } : {}),
+      ...(Array.isArray(capabilities) ? { capabilities } : {}),
       ...(typeof optional === "boolean" ? { optional } : {}),
     };
   });
@@ -3123,12 +3124,20 @@ function parseWorkflowPermissions(args: {
   config: ObjectLiteralExpression;
   workflowName: string;
 }): string[] {
-  const value = readStaticPolicy({
+  requireWrittenInPlace({
     config: args.config,
     name: "permissions",
     step: `Workflow '${args.workflowName}'`,
   });
-  if (value === undefined) return [];
+  const property = args.config.getProperty("permissions");
+  if (!property) return [];
+  if (!Node.isPropertyAssignment(property)) {
+    throw new Error("Workflow 'permissions' must be a constant array property");
+  }
+  const initializer = property.getInitializer();
+  const value = initializer
+    ? workflowConnectionLiteral(initializer)
+    : undefined;
   if (!Array.isArray(value)) {
     throw new Error("Workflow 'permissions' must be a constant array");
   }
@@ -3227,6 +3236,39 @@ function assertWorkflowConnectionAlias(alias: string): void {
       `Workflow connection alias '${alias}' must use letters, numbers, underscores, and hyphens`,
     );
   }
+}
+
+function workflowConnectionLiteral(node: Node): unknown {
+  const value = unwrapExpression(node);
+  if (
+    Node.isStringLiteral(value) ||
+    Node.isNoSubstitutionTemplateLiteral(value)
+  ) {
+    return value.getLiteralValue();
+  }
+  if (Node.isTrueLiteral(value)) return true;
+  if (Node.isFalseLiteral(value)) return false;
+  if (Node.isArrayLiteralExpression(value)) {
+    return value.getElements().map(workflowConnectionLiteral);
+  }
+  if (Node.isObjectLiteralExpression(value)) {
+    return Object.fromEntries(
+      value.getProperties().map((property) => {
+        if (!Node.isPropertyAssignment(property)) {
+          throw new Error(
+            "Workflow connection metadata must use constant properties",
+          );
+        }
+        const initializer = property.getInitializer();
+        if (!initializer)
+          throw new Error("Workflow connection property is missing a value");
+        return [property.getName(), workflowConnectionLiteral(initializer)];
+      }),
+    );
+  }
+  throw new Error(
+    "Workflow connection metadata must contain constant JSON values",
+  );
 }
 
 /**
@@ -3410,6 +3452,11 @@ export function parseProject(
   const appApi = resolveAppApi({
     sourceFiles,
     workflows: discovered,
+    unparsedWorkflows: new Set(
+      errors.flatMap((error) =>
+        error.workflowName === undefined ? [] : [error.workflowName],
+      ),
+    ),
     errors,
   });
   if (appApi) {
@@ -3442,6 +3489,8 @@ export function parseProject(
 function resolveAppApi(opts: {
   sourceFiles: readonly SourceFile[];
   workflows: readonly DiscoveredWorkflow[];
+  /** Workflows whose source does not parse, by name. */
+  unparsedWorkflows: ReadonlySet<string>;
   errors: ParseError[];
 }): AppApiSurface | null {
   const appApiFile = opts.sourceFiles.find((sf) =>
@@ -3466,6 +3515,7 @@ function resolveAppApi(opts: {
       const entries = collectAppApiEntries({
         literal,
         workflows: opts.workflows,
+        unparsedWorkflows: opts.unparsedWorkflows,
         filePath,
         errors: opts.errors,
       });
@@ -3496,6 +3546,7 @@ function resolveAppApi(opts: {
 function collectAppApiEntries(opts: {
   literal: ObjectLiteralExpression;
   workflows: readonly DiscoveredWorkflow[];
+  unparsedWorkflows: ReadonlySet<string>;
   filePath: string;
   errors: ParseError[];
 }): AppApiEntry[] | null {
@@ -3529,7 +3580,23 @@ function collectAppApiEntries(opts: {
 
     // Follow the binding to its declaration; import specifiers resolve
     // across files, so a renamed import still lands on the real function.
-    const workflowName = resolveWorkflowBinding(valueNode, byName, shorthand);
+    const workflowName = resolveWorkflowBinding(
+      valueNode,
+      {
+        has: (name) => byName.has(name) || opts.unparsedWorkflows.has(name),
+      },
+      shorthand,
+    );
+    if (workflowName && opts.unparsedWorkflows.has(workflowName)) {
+      // The workflow's own error stops it; the contract leaves it out and
+      // keeps the rest callable (ADR 0382).
+      opts.errors.push({
+        file: opts.filePath,
+        message: `app-api.ts entry '${exposedName}' names workflow '${workflowName}', which does not parse.`,
+        workflowName,
+      });
+      continue;
+    }
     if (!workflowName) {
       opts.errors.push({
         file: opts.filePath,
@@ -3555,7 +3622,7 @@ function collectAppApiEntries(opts: {
 
 function resolveWorkflowBinding(
   identifier: Node,
-  workflowsByName: ReadonlyMap<string, DiscoveredWorkflow>,
+  workflowsByName: { has(name: string): boolean },
   shorthand: boolean,
 ): string | undefined {
   if (!Node.isIdentifier(identifier)) return undefined;
