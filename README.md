@@ -7,6 +7,8 @@
 **The open-source core for agentic work environments.** Catamorphic brings
 projects, agents, documents, browser tabs, terminals, apps, and automations
 into products whose identity and deployment belong to their host.
+Hosts can check connection use before agents list tools, look up Git
+references or run actions. See [discovery guards](docs/decisions/0380-guards-can-review-connection-discovery.md).
 
 [Work](https://work.software) is the desktop, company brain, and mobile product
 built on Catamorphic. It is designed for anyone with work to do. This repository

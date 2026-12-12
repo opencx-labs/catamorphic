@@ -310,6 +310,13 @@ that does not answer within `connectionGuardTimeoutMs` (default 30 seconds)
 escalates. Every verdict is in the connection audit. Give each guard `kinds`
 so it reviews only the connections it judges.
 
+Set `reviewDiscovery: true` on a guard to review Git reference lookups
+(`git:read` or `git:write`) and provider tool lists (`tools/list`), including
+lookups for read-only annotations. Check `context.discovery === true` to
+distinguish a lookup from a provider action with the same name. Discovery
+requires an explicit allow. Escalation, errors and timeouts deny the lookup.
+The audit records `connection.discovery` for the decision.
+
 Your server passes guards as `hooks.connectionGuards` (ADRs 0160, 0294).
 Install the model client in your own Bun project, build your own image
 ([deployment guide](../../../packages/work-server/README.md#your-own-image)),
