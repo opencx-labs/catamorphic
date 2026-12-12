@@ -26,8 +26,8 @@ import { ProjectManager } from "../project-manager.js";
 import { RefMovedError } from "../ref-moved-error.js";
 import type { RemoteBackend } from "../types.js";
 import {
-  fetchIntoMirror,
   moveCheckoutBase,
+  pinInMirror,
   rebaseInProgress,
 } from "../workspace-mirror.js";
 import { saveSession, sessionFile } from "./session-saves.js";
@@ -284,7 +284,8 @@ describe("values that reach Git are what they claim to be", () => {
     const marker = path.join(directory, "ran");
     const address = `--upload-pack=touch ${marker}`;
     await expect(
-      fetchIntoMirror({
+      pinInMirror({
+        keep: async () => {},
         mirrorPath: path.join(directory, "mirror.git"),
         url: address,
         ref: "main",
@@ -415,7 +416,8 @@ describe.each([
       const pin = `refs/sessions/${SESSION}`;
       // The mirror borrows what the origin holds, as a server's does.
       await on.lendToMirror({ tenantId: TENANT, projectId: PROJECT });
-      const { commit } = await fetchIntoMirror({
+      const { commit } = await pinInMirror({
+        keep: async () => {},
         mirrorPath,
         url: upstream.url,
         ref: "feature",
@@ -530,7 +532,8 @@ describe.each([
       if (!store)
         await git(mirrorPath, ["cat-file", "-e", `${theirs}^{commit}`]);
       await expect(
-        fetchIntoMirror({
+        pinInMirror({
+          keep: async () => {},
           mirrorPath,
           url: upstream.url,
           ref: theirs ?? "",
@@ -543,7 +546,8 @@ describe.each([
       ).toBe("");
       // A commit the mirror's own refs hold is known without asking.
       expect(
-        await fetchIntoMirror({
+        await pinInMirror({
+          keep: async () => {},
           mirrorPath,
           url: path.join(directory, "gone.git"),
           ref: upstream.feature,
@@ -555,7 +559,8 @@ describe.each([
       // remote by its id, and arrives alone: its history ends at it.
       const older = await git(upstream.url, ["rev-parse", "main~2"]);
       await expect(
-        fetchIntoMirror({
+        pinInMirror({
+          keep: async () => {},
           mirrorPath,
           url: path.join(directory, "gone.git"),
           ref: older,
@@ -564,7 +569,8 @@ describe.each([
         }),
       ).rejects.toThrow(/Could not fetch/);
       expect(
-        await fetchIntoMirror({
+        await pinInMirror({
+          keep: async () => {},
           mirrorPath,
           url: upstream.url,
           ref: older,
@@ -1584,7 +1590,8 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
         );
         const mirrorPath = manager.mirrorPath(args) ?? "";
         const pin = `refs/sessions/${SESSION}`;
-        const { commit: base } = await fetchIntoMirror({
+        const { commit: base } = await pinInMirror({
+          keep: async () => {},
           mirrorPath,
           url: upstream,
           ref: "feature",
@@ -1628,7 +1635,8 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
         );
         // The repository's main moved; the chat's work is replayed onto it.
         await git(upstream, ["update-ref", "refs/heads/main", later]);
-        const { commit: to } = await fetchIntoMirror({
+        const { commit: to } = await pinInMirror({
+          keep: async () => {},
           mirrorPath,
           url: upstream,
           ref: "main",
