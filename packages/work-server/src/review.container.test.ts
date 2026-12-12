@@ -986,7 +986,13 @@ describe.skipIf(!enabled)(
         Object.keys(probed.statuses).filter(
           (status) => status !== "401" && status !== "403",
         ),
-        JSON.stringify(probed.statuses),
+        // Where a try that got no answer broke, as the probe and the HTTPS
+        // front each saw it.
+        JSON.stringify({
+          statuses: probed.statuses,
+          failures: probed.failures,
+          front: front?.problems,
+        }),
       ).toEqual([]);
       for (const key of [SERVER_MODEL_KEY, CONNECTION_MODEL_KEY])
         expect(probed.candidates).not.toContain(hash(key));

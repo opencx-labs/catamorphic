@@ -14,6 +14,8 @@ export interface ConnectionActionContext {
   agentSessionId?: string;
   allocationId: string;
   connection: { id: string; kind: string; alias: string };
+  /** A broker lookup, distinct from a provider action with the same name. */
+  discovery?: true;
   action: string;
   input: Json;
 }
@@ -33,6 +35,8 @@ export type ConnectionGuardVerdict =
  */
 export interface ConnectionActionGuard {
   readonly name: string;
+  /** Also check tools/list and Git ref lookups (git:read or git:write). Only an allow permits discovery. */
+  readonly reviewDiscovery?: boolean;
   /** Provider kinds this guard reviews; absent reviews every connection. */
   readonly kinds?: readonly string[];
   review(context: ConnectionActionContext): Promise<ConnectionGuardVerdict>;
@@ -60,6 +64,7 @@ export async function reviewConnectionAction(args: {
   const records: ConnectionGuardRecord[] = [];
   const escalations: string[] = [];
   for (const guard of args.guards) {
+    if (args.context.discovery && !guard.reviewDiscovery) continue;
     if (guard.kinds && !guard.kinds.includes(args.context.connection.kind)) {
       continue;
     }

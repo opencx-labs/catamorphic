@@ -890,6 +890,27 @@ the historical log explains how it arrived here.
 
 ## Design log
 
+### 2026-12-12: Themes people make are kept
+
+A theme an agent or the user makes is a custom theme: a preset with colors on
+top, kept in the profile's theme file and listed under Your themes above the
+built-in ones, each with a remove button. Color edits in effect can be saved
+under a name, and choosing any theme while there are edits keeps them first as
+"Custom theme", so nothing someone made is lost by picking another theme. The
+agent configuration skill tells agents to keep the themes they make this way.
+
+### 2026-12-12: A theme can give the sidebar grain
+
+A theme's `grain`, 0 through 1, works a fine noise into the sidebar color:
+the window frame and both sidebars, the surfaces Arc and Zen texture.
+Settings → Theme → Customize has a Grain slider. The noise is one 180px
+tile drawn from an inline SVG, blended into the color so its average stays
+the color, under a veil of the plain color that lets through as much as
+the grain asks. It is painted as the surface's own background: nothing
+stacks, composites or moves differently, and at 0 the surface is the
+plain color. It adds no color, so it is not the second accent the Arc
+entry below left for its own decision.
+
 ### 2026-12-12: A sidebar uncovers the page, and the page rides it in
 
 With the header in the sidebar, toggling it with a page beside it was two

@@ -7672,7 +7672,7 @@ export function App({
     if (request.ready) return;
     setThemeCustomization(null);
     themeHandoffRef.current.sendToAgent(
-      "Help me make a theme for Work. Ask me about the colors and style I have in mind, then customize my theme.",
+      "Help me make a theme for Work. Ask me about the colors and style I have in mind, then make it and keep it as a named theme in my theme list.",
       "tab",
     );
   }, [
@@ -8271,7 +8271,7 @@ export function App({
             }
             // Clip, not hide: a closed right sidebar waits past the right edge,
             // and a scroll container here would let scrollIntoView shift the app.
-            className="relative flex h-full overflow-clip bg-sidebar"
+            className="sidebar-grain relative flex h-full overflow-clip"
           >
             {/* Agent pointers: glow + scroll on data-point-key elements. The
           workspace object is the re-resolve trigger — a pointed tab may
