@@ -161,10 +161,7 @@ export function publicationText(text: string): string {
   let current = text;
   try {
     for (let pass = 0; pass < 8; pass += 1) {
-      // Longer than a review needs, or nested deeper, which only slows
-      // the parser down (it is not linear in tables, long paragraphs of
-      // brackets, or nested lists).
-      if (current.length > PARSED_LIMIT || tooDeep(current)) break;
+      if (slowToParse(current)) break;
       const next = rewritten(current);
       if (next === current) return current;
       current = next;
@@ -239,8 +236,7 @@ export function stampedBody(body: string, stamp: string): string {
   if (text.length > limit)
     text = escapedWhole(body.slice(0, Math.floor(limit / 10)));
   // Escaped whole, nothing in it is code that could take the stamp.
-  if (text.length > PARSED_LIMIT || tooDeep(text))
-    return `${escapedWhole(text)}\n\n${stamp}`;
+  if (slowToParse(text)) return `${escapedWhole(text)}\n\n${stamp}`;
   for (let pass = 0; pass < 2; pass += 1) {
     const stamped = `${text}\n\n${stamp}`;
     const at = text.length + 2;
@@ -336,14 +332,69 @@ function parsed(text: string): MarkdownRoot {
 const AUTOLINK =
   /<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>\p{Cc}]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)>/gu;
 
-/** Whether a line opens more than 32 block quotes or lists. */
-function tooDeep(text: string): boolean {
-  return text.split("\n").some((line) => {
-    const prefix =
-      /^(?:[ \t]*(?:>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])))*/.exec(line)?.[0] ??
-      "";
-    return (prefix.match(/>|[-+*]|\d{1,9}[.)]/g)?.length ?? 0) > 32;
-  });
+/**
+ * Whether the parser would be slow to read `text`, which is then escaped
+ * whole instead. It is linear in most of what a report holds but not in
+ * all of it, so each of these is bounded:
+ *
+ * - its length, at most {@link PARSED_LIMIT} characters;
+ * - its nesting: no line opens more than 32 block quotes or lists;
+ * - its paragraphs, which a blank line ends: each `]` looks back through
+ *   its paragraph for a `[`, and each `*`, `_` or `~` through the others,
+ *   so each paragraph's `]` times its length, plus its `*`, `_` and `~`
+ *   squared, summed over the paragraphs, is at most {@link PARSED_WORK};
+ * - its table cells, each of which looks through the edits made for every
+ *   cell before it in all its tables: a text with a delimiter row has
+ *   fewer cells than lines and `|` together, at most {@link PARSED_COUNT};
+ * - its list items, each of which moves everything after it, at most
+ *   {@link PARSED_COUNT}.
+ */
+function slowToParse(text: string): boolean {
+  if (text.length > PARSED_LIMIT) return true;
+  let work = 0;
+  for (const paragraph of text.split(/(?:\r\n?|\n)[ \t]*(?=\r|\n)/)) {
+    const brackets = paragraph.split("]").length - 1;
+    const emphasis = paragraph.match(/[*_~]/g)?.length ?? 0;
+    work += brackets * paragraph.length + emphasis * emphasis;
+  }
+  if (work > PARSED_WORK) return true;
+  const lines = text.split(/\r\n?|\n/);
+  const cells = lines.length + text.split("|").length - 1;
+  if (cells > PARSED_COUNT && lines.some(delimiterRow)) return true;
+  let items = 0;
+  for (const line of lines) {
+    const markers = opened(line);
+    if (markers.length > 32) return true;
+    items += markers.filter((marker) => marker !== ">").length;
+  }
+  return items > PARSED_COUNT;
+}
+
+/** The most looking back (see {@link slowToParse}) text read as Markdown may take. */
+const PARSED_WORK = 4_000_000;
+
+/** The most table cells or list items read as Markdown. */
+const PARSED_COUNT = 1_000;
+
+/**
+ * Whether a line may be a table's delimiter row (`|-|`, `:-:`): only `-`,
+ * `|`, `:`, spaces and block quote markers, with a `-` and a `|` or `:`.
+ */
+function delimiterRow(line: string): boolean {
+  return (
+    /^[ \t>|:-]*$/.test(line) &&
+    line.includes("-") &&
+    (line.includes("|") || line.includes(":"))
+  );
+}
+
+/** The block quote and list markers a line opens with: `>`, `-`, `1.` and the like. */
+function opened(line: string): string[] {
+  const prefix =
+    /^(?:[ \t]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*/.exec(
+      line,
+    )?.[0] ?? "";
+  return prefix.match(/>|[-+*]|\d{1,9}[.)]/g) ?? [];
 }
 
 function span(node: MarkdownNode): [number, number] | undefined {
