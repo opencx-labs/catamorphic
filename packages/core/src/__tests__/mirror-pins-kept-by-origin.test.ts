@@ -67,7 +67,10 @@ async function world(history: BaseHistory) {
   git(work, ["commit", "--quiet", "-m", "Main"]);
   const main = git(work, ["rev-parse", "HEAD"]);
   const host = path.join(temp, "host.git");
-  git(temp, ["init", "--quiet", "--bare", host]);
+  // Its HEAD names `main`: Git's own default is `master` (Apple's Git
+  // alone configures `main`), and a one-commit-deep clone of a host whose
+  // HEAD names no branch takes nothing.
+  git(temp, ["init", "--quiet", "--bare", "--initial-branch=main", host]);
   git(host, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
   git(host, ["config", "uploadpack.allowFilter", "true"]);
   git(work, ["push", "--quiet", host, "main"]);
