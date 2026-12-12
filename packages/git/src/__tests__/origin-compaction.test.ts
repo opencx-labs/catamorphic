@@ -1134,8 +1134,13 @@ describe("what a save in flight takes for stored (ADR 0376)", () => {
     // A review of the chat's first commit, one commit deep.
     const taken = await snapshotOf({ work: repo.work, commit: chat });
     const review = await taken.commit("review.md", "looks good\n");
+    // A replica whose copy of the origin is filled: one filling answers
+    // from the store alone, and stores the commit again (ADR 0383).
+    const reviewer = replica({ store });
+    expect(await reviewer.readyToLend(TENANT, PROJECT)).toBe(false);
+    await reviewer.warmed(TENANT, PROJECT);
     await save({
-      backend: replica({ store }),
+      backend: reviewer,
       work: taken.snapshot,
       commit: review,
       ref: "refs/sessions/review",

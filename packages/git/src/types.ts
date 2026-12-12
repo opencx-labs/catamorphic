@@ -238,7 +238,16 @@ export interface RemoteBackend {
     tenantId: string,
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
+    options?: OriginOptions,
   ): Promise<T>;
+  /**
+   * Whether this machine can lend the project's `main` to a repository
+   * here now, with nothing to bring from the origin first (ADR 0383). When
+   * it cannot, it starts bringing it in the background and answers at
+   * once: lending is a saving, never a wait. Absent means it always can
+   * (an origin on this machine's disk).
+   */
+  readyToLend?(tenantId: string, projectId: string): Promise<boolean>;
   /**
    * Optional capability: backends whose origin is a real network git remote
    * (Cloudflare Artifacts) can hand out a URL + short-lived credentials so
@@ -267,6 +276,15 @@ export interface RemoteBackend {
   compact?(
     input: OriginCompactionInput & { tenantId: string; projectId: string },
   ): Promise<OriginCompactionReport>;
+}
+
+/** How a caller uses one origin scope. */
+export interface OriginOptions {
+  /**
+   * The caller's: waits for this machine's copy of the origin stop when it
+   * aborts (ADR 0383). Work others wait for too runs on.
+   */
+  signal?: AbortSignal;
 }
 
 export type DraftSupport =
