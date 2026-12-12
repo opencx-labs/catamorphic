@@ -755,7 +755,10 @@ const counted = (args: {
 });
 
 /** What a step that asks GitHub nothing this poll hands on: an empty list. */
-const NOTHING_LISTED = { status: 200, body: [] };
+const NOTHING_LISTED: { status: number; body: unknown[] } = {
+  status: 200,
+  body: [],
+};
 
 /** What a step that records nothing hands on. */
 const NOTHING_RECORDED: { events: RecordedEvent[] } = { events: [] };
