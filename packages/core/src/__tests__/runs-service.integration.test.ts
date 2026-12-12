@@ -1009,6 +1009,32 @@ describeIf("unified RunsService integration", () => {
     });
   });
 
+  it("retries a boundary whose policy is an imported const, and says how many attempts failed", async () => {
+    const worker = core.runs.startWorker({
+      name: "constant-retry",
+      kinds: ["durable_boundary"],
+      concurrency: 2,
+      pollIntervalMs: 5,
+      leaseSeconds: 5,
+    });
+    const run = await core.runs.triggerProduction({
+      identity,
+      projectId,
+      workflowName: "constantRetryWorkflow",
+      input: { constant: true },
+    });
+    await waitForStatus({ runId: run.id, status: "failed" });
+    await worker.stop();
+    const detail = await core.runs.get({ identity, runId: run.id });
+    expect(
+      detail.workflowStepAttempts.map(({ attempt, status }) => ({
+        attempt,
+        status,
+      })),
+    ).toEqual([1, 2, 3, 4].map((attempt) => ({ attempt, status: "failed" })));
+    expect(detail.error).toBe("Failed after 4 attempts: upstream refused");
+  }, 15_000);
+
   it("retries transport failures without consuming boundary semantics", async () => {
     providerOne.failAfterExecutionOnce(
       "durable-boundary:transportBoundaryWorkflow",
@@ -1072,6 +1098,38 @@ describeIf("unified RunsService integration", () => {
     expect(detail.workflowStepAttempts).toEqual([
       expect.objectContaining({ attempt: 1, status: "failed" }),
     ]);
+  });
+
+  it("says why a boundary with retries left was not retried", async () => {
+    providerOne.failAlways("durable-boundary:refusedRetryWorkflow");
+    const run = await core.runs.triggerProduction({
+      identity,
+      projectId,
+      workflowName: "refusedRetryWorkflow",
+      input: { refused: true },
+    });
+    await db
+      .updateTable("execution_jobs")
+      .set({ max_attempts: 1 })
+      .where("workflow_run_id", "=", run.id)
+      .where("kind", "=", "durable_boundary")
+      .execute();
+    const worker = core.runs.startWorker({
+      name: "boundary-refused-retry",
+      kinds: ["durable_boundary"],
+      pollIntervalMs: 5,
+      leaseSeconds: 5,
+    });
+    await waitForStatus({ runId: run.id, status: "failed" });
+    await worker.stop();
+
+    const detail = await core.runs.get({ identity, runId: run.id });
+    expect(detail.workflowStepAttempts).toEqual([
+      expect.objectContaining({ attempt: 1, status: "failed" }),
+    ]);
+    expect(detail.error).toMatch(
+      /^Not retried \(delivery attempts exhausted\): /,
+    );
   });
 
   it("retries batch transport failures with new execution identities", async () => {
@@ -1429,7 +1487,48 @@ describeIf("unified RunsService integration", () => {
       "completed",
       "failed",
     ]);
+    // Neither boundary declared retries: the error passes through as is.
+    expect((await core.runs.get({ identity, runId: failing.id })).error).toBe(
+      "child failed",
+    );
   });
+
+  it("says a retrying child's attempts once when its parent fails with it", async () => {
+    const worker = core.runs.startWorker({
+      name: "retrying-child",
+      kinds: ["durable_boundary"],
+      concurrency: 2,
+      pollIntervalMs: 5,
+      leaseSeconds: 5,
+    });
+    const parent = await core.runs.triggerProduction({
+      identity,
+      projectId,
+      workflowName: "parentRetryingChildWorkflow",
+      input: { parent: true },
+    });
+    try {
+      await waitForStatus({
+        runId: parent.id,
+        status: "failed",
+        timeout: 15_000,
+      });
+    } finally {
+      await worker.stop();
+    }
+    const child = await db
+      .selectFrom("workflow_runs")
+      .where("parent_run_id", "=", parent.id)
+      .select(["error", "status"])
+      .executeTakeFirstOrThrow();
+    expect(child).toEqual({
+      status: "failed",
+      error: "Failed after 4 attempts: child refused",
+    });
+    expect((await core.runs.get({ identity, runId: parent.id })).error).toBe(
+      "Failed after 4 attempts: child refused",
+    );
+  }, 20_000);
 
   it("recursively cancels and fences a running child", async () => {
     let startedResolve = (): void => {};
@@ -2463,6 +2562,9 @@ async function invokeRuntime(
             completed({ type: "completed", output: { retried: true } }),
           );
     }
+    if (invocation.target.exportName === "constantRetryWorkflow") {
+      return receipt(invocation, failed("upstream refused"));
+    }
     if (invocation.target.exportName === "transportBoundaryWorkflow") {
       return receipt(
         invocation,
@@ -2485,6 +2587,7 @@ async function invokeRuntime(
     const childByParent: Record<string, string> = {
       parentCompletingChildWorkflow: "completingChildWorkflow",
       parentFailingChildWorkflow: "failingChildWorkflow",
+      parentRetryingChildWorkflow: "retryingChildWorkflow",
       parentCancelableChildWorkflow: "cancelableChildWorkflow",
       parentWaitingChildWorkflow: "waitingChildWorkflow",
     };
@@ -2510,6 +2613,9 @@ async function invokeRuntime(
     }
     if (invocation.target.exportName === "failingChildWorkflow") {
       return receipt(invocation, failed("child failed"));
+    }
+    if (invocation.target.exportName === "retryingChildWorkflow") {
+      return receipt(invocation, failed("child refused"));
     }
     if (invocation.target.exportName === "cancelableChildWorkflow") {
       markCanceledChildStarted?.();
@@ -2967,11 +3073,17 @@ function projectFiles(): Record<string, string> {
       type: "module",
       dependencies: { "@catamorphic/workflow": "0.0.1" },
     }),
+    ".work/workflows/src/policies.ts": `export const RETRY = {
+  maxAttempts: 4,
+  backoff: { initial: "1ms", maximum: "2m", multiplier: 3 },
+} as const;
+`,
     ".work/workflows/src/workflows.ts": `import {
   type BoundaryContext,
   defineBatchStep,
   defineWorkflow,
 } from "@catamorphic/workflow";
+import { RETRY } from "./policies.js";
 
 export const completingChildWorkflow = defineWorkflow(({ defineBoundary }) => ({
   steps: [defineBoundary({ run: ({ input }: BoundaryContext<{ child: boolean }>) => ({ child: input.child }) })],
@@ -3040,6 +3152,22 @@ export const timeoutWorkflow = defineWorkflow(({ defineBoundary }) => ({
 
 export const retryWorkflow = defineWorkflow(({ defineBoundary }) => ({
   steps: [defineBoundary({ retry: { maxAttempts: 2, backoff: { initial: "1ms" } }, run: ({ input }: BoundaryContext<{ retry: boolean }>) => input })],
+}));
+
+export const constantRetryWorkflow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [defineBoundary({ retry: RETRY, run: ({ input }: BoundaryContext<{ constant: boolean }>) => input })],
+}));
+
+export const refusedRetryWorkflow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [defineBoundary({ retry: RETRY, run: ({ input }: BoundaryContext<{ refused: boolean }>) => input })],
+}));
+
+export const retryingChildWorkflow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [defineBoundary({ retry: RETRY, run: ({ input }: BoundaryContext<{ child: boolean }>) => input })],
+}));
+
+export const parentRetryingChildWorkflow = defineWorkflow(({ defineBoundary }) => ({
+  steps: [defineBoundary({ run: ({ input, callWorkflow }: BoundaryContext<{ parent: boolean }>) => callWorkflow(retryingChildWorkflow, { input: { child: input.parent } }) })],
 }));
 
 export const transportBoundaryWorkflow = defineWorkflow(({ defineBoundary }) => ({
