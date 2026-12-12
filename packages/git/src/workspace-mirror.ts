@@ -407,7 +407,8 @@ async function arrive(opts: {
   // what it fetches rewrites the mirror's record of where its history
   // ends, and so takes its turn with every other writer of it.
   await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), async () => {
-    const before = await lockFiles(opts.mirrorPath);
+    // Only a fetch that can be stopped can leave a lock behind.
+    const locks = signal ? await lockSnapshot(opts.mirrorPath) : null;
     let killed = false;
     try {
       await nativeGit(
@@ -444,7 +445,7 @@ async function arrive(opts: {
       // A Git that had to be killed left the lock files it took: this
       // fetch's, still in its turn and under the mirror's lock, where
       // nothing else writes (ADR 0383).
-      if (killed) await removeLocks(opts.mirrorPath, before);
+      if (killed) await locks?.removeNew();
       throw error;
     }
   }).catch(async (error: unknown) => {
@@ -456,7 +457,29 @@ async function arrive(opts: {
   return fetched;
 }
 
-/** The lock files Git has in `mirrorPath` now: its history's, its refs'. */
+/**
+ * The lock files Git has in `mirrorPath` now, its history's and its refs'.
+ * `removeNew` removes those that appeared since, and no others, and says
+ * which: what a Git that had to be killed left (ADR 0383).
+ */
+export async function lockSnapshot(
+  mirrorPath: string,
+): Promise<{ removeNew: () => Promise<string[]> }> {
+  const before = await lockFiles(mirrorPath);
+  return {
+    removeNew: async () => {
+      const removed: string[] = [];
+      for (const file of await lockFiles(mirrorPath))
+        if (!before.has(file)) {
+          await fs.rm(file, { force: true });
+          removed.push(file);
+        }
+      return removed;
+    },
+  };
+}
+
+/** The lock files Git has in `mirrorPath` now. */
 async function lockFiles(mirrorPath: string): Promise<Set<string>> {
   const found = new Set<string>();
   for (const name of ["shallow.lock", "packed-refs.lock", "HEAD.lock"]) {
@@ -480,15 +503,6 @@ async function lockFiles(mirrorPath: string): Promise<Set<string>> {
   };
   await walk(path.join(mirrorPath, "refs"));
   return found;
-}
-
-/** Remove the lock files in `mirrorPath` that were not there `before`. */
-async function removeLocks(
-  mirrorPath: string,
-  before: ReadonlySet<string>,
-): Promise<void> {
-  for (const file of await lockFiles(mirrorPath))
-    if (!before.has(file)) await fs.rm(file, { force: true });
 }
 
 /**
@@ -565,6 +579,8 @@ export async function unpinMirrorRef(opts: {
   mirrorPath: string;
   pin: string;
   expected?: string;
+  /** Stops the waits for the pin's and the mirror's lock (ADR 0383). */
+  signal?: AbortSignal;
 }): Promise<void> {
   assertPinRef(opts.pin);
   if (opts.expected !== undefined && !COMMIT.test(opts.expected))
@@ -574,16 +590,23 @@ export async function unpinMirrorRef(opts: {
     () => false,
   );
   if (!exists) return;
-  await withPinLock(opts.mirrorPath, opts.pin, () =>
-    withMirrorLock(opts.mirrorPath, () =>
-      nativeGit(opts.mirrorPath, [
-        "update-ref",
-        "-d",
-        "--end-of-options",
-        opts.pin,
-        ...(opts.expected ? [opts.expected] : []),
-      ]).catch(() => ""),
-    ),
+  await withPinLock(
+    opts.mirrorPath,
+    opts.pin,
+    () =>
+      withMirrorLock(
+        opts.mirrorPath,
+        () =>
+          nativeGit(opts.mirrorPath, [
+            "update-ref",
+            "-d",
+            "--end-of-options",
+            opts.pin,
+            ...(opts.expected ? [opts.expected] : []),
+          ]).catch(() => ""),
+        opts.signal,
+      ),
+    opts.signal,
   );
 }
 

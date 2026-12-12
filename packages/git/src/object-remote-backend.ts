@@ -329,9 +329,10 @@ export class ObjectRemoteBackend implements RemoteBackend {
   /**
    * Whether a save may read this machine's copy of the origin (ADR 0383):
    * it holds `main` and is at the store's last compaction. A copy behind
-   * the store is brought up to it in the background; an empty one is
-   * filled only for a chat's start ({@link readyToLend}), and a save on it
-   * answers from the store alone.
+   * the store is brought up to it in the background. One at the last
+   * compaction that lacks `main` (an empty one, or one `main` moved past)
+   * is filled by a chat's start ({@link readyToLend}) or a read that
+   * misses, never by a save, which answers from the store alone.
    */
   private async cacheReady(
     tenantId: string,

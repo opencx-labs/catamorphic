@@ -47,11 +47,15 @@ minutes after a deploy wait for that copy to fill.
   - for `"whole"`, what it reaches beyond the origin's `main` when that
     repository holds `main`, else all it reaches.
 
-  A save on a copy behind the store (another replica compacted) renews it
-  in the background; an empty copy is filled only for a chat's start, and
-  saves on it answer from the store meanwhile. A renewal retires the Git
-  processes reading the copy: they answer what they were asked, and the
-  next question goes to a new one.
+  A save starts a refill only when the copy is behind the store's last
+  compaction (another replica compacted), and does not wait for it. A copy
+  at the last compaction that lacks the current `main` (an empty one, or
+  one `main` has moved past) gets no refill from a save: saves on it decide
+  from the store until a chat's start fills it, or a read misses. Reads
+  (`readObject`, `hasObject`, `send`, `isAncestor`) still fill the copy in
+  the foreground with what they need. A renewal retires the Git processes
+  reading the copy: they answer what they were asked, and the next
+  question goes to a new one.
 - **A mark never cuts a commit the origin holds whole.** A cold save cannot
   tell a commit the origin has never seen (every new pull request head)
   from one it holds whole in a pack this machine has not read. Telling
@@ -95,10 +99,11 @@ minutes after a deploy wait for that copy to fill.
   object found in no single object is looked for in the newest packs
   first, and every pack is read only if it is not there.
 - **A start that stops, stops.**
-  - The start's `AbortSignal` goes to lending, `pinInMirror` (its waits
-    for the pin and the mirror, and the fetch), `keepInOrigin`,
-    `setSessionBase` and the first turn's seed (`withOrigin`'s
-    `options.signal`).
+  - The start's `AbortSignal` goes to lending, forgetting the pins the
+    origin no longer keeps (ADR 0384), `pinInMirror` (its waits for the
+    pin and the mirror, and the fetch), `keepInOrigin`, `setSessionBase`
+    and the first turn's seed (`withOrigin`'s `options.signal`). A start
+    stopped while lending waits goes no further.
   - A caller still waiting for the mirror's or the copy's lock stops at
     once, and its work never runs. One whose work has begun hears how it
     ended once it has stopped.
@@ -107,9 +112,10 @@ minutes after a deploy wait for that copy to fill.
     (`SIGTERM`, so Git removes its lock files) and killed 3 seconds later
     if any of it is left. That includes the helper that holds the
     connection to the code host.
-  - After a fetch whose Git had to be killed, still in its turn and under
-    the mirror's lock, the lock files that appeared while it ran are
-    removed, and no others. Lending writes into the mirror (its borrowing,
+  - A fetch that can be stopped notes the mirror's lock files before its
+    Git starts. After one whose Git had to be killed, still in its turn
+    and under the mirror's lock, those that appeared since are removed,
+    and no others. Lending writes into the mirror (its borrowing,
     a ref) under the same lock.
   - A save's own upload stops when its caller does: packing, between
     parts, and between single objects.

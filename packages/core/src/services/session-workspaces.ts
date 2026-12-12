@@ -333,6 +333,8 @@ export class SessionWorkspaces {
     tenantId: string;
     projectId: string;
     mirrorPath: string;
+    /** The start's: stops the waits for the pin's and the mirror's lock. */
+    signal?: AbortSignal;
   }): Promise<void> {
     const pins = await mirrorPins({
       mirrorPath: input.mirrorPath,
@@ -377,6 +379,7 @@ export class SessionWorkspaces {
           mirrorPath: input.mirrorPath,
           pin,
           expected: commit,
+          ...(input.signal ? { signal: input.signal } : {}),
         });
     }
   }
@@ -455,13 +458,14 @@ export class SessionWorkspaces {
             }),
           )
           .catch((error: unknown) => {
-            // A start that was stopped says so where it stops: at the fetch.
+            // A start that was stopped says so just below.
             if (signal?.aborted) return;
             console.warn(
               `[catamorphic] The mirror of project ${input.projectId} could not borrow from its origin`,
               error,
             );
           });
+        signal?.throwIfAborted();
         const mirrorPath = this.mirrorPath({
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
@@ -470,6 +474,7 @@ export class SessionWorkspaces {
           tenantId: input.identity.tenantId,
           projectId: input.projectId,
           mirrorPath,
+          ...(signal ? { signal } : {}),
         });
         const { commit } = await pinInMirror({
           mirrorPath,

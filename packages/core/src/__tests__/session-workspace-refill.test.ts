@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -9,6 +11,7 @@ import {
   ObjectRemoteBackend,
   type ObjectStore,
   ProjectManager,
+  pinInMirror,
 } from "@catamorphic/git";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -72,6 +75,26 @@ function closedStore(inner: ObjectStore) {
     deletePrefix: (prefix) => inner.deletePrefix(prefix),
   };
   return { store, open: () => open() };
+}
+
+/** A code host that takes a fetch's request and never answers it. */
+async function silentHost() {
+  const sockets = new Set<Socket>();
+  const server = http.createServer((request) => {
+    sockets.add(request.socket);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string")
+    throw new Error("The server has no port");
+  return {
+    url: `http://127.0.0.1:${address.port}/repository.git`,
+    requests: () => sockets.size,
+    stop: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
 }
 
 /**
@@ -249,6 +272,108 @@ describe("a chat start on a replica whose copy of the origin is empty (ADR 0383)
           ),
         ).toBe(commit);
     } finally {
+      closed.open();
+      await backend.warmed(TENANT, PROJECT);
+    }
+  }, 90_000);
+
+  it("stops while another holder keeps the mirror, the pins it forgets included", async () => {
+    const inner = new InMemoryObjectStore();
+    const host = await projectOnCodeHost(inner);
+    const closed = closedStore(inner);
+    const silent = await silentHost();
+    const backend = new ObjectRemoteBackend({
+      store: closed.store,
+      cachePath: path.join(temp, "cold-cache"),
+    });
+    const closedChat = "4d5e6f70-8192-4a01-abcd-ef0123456789";
+    const holderChat = "5e6f7081-92a3-4b12-abcd-ef0123456789";
+    let holding: Promise<unknown> = Promise.resolve();
+    let asked = 0;
+    let records: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      records = resolve;
+    });
+    const workspaces = new SessionWorkspaces({
+      projectManager: new ProjectManager(
+        new FsBackend(path.join(temp, "projects")),
+        backend,
+      ),
+      origin: async () => ({ url: host.url, branch: "main" }),
+      history: async () => "none",
+      // The closed chat's pin is to be forgotten. Just before, another
+      // fetch takes the mirror, and its code host never answers.
+      recordedSessions: async () => {
+        asked++;
+        if (asked === 1) {
+          holding = pinInMirror({
+            mirrorPath: workspaces.mirrorPath({
+              tenantId: TENANT,
+              projectId: PROJECT,
+            }),
+            url: silent.url,
+            ref: "main",
+            pin: basePin(holderChat),
+            history: "none",
+            keep: async () => {},
+          }).catch(() => {});
+          for (let tries = 0; silent.requests() === 0 && tries < 400; tries++)
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          records();
+        }
+        return new Map([[closedChat, "closed" as const]]);
+      },
+    });
+    const start = (sessionId: string, signal?: AbortSignal) =>
+      workspaces.fetch({
+        identity,
+        projectId: PROJECT,
+        sessionId,
+        ref: "pr",
+        pin: basePin(sessionId),
+        ...(signal ? { signal } : {}),
+      });
+    const ended = (promise: Promise<unknown>) =>
+      promise.then(
+        () => new Error("The start went on"),
+        (error: unknown) => error,
+      );
+    try {
+      // The closed chat started here before, and its pin is in the mirror.
+      await within(30_000, start(closedChat), "The first start");
+      const mirror = workspaces.mirrorPath({
+        tenantId: TENANT,
+        projectId: PROJECT,
+      });
+
+      // Stopped while it waits to forget that pin.
+      const stop = new AbortController();
+      const stopped = ended(start(SESSION, stop.signal));
+      await within(15_000, answered, "The records");
+      expect(silent.requests()).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      stop.abort(new Error("the start was stopped"));
+      expect(
+        String(await within(2_000, stopped, "The stopped start")),
+      ).toContain("the start was stopped");
+
+      // Stopped while lending waits for the mirror: it goes no further.
+      const again = new AbortController();
+      const waiting = ended(start(SESSION, again.signal));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      again.abort(new Error("the second start was stopped"));
+      expect(
+        String(await within(2_000, waiting, "The second start")),
+      ).toContain("the second start was stopped");
+      expect(asked).toBe(1);
+      const pins = await mirrorPins({
+        mirrorPath: mirror,
+        prefixes: ["refs/work/base/"],
+      });
+      expect(pins.map(({ pin }) => pin)).toEqual([basePin(closedChat)]);
+    } finally {
+      await silent.stop();
+      await holding;
       closed.open();
       await backend.warmed(TENANT, PROJECT);
     }

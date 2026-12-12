@@ -12,7 +12,11 @@ import { borrowedObjects, initManagedRepository } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import type { ObjectStore } from "../object-store.js";
 import { ProjectManager } from "../project-manager.js";
-import { type BaseHistory, pinInMirror } from "../workspace-mirror.js";
+import {
+  type BaseHistory,
+  lockSnapshot,
+  pinInMirror,
+} from "../workspace-mirror.js";
 
 /*
  * A chat start never waits for this machine's copy of a project's origin to
@@ -809,6 +813,16 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
         () => false,
       );
     try {
+      await fetchIntoMirror({
+        mirrorPath: mirror,
+        url: host.url,
+        ref: "main",
+        pin: "refs/work/base/s0",
+        history: "none",
+      });
+      // Another writer's lock, taken before the fetch: never its to remove.
+      const theirs = path.join(mirror, "refs", "work", "theirs.lock");
+      await fs.writeFile(theirs, "");
       const stop = new AbortController();
       const fetching = fetchIntoMirror({
         mirrorPath: mirror,
@@ -820,10 +834,6 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
       });
       fetching.catch(() => {});
       await within(10_000, stalling.reached, "The host");
-      // Another writer's lock, taken before: never this fetch's to remove.
-      const theirs = path.join(mirror, "refs", "work", "theirs.lock");
-      await fs.mkdir(path.dirname(theirs), { recursive: true });
-      await fs.writeFile(theirs, "");
       for (let tries = 0; !(await held()) && tries < 200; tries++)
         await new Promise((resolve) => setTimeout(resolve, 25));
       expect(await held()).toBe(true);
@@ -861,6 +871,141 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
       await stalling.stop();
     }
   }, 60_000);
+
+  it("removes the locks a Git that had to be killed left, and no others", async () => {
+    const host = await codeHost();
+    const mirror = path.join(temp, "mirror.git");
+    const exists = (file: string) =>
+      fs.access(file).then(
+        () => true,
+        () => false,
+      );
+    await fetchIntoMirror({
+      mirrorPath: mirror,
+      url: host.url,
+      ref: "main",
+      pin: "refs/work/base/s0",
+      history: "none",
+    });
+    // A Git whose fetch takes the mirror's locks and ignores SIGTERM.
+    const real = execFileSync("sh", ["-c", "command -v git"], {
+      encoding: "utf8",
+    }).trim();
+    const bin = path.join(temp, "bin");
+    await fs.mkdir(bin);
+    const marker = String(3000 + Math.floor(Math.random() * 1000));
+    await fs.writeFile(
+      path.join(bin, "git"),
+      [
+        "#!/bin/sh",
+        'for arg in "$@"; do',
+        '  if [ "$arg" = fetch ]; then',
+        "    trap '' TERM",
+        '    : > "$2/shallow.lock"',
+        '    : > "$2/refs/work/fetching.lock"',
+        `    exec sleep ${marker}`,
+        "  fi",
+        "done",
+        `exec ${JSON.stringify(real)} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    // Another writer's lock, taken before the fetch: never its to remove.
+    const theirs = path.join(mirror, "refs", "work", "theirs.lock");
+    await fs.writeFile(theirs, "");
+    const shallow = path.join(mirror, "shallow.lock");
+    const inheritedPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${inheritedPath ?? ""}`;
+    try {
+      const stop = new AbortController();
+      const fetching = fetchIntoMirror({
+        mirrorPath: mirror,
+        url: host.url,
+        ref: "pr",
+        pin: "refs/work/base/s1",
+        history: "none",
+        signal: stop.signal,
+      });
+      fetching.catch(() => {});
+      for (let tries = 0; !(await exists(shallow)) && tries < 200; tries++)
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(await exists(shallow)).toBe(true);
+
+      const stoppedAt = Date.now();
+      stop.abort(new Error("the start was stopped"));
+      await expect(within(10_000, fetching, "The fetch")).rejects.toThrow(
+        "the start was stopped",
+      );
+
+      // Killed once asking it to stop was not enough.
+      expect(Date.now() - stoppedAt).toBeGreaterThanOrEqual(2_900);
+      expect(
+        spawnSync("pgrep", ["-f", `sleep ${marker}`], { encoding: "utf8" })
+          .stdout,
+      ).toBe("");
+      expect(await exists(shallow)).toBe(false);
+      expect(await exists(path.join(mirror, "refs/work/fetching.lock"))).toBe(
+        false,
+      );
+      expect(await exists(theirs)).toBe(true);
+    } finally {
+      process.env.PATH = inheritedPath;
+    }
+    await fs.rm(theirs);
+    const next = await within(
+      10_000,
+      fetchIntoMirror({
+        mirrorPath: mirror,
+        url: host.url,
+        ref: "pr",
+        pin: "refs/work/base/s2",
+        history: "none",
+      }),
+      "The next fetch",
+    );
+    expect(next.commit).toBe(host.head);
+  }, 60_000);
+
+  it("removes only the lock files that appeared since its snapshot", async () => {
+    const mirror = path.join(temp, "locks.git");
+    execFileSync("git", [
+      "init",
+      "--quiet",
+      "--bare",
+      "--initial-branch=main",
+      mirror,
+    ]);
+    const at = (...parts: string[]) => path.join(mirror, ...parts);
+    await fs.mkdir(at("refs", "work", "base"), { recursive: true });
+    const before = [at("packed-refs.lock"), at("refs", "work", "theirs.lock")];
+    for (const file of before) await fs.writeFile(file, "");
+    const locks = await lockSnapshot(mirror);
+    const after = [
+      at("shallow.lock"),
+      at("HEAD.lock"),
+      at("refs", "work", "base", "s1.lock"),
+    ];
+    for (const file of after) await fs.writeFile(file, "");
+
+    const removed = await locks.removeNew();
+
+    expect(removed.sort()).toEqual([...after].sort());
+    for (const file of before)
+      expect(
+        await fs.access(file).then(
+          () => true,
+          () => false,
+        ),
+      ).toBe(true);
+    for (const file of after)
+      expect(
+        await fs.access(file).then(
+          () => true,
+          () => false,
+        ),
+      ).toBe(false);
+  });
 
   it("stops Git, frees the mirror, and one waiting behind it stops waiting at once", async () => {
     const host = await codeHost();
