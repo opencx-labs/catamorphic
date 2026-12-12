@@ -8,62 +8,112 @@
 A replica with no persistent disk starts with an empty copy of each
 project's origin (ADR 0356's cache). In production, a project whose origin
 held about 4 GB of packs in Postgres made every chat start for about 30
-minutes after a deploy wait for that copy to fill: lending the origin to
-the project mirror gathered `main`, which installed every pack, one 8 MiB
-part at a time, under the cache's lock; keeping the pin in the origin
-(ADR 0376) asked the copy whether it held the pinned commit, which
-refilled it again, behind the same lock. Starts passed their five-minute
-deadline and kept queueing, since nothing stopped when a start was
-abandoned, and `git index-pack` on every core slowed lease renewals and
-requests.
+minutes after a deploy wait for that copy to fill.
+
+- Lending the origin to the project mirror gathered `main`, which read
+  every pack, one 8 MiB part at a time, under the copy's lock.
+- Every save then asked the copy whether a root reached what it stored
+  (ADR 0376), which filled it again behind the same lock: keeping a pin,
+  standing a chat on its base, and its first seed.
+- Starts passed their five-minute deadline and kept queueing, since nothing
+  stopped when a start was abandoned.
+- `git index-pack` on every core slowed lease renewals and requests.
 
 ## Decision
 
-- **Lending is never a wait.** `RemoteBackend.readyToLend` (optional)
-  says whether this machine can lend `main` now. An object-store origin
-  answers yes only when its copy holds `main` and no refill it started is
-  still running. Otherwise it starts one refill in the background, at most
-  one per project in the process, and answers no. `lendToMirror` then
-  returns at once, and the mirror fetches from the code host what it needs:
-  one commit with `history: "none"`.
-- **A mirror that borrows nothing keeps nothing in the origin.**
-  `keepInOrigin` returns when the repository it reads from has no
-  alternates. Such a pin holds everything it reaches, so nothing of it is
-  read through the origin, and ADR 0376's reason to keep it there does not
-  apply. Once the origin has been lent to the mirror, pins are kept as
-  before.
-- **A start that stops, stops.** The start's `AbortSignal` goes through
-  `SessionWorkspaces.fetch` and `defaultBase` to lending, `fetchIntoMirror`
-  and `keepInOrigin` (`withOrigin`'s new `options.signal`). Waits for the
-  mirror's and the cache's locks end on abort, and the waiter's work never
-  runs. A fetch's Git runs in a process group of its own, killed whole, so
-  its HTTP helper and connection go with it. A refill that others may be
-  waiting for runs on. A stopped `defaultBase` throws instead of falling
-  back to the project's own `main`.
-- **A refill costs less.** Pack parts are read four ahead, in order, so an
-  install holds at most five parts and four database connections. Git
-  indexes them with up to four threads (half the cores), below this
-  process's priority. `PostgresObjectStore.get` reads `bytea` as base64
-  text and returns Node's buffer with no further copy: about 30% faster
-  than hex for an 8 MiB part. node-postgres cannot read binary results (its
-  protocol parser decodes every value as UTF-8), so binary format was not
-  an option.
+**The start skips the refill, never the keep.**
+
+- **Lending.** `RemoteBackend.readyToLend` (optional) says whether the copy
+  is filled and up to the store. An object-store origin answers yes only
+  when its copy holds `main`, is at the store's last compaction, and no
+  refill it started still runs. Otherwise it starts one, at most one per
+  project in the process, and answers no. The refill brings the copy up to
+  the last compaction, reads every listed pack and gathers `main`.
+  `lendToMirror` then returns at once, and the mirror fetches what it needs
+  from the code host.
+- **Every pin is still kept in the origin** (ADR 0376). A save never fills
+  or waits for the copy. While `readyToLend` says no, it answers what it
+  may take for stored from the store and from what the copy holds already:
+  - a commit held there that a ref or a record of `main` names;
+  - or one a tip the copy holds reaches.
+
+  Anything else is stored again from the repository it comes from, which
+  ADR 0376 allows (a compaction drops the copies):
+  - for `history: "none"`, the pinned commit's snapshot;
+  - for `"whole"`, what it reaches beyond the origin's `main` when that
+    repository holds `main`, else all it reaches.
+
+  The save then renews the copy in the background, as a refill.
+- **A mirror ref names only what is readable without the origin's copy:**
+  what the mirror holds itself (it borrowed nothing when the commit
+  arrived), or what an origin ref keeps. This relies on Work never
+  repacking or pruning a mirror (`gc.auto=0` in every managed repository):
+  what a mirror fetched is its own for good. An earlier draft of this
+  decision skipped keeping the pins of a mirror that borrows nothing. It was
+  dropped: pins kept nowhere are dropped by the next fetch's cleanup, starts
+  in flight included, and a marker for them would let another replica's move
+  leave a pin naming what nothing keeps.
+- **The copy fills without a long lock.**
+  - A pack is read with no lock on the copy held: Git places it whole,
+    under a name of its own. Only recording where its history ends, and
+    marking it installed, take the lock. Each pack is read once per
+    process, however many wait for it.
+  - What single objects hold is gathered outside the lock, and only placing
+    the result takes it.
+  - A pack a save uploads is kept in the copy only when the histories it
+    was built on are there already. Otherwise it is read from the store when
+    needed.
+
+  So reading what is there, and placing what a save wrote, never waits for
+  a refill.
+- **A start that stops, stops.**
+  - The start's `AbortSignal` goes to lending, `fetchIntoMirror`,
+    `keepInOrigin`, `setSessionBase` and the first turn's seed
+    (`withOrigin`'s `options.signal`).
+  - A caller still waiting for the mirror's or the copy's lock stops at
+    once, and its work never runs. One whose work has begun hears how it
+    ended once it has stopped.
+  - A pack being read for others runs on.
+  - A fetch's Git leads a process group of its own, which is asked to stop
+    (`SIGTERM`, so Git removes its lock files) and killed 3 seconds later
+    if any of it is left. That includes the helper that holds the
+    connection to the code host.
+  - After a fetch that was stopped, still under the mirror's lock, a
+    leftover `shallow.lock` and ref locks are removed.
+  - A stopped `defaultBase` throws instead of falling back to the project's
+    own `main`.
+- **A refill costs less.**
+  - Pack parts are read four ahead, in order: an install holds at most five
+    parts and four database connections.
+  - Git indexes them with up to four threads (half the cores), below the
+    server's priority.
+  - `PostgresObjectStore.get` reads `bytea` as base64 text: node-postgres
+    cannot read binary results (its parser decodes every value as UTF-8). It
+    is about 30% faster than hex for an 8 MiB part. Postgres breaks base64
+    into lines, so the runtime decodes into a buffer sized for the text and
+    copies once into an exact one: about 30 MB held per part in flight,
+    against about 48 MB as hex.
 
 Considered and left out:
 
-- **Holding the mirror's lock only around the ref update** (fetching
-  outside it): the mirror's pin path is being changed elsewhere, and its
-  waits are now abortable.
-- **A lock per pack instead of per cache:** readers of what is installed
-  already take no lock, and a caller that needs a missing object cannot
-  know which pack holds it before that pack is indexed.
+- **Fetching outside the mirror's lock** (locking only the ref update):
+  the mirror's pin path is ADR 0376's, changed with its own fix.
 - **Recording the chat first and fetching its base at its first turn:** a
-  larger change, left for later.
+  larger change, for later.
 
 ## Consequences
 
-A chat start on a cold replica costs the code host one commit's files and
-never touches the copy, which fills in the background. The first starts
-after a deploy store nothing in the origin for their pins. Until a start
-lends, the mirror keeps its own copy of what it fetched, using more disk.
-Hosts' `RemoteBackend`s need not change: both additions are optional.
+A chat start on a cold replica never touches the copy, which fills in the
+background. Its cost:
+
+- With `history: "none"`: one commit from the code host, and that commit's
+  files stored again in the origin, since nothing shows the origin holds
+  them.
+- With `history: "whole"` (a repository Work created, a person's own
+  folder): the branch's whole history from the code host, and stored again
+  beyond the origin's `main` if the mirror holds it.
+
+Until the copy has filled, saves store more than they would. A project
+with no code host, whose only copy of `main` is its origin, still waits for
+`main` when a chat stands on it. Hosts' `RemoteBackend`s need not change:
+both additions are optional.
