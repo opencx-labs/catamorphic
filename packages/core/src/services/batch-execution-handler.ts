@@ -663,16 +663,37 @@ export class BatchExecutionHandler {
     );
     const context = await this.loadContext(args.job);
     if (!context || !this.assertRunnable(context)) return;
-    const invocation = await this.db
-      .selectFrom("batch_step_invocations")
-      .where("id", "=", invocationId)
-      .where("run_id", "=", context.runId)
-      .where("workflow_step_attempt_id", "=", context.workflowStepAttemptId)
-      .selectAll()
-      .executeTakeFirst();
-    if (!invocation || ["completed", "canceled"].includes(invocation.status)) {
-      return;
-    }
+    // Close the invocation to new members before reading them. An item joins
+    // only a pending invocation, holding its row lock until the admission
+    // commits (`findCompatibleInvocation`). Taking that lock waits for an
+    // admission in flight, and `running` turns away every later one, so the
+    // members read below are all of them. Without it, a member admitted as
+    // the window closed committed after the read: the invocation completed
+    // without it, and its item waited forever.
+    const invocation = await this.db.transaction().execute(async (trx) => {
+      const row = await trx
+        .selectFrom("batch_step_invocations")
+        .where("id", "=", invocationId)
+        .where("run_id", "=", context.runId)
+        .where("workflow_step_attempt_id", "=", context.workflowStepAttemptId)
+        .selectAll()
+        .forUpdate()
+        .executeTakeFirst();
+      if (!row || ["completed", "canceled"].includes(row.status)) return null;
+      const now = new Date();
+      await trx
+        .updateTable("batch_step_invocations")
+        .set({
+          status: "running",
+          attempt: args.job.attempt,
+          started_at: now,
+          updated_at: now,
+        })
+        .where("id", "=", invocationId)
+        .execute();
+      return row;
+    });
+    if (!invocation) return;
     const members = await this.db
       .selectFrom("batch_step_members")
       .innerJoin("batch_items", (join) =>
@@ -716,16 +737,6 @@ export class BatchExecutionHandler {
         throw new ExecutionJobDeferredError(reservation.retryAt);
       }
     }
-    await this.db
-      .updateTable("batch_step_invocations")
-      .set({
-        status: "running",
-        attempt: args.job.attempt,
-        started_at: new Date(),
-        updated_at: new Date(),
-      })
-      .where("id", "=", invocationId)
-      .execute();
     try {
       const target = physicalTarget({
         executionPlan: context.executionPlan,
