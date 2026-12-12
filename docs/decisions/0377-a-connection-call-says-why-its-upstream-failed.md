@@ -51,6 +51,19 @@ the pull request's commits. A typed action's App token always names its
 permissions: the grant's type has no App variant without them, since an App
 token naming none carries everything the installation holds.
 
+**Resolving a review thread also writes contents.** GitHub's GraphQL
+`resolveReviewThread` answers FORBIDDEN to an installation token with
+`pull_requests: write` alone, or with `contents: read` or `issues: write`
+added, even for the App that opened the thread; it accepts
+`{ pull_requests: write, contents: write }` (the App's own tokens showed
+this on alpha.47). `resolve_review_thread` reads threads and posts replies
+with `pull_requests: write`, and mints that wider token for the mutation
+alone. Contents write reaches the repository's files, so the token is
+minted per call, for the one repository, before anything is written, used
+only for the mutation, and never handed to an agent or a sandbox. The other
+GraphQL operations (the `ReviewThreads`, `ThreadComments` and
+`ReviewThread` queries) need `pull_requests` alone.
+
 **A permission an owner grants takes effect without a restart.** The
 provider caches an installation's details, whose permissions shape its
 read-only tokens. When GitHub refuses such a read (403), or will not mint

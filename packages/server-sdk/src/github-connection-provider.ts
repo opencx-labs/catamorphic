@@ -416,6 +416,8 @@ const TYPED_PERMISSIONS: Record<TypedAction, GithubPermissions | "by-call"> = {
   issue_comment: "by-call",
   review_threads: { pull_requests: "read" },
   check_runs: { checks: "read" },
+  // Reading threads and replying in them; the resolve mutation itself
+  // takes its own token, RESOLVE_THREAD_PERMISSIONS.
   resolve_review_thread: { pull_requests: "write" },
   update_pull_request: { pull_requests: "write" },
   list_reviews: { pull_requests: "read" },
@@ -424,6 +426,20 @@ const TYPED_PERMISSIONS: Record<TypedAction, GithubPermissions | "by-call"> = {
   reply_to_review_comment: { pull_requests: "write" },
   update_issue_comment: "by-call",
   delete_issue_comment: "by-call",
+};
+
+/**
+ * What GitHub's GraphQL `resolveReviewThread` takes from an installation
+ * token: `pull_requests: write` alone, or with `contents: read` or `issues:
+ * write`, answers FORBIDDEN, even for the App that opened the thread; with
+ * `contents: write` it resolves. Contents write reaches the repository's
+ * files, so this token is minted per call, for the one repository, used for
+ * the mutation alone (thread reads and replies keep pull_requests), and like
+ * every token never leaves the control plane for an agent or a sandbox.
+ */
+const RESOLVE_THREAD_PERMISSIONS: GithubPermissions = {
+  pull_requests: "write",
+  contents: "write",
 };
 
 const DESCRIPTIONS: Record<TypedAction, string> = {
@@ -1240,6 +1256,27 @@ export function defineGithubConnectionProvider(
               );
             threads.push({ item, thread });
           }
+          // The mutation's own token, minted before anything is written so
+          // an installation without contents write changes nothing.
+          const resolver =
+            args.credential.kind === "app" &&
+            threads.some(({ thread }) => !thread.isResolved)
+              ? new GithubApi(
+                  await tokenFor({
+                    credential: args.credential,
+                    repository: { owner, name },
+                    permissions: RESOLVE_THREAD_PERMISSIONS,
+                  }),
+                  {
+                    fetch: doFetch,
+                    baseUrl: apiBaseUrl,
+                    signal: AbortSignal.any([
+                      AbortSignal.timeout(timeoutMs),
+                      ...(args.signal ? [args.signal] : []),
+                    ]),
+                  },
+                )
+              : api;
           const resolved = [];
           for (const { item, thread } of threads) {
             // A retry finds its reply already last and does not repeat it.
@@ -1256,7 +1293,7 @@ export function defineGithubConnectionProvider(
                 replyTo: thread.firstComment.id,
               });
             if (!thread.isResolved)
-              await api.resolveReviewThread({ threadId: thread.id });
+              await resolver.resolveReviewThread({ threadId: thread.id });
             resolved.push({ id: thread.id, isResolved: true, replied });
           }
           return { threads: resolved };
