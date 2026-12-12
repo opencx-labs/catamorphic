@@ -54,6 +54,7 @@ import {
   SessionWorkspaceUnavailableError,
 } from "./session-workspace.js";
 import { EnvironmentCapacityError } from "./worker-capacity.js";
+import { WORKSPACE_SETUP_EVENT } from "./workspace-events.js";
 import {
   endSetupProcesses,
   narrowSandboxEgress,
@@ -187,6 +188,21 @@ export class SessionExecRefusedError extends Error {
   }
 }
 
+/**
+ * A run of a chat's setup event asked for a command `in: "setup"` after
+ * that setup ended (ADR 0381). Said before any permission is checked: a
+ * setup's run reaches the chat through its setup alone, which is over. It
+ * grants nothing.
+ */
+export class SetupEndedError extends SessionExecRefusedError {
+  constructor() {
+    super(
+      'The workspace setup that started this run has ended, so its commands no longer run `in: "setup"`. The workspace\'s next setup starts its runs again.',
+    );
+    this.name = "SetupEndedError";
+  }
+}
+
 type ActionRow = Selectable<DB["session_actions"]>;
 
 export class SessionExecService {
@@ -253,10 +269,20 @@ export class SessionExecService {
         // Only a run the dispatcher stamped with the event this chat is
         // setting up with now is one of its setup's runs (ADR 0355): never
         // a caller's label.
+        const run = await this.setupFactOfRun(input.runId);
         const fromSetup = isCurrentSetupRun({
           setupRun: parseSetupRun(session.setup_run),
-          run: await this.setupFactOfRun(input.runId),
+          run,
         });
+        // A setup's run whose setup is over is told so (ADR 0381), not
+        // that it holds no permission it never needed.
+        if (
+          !fromSetup &&
+          parsed.in === "setup" &&
+          run &&
+          (await this.isSetupEvent(run.event))
+        )
+          throw new SetupEndedError();
         // Whom a person's terminal is for (ADR 0209): a project chat for
         // project automations holding sessions:write, a member's chat for
         // that member's workflows. A run of the chat's setup reaches it.
@@ -1416,6 +1442,16 @@ export class SessionExecService {
     return row?.event_id && row.owner_kind === "project"
       ? { event: row.event_id }
       : null;
+  }
+
+  /** Whether `eventId` is a workspace's setup event (ADR 0355). */
+  private async isSetupEvent(eventId: string): Promise<boolean> {
+    const row = await this.deps.db
+      .selectFrom("project_events")
+      .select("kind")
+      .where("id", "=", eventId)
+      .executeTakeFirst();
+    return row?.kind === WORKSPACE_SETUP_EVENT;
   }
 
   private async tenantOf(projectId: string): Promise<string> {

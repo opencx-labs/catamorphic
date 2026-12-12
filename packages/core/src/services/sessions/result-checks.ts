@@ -120,7 +120,7 @@ const Refusals = z.array(
 type CheckRow = Selectable<DB["result_checks"]>;
 type Events = Pick<
   WaitedEventsService,
-  "bound" | "listeners" | "record" | "settle" | "cancel"
+  "bound" | "listeners" | "record" | "settle" | "end"
 >;
 
 /** What the submitting call brings: the result, and how it is recorded. */
@@ -349,7 +349,7 @@ export class ResultChecksService {
           .where("status", "=", "waiting")
           .execute()
           .catch(() => undefined);
-        await events.cancel({
+        await events.end({
           tenantId: input.tenantId,
           event,
           reason: "The check of a result could not be ended",
@@ -357,16 +357,16 @@ export class ResultChecksService {
         throw error;
       },
     );
-    // Whatever still runs is no longer waited for, and decides nothing.
-    if ("error" in waited || waited.status !== "settled")
-      await events.cancel({
-        tenantId: input.tenantId,
-        event,
-        reason:
-          outcome.status === "refused"
-            ? "The result it checks was refused"
-            : "The check of a result ended before this run did",
-      });
+    // Nobody waits any more: whatever still runs, or starts late, decides
+    // nothing and is stopped (ADR 0381).
+    await events.end({
+      tenantId: input.tenantId,
+      event,
+      reason:
+        outcome.status === "refused"
+          ? "The result it checks was refused"
+          : "The check of a result ended before this run did",
+    });
     return outcome;
   }
 
@@ -473,7 +473,7 @@ export class ResultChecksService {
           .where("status", "=", "waiting")
           .executeTakeFirst();
         if (ended.numUpdatedRows > 0n)
-          await this.deps.events.cancel({
+          await this.deps.events.end({
             tenantId: input.tenantId,
             event: { id: row.event_id, projectId: row.project_id },
             reason: "The check of a result was abandoned",

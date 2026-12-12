@@ -557,6 +557,12 @@ export class CatamorphicCore {
   readonly publishedRevisions: PublishedRevisionsService;
   /** Events whose emitter waits for the runs they start (ADR 0355). */
   readonly waitedEvents: WaitedEventsService;
+  /** Cancel a run of a waited event whose wait has ended (ADR 0381). */
+  private readonly cancelWaitedRun: (input: {
+    tenantId: string;
+    runId: string;
+    reason: string;
+  }) => Promise<void>;
   readonly schedules: SchedulesService;
   readonly deployment: DeploymentService;
   readonly deploymentArtifacts: DeploymentArtifactsService;
@@ -1610,16 +1616,19 @@ export class CatamorphicCore {
     this.memberships = new MembershipsService(this.db, this.roles);
     // An event whose emitter waits for the runs it starts (ADR 0355): a
     // workspace's setup, a revision's deploy.
+    // A run of a waited event nobody waits for any more (ADR 0381),
+    // cancelled by the event's emitter or, failing that, the dispatcher.
+    this.cancelWaitedRun = async ({ tenantId, runId, reason }) => {
+      await coordinator.cancel({
+        identity: { tenantId, externalUserId: PROJECT_PRINCIPAL_ID },
+        runId,
+        reason,
+      });
+    };
     this.waitedEvents = new WaitedEventsService({
       db: this.db,
       triggers: this.triggers,
-      cancelRun: async ({ tenantId, runId, reason }) => {
-        await coordinator.cancel({
-          identity: { tenantId, externalUserId: PROJECT_PRINCIPAL_ID },
-          runId,
-          reason,
-        });
-      },
+      cancelRun: this.cancelWaitedRun,
       wakeups: this.wakeups,
       makeRunAvailable: (input) => executionJobs.makeRunAvailable(input),
     });
@@ -1923,12 +1932,13 @@ export class CatamorphicCore {
       cleaned +
       filling +
       preparing +
-      (await new ProjectEventDispatcher(
-        this.db,
-        this.triggers,
-        this.workflowEnablements,
-        this.wakeups,
-      ).dispatch(input))
+      (await new ProjectEventDispatcher({
+        db: this.db,
+        triggers: this.triggers,
+        enablements: this.workflowEnablements,
+        wakeups: this.wakeups,
+        cancelRun: this.cancelWaitedRun,
+      }).dispatch(input))
     );
   }
 

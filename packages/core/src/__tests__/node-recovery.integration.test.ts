@@ -905,11 +905,21 @@ for (const kind of ["durable_pause_timeout", "host_call_wait"] as const) {
       // The lease taken before the park renews after it.
       expect(await onNode.heartbeat(held)).toBe(true);
 
+      // Due now by the database's clock, which claims read: the host's
+      // can run ahead of it, and a job due a moment later is not claimed.
+      const dueNow = async () => {
+        const { rows } = await sql<{
+          now: Date;
+        }>`select clock_timestamp() as now`.execute(database);
+        const [row] = rows;
+        if (!row) throw Error("The database has no clock");
+        return row.now;
+      };
       // Its slice ended with the work unfinished: another replica's node
       // follows on, though the run has no placement there or anywhere.
-      expect(await onNode.release({ ...held, availableAt: new Date() })).toBe(
-        true,
-      );
+      expect(
+        await onNode.release({ ...held, availableAt: await dueNow() }),
+      ).toBe(true);
       const other = new ExecutionJobsService(db, elsewhere);
       const [second] = await other.claim({ workerId: "second", kinds: [kind] });
       if (second?.id !== job.id || !second.leaseToken)
@@ -921,9 +931,9 @@ for (const kind of ["durable_pause_timeout", "host_call_wait"] as const) {
         leaseGeneration: second.leaseGeneration,
       };
       expect(await other.heartbeat(moved)).toBe(true);
-      expect(await other.release({ ...moved, availableAt: new Date() })).toBe(
-        true,
-      );
+      expect(
+        await other.release({ ...moved, availableAt: await dueNow() }),
+      ).toBe(true);
       // So does a host that registered no node at all.
       const unplaced = new ExecutionJobsService(db);
       const third = await unplaced.claimById({

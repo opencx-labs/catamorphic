@@ -630,10 +630,10 @@ describe("waited events (ADR 0355)", () => {
       unstarted: [],
     });
     canceled.length = 0;
-    await events.cancel({ tenantId, event, reason: "Setup timed out" });
+    await events.end({ tenantId, event, reason: "Setup timed out" });
     expect(canceled).toEqual([{ runId: slow, reason: "Setup timed out" }]);
     // Nothing is left to cancel.
-    await events.cancel({ tenantId, event, reason: "Setup timed out" });
+    await events.end({ tenantId, event, reason: "Setup timed out" });
     expect(canceled).toHaveLength(1);
   });
 
