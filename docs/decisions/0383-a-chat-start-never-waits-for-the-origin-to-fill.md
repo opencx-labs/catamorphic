@@ -32,10 +32,14 @@ minutes after a deploy wait for that copy to fill.
   `lendToMirror` then returns at once, and the mirror fetches what it needs
   from the code host.
 - **Every pin is still kept in the origin** (ADR 0376). A save never fills
-  or waits for the copy. While `readyToLend` says no, it answers what it
-  may take for stored from the store and from what the copy holds already:
-  - a commit held there that a ref or a record of `main` names;
-  - or one a tip the copy holds reaches.
+  or waits for the copy. While `readyToLend` says no, it decides what it
+  may take for stored from the store and from what the copy holds already,
+  in this order:
+  - a commit already marked as a snapshot is stored again with its mark,
+    which changes nothing;
+  - one `main` stood on, or that a ref names, is relied on: a compaction
+    keeps every ref's and record's commit whole, or stops;
+  - one a tip the copy holds reaches is relied on.
 
   Anything else is stored again from the repository it comes from, which
   ADR 0376 allows (a compaction drops the copies):
@@ -44,6 +48,19 @@ minutes after a deploy wait for that copy to fill.
     repository holds `main`, else all it reaches.
 
   The save then renews the copy in the background, as a refill.
+- **A mark never cuts a commit the origin holds whole.** A cold save cannot
+  tell a commit the origin has never seen (every new pull request head)
+  from one it holds whole in a pack this machine has not read. Telling
+  them apart would need that pack, which is the wait this decision
+  removes. So it may mark a commit that is held whole, and the mark is made
+  harmless:
+  - a copy that holds the commit's parents never applies the mark;
+  - a compaction finds every marked commit whose parents the origin holds
+    (in a pack, or one at a time), gathers that history into its pack, and
+    removes the mark once the pack is listed.
+
+  The same covers a mark left on a commit whose parents later arrived from
+  a repository that was not shallow.
 - **A mirror ref names only what is readable without the origin's copy:**
   what the mirror holds itself (it borrowed nothing when the commit
   arrived), or what an origin ref keeps. This relies on Work never
@@ -66,6 +83,12 @@ minutes after a deploy wait for that copy to fill.
 
   So reading what is there, and placing what a save wrote, never waits for
   a refill.
+- **A server fills few copies at once.** At most two packs, and four parts,
+  are read at once in the process, across every project. After a deploy,
+  or another replica's compaction, many copies want filling; the database's
+  connections and the cores stay free for requests and lease renewals. An
+  object found in no single object is looked for in the newest packs
+  first, and every pack is read only if it is not there.
 - **A start that stops, stops.**
   - The start's `AbortSignal` goes to lending, `fetchIntoMirror`,
     `keepInOrigin`, `setSessionBase` and the first turn's seed
@@ -78,8 +101,12 @@ minutes after a deploy wait for that copy to fill.
     (`SIGTERM`, so Git removes its lock files) and killed 3 seconds later
     if any of it is left. That includes the helper that holds the
     connection to the code host.
-  - After a fetch that was stopped, still under the mirror's lock, a
-    leftover `shallow.lock` and ref locks are removed.
+  - After a fetch whose Git had to be killed, still in its turn and under
+    the mirror's lock, the lock files that appeared while it ran are
+    removed, and no others. Lending writes into the mirror (its borrowing,
+    a ref) under the same lock.
+  - A save's own upload stops when its caller does: packing, between
+    parts, and between single objects.
   - A stopped `defaultBase` throws instead of falling back to the project's
     own `main`.
 - **A refill costs less.**
