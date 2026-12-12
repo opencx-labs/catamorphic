@@ -81,6 +81,7 @@ export function applyTheme(theme: ResolvedTheme): void {
   for (const [token, value] of Object.entries(theme.fonts)) {
     root.style.setProperty(`--font-${token}`, value);
   }
+  root.style.setProperty("--theme-grain", String(theme.grain ?? 0));
   root.style.colorScheme = theme.appearance;
   root.dataset.theme = theme.appearance;
 }
@@ -136,6 +137,7 @@ export function themeStyle(theme: ResolvedTheme | null): CSSProperties {
             value,
           ]),
         ),
+        ...({ "--theme-grain": String(theme.grain ?? 0) } as CSSProperties),
         colorScheme: theme.appearance,
       }
     : {};

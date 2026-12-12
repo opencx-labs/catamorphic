@@ -38,6 +38,7 @@ import {
   validateSettingsFile,
 } from "./settings-store.js";
 import {
+  MANAGED_THEME_KEYS,
   normalizeTheme,
   normalizeThemeLayer,
   type ResolvedTheme,
@@ -552,7 +553,9 @@ export class ProfileConfigManager {
     if (input.theme !== null && input.theme !== undefined) {
       if (typeof input.theme !== "object" || Array.isArray(input.theme))
         throw new Error("Theme must be a JSON object");
-      validateThemeConfig(Object.fromEntries(Object.entries(input.theme)));
+      validateThemeConfig(Object.fromEntries(Object.entries(input.theme)), {
+        customFromParents: scope !== "profile",
+      });
     }
     if (scope === "profile")
       this.forProfile(input.profileId).theme.save(normalizeTheme(input.theme));
@@ -566,10 +569,7 @@ export class ProfileConfigManager {
           raw.theme && typeof raw.theme === "object"
             ? Object.fromEntries(
                 Object.entries(raw.theme).filter(
-                  ([key]) =>
-                    !["selection", "preset", "overrides", "fonts"].includes(
-                      key,
-                    ),
+                  ([key]) => !MANAGED_THEME_KEYS.includes(key),
                 ),
               )
             : {};

@@ -499,7 +499,7 @@ export type { SessionMessageAuthor } from "@catamorphic/agent-protocol";
 export interface SetupHooks {
   events: Pick<
     WaitedEventsService,
-    "bound" | "listeners" | "record" | "settle" | "cancel"
+    "bound" | "listeners" | "record" | "settle" | "end"
   > &
     Partial<Pick<WaitedEventsService, "hurry">>;
   /**
@@ -10697,15 +10697,62 @@ export class AgentSessionsService {
       ownerAuthored: input.ownerAuthored,
       deadline: new Date(clock.deadline).toISOString(),
     });
-    await this.db
-      .updateTable("agent_sessions")
-      .set({
-        setup_run: setupRunJson(
-          record({ network: input.network, kept: input.replace !== undefined }),
-        ),
-      })
-      .where("id", "=", session.id)
-      .execute();
+    // The chat sets up with this event now. A setup it replaces (one whose
+    // turn's process stopped before it ended it) ends here: its runs never
+    // outlive it (ADR 0381).
+    const replaced = await this.db.transaction().execute(async (trx) => {
+      const before = await trx
+        .selectFrom("agent_sessions")
+        .select("setup_run")
+        .where("id", "=", session.id)
+        .forUpdate()
+        .executeTakeFirst();
+      await trx
+        .updateTable("agent_sessions")
+        .set({
+          setup_run: setupRunJson(
+            record({
+              network: input.network,
+              kept: input.replace !== undefined,
+            }),
+          ),
+        })
+        .where("id", "=", session.id)
+        .execute();
+      return parseSetupRun(before?.setup_run ?? null)?.event;
+    });
+    // Its runs stop, and what they started in the workspace stops too: a
+    // command still going, and a widening it may hold, is ended before
+    // anything of this setup starts.
+    if (replaced && replaced !== event.id) {
+      try {
+        try {
+          await hooks.events.end({
+            tenantId: input.identity.tenantId,
+            event: { id: replaced, projectId: input.projectId },
+            reason: "A newer setup of this workspace replaced it",
+          });
+        } finally {
+          await hooks.end({
+            tenantId: input.identity.tenantId,
+            projectId: input.projectId,
+            sessionId: session.id,
+            event: replaced,
+            network: true,
+          });
+        }
+      } catch (error) {
+        // This setup never began: the chat names no setup rather than one
+        // whose event was never recorded.
+        await this.db
+          .updateTable("agent_sessions")
+          .set({ setup_run: null })
+          .where("id", "=", session.id)
+          .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
+          .execute();
+        throw error;
+      }
+    }
     // The wait for the event's runs is two phases of the attempt (ADRs
     // 0354, 0358): `setup.dispatch` until every run has started, then
     // `setup.workflow` while they run. A sandbox made meanwhile is timed as
@@ -10716,12 +10763,8 @@ export class AgentSessionsService {
       started: false,
     };
     const made: { sandboxId?: string; underWay?: boolean } = {};
-    const cancel = (reason: string) =>
-      hooks.events.cancel({
-        tenantId: input.identity.tenantId,
-        event,
-        reason,
-      });
+    // Why the setup ended, said to whatever of its runs still goes on.
+    const ending = { reason: "The setup ended" };
     try {
       await hooks.events.record({ event });
       const outcome = await hooks.events.settle({
@@ -10772,11 +10815,11 @@ export class AgentSessionsService {
         },
       });
       if (outcome.status === "aborted") {
-        await cancel("The turn it set up for stopped");
+        ending.reason = "The turn it set up for stopped";
         return { status: "aborted" };
       }
       if (outcome.status === "timed-out") {
-        await cancel("Setup timed out");
+        ending.reason = "Setup timed out";
         return {
           status: "failed",
           timedOut: true,
@@ -10784,14 +10827,18 @@ export class AgentSessionsService {
         };
       }
       const failed = setupHookFailures(outcome);
-      if (failed.length > 0)
+      if (failed.length > 0) {
+        ending.reason = "Setup failed";
         return { status: "failed", timedOut: false, error: failed.join("\n") };
+      }
       return {
         status: "succeeded",
         ...(made.sandboxId ? { sandboxId: made.sandboxId } : {}),
       };
     } catch (error) {
-      await cancel("Setup failed");
+      ending.reason = input.signal.aborted
+        ? "The turn it set up for stopped"
+        : "Setup failed";
       // A sandbox that may still be wide fails the preparation (ADR 0257),
       // and so does one that could not be made again: the old one is gone.
       if (
@@ -10808,22 +10855,35 @@ export class AgentSessionsService {
       };
     } finally {
       await waiting.end();
-      // The event is no longer the chat's setup; then nothing its runs
-      // started goes on, and a sandbox they widened is narrow again, before
-      // the chat's credentials arrive. A failure here fails the preparation.
-      await this.db
-        .updateTable("agent_sessions")
-        .set({ setup_run: null })
-        .where("id", "=", session.id)
-        .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
-        .execute();
-      await hooks.end({
-        tenantId: input.identity.tenantId,
-        projectId: input.projectId,
-        sessionId: session.id,
-        event: event.id,
-        network: input.network || made.sandboxId !== undefined,
-      });
+      // However it ended, nobody waits for the event's runs any more: what
+      // still runs is cancelled, and a delivery that comes late starts
+      // none (ADR 0381). Then the event is no longer the chat's setup;
+      // nothing its runs started goes on, and a sandbox they widened is
+      // narrow again, before the chat's credentials arrive. A failure here
+      // fails the preparation.
+      // The chat lets go of the event and its commands stop even when the
+      // ending above fails: a run never counts as the chat's setup after it.
+      try {
+        await hooks.events.end({
+          tenantId: input.identity.tenantId,
+          event,
+          reason: ending.reason,
+        });
+      } finally {
+        await this.db
+          .updateTable("agent_sessions")
+          .set({ setup_run: null })
+          .where("id", "=", session.id)
+          .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
+          .execute();
+        await hooks.end({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+          sessionId: session.id,
+          event: event.id,
+          network: input.network || made.sandboxId !== undefined,
+        });
+      }
     }
   }
 

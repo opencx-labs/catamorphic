@@ -112,9 +112,8 @@ export class ConnectionBroker {
     alias: string;
     agentSessionId?: string;
   }) {
-    const { binding, provider } = await this.resolveInvocation({
-      ...args,
-    });
+    const { allocation, binding, provider } =
+      await this.resolveInvocation(args);
     await this.connections.refreshIfNeeded({
       identity: args.identity,
       connectionId: binding.connectionId,
@@ -127,6 +126,12 @@ export class ConnectionBroker {
         inputSchema: { type: "object", additionalProperties: true } as Json,
       }));
     }
+    await this.reviewDiscovery({
+      ...args,
+      projectId: allocation.projectId,
+      binding,
+      action: "tools/list",
+    });
     return this.connections.withCredential({
       identity: args.identity,
       connectionId: binding.connectionId,
@@ -211,8 +216,10 @@ export class ConnectionBroker {
           "contained" &&
         !(await this.readsOnly({
           identity: args.identity,
-          connectionId: binding.connectionId,
-          capabilities: binding.capabilities,
+          projectId: allocation.projectId,
+          allocationId: allocation.id,
+          agentSessionId: args.agentSessionId,
+          binding,
           provider,
           action: args.action,
         }))
@@ -238,7 +245,12 @@ export class ConnectionBroker {
     };
     await requireSandboxing();
     const review = await this.review({
-      ...args,
+      identity: args.identity,
+      allocationId: args.allocationId,
+      action: args.action,
+      input: args.input,
+      ...(args.agentSessionId ? { agentSessionId: args.agentSessionId } : {}),
+      ...(args.caller ? { caller: args.caller } : {}),
       projectId: allocation.projectId,
       connection: {
         id: binding.connectionId,
@@ -517,6 +529,14 @@ export class ConnectionBroker {
               action: `push through '${args.alias}'`,
             }),
           );
+        }
+        if (!args.review) {
+          await this.reviewDiscovery({
+            ...args,
+            projectId: allocation.projectId,
+            binding,
+            action: capability,
+          });
         }
         const review = args.review
           ? await this.review({
@@ -928,6 +948,14 @@ export class ConnectionBroker {
       });
   }
 
+  /** Whether this provider's tool and Git ref lookups have a guard (ADR 0380). */
+  reviewsDiscovery({ kind }: { kind: string }): boolean {
+    return this.gateway.guards.some(
+      (guard) =>
+        guard.reviewDiscovery && (!guard.kinds || guard.kinds.includes(kind)),
+    );
+  }
+
   /** Whether any guard reviews connections of `kind` (ADR 0183). */
   reviews(kind: string): boolean {
     return this.gateway.guards.some(
@@ -1036,6 +1064,7 @@ export class ConnectionBroker {
     input: Json;
     caller?: "agent" | "workflow";
     agentSessionId?: string;
+    discovery?: true;
     /** The member acting, when the caller already knows it. */
     actor?: string;
   }): Promise<
@@ -1064,6 +1093,7 @@ export class ConnectionBroker {
         ...(args.agentSessionId ? { agentSessionId: args.agentSessionId } : {}),
         allocationId: args.allocationId,
         connection: args.connection,
+        ...(args.discovery ? { discovery: true } : {}),
         action: args.action,
         input: args.input,
       },
@@ -1087,7 +1117,12 @@ export class ConnectionBroker {
         metadata: metadata(outcome.records),
       };
     }
-    if (caller !== "agent" || !args.agentSessionId || !this.gateway.approve) {
+    if (
+      args.discovery ||
+      caller !== "agent" ||
+      !args.agentSessionId ||
+      !this.gateway.approve
+    ) {
       return {
         verdict: "deny",
         reason: `requires human approval (${outcome.reason})`,
@@ -1111,22 +1146,87 @@ export class ConnectionBroker {
         };
   }
 
+  /** A discovery decision precedes credential use, including internal lookups (ADR 0380). */
+  private async reviewDiscovery(args: {
+    identity: Identity;
+    projectId: string;
+    allocationId: string;
+    agentSessionId?: string;
+    binding: ResolvedConnectionBinding;
+    action: "tools/list" | "git:read" | "git:write";
+  }) {
+    const {
+      identity,
+      projectId,
+      allocationId,
+      agentSessionId,
+      binding,
+      action,
+    } = args;
+    if (!this.reviewsDiscovery({ kind: binding.providerKind })) return;
+    const review = await this.review({
+      identity,
+      projectId,
+      allocationId,
+      action,
+      discovery: true,
+      input: {},
+      ...(agentSessionId ? { caller: "agent", agentSessionId } : {}),
+      connection: {
+        id: binding.connectionId,
+        kind: binding.providerKind,
+        alias: binding.alias,
+      },
+    });
+    await this.connections.audit({
+      identity,
+      projectId,
+      allocationId,
+      connectionId: binding.connectionId,
+      action,
+      eventType: "connection.discovery",
+      outcome: review.verdict === "allow" ? "allowed" : "denied",
+      metadata: {
+        ...jsonObject(review.metadata),
+        ...(agentSessionId ? { sessionId: agentSessionId } : {}),
+      },
+    });
+    if (review.verdict === "deny")
+      throw new ConnectionActionDeniedError(review.reason);
+    // Git already revalidates the binding immediately before issuing credentials.
+    if (action === "tools/list") {
+      const current = await this.resolveInvocation({
+        identity,
+        allocationId,
+        alias: binding.alias,
+        ...(agentSessionId ? { agentSessionId } : {}),
+      });
+      if (JSON.stringify(current.binding) !== JSON.stringify(binding))
+        throw new ConnectionActionDeniedError(
+          "Connection authorization changed; retry the action",
+        );
+    }
+  }
+
   /** Whether a provider action only reads (ADR 0176). */
   private async readsOnly(args: {
     identity: Identity;
-    connectionId: string;
-    capabilities: readonly string[];
+    projectId: string;
+    allocationId: string;
+    agentSessionId: string;
+    binding: ResolvedConnectionBinding;
     provider: ConnectionProvider;
     action: string;
   }): Promise<boolean> {
     if (args.provider.readOnly) return args.provider.readOnly(args.action);
     const listActions = args.provider.listActions;
     if (!listActions) return false;
+    await this.reviewDiscovery({ ...args, action: "tools/list" });
     const actions = await this.connections.withCredential({
       identity: args.identity,
-      connectionId: args.connectionId,
+      connectionId: args.binding.connectionId,
       use: (material) =>
-        listActions({ material, capabilities: args.capabilities }),
+        listActions({ material, capabilities: args.binding.capabilities }),
     });
     const annotations = actions.find(
       (candidate) => candidate.name === args.action,

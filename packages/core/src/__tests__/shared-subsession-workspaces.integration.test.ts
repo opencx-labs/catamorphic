@@ -152,7 +152,7 @@ function setupHooks(input: {
       listeners: async () => [listener],
       record: input.record,
       settle: async () => ({ status: "settled", runs: [], unstarted: [] }),
-      cancel: async () => {},
+      end: async () => {},
     },
     end: async () => {},
   };
