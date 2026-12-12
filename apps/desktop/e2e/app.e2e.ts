@@ -1202,7 +1202,7 @@ describe("chat flows", () => {
     ).toBe("tab");
     await run(`pressKey('w', { metaKey: true }); return true;`);
     await runWait(
-      `return !!visibleDock() && !document.querySelector('[data-workspace-slot="left"]');`,
+      `return !!visibleDock() && !document.querySelector('[data-workspace-slot="pane"]');`,
     );
 
     // A floating resource also owns focus over the chat tab.

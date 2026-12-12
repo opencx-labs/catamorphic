@@ -2136,7 +2136,11 @@ export function App({
   };
 
   // Chrome's New Tab analog: a fresh tab whose content is the palette.
-  const openPaletteTab = (side?: PaneSide) => {
+  // Takes no argument: it is handed straight to buttons, whose click
+  // event must not read as a side to split.
+  const openPaletteTab = () => openNewTab();
+  /** A New Tab; with a side, beside the focused pane, splitting it. */
+  const openNewTab = (side?: PaneSide) => {
     updateWorkspace((ws) =>
       transitionWorkspace(ws, {
         type: "new-palette",
@@ -4703,7 +4707,7 @@ export function App({
     const active = workspaceRef.current.activeTabKey;
     if (!active) return;
     if (active.startsWith("terminal:")) openTerminalTab({ side });
-    else openPaletteTab(side);
+    else openNewTab(side);
   };
   /** Ghostty's goto_split: focus the pane beside the focused one. */
   const focusPane = (side: PaneSide) => {
@@ -5262,7 +5266,7 @@ export function App({
     "browser-reload-hard": () => runBrowserCommand("reloadIgnoringCache"),
     "browser-back": () => runBrowserCommand("back"),
     "browser-forward": () => runBrowserCommand("forward"),
-    "new-tab": () => openPaletteTab(),
+    "new-tab": openPaletteTab,
     "command-palette": () => {
       setModeRequest(null);
       setPaletteOpen((value) => !value);
