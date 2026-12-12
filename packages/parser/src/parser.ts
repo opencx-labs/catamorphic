@@ -33,6 +33,12 @@ import {
   jsonSchemaFromType,
   WORKFLOW_STUB_DTS,
 } from "./schema-extract.js";
+import {
+  evaluateStaticValue,
+  findStaticProperty,
+  isStaticRecord,
+  resolveStaticObject,
+} from "./static-policy.js";
 import { transitionCallName } from "./transition-calls.js";
 import { whereErrors } from "./trigger-where.js";
 import type {
@@ -41,6 +47,7 @@ import type {
   BatchExecutionDescriptor,
   BoundaryExecutionDescriptor,
   BoundaryRateLimitDescriptor,
+  BoundaryRetryDescriptor,
   DeclaredSecret,
   DiscoveredWorkflow,
   JsonConstant,
@@ -157,6 +164,8 @@ interface ParseContext {
   sourceFile: SourceFile;
   stepFunctions: Map<string, StepDefinition>;
   variables: Map<string, VariableInfo>;
+  /** The workflow being parsed, named in policy errors. */
+  workflowName: string;
   workflowFile?: string;
   returnLabel?: string;
   statementMode?: "boundary" | "batch-process";
@@ -830,19 +839,30 @@ function workflowTargetName(workflow: FoundDefinedWorkflow): string {
   return workflow.name;
 }
 
-function definedWorkflowCancellation(
-  definition: DurableWorkflowDefinition,
-): boolean {
-  const controlsProperty = definition.config.getProperty("controls");
-  const controlsObject =
-    controlsProperty && Node.isPropertyAssignment(controlsProperty)
-      ? controlsProperty.getInitializer()
-      : undefined;
-  return (
-    controlsObject !== undefined &&
-    Node.isObjectLiteralExpression(controlsObject) &&
-    readObjectPropertyText(controlsObject, "cancel") === "true"
-  );
+/** Whether a workflow's `controls.cancel` is set, read statically. */
+function workflowCancellation(args: {
+  definition: DurableWorkflowDefinition;
+  workflowName: string;
+}): boolean {
+  const step = `Workflow '${args.workflowName}'`;
+  const controls = policyRecord({
+    value: readStaticPolicy({
+      config: args.definition.config,
+      name: "controls",
+      step,
+    }),
+    step,
+    path: "controls",
+  });
+  const cancel = controls?.cancel;
+  if (cancel !== undefined && typeof cancel !== "boolean") {
+    throw policyShapeError({
+      step,
+      path: "controls.cancel",
+      expected: "true or false",
+    });
+  }
+  return cancel === true;
 }
 
 function parseWorkflowCallTarget(opts: {
@@ -856,15 +876,22 @@ function parseWorkflowCallTarget(opts: {
     exportName,
   };
   const definition = parseDurableDefinition(opts.workflow);
+  // The called workflow's steps are its own: policy errors name it.
+  const callerName = opts.ctx.workflowName;
+  opts.ctx.workflowName = opts.workflow.name;
   const parsed = parseWorkflowSteps({
     ctx: opts.ctx,
     definitions: definition.steps,
     parentId: opts.parentId,
     previousIds: [],
   });
+  opts.ctx.workflowName = callerName;
   const capabilities = {
     batchProcessing: definition.steps.some((step) => step.type === "batch"),
-    cancellation: definedWorkflowCancellation(definition),
+    cancellation: workflowCancellation({
+      definition,
+      workflowName: opts.workflow.name,
+    }),
   };
   return {
     exportTarget,
@@ -1323,32 +1350,56 @@ function collectStepFunctions(
   return map;
 }
 
+/**
+ * A physical batch step's `batch` policy as source texts, for the graph and
+ * the descriptor's presence checks. The runtime reads the real values, so a
+ * computed value still works there; consts and `as const` resolve to their
+ * literals here (ADR 0382) so a policy held in a constant is seen as set.
+ */
+function batchStepPolicyTexts(
+  definition: ObjectLiteralExpression,
+): Partial<
+  Record<"maxItems" | "maxWaitMs" | "maxBytes" | "rateLimits", string>
+> {
+  const property = findStaticProperty({ object: definition, name: "batch" });
+  const policy =
+    property.ok && property.value
+      ? resolveStaticObject({ node: property.value, path: "batch" })
+      : undefined;
+  if (!policy?.ok) return {};
+  const texts: Partial<
+    Record<"maxItems" | "maxWaitMs" | "maxBytes" | "rateLimits", string>
+  > = {};
+  for (const name of [
+    "maxItems",
+    "maxWaitMs",
+    "maxBytes",
+    "rateLimits",
+  ] as const) {
+    const found = findStaticProperty({ object: policy.value, name });
+    if (!found.ok || !found.value) continue;
+    const value = evaluateStaticValue({ node: found.value, path: name });
+    texts[name] = value.ok
+      ? JSON.stringify(value.value)
+      : found.value.getText();
+  }
+  return texts;
+}
+
 function readBatchStepPolicy(
   definition: ObjectLiteralExpression,
 ): Partial<PhysicalBatchStepPolicyDescriptor> {
-  const batchProperty = definition.getProperty("batch");
-  const batch =
-    batchProperty && Node.isPropertyAssignment(batchProperty)
-      ? batchProperty.getInitializer()
-      : undefined;
-  const policy =
-    batch && Node.isObjectLiteralExpression(batch) ? batch : undefined;
+  const texts = batchStepPolicyTexts(definition);
   const partitionByProperty = definition.getProperty("partitionBy");
   const partitionBy =
     partitionByProperty && Node.isPropertyAssignment(partitionByProperty)
       ? partitionByProperty.getInitializer()?.getText()
       : undefined;
-  const read = (name: string): string | undefined =>
-    readObjectPropertyText(policy, name);
   return {
-    ...(read("maxItems") ? { maxItemsExpression: read("maxItems") ?? "" } : {}),
-    ...(read("maxWaitMs")
-      ? { maxWaitMsExpression: read("maxWaitMs") ?? "" }
-      : {}),
-    ...(read("maxBytes") ? { maxBytesExpression: read("maxBytes") ?? "" } : {}),
-    ...(read("rateLimits")
-      ? { rateLimitsExpression: read("rateLimits") ?? "" }
-      : {}),
+    ...(texts.maxItems ? { maxItemsExpression: texts.maxItems } : {}),
+    ...(texts.maxWaitMs ? { maxWaitMsExpression: texts.maxWaitMs } : {}),
+    ...(texts.maxBytes ? { maxBytesExpression: texts.maxBytes } : {}),
+    ...(texts.rateLimits ? { rateLimitsExpression: texts.rateLimits } : {}),
     ...(partitionBy ? { partitionByExpression: partitionBy } : {}),
   };
 }
@@ -1357,30 +1408,14 @@ function readBatchStepMetadata(args: {
   definition: ObjectLiteralExpression;
   exported: boolean;
 }): Record<string, string> {
-  const batchProperty = args.definition.getProperty("batch");
-  const batch =
-    batchProperty && Node.isPropertyAssignment(batchProperty)
-      ? batchProperty.getInitializer()
-      : undefined;
-  const policy =
-    batch && Node.isObjectLiteralExpression(batch) ? batch : undefined;
-  const read = (name: string): string | undefined => {
-    const property = policy?.getProperty(name);
-    return property && Node.isPropertyAssignment(property)
-      ? property.getInitializer()?.getText()
-      : undefined;
-  };
+  const texts = batchStepPolicyTexts(args.definition);
   return {
     batchStep: "true",
     batchStepExported: String(args.exported),
-    ...(read("maxItems") ? { "batch:maxItems": read("maxItems") ?? "" } : {}),
-    ...(read("maxWaitMs")
-      ? { "batch:maxWaitMs": read("maxWaitMs") ?? "" }
-      : {}),
-    ...(read("maxBytes") ? { "batch:maxBytes": read("maxBytes") ?? "" } : {}),
-    ...(read("rateLimits")
-      ? { "batch:rateLimits": read("rateLimits") ?? "" }
-      : {}),
+    ...(texts.maxItems ? { "batch:maxItems": texts.maxItems } : {}),
+    ...(texts.maxWaitMs ? { "batch:maxWaitMs": texts.maxWaitMs } : {}),
+    ...(texts.maxBytes ? { "batch:maxBytes": texts.maxBytes } : {}),
+    ...(texts.rateLimits ? { "batch:rateLimits": texts.rateLimits } : {}),
   };
 }
 
@@ -2156,177 +2191,281 @@ function extractDurableInputParameters(
   });
 }
 
-function durableRetryMetadata(
-  config: ObjectLiteralExpression,
-): Record<string, string> {
-  const retryProperty = config.getProperty("retry");
-  const retry =
-    retryProperty && Node.isPropertyAssignment(retryProperty)
-      ? retryProperty.getInitializer()
-      : undefined;
-  if (!retry || !Node.isObjectLiteralExpression(retry)) return {};
-  const backoffProperty = retry.getProperty("backoff");
-  const backoff =
-    backoffProperty && Node.isPropertyAssignment(backoffProperty)
-      ? backoffProperty.getInitializer()
-      : undefined;
-  const backoffObject =
-    backoff && Node.isObjectLiteralExpression(backoff) ? backoff : undefined;
-  const read = (
-    object: ObjectLiteralExpression | undefined,
-    propertyName: string,
-  ) => readObjectPropertyText(object, propertyName);
-  return {
-    ...(read(retry, "maxAttempts")
-      ? { "retry:maxAttempts": read(retry, "maxAttempts") ?? "" }
-      : {}),
-    ...(read(backoffObject, "initial")
-      ? { "retry:backoff.initial": read(backoffObject, "initial") ?? "" }
-      : {}),
-    ...(read(backoffObject, "maximum")
-      ? { "retry:backoff.maximum": read(backoffObject, "maximum") ?? "" }
-      : {}),
-    ...(read(backoffObject, "multiplier")
-      ? { "retry:backoff.multiplier": read(backoffObject, "multiplier") ?? "" }
-      : {}),
-  };
+/**
+ * Reads one policy property of a workflow, boundary or batch config
+ * statically (ADR 0382): inline literals, or consts bound to literals in the
+ * project. Absent is `undefined`. Present but unreadable throws, naming the
+ * step and property, so a policy is never silently dropped to its default.
+ */
+function readStaticPolicy(args: {
+  config: ObjectLiteralExpression;
+  name: string;
+  /** Names the step in errors, e.g. `Workflow 'sync' boundary 1`. */
+  step: string;
+}): JsonConstant | undefined {
+  const property = findStaticProperty({ object: args.config, name: args.name });
+  if (!property.ok) throw staticPolicyError({ step: args.step, ...property });
+  if (!property.value) return undefined;
+  const value = evaluateStaticValue({ node: property.value, path: args.name });
+  if (!value.ok) throw staticPolicyError({ step: args.step, ...value });
+  return value.value;
 }
 
-function durableRetryDescriptor(
-  config: ObjectLiteralExpression,
-): BoundaryExecutionDescriptor["retry"] {
-  const retryProperty = config.getProperty("retry");
-  const retry =
-    retryProperty && Node.isPropertyAssignment(retryProperty)
-      ? retryProperty.getInitializer()
-      : undefined;
-  if (!retry || !Node.isObjectLiteralExpression(retry)) return {};
-  const backoffProperty = retry.getProperty("backoff");
-  const backoff =
-    backoffProperty && Node.isPropertyAssignment(backoffProperty)
-      ? backoffProperty.getInitializer()
-      : undefined;
-  const backoffObject =
-    backoff && Node.isObjectLiteralExpression(backoff) ? backoff : undefined;
-  const initialExpression = readObjectPropertyText(backoffObject, "initial");
-  const maximumExpression = readObjectPropertyText(backoffObject, "maximum");
-  const multiplierExpression = readObjectPropertyText(
-    backoffObject,
-    "multiplier",
+function staticPolicyError(args: {
+  step: string;
+  path: string;
+  reason: string;
+}): Error {
+  return new Error(
+    `${args.step} '${args.path}' must be a literal or a const bound to one, so it is known before the workflow runs: ${args.reason}`,
   );
-  return {
-    ...(readObjectPropertyText(retry, "maxAttempts")
-      ? {
-          maxAttemptsExpression:
-            readObjectPropertyText(retry, "maxAttempts") ?? "",
-        }
-      : {}),
-    ...(initialExpression || maximumExpression || multiplierExpression
-      ? {
-          backoff: {
-            ...(initialExpression ? { initialExpression } : {}),
-            ...(maximumExpression ? { maximumExpression } : {}),
-            ...(multiplierExpression ? { multiplierExpression } : {}),
-          },
-        }
-      : {}),
-  };
 }
 
-function durableRateLimitDescriptors(
-  config: ObjectLiteralExpression,
-): BoundaryRateLimitDescriptor[] {
-  const property = config.getProperty("rateLimits");
-  if (!property) return [];
-  const initializer =
-    Node.isPropertyAssignment(property) && property.getInitializer();
-  if (!initializer || !Node.isArrayLiteralExpression(initializer)) {
-    throw new Error("Boundary 'rateLimits' must be an array literal");
+function policyShapeError(args: {
+  step: string;
+  path: string;
+  expected: string;
+}): Error {
+  return new Error(`${args.step} '${args.path}' must be ${args.expected}`);
+}
+
+/** The policy record at `path`, or `undefined` when absent. */
+function policyRecord(args: {
+  value: JsonConstant | undefined;
+  step: string;
+  path: string;
+}): { [key: string]: JsonConstant } | undefined {
+  if (args.value === undefined) return undefined;
+  if (isStaticRecord(args.value)) return args.value;
+  throw policyShapeError({ ...args, expected: "an object" });
+}
+
+function policyString(args: {
+  value: JsonConstant | undefined;
+  step: string;
+  path: string;
+}): string | undefined {
+  if (args.value === undefined) return undefined;
+  if (typeof args.value === "string" && args.value.length > 0)
+    return args.value;
+  throw policyShapeError({ ...args, expected: "a non-empty string" });
+}
+
+function policyNumber(args: {
+  value: JsonConstant | undefined;
+  step: string;
+  path: string;
+  integer?: boolean;
+}): number | undefined {
+  if (args.value === undefined) return undefined;
+  if (
+    typeof args.value === "number" &&
+    Number.isFinite(args.value) &&
+    args.value > 0 &&
+    (!args.integer || Number.isInteger(args.value))
+  ) {
+    return args.value;
   }
-  return initializer.getElements().map((element) => {
-    if (!Node.isObjectLiteralExpression(element)) {
-      throw new Error("Each boundary rate limit must be an object literal");
-    }
-    const globalKeyExpression = readObjectPropertyText(element, "globalKey");
-    const capacityExpression = readObjectPropertyText(element, "capacity");
-    const refillRatePerSecondExpression = readObjectPropertyText(
-      element,
-      "refillRatePerSecond",
-    );
-    if (
-      !globalKeyExpression ||
-      !capacityExpression ||
-      !refillRatePerSecondExpression
-    ) {
-      throw new Error(
-        "A boundary rate limit requires globalKey, capacity, and refillRatePerSecond",
-      );
-    }
-    const partitionKeyExpression = readObjectPropertyText(
-      element,
-      "partitionKey",
-    );
-    const costExpression = readObjectPropertyText(element, "cost");
-    return {
-      globalKeyExpression,
-      ...(partitionKeyExpression ? { partitionKeyExpression } : {}),
-      capacityExpression,
-      refillRatePerSecondExpression,
-      ...(costExpression ? { costExpression } : {}),
-    };
+  throw policyShapeError({
+    ...args,
+    expected: args.integer ? "a positive integer" : "a positive number",
   });
 }
 
-function batchFailurePolicyDescriptor(
-  config: ObjectLiteralExpression,
-): BatchExecutionDescriptor["failurePolicy"] {
-  const property = config.getProperty("failurePolicy");
-  if (!property) return { mode: "continue" };
-  const policy =
-    Node.isPropertyAssignment(property) && property.getInitializer();
-  if (!policy || !Node.isObjectLiteralExpression(policy)) {
-    throw new Error("Batch 'failurePolicy' must be an object literal");
+/**
+ * A boundary's retry and rate-limit policy, read once for both the graph's
+ * metadata and the execution descriptor. Expressions are the resolved
+ * literals' source form, so `retry: RETRY` reads as if written inline.
+ */
+function boundaryPolicyDescriptor(args: {
+  config: ObjectLiteralExpression;
+  step: string;
+}): {
+  retry: BoundaryRetryDescriptor;
+  rateLimits: BoundaryRateLimitDescriptor[];
+} {
+  const { step } = args;
+  const retry = policyRecord({
+    value: readStaticPolicy({ config: args.config, name: "retry", step }),
+    step,
+    path: "retry",
+  });
+  const maxAttempts = policyNumber({
+    value: retry?.maxAttempts,
+    step,
+    path: "retry.maxAttempts",
+    integer: true,
+  });
+  if (retry && maxAttempts === undefined) {
+    throw policyShapeError({
+      step,
+      path: "retry.maxAttempts",
+      expected: "set when 'retry' is",
+    });
   }
-  const modeProperty = policy.getProperty("mode");
-  const mode =
-    modeProperty && Node.isPropertyAssignment(modeProperty)
-      ? modeProperty.getInitializer()
-      : undefined;
-  if (!mode || !Node.isStringLiteral(mode)) {
-    throw new Error("Batch 'failurePolicy.mode' must be a string literal");
-  }
-  const modeValue = mode.getLiteralValue();
-  if (modeValue !== "continue" && modeValue !== "fail_fast") {
-    throw new Error(
-      "Batch 'failurePolicy.mode' must be 'continue' or 'fail_fast'",
-    );
-  }
-  const maxFailuresProperty = policy.getProperty("maxFailures");
-  const maxFailures =
-    maxFailuresProperty && Node.isPropertyAssignment(maxFailuresProperty)
-      ? maxFailuresProperty.getInitializer()
-      : undefined;
-  if (maxFailures && !Node.isNumericLiteral(maxFailures)) {
-    throw new Error(
-      "Batch 'failurePolicy.maxFailures' must be a positive integer literal",
-    );
-  }
-  const maxFailuresValue = maxFailures
-    ? Number(maxFailures.getText().replaceAll("_", ""))
-    : undefined;
-  if (
-    maxFailuresValue !== undefined &&
-    (!Number.isInteger(maxFailuresValue) || maxFailuresValue < 1)
-  ) {
-    throw new Error(
-      "Batch 'failurePolicy.maxFailures' must be a positive integer literal",
-    );
+  const backoff = policyRecord({
+    value: retry?.backoff,
+    step,
+    path: "retry.backoff",
+  });
+  const initial = policyString({
+    value: backoff?.initial,
+    step,
+    path: "retry.backoff.initial",
+  });
+  const maximum = policyString({
+    value: backoff?.maximum,
+    step,
+    path: "retry.backoff.maximum",
+  });
+  const multiplier = policyNumber({
+    value: backoff?.multiplier,
+    step,
+    path: "retry.backoff.multiplier",
+  });
+  const backoffDescriptor = {
+    ...(initial !== undefined
+      ? { initialExpression: JSON.stringify(initial) }
+      : {}),
+    ...(maximum !== undefined
+      ? { maximumExpression: JSON.stringify(maximum) }
+      : {}),
+    ...(multiplier !== undefined
+      ? { multiplierExpression: String(multiplier) }
+      : {}),
+  };
+
+  const rateLimits = readStaticPolicy({
+    config: args.config,
+    name: "rateLimits",
+    step,
+  });
+  if (rateLimits !== undefined && !Array.isArray(rateLimits)) {
+    throw policyShapeError({ step, path: "rateLimits", expected: "an array" });
   }
   return {
-    mode: modeValue,
-    ...(maxFailuresValue !== undefined
-      ? { maxFailures: maxFailuresValue }
+    retry: {
+      ...(maxAttempts !== undefined
+        ? { maxAttemptsExpression: String(maxAttempts) }
+        : {}),
+      ...(Object.keys(backoffDescriptor).length > 0
+        ? { backoff: backoffDescriptor }
+        : {}),
+    },
+    rateLimits: (rateLimits ?? []).map((entry, index) =>
+      boundaryRateLimitDescriptor({
+        value: entry,
+        step,
+        path: `rateLimits[${index}]`,
+      }),
+    ),
+  };
+}
+
+function boundaryRateLimitDescriptor(args: {
+  value: JsonConstant;
+  step: string;
+  path: string;
+}): BoundaryRateLimitDescriptor {
+  const { step, path } = args;
+  const limit = policyRecord({ value: args.value, step, path }) ?? {};
+  const globalKey = policyString({
+    value: limit.globalKey,
+    step,
+    path: `${path}.globalKey`,
+  });
+  const capacity = policyNumber({
+    value: limit.capacity,
+    step,
+    path: `${path}.capacity`,
+  });
+  const refillRatePerSecond = policyNumber({
+    value: limit.refillRatePerSecond,
+    step,
+    path: `${path}.refillRatePerSecond`,
+  });
+  if (
+    globalKey === undefined ||
+    capacity === undefined ||
+    refillRatePerSecond === undefined
+  ) {
+    throw new Error(
+      `${step} '${path}' requires globalKey, capacity, and refillRatePerSecond`,
+    );
+  }
+  const partitionKey = policyString({
+    value: limit.partitionKey,
+    step,
+    path: `${path}.partitionKey`,
+  });
+  const cost = policyNumber({
+    value: limit.cost,
+    step,
+    path: `${path}.cost`,
+  });
+  return {
+    globalKeyExpression: JSON.stringify(globalKey),
+    ...(partitionKey !== undefined
+      ? { partitionKeyExpression: JSON.stringify(partitionKey) }
       : {}),
+    capacityExpression: String(capacity),
+    refillRatePerSecondExpression: String(refillRatePerSecond),
+    ...(cost !== undefined ? { costExpression: String(cost) } : {}),
+  };
+}
+
+/** Graph metadata mirroring a boundary's resolved retry policy. */
+function boundaryRetryMetadata(
+  retry: BoundaryRetryDescriptor,
+): Record<string, string> {
+  return {
+    ...(retry.maxAttemptsExpression
+      ? { "retry:maxAttempts": retry.maxAttemptsExpression }
+      : {}),
+    ...(retry.backoff?.initialExpression
+      ? { "retry:backoff.initial": retry.backoff.initialExpression }
+      : {}),
+    ...(retry.backoff?.maximumExpression
+      ? { "retry:backoff.maximum": retry.backoff.maximumExpression }
+      : {}),
+    ...(retry.backoff?.multiplierExpression
+      ? { "retry:backoff.multiplier": retry.backoff.multiplierExpression }
+      : {}),
+  };
+}
+
+function batchFailurePolicyDescriptor(args: {
+  config: ObjectLiteralExpression;
+  step: string;
+}): BatchExecutionDescriptor["failurePolicy"] {
+  const { step } = args;
+  const policy = policyRecord({
+    value: readStaticPolicy({
+      config: args.config,
+      name: "failurePolicy",
+      step,
+    }),
+    step,
+    path: "failurePolicy",
+  });
+  if (!policy) return { mode: "continue" };
+  const mode = policy.mode;
+  if (mode !== "continue" && mode !== "fail_fast") {
+    throw policyShapeError({
+      step,
+      path: "failurePolicy.mode",
+      expected: "'continue' or 'fail_fast'",
+    });
+  }
+  const maxFailures = policyNumber({
+    value: policy.maxFailures,
+    step,
+    path: "failurePolicy.maxFailures",
+    integer: true,
+  });
+  return {
+    mode,
+    ...(maxFailures !== undefined ? { maxFailures } : {}),
   };
 }
 
@@ -2391,6 +2530,10 @@ function parseWorkflowSteps(opts: {
 
     const boundary = definition;
     const boundaryId = nextId();
+    const policy = boundaryPolicyDescriptor({
+      config: boundary.config,
+      step: `Workflow '${opts.ctx.workflowName}' boundary ${boundary.topLevelIndex + 1}`,
+    });
     opts.ctx.nodes.push({
       id: boundaryId,
       type: "durable-boundary",
@@ -2399,7 +2542,7 @@ function parseWorkflowSteps(opts: {
       sourceRange: getSourceRange(boundary.call),
       metadata: {
         ...boundary.jsdoc.tags,
-        ...durableRetryMetadata(boundary.config),
+        ...boundaryRetryMetadata(policy.retry),
       },
       parameters: extractDurableBoundaryParameters(
         boundary.run,
@@ -2429,11 +2572,10 @@ function parseWorkflowSteps(opts: {
       nodeId: boundaryId,
       sourceRange: getSourceRange(boundary.call),
       runRange: getSourceRange(boundary.run),
-      retry: durableRetryDescriptor(boundary.config),
-      ...(() => {
-        const rateLimits = durableRateLimitDescriptors(boundary.config);
-        return rateLimits.length > 0 ? { rateLimits } : {};
-      })(),
+      retry: policy.retry,
+      ...(policy.rateLimits.length > 0
+        ? { rateLimits: policy.rateLimits }
+        : {}),
     });
     previousIds = [boundaryId];
   }
@@ -2586,7 +2728,10 @@ function parseBatchScope(opts: {
         stepNodeIds: stepNodes.map((node) => node.id),
         physicalSteps,
       },
-      failurePolicy: batchFailurePolicyDescriptor(definition.config),
+      failurePolicy: batchFailurePolicyDescriptor({
+        config: definition.config,
+        step: `Workflow '${ctx.workflowName}' batch ${definition.topLevelIndex + 1}`,
+      }),
       ...(sinkDescriptor ? { sink: sinkDescriptor } : {}),
     },
   };
@@ -2666,15 +2811,10 @@ function buildDefinedWorkflowGraph(
     workflowName: workflow.name,
   });
   const { inputSchema, outputSchema } = extractIoSchemas(definition);
-  const controlsProperty = definition.config.getProperty("controls");
-  const controlsObject =
-    controlsProperty && Node.isPropertyAssignment(controlsProperty)
-      ? controlsProperty.getInitializer()
-      : undefined;
-  const cancelControl =
-    controlsObject && Node.isObjectLiteralExpression(controlsObject)
-      ? readObjectPropertyText(controlsObject, "cancel")
-      : undefined;
+  const cancellation = workflowCancellation({
+    definition,
+    workflowName: workflow.name,
+  });
   const ctx: ParseContext = {
     nodes: [],
     edges: [],
@@ -2682,6 +2822,7 @@ function buildDefinedWorkflowGraph(
     sourceFile,
     stepFunctions,
     variables: new Map(),
+    workflowName: workflow.name,
     workflowFile: normalizePath(sourceFile.getFilePath()),
     statementMode: "boundary",
     workflowStack: new Set([
@@ -2715,16 +2856,14 @@ function buildDefinedWorkflowGraph(
     previousIds: [inputId],
   });
   const hasBatch = definition.steps.some((step) => step.type === "batch");
-  const cancellation = cancelControl === "true";
   // Conservative over-approximation of every durable-wait source. `false`
   // guarantees a sync trigger firing completes inline.
   const canSuspend =
     hasBatch ||
-    definition.steps.some(
+    parsedSteps.descriptors.some(
       (step) =>
         step.type === "boundary" &&
-        (step.config.getProperty("retry") !== undefined ||
-          step.config.getProperty("rateLimits") !== undefined),
+        (Object.keys(step.retry).length > 0 || step.rateLimits !== undefined),
     ) ||
     ctx.nodes.some(
       (node) => node.type === "pause" || node.type === "call-workflow",

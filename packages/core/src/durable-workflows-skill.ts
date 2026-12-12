@@ -278,6 +278,28 @@ identifies a live journey, not permanent business deduplication.
 
 Set \`retry: { maxAttempts: 3, backoff: { initial: "1s", maximum: "30s", multiplier: 2 } }\`
 on a boundary when retries fit the operation. Bound IO timeouts separately.
+A policy shared by several boundaries can live in a \`const\`, in the same file
+or imported from another project file:
+
+\`\`\`typescript
+const PATIENT_RETRY = {
+  maxAttempts: 4,
+  backoff: { initial: "10s", maximum: "2m", multiplier: 3 },
+} as const;
+
+defineBoundary({
+  retry: PATIENT_RETRY,
+  run: async ({ input }: BoundaryContext<{ orderId: string }>) =>
+    syncOrder({ orderId: input.orderId }),
+}),
+\`\`\`
+
+The host reads the policy from source, never by running it, so each value must
+be a literal or a \`const\` bound to one. \`retry: makeRetry()\`,
+\`maxAttempts: base * 2\`, a \`let\`, or a spread of something computed fails the
+project check with the step and property named. A run that exhausts its
+attempts fails with "Failed after N attempts: ..."; "after 1 attempt" on a
+boundary you meant to retry means its policy did not apply.
 Transient failures can justify retry; business rejection usually belongs in an
 explicit result branch. Preserve a mutation's key across attempts.
 

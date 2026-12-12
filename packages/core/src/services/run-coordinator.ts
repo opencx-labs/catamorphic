@@ -320,7 +320,13 @@ export class RunCoordinator {
       await this.failRun({
         trx,
         runId: context.attempt.run_id,
-        error: args.error,
+        error:
+          context.attempt.executor === "boundary"
+            ? boundaryFailure({
+                attempts: context.attempt.attempt,
+                error: args.error,
+              })
+            : args.error,
         now,
         excludeJobId: args.job?.id,
       });
@@ -1599,7 +1605,13 @@ export class RunCoordinator {
       await this.failRun({
         trx: args.trx,
         runId: child.parent_run_id,
-        error: args.error,
+        error:
+          context.attempt.executor === "boundary"
+            ? boundaryFailure({
+                attempts: context.attempt.attempt,
+                error: args.error,
+              })
+            : args.error,
         now,
       });
       return;
@@ -2044,6 +2056,18 @@ function executionSteps(value: Json): WorkflowExecutionUnitDescriptor[] {
     }
     return descriptor as unknown as WorkflowExecutionUnitDescriptor;
   });
+}
+
+/**
+ * A boundary's final failure, saying how many attempts it made, so a step
+ * that never retried cannot be mistaken for one whose retries ran out
+ * (ADR 0382).
+ */
+export function boundaryFailure(args: {
+  attempts: number;
+  error: string;
+}): string {
+  return `Failed after ${args.attempts} ${args.attempts === 1 ? "attempt" : "attempts"}: ${args.error}`;
 }
 
 function boundaryPolicy(unit: unknown): Json {
