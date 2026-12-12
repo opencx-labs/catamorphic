@@ -218,7 +218,8 @@ For workers that enroll with Work, compose a host plan with the
 Use `machines-install` to set up the worker and
 `@catamorphic/work-server/testing` to check your hook. Keep prepared
 machines with `onePerChatKey({ spares })` and `prepareSpares` from
-`machines-policies`, and share Environment caches between machines with
+`machines-policies` (at its `max`, a new chat key takes the place of the
+machine stopped longest), and share Environment caches between machines with
 `hooks.cacheStore` (`machines-cache-store` keeps them in a directory). See
 [workflow composition](../../skills/setup-work-server/references/workflow-composition.md)
 and [the machine plan](../../skills/setup-work-server/references/cluster-deployment.md#a-machine-plan).
