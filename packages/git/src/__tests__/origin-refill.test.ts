@@ -741,6 +741,10 @@ describe("a fetch into the mirror that its start stopped (ADR 0383)", () => {
         child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
         child.once("error", reject);
         child.once("close", () => resolve(Buffer.concat(out)));
+        // A request that arrives as the test ends finds its repository
+        // removed: upload-pack exits before reading, and its answer (none)
+        // is what `close` reports.
+        child.stdin.once("error", () => {});
         child.stdin.end(input);
       });
     const server = http.createServer((request, response) => {
