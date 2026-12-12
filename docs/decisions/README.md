@@ -384,3 +384,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0377](0377-a-connection-call-says-why-its-upstream-failed.md) | A connection call says why its upstream failed | Accepted (refines 0162, 0175) |
 | [0378](0378-a-closing-chat-runs-nothing-more.md) | A closing chat runs nothing more | Accepted (amends 0173, 0193) |
 | [0379](0379-a-lost-thread-is-replaced-in-the-same-attempt.md) | A lost thread is replaced in the same attempt, told the conversation | Accepted (amends 0198, 0241, 0245) |
+| [0383](0383-a-chat-start-never-waits-for-the-origin-to-fill.md) | A chat start never waits for this machine's copy of the origin to fill | Proposed (amends 0356, 0376) |
