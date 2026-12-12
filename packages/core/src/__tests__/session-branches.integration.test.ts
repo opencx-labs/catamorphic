@@ -154,33 +154,32 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
     });
     return before;
   };
-  /** A chat's move pins: the mirror's, and the origin's that keep them. */
-  const movePins = async (sessionId: string) => {
+  /**
+   * A chat keeps no move pin once its move settled: not in the mirror, and
+   * then not in the origin that kept it (ADR 0380).
+   */
+  const expectNoMovePin = async (sessionId: string) => {
     const mirror = projectManager.mirrorPath({
       tenantId: identity.tenantId,
       projectId: linked,
     });
     if (!mirror) throw new Error("No mirror");
-    return {
-      mirror: (
-        await git(mirror, [
-          "for-each-ref",
-          "--format=%(refname)",
-          `refs/work/move/${sessionId}`,
-        ])
-      )
-        .split("\n")
-        .filter(Boolean),
-      origin: [
-        ...((
-          await projectManager.originRefs({
-            tenantId: identity.tenantId,
-            projectId: linked,
-            prefix: `refs/work/pins/${sessionId}/move`,
-          })
-        )?.keys() ?? []),
-      ],
-    };
+    expect(
+      await git(mirror, [
+        "for-each-ref",
+        "--format=%(refname)",
+        `refs/work/move/${sessionId}`,
+      ]),
+    ).toBe("");
+    expect([
+      ...((
+        await projectManager.originRefs({
+          tenantId: identity.tenantId,
+          projectId: linked,
+          prefix: `refs/work/pins/${sessionId}/move`,
+        })
+      )?.keys() ?? []),
+    ]).toEqual([]);
   };
   const upstream = async (file: string, content: string, message: string) => {
     await fs.writeFile(path.join(seed, file), content);
@@ -709,7 +708,7 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
     });
     // The move settled: its pin goes, in the mirror and the origin (ADR
     // 0380). Its base stays pinned in both.
-    expect(await movePins(review.id)).toEqual({ mirror: [], origin: [] });
+    await expectNoMovePin(review.id);
     await git(seed, ["checkout", "-q", "trunk"]);
 
     // A chat on the default branch, with a commit and an uncommitted file.
@@ -743,6 +742,6 @@ describe("every server chat stands on a branch (ADRs 0344, 0345)", () => {
       ref: "trunk",
       commit: third,
     });
-    expect(await movePins(chat.id)).toEqual({ mirror: [], origin: [] });
+    await expectNoMovePin(chat.id);
   }, 120_000);
 });

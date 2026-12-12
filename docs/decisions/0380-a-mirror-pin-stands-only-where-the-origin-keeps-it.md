@@ -38,8 +38,9 @@ history that ends no deeper than the origin's.** By construction:
   a pinned commit the mirror already held (named by its id, or read
   through what it borrows) is recorded as where its history ends, as a
   fetch of depth one records it.
-- **A fetch reads no pin.** It negotiates from the project's main alone,
-  with `fetch.showForcedUpdates` off: no ref is updated by it.
+- **A fetch reads no pin.** It negotiates from the project's main alone
+  (from nothing, in a mirror that never borrowed main), with
+  `fetch.showForcedUpdates` off: no ref is updated by it.
 - **A pin the origin let go is forgotten.** Before a fetch, a mirror
   drops every pin the origin does not hold at the same commit (another
   replica moved the chat on, or released it), besides the pins of closed
@@ -62,9 +63,15 @@ and commits costs one listing.
 
 - A mirror on a cluster converges on the origin at each fetch: a pin
   another replica made stale goes before it can stop one.
-- A fetch of a pull request's new head no longer negotiates from that
-  pull request's older heads, so with `history: "whole"` it may download
-  commits the mirror had under another pin.
+- A fetch tells the remote only that the mirror has the project's main.
+  With `history: "whole"`, a long-lived branch therefore downloads its own
+  commits again on each fetch, at a cost that grows with the commits it
+  has on top of main; a pull request's new head downloads what its older
+  heads already brought. With `history: "none"` one commit arrives either
+  way.
+- A pin an earlier release damaged is not repaired: a fetch no longer
+  walks it, and it goes when its chat moves or closes, or with the mirror
+  (a restart with an empty data directory).
 - The set of pins a process holds is complete only because each process
   has a mirror of its own (0376); a mirror shared between instances would
   need its writes ordered across them.

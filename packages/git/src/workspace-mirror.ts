@@ -388,8 +388,9 @@ async function arrive(opts: {
       });
     return ref;
   }
-  // What the remote is told the mirror has: the project's main. No pin is
-  // read to fetch another, so none can stop a fetch it is not part of.
+  // What the remote is told the mirror has: the project's main, or
+  // nothing in a mirror that never borrowed it. No pin is read to fetch
+  // another, so none can stop a fetch it is not part of.
   const main = await refValue(opts.mirrorPath, "refs/work/origin/main");
   // The commit arrives as `FETCH_HEAD`, never as a ref: until the origin
   // keeps it, no ref of the mirror names it. A fetch that ends history at
@@ -403,6 +404,7 @@ async function arrive(opts: {
         // updated, and the walk it takes is one Work never reads.
         "-c",
         "fetch.showForcedUpdates=false",
+        ...(main ? [] : ["-c", "fetch.negotiationAlgorithm=noop"]),
         "fetch",
         "--quiet",
         "--no-tags",
