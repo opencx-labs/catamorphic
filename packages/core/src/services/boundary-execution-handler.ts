@@ -358,7 +358,7 @@ export class BoundaryExecutionHandler {
         workflowStepAttemptId: context.workflowStepAttemptId,
         job: args.job,
         error: `A call's state is ${carriedBytes} bytes; at most ${MAX_CARRIED_STATE_BYTES} ride with it`,
-        allowBoundaryRetry: false,
+        retryRefused: "a call's state is too large to carry",
       });
       return;
     }

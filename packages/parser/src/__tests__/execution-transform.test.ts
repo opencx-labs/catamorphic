@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { prepareWorkflowExecution } from "../execution-transform.js";
+import {
+  prepareWorkflowExecution,
+  WorkflowSourceInvalidError,
+} from "../execution-transform.js";
 
 const STEPS = `
 async function double({ value }: { value: number }) {
@@ -14,6 +17,59 @@ async function stringify({ value }: { value: number }) {
 `;
 
 describe("prepareWorkflowExecution", () => {
+  it("refuses only the workflow whose policy cannot be read", () => {
+    const files = {
+      "src/broken.ts": `
+declare function attempts(): number;
+export const broken = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      retry: { maxAttempts: attempts() },
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`,
+      "src/healthy.ts": `
+export const healthy = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    defineBoundary({
+      run: async ({ input }: BoundaryContext<{ id: string }>) => input,
+    }),
+  ],
+}));
+`,
+    };
+
+    expect(
+      prepareWorkflowExecution({ files, workflowName: "healthy" })?.graph.name,
+    ).toBe("healthy");
+    expect(() =>
+      prepareWorkflowExecution({ files, workflowName: "broken" }),
+    ).toThrow(WorkflowSourceInvalidError);
+    expect(() =>
+      prepareWorkflowExecution({ files, workflowName: "broken" }),
+    ).toThrow(
+      "src/broken.ts: Workflow 'broken' boundary 1 'retry.maxAttempts' must be a literal or a const bound to one",
+    );
+  });
+
+  it("still refuses every workflow for a project-level error", () => {
+    expect(() =>
+      prepareWorkflowExecution({
+        workflowName: "healthy",
+        files: {
+          "src/secrets.ts": "export const secrets = defineSecrets(names);",
+          "src/healthy.ts": `
+export const healthy = defineWorkflow(({ defineBoundary }) => ({
+  steps: [defineBoundary({ run: async ({ input }: BoundaryContext<{ id: string }>) => input })],
+}));
+`,
+        },
+      }),
+    ).toThrow(WorkflowSourceInvalidError);
+  });
+
   it("wraps batch process step call sites with graph node ids", () => {
     const prepared = prepareWorkflowExecution({
       workflowName: "example",

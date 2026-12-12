@@ -436,6 +436,12 @@ export interface DiscoveredWorkflow {
 export interface ParseError {
   file?: string;
   message: string;
+  /**
+   * The workflow the error belongs to, when it stops only that workflow
+   * (its definition or a policy it cannot read). Absent for project-level
+   * errors, which stop every workflow.
+   */
+  workflowName?: string;
 }
 
 export interface ProjectParseResult {

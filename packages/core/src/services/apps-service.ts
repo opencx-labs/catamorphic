@@ -1284,8 +1284,12 @@ export class AppsService {
   } {
     const parsed = parseProject(files);
     const surface: AppApiSurface | null = parsed.appApi;
-    const contractErrors = parsed.errors.filter((error) =>
-      error.file?.endsWith("app-api.ts"),
+    // An entry naming a workflow that does not parse is that workflow's
+    // error and is left out of the contract; only the contract's own
+    // errors refuse it (ADR 0382).
+    const contractErrors = parsed.errors.filter(
+      (error) =>
+        error.file?.endsWith("app-api.ts") && error.workflowName === undefined,
     );
     if (contractErrors.length > 0) {
       throw new AppContractError(
