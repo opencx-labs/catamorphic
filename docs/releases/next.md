@@ -28,6 +28,6 @@ A boundary that declares retries and exhausts them now fails its run with
 with `Not retried (<reason>): <error>`. A boundary without retries keeps its
 error unchanged.
 
-What to do: before upgrading, run `bun run --cwd .catamorphic check` in each
+What to do: before upgrading, run `bun run --cwd .work check` in each
 project and replace computed policies with literals or `const` values bound
 to literals. Update anything that matches run error text exactly.
