@@ -109,6 +109,7 @@ import { ChatRegistration } from "./components/chat-registration.js";
 import { CommandPalette } from "./components/command-palette.js";
 import { ConfigureAgentModal } from "./components/configure-agent-modal.js";
 import { ConnectorsModal } from "./components/connectors-modal.js";
+import { CopiedToast } from "./components/copied-toast.js";
 import { DeleteProjectModal } from "./components/delete-project-modal.js";
 import { EditorPane } from "./components/editor-pane.js";
 import {
@@ -2433,6 +2434,8 @@ export function App({
   };
 
   const [linkError, setLinkError] = useState<string | null>(null);
+  /** Counts keyboard copies of the page's link; each one shows the toast. */
+  const [copiedNotice, setCopiedNotice] = useState({ count: 0, label: "" });
   /** One resolver for clicked links, file chips, sidebar files, and agent tools. */
   const openLinkedSurface = async (
     value: string,
@@ -4610,6 +4613,42 @@ export function App({
     );
   };
 
+  /**
+   * Cmd+1 through Cmd+8 go to the tab in that place, and Cmd+9 to the last,
+   * as in Chrome and Arc: a press on that tab, so a split keeps its panes.
+   */
+  const selectTabAt = (place: number) => {
+    const keys = orderedTabKeys(workspaceRef.current);
+    const key = place < 0 ? keys.at(-1) : keys[place];
+    if (key && key !== workspaceRef.current.activeTabKey) selectTab(key);
+  };
+
+  /**
+   * Cmd+Shift+C copies the address of the page in front, and
+   * Cmd+Alt+Shift+C copies it as a Markdown link, as Arc, Dia and Zen do.
+   */
+  const copyPageLink = (format: "url" | "markdown") => {
+    const ws = workspaceRef.current;
+    const page = ws.browsers.find(
+      (browser) => browserTabKey(browser.localId) === ws.activeTabKey,
+    );
+    const url = page ? page.url || page.initialUrl : "";
+    if (!page || !/^https?:/i.test(url)) return;
+    const title = (page.label || page.title || url).replace(/[[\]]/g, "\\$&");
+    const text = format === "markdown" ? `[${title}](${url})` : url;
+    void navigator.clipboard.writeText(text).then(
+      () =>
+        setCopiedNotice((notice) => ({
+          count: notice.count + 1,
+          label: format === "markdown" ? "Markdown link copied" : "Link copied",
+        })),
+      (cause: unknown) =>
+        setLinkError(
+          cause instanceof Error ? cause.message : "Could not copy the link",
+        ),
+    );
+  };
+
   /** Cmd+\: tile the active tab beside the previously focused one. */
   const toggleSplit = () => {
     const ws = workspaceRef.current;
@@ -5234,6 +5273,17 @@ export function App({
     "next-chat": () => cycleChat(1),
     "prev-tab": () => cycleTab(-1),
     "next-tab": () => cycleTab(1),
+    "select-tab-1": () => selectTabAt(0),
+    "select-tab-2": () => selectTabAt(1),
+    "select-tab-3": () => selectTabAt(2),
+    "select-tab-4": () => selectTabAt(3),
+    "select-tab-5": () => selectTabAt(4),
+    "select-tab-6": () => selectTabAt(5),
+    "select-tab-7": () => selectTabAt(6),
+    "select-tab-8": () => selectTabAt(7),
+    "select-last-tab": () => selectTabAt(-1),
+    "copy-page-link": () => copyPageLink("url"),
+    "copy-page-markdown-link": () => copyPageLink("markdown"),
     "split-view": toggleSplit,
     "new-browser-tab": (mode) =>
       openBrowserTab("", {
@@ -7263,6 +7313,11 @@ export function App({
   if (paletteTargetAgentId) {
     paletteSwitchableAgentIds.delete(paletteTargetAgentId);
   }
+  const activePageHasLink = workspace.browsers.some(
+    (browser) =>
+      browserTabKey(browser.localId) === workspace.activeTabKey &&
+      /^https?:/i.test(browser.url || browser.initialUrl),
+  );
   const paletteActionAvailability: Partial<Record<ActionId, boolean>> = {
     "reopen-tab": workspace.closedTabs.length > 0,
     // A Git project on this computer (ADR 0215); connected projects' chats
@@ -7295,6 +7350,8 @@ export function App({
         paletteFloatingChats[0]?.mode !== "partial"),
     "prev-tab": paletteTabKeys.length > 1,
     "next-tab": paletteTabKeys.length > 1,
+    "copy-page-link": activePageHasLink,
+    "copy-page-markdown-link": activePageHasLink,
     "browser-back": workspace.activeTabKey?.startsWith("browser:") === true,
     "browser-forward": workspace.activeTabKey?.startsWith("browser:") === true,
     "split-view": workspace.split !== null || paletteTabKeys.length > 1,
@@ -8267,6 +8324,10 @@ export function App({
                 </button>
               </div>
             )}
+            <CopiedToast
+              count={copiedNotice.count}
+              label={copiedNotice.label}
+            />
             <Dialogs.DisabledControlHints />
             <Dialogs.MobilePairingModal
               open={mobilePairing.open}

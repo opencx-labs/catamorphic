@@ -1283,6 +1283,23 @@ kbd {
     box-shadow: 0 0 0 3px
       color-mix(in srgb, var(--color-accent) 18%, transparent);
   }
+
+  /* The sidebar's address, after Arc: a soft well of the sidebar's own
+     wash showing the site, no outline at rest; focused, it is a field
+     like any other. */
+  .field.sidebar-address {
+    transition:
+      border-color 150ms var(--ease-standard),
+      box-shadow 150ms var(--ease-standard),
+      background-color 150ms var(--ease-standard);
+  }
+  .field.sidebar-address:not(:focus) {
+    border-color: transparent;
+    background-color: color-mix(in oklab, var(--color-fg) 7%, transparent);
+  }
+  .field.sidebar-address:not(:focus):hover {
+    background-color: color-mix(in oklab, var(--color-fg) 10%, transparent);
+  }
 }
 
 /* A press on a surface the agent holds shows its veil for a moment: a sheet
@@ -1827,6 +1844,51 @@ kbd {
 .row-reveal:focus-visible,
 .row-reveal[aria-expanded="true"] {
   opacity: 1;
+}
+/* Sidebar rows, after Arc: a row is bare at rest, a faint wash of the text
+   color under the pointer, and the row in front lifts off the sidebar as a
+   pill: the raised surface on a light sidebar, a brighter wash on a dark one,
+   with a hairline edge and a soft shadow beneath. Pinned tiles are wells of
+   the same wash, so the pinned grid reads as one surface. All of it mixes
+   the theme's own tokens, so every preset and override keeps it. */
+.sidebar-row {
+  transition:
+    background-color 150ms var(--ease-standard),
+    box-shadow 150ms var(--ease-standard),
+    scale 100ms var(--ease-standard);
+}
+.sidebar-row:hover {
+  background: color-mix(in oklab, var(--color-fg) 7%, transparent);
+}
+/* A press gives a little, as Arc's and Zen's rows do (not while renaming). */
+.sidebar-row:active:not(:has(input)) {
+  scale: 0.98;
+}
+.sidebar-row.sidebar-tile {
+  border-radius: var(--radius-lg);
+  background: color-mix(in oklab, var(--color-fg) 9%, transparent);
+}
+.sidebar-row.sidebar-tile:hover {
+  background: color-mix(in oklab, var(--color-fg) 13%, transparent);
+}
+/* On a light sidebar, tiles are wells of white, as Arc's favorites are. */
+[data-theme="light"] .sidebar-row.sidebar-tile {
+  background: color-mix(in oklab, var(--color-bg-raised) 50%, transparent);
+}
+[data-theme="light"] .sidebar-row.sidebar-tile:hover {
+  background: color-mix(in oklab, var(--color-bg-raised) 75%, transparent);
+}
+.sidebar-row[data-contextual="row"] {
+  background: color-mix(in oklab, var(--color-fg) 12%, var(--color-sidebar));
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--color-fg) 10%, transparent),
+    0 1px 2px rgb(0 0 0 / 0.18);
+}
+[data-theme="light"] .sidebar-row[data-contextual="row"] {
+  background: var(--color-bg-raised);
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--color-fg) 8%, transparent),
+    0 0.8px 1.5px rgb(0 0 0 / 0.15);
 }
 /* Secondary row text can yield its whole width at rest while keeping the
    same pointer and keyboard reveal as the row's controls. */
@@ -2619,6 +2681,21 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   right: auto;
   width: var(--push-pinned-width);
 }
+/* Heavy content whose header is in the sidebar rides the left panel's edge
+   as it opens (lib/sidebar-motion.ts, ride): a translate with the panel's
+   duration and easing, so the content arrives where the settle docks it.
+   Docking drops the translate and this transition together, so it ends at
+   once instead of sliding back. */
+[data-sidebar="left"][data-ride][data-docked="false"] ~ .workspace-surface {
+  transition: translate 200ms var(--ease-standard);
+}
+[data-sidebar="left"][data-ride][data-docked="false"]:is(
+    [data-motion="opening"],
+    [data-motion="open"]
+  )
+  ~ .workspace-surface {
+  translate: var(--left-sidebar-width, 0px) 0;
+}
 .sidebar-traces {
   position: absolute;
   inset: 0;
@@ -2831,15 +2908,17 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   pointer-events: none;
 }
 /* The content taking or giving back a still sidebar's space
-   (lib/sidebar-transition.ts) cross-fades in place: its box takes its new
-   place at once, the old snapshot stays where the content was (a rule the
-   transition writes) and fades out as the new one fades in. Neither is
-   scaled or moved, so nothing in the content slides or stretches. A chat
-   tab over the content does the same from its own place. Linear over
-   300ms (a sanctioned exception, DESIGN.md): the standard curve does most
-   of a fade in its first quarter, which reads as a snap. The pair blends
-   plus-lighter, as a browser cross-fade does, so the content never dims
-   toward what is behind it midway (a custom animation drops that). */
+   (lib/sidebar-transition.ts) dissolves in place: its box takes its new
+   place at once and the new content shows there whole, while the old
+   snapshot stays where the content was (a rule the transition writes), on
+   top, and fades away. Neither is scaled or moved, so nothing in the
+   content slides or stretches, and nothing fades in from what is behind
+   the content: a pair fading across each other showed the window's
+   background, a pale slab where the sidebar had been, until the new
+   content came up (amended 2026-12-12). A chat tab over the content does
+   the same from its own place. Linear over 200ms (a sanctioned exception,
+   DESIGN.md): the standard curve does most of a fade in its first
+   quarter, which reads as a snap. */
 ::view-transition-group(workspace-content),
 ::view-transition-group(*.dock-tab) {
   animation: none;
@@ -2850,26 +2929,15 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 ::view-transition-new(*.dock-tab) {
   inline-size: auto;
   block-size: auto;
-  mix-blend-mode: plus-lighter;
-  animation-duration: 300ms;
-  animation-timing-function: linear;
-  animation-fill-mode: both;
+  animation: none;
 }
 ::view-transition-old(workspace-content),
 ::view-transition-old(*.dock-tab) {
-  animation-name: content-fade-out;
-}
-::view-transition-new(workspace-content),
-::view-transition-new(*.dock-tab) {
-  animation-name: content-fade-in;
+  z-index: 1;
+  animation: content-fade-out 200ms linear both;
 }
 @keyframes content-fade-out {
   to {
-    opacity: 0;
-  }
-}
-@keyframes content-fade-in {
-  from {
     opacity: 0;
   }
 }

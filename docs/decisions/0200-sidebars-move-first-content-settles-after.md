@@ -101,6 +101,26 @@ the panel follows them 100 ms later (amended 2026-10-09, below).
   a toggle that turns a moving panel around keeps the motion it has, and
   heavy content keeps the slide, hold and fade above.
 
+- Heavy content whose header is in the sidebar (it draws no chrome of its
+  own, and no chat shows over it; `contentRidesSidebar`) never waits beside
+  the panel or under it (amended 2026-12-12). Waiting left the space the
+  panel had crossed empty: closing, the window's background showed where
+  the sidebar had been, a pale slab, until the fade brought the page up
+  through it, and a toggle read as two motions. Closing from rest, the
+  content is undocked on the toggle and lays out at its full width once,
+  under the still panel, which then slides off it: nothing is left to
+  settle, and the repaint lands before the first moving frame (one to two
+  frames, measured on GitHub, MDN and Wikipedia). Opening from rest, the
+  content rides the panel's edge by a translate with the slide's duration
+  and easing (`ride`), so it arrives where the settle docks it; the settle
+  drops the translate in the frame it docks, and the content lays out once,
+  at rest, where it already is. Elsewhere the tab strip in the content's
+  chrome keeps the choreography above.
+- The settle no longer cross-fades a pair (amended 2026-12-12): the new
+  content shows whole at once and the old snapshot, on top, fades away
+  where it was, linearly over 200 ms. A pair fading across each other let
+  whatever was behind the content show wherever only one of them covered.
+
 `lib/layout-transition.ts`, `data-layout-transition` and the per-screen
 width-holding wrappers are removed.
 
@@ -125,13 +145,16 @@ Alternatives considered:
   moving frame is a compositor frame: no frame over 20 ms during the slide
   or the fade on a heavy GitHub page, a terminal or app content.
 - A toggle lasts longer overall: 200 ms of slide, a hold while the content
-  lays out (about 50 ms, up to 150 ms on the heaviest pages), and 300 ms of
-  fade. The content visibly follows the sidebar. Closing adds 100 ms
+  lays out (about 50 ms, up to 150 ms on the heaviest pages), and 200 ms of
+  fade (300 ms before 2026-12-12). With the header in the sidebar, closing
+  is the slide alone and opening ends in the fade only where the page's
+  layout depends on its width. The content visibly follows the sidebar. Closing adds 100 ms
   while the items leave ahead of the panel.
 - Content that moves within the box (a centered column) cross-fades
   between its two places instead of travelling.
 - Closing leaves the sidebar's background showing where it was until the
-  content takes the space.
+  content takes the space, except with the header in the sidebar, where
+  the content is already there (2026-12-12).
 - The content frame's padding preview in Settings still animates the
   workspace margins, so a page visible beside Settings resizes on each
   frame of that 200 ms preview.
