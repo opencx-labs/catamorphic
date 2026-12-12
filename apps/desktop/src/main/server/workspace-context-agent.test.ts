@@ -174,7 +174,12 @@ describe("screen context", () => {
           { key: "chat:c", kind: "chat", active: true },
         ],
         chats: [{ key: "chat:c", sessionId: "mine", state: "tab" }],
-        split: { leftKey: "editor:e", rightKey: "chat:c" },
+        split: {
+          direction: "row",
+          ratio: 0.5,
+          first: { key: "editor:e" },
+          second: { key: "chat:c" },
+        },
       },
       "mine",
     );

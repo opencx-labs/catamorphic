@@ -1179,12 +1179,9 @@ describe("chat flows", () => {
     );
     await app.insertText("keep this pane");
     await run(`pressKey('\\\\', { metaKey: true }); return true;`);
-    await runWait(
-      `return !!visibleDock()?.matches('[data-split-slot="right"], [data-split-slot="left"]');`,
-      {
-        label: "chat remains visible in the other split pane",
-      },
-    );
+    await runWait(`return !!visibleDock()?.matches('[data-pane-edges]');`, {
+      label: "chat remains visible in the other split pane",
+    });
     await run(`pressKey('p', { metaKey: true }); return true;`);
     await runWait(`const input = document.activeElement;
       if (!input?.closest('[data-palette="overlay"]')) return false;
