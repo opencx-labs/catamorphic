@@ -32,6 +32,19 @@ import {
   treeEntries,
 } from "./session-refs.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const MEMBER = "member-1";
 const identity = { tenantId: TENANT, externalUserId: MEMBER };
@@ -313,6 +326,7 @@ describe("saving a workspace and restoring it (ADR 0343)", () => {
   });
 
   afterAll(async () => {
+    await closeOrigins();
     await ownedSandboxes.cleanup();
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -1176,7 +1190,7 @@ describe.each([
       remote =
         kind === "disk"
           ? new FsRemoteBackend(path.join(dir, "origins"))
-          : new ObjectRemoteBackend({
+          : newOrigin({
               store: new InMemoryObjectStore(),
               cachePath: path.join(dir, "origin-cache"),
             });
@@ -1231,7 +1245,8 @@ describe.each([
       );
     }, 60_000);
 
-    afterAll(() => {
+    afterAll(async () => {
+      await closeOrigins();
       fs.rmSync(dir, { recursive: true, force: true });
     });
 

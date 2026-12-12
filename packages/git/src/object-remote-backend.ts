@@ -11,6 +11,7 @@ import {
   wrapObject,
 } from "./git-object-codec.js";
 import {
+  closeObjectReaders,
   OBJECT_MAX_BYTES,
   ObjectNotFoundError,
   ObjectTooLargeError,
@@ -28,6 +29,7 @@ import {
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
 import {
+  cacheWorkSettled,
   newObjects,
   ObjectOriginCache,
   parseManifest,
@@ -188,6 +190,8 @@ export class ObjectRemoteBackend implements RemoteBackend {
    * for (ADR 0383). Lost with the process, the next start begins another.
    */
   private readonly warming = new Map<string, Promise<void>>();
+  /** Aborted by {@link close}: stops this backend's work in its caches. */
+  private readonly closing = new AbortController();
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
@@ -215,6 +219,7 @@ export class ObjectRemoteBackend implements RemoteBackend {
       basePath: this.basePath(tenantId, projectId),
       directory: () => this.cacheDirectory(tenantId, projectId),
       ...(signal ? { signal } : {}),
+      stop: this.closing.signal,
     });
   }
 
@@ -363,20 +368,37 @@ export class ObjectRemoteBackend implements RemoteBackend {
     main: string | null;
   }): void {
     const { key, cache, main } = input;
-    if (this.warming.has(key)) return;
+    if (this.warming.has(key) || this.closing.signal.aborted) return;
     const warm = (async () => {
       await cache.renew();
       await cache.refreshPacks();
       if (main) await cache.materialize(main);
     })()
-      .catch((error: unknown) =>
+      .catch((error: unknown) => {
+        // Stopped by close: nothing failed.
+        if (this.closing.signal.aborted) return;
         console.warn(
           `[catamorphic] Bringing the origin of project ${input.projectId} to this machine failed; the next chat start tries again`,
           error,
-        ),
-      )
+        );
+      })
       .finally(() => this.warming.delete(key));
     this.warming.set(key, warm);
+  }
+
+  /**
+   * Stop the work this backend set going in this machine's caches, and
+   * wait until it has stopped (ADR 0383): the refills chat starts and
+   * saves began, and every pack being read. A pack read part way is
+   * removed, and what a cache holds stays whole. Nothing is written under
+   * `cachePath` after this, and no refill starts again. For a host that is
+   * shutting down: after it stops taking requests, before its store goes.
+   */
+  async close(): Promise<void> {
+    this.closing.abort(new Error("The project origins were closed"));
+    await Promise.allSettled([...this.warming.values()]);
+    await cacheWorkSettled(this.cachePath);
+    closeObjectReaders(this.cachePath);
   }
 
   /** The refill {@link readyToLend} started for a project, if one runs. */

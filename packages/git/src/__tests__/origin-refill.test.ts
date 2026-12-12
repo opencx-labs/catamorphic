@@ -37,10 +37,23 @@ const git = (cwd: string, gitArgs: readonly string[]) =>
   ).trim();
 
 let temp: string;
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
 beforeEach(async () => {
   temp = await fs.mkdtemp(path.join(os.tmpdir(), "origin-refill-"));
 });
 afterEach(async () => {
+  await closeOrigins();
   await fs.rm(temp, { recursive: true, force: true });
 });
 
@@ -152,7 +165,7 @@ async function originOf(input: {
   project?: string;
 }) {
   const project = input.project ?? PROJECT;
-  const writer = new ObjectRemoteBackend({
+  const writer = newOrigin({
     store: input.inner,
     cachePath: path.join(temp, "writer-cache"),
   });
@@ -209,7 +222,7 @@ async function cutPack(input: {
 
 /** A replica just deployed: nothing of the origin on its disk. */
 function coldReplica(store: ObjectStore) {
-  const backend = new ObjectRemoteBackend({
+  const backend = newOrigin({
     store,
     cachePath: path.join(temp, "cold-cache"),
   });
@@ -335,7 +348,7 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     expect(await borrowedObjects(mirror)).not.toEqual([]);
 
     // Another replica compacts, well past the grace period.
-    const elsewhere = new ObjectRemoteBackend({
+    const elsewhere = newOrigin({
       store: gated.inner,
       cachePath: path.join(temp, "compacting-cache"),
     });
@@ -383,7 +396,7 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     const inner = new InMemoryObjectStore();
     await originOf({ host, inner });
     await new Promise((resolve) => setTimeout(resolve, 5));
-    const writer = new ObjectRemoteBackend({
+    const writer = newOrigin({
       store: inner,
       cachePath: path.join(temp, "writer-cache"),
     });
@@ -441,7 +454,7 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     const inner = new InMemoryObjectStore();
     await originOf({ host, inner });
     // This replica's copy is full and current.
-    const before = new ObjectRemoteBackend({
+    const before = newOrigin({
       store: inner,
       cachePath: path.join(temp, "cold-cache"),
     });
@@ -449,7 +462,7 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     await before.warmed(TENANT, PROJECT);
     expect(await before.readyToLend(TENANT, PROJECT)).toBe(true);
     // Another replica compacts, a few days on: a new pack, a new epoch.
-    const elsewhere = new ObjectRemoteBackend({
+    const elsewhere = newOrigin({
       store: inner,
       cachePath: path.join(temp, "compacting-cache"),
     });
@@ -689,6 +702,114 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     gated.open();
     await backend.warmed(TENANT, PROJECT);
     expect(await backend.readyToLend(TENANT, PROJECT)).toBe(true);
+  }, 60_000);
+});
+
+describe("a replica's copy of the origin when its server shuts down (ADR 0383)", () => {
+  /** Every file under `folder`, with its size: what is written there. */
+  async function files(folder: string): Promise<string[]> {
+    const found: string[] = [];
+    const walk = async (at: string): Promise<void> => {
+      for (const entry of await fs
+        .readdir(at, { withFileTypes: true })
+        .catch(() => [])) {
+        const file = path.join(at, entry.name);
+        if (entry.isDirectory()) await walk(file);
+        else
+          found.push(
+            `${path.relative(folder, file)} ${(await fs.stat(file).catch(() => null))?.size}`,
+          );
+      }
+    };
+    await walk(folder);
+    return found.sort();
+  }
+
+  it("stops a refill reading a pack, leaves nothing half read, and the next process fills the copy whole", async () => {
+    const host = await codeHost();
+    // The pack's first part arrives; the rest wait, as Git indexes it.
+    const gated = gatedStore(
+      new InMemoryObjectStore(),
+      (key) => !key.endsWith("/000000"),
+    );
+    await originOf({ host, inner: gated.inner });
+    await cutPack({ inner: gated.inner, project: PROJECT, parts: 3 });
+    const { backend } = coldReplica(gated.store);
+    const cache = path.join(temp, "cold-cache");
+    const scratch = async () =>
+      (await files(cache)).filter((file) =>
+        /(^|\/)incoming-|tmp_pack|tmp_idx/.test(file),
+      );
+
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
+    for (let tries = 0; (await scratch()).length === 0 && tries < 400; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(await scratch()).not.toEqual([]);
+
+    await within(5_000, backend.close(), "The close");
+
+    // Nothing half read is left, and nothing writes there any more.
+    expect(await scratch()).toEqual([]);
+    const after = await files(cache);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await files(cache)).toEqual(after);
+    expect(spawnSync("pgrep", ["-f", cache], { encoding: "utf8" }).stdout).toBe(
+      "",
+    );
+    // A closed origin starts no refill.
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
+    expect(await scratch()).toEqual([]);
+
+    // The next process on the same disk fills the copy, and reads it whole.
+    gated.open();
+    const next = coldReplica(gated.store).backend;
+    expect(await next.readyToLend(TENANT, PROJECT)).toBe(false);
+    await within(20_000, next.warmed(TENANT, PROJECT), "The refill");
+    expect(await next.readyToLend(TENANT, PROJECT)).toBe(true);
+    const main = await next.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.readObject(host.main),
+    );
+    expect(main.type).toBe("commit");
+  }, 60_000);
+
+  it("fails a pack whose bytes Git cannot read at once, and leaves nothing of it", async () => {
+    const host = await codeHost();
+    const inner = new InMemoryObjectStore();
+    await originOf({ host, inner });
+    // Every part of every pack is garbage, more than a pipe holds.
+    const garbled: ObjectStore = {
+      get: async (key) =>
+        key.includes("/pack-parts/")
+          ? { data: new Uint8Array(8 * 1024 * 1024).fill(7), etag: "garbled" }
+          : inner.get(key),
+      has: (key) => inner.has(key),
+      put: (key, data, opts) => inner.put(key, data, opts),
+      list: (prefix) => inner.list(prefix),
+      entries: (prefix) => inner.entries(prefix),
+      delete: (key, opts) => inner.delete(key, opts),
+      deleteIfOlder: (key, before) => inner.deleteIfOlder(key, before),
+      deletePrefix: (prefix) => inner.deletePrefix(prefix),
+    };
+    const { backend } = coldReplica(garbled);
+    // A file of main's: only its pack holds it.
+    const file = git(host.work, ["rev-parse", `${host.main}:file-0.ts`]);
+    expect(await inner.has(`${TENANT}/${PROJECT}/objects/${file}`)).toBe(false);
+
+    await expect(
+      within(
+        10_000,
+        backend.withOrigin(TENANT, PROJECT, (origin) =>
+          origin.readObject(file),
+        ),
+        "The read",
+      ),
+    ).rejects.toThrow("Could not read a pack");
+
+    expect(
+      (await files(path.join(temp, "cold-cache"))).filter((file) =>
+        /(^|\/)incoming-|tmp_pack|tmp_idx/.test(file),
+      ),
+    ).toEqual([]);
   }, 60_000);
 });
 

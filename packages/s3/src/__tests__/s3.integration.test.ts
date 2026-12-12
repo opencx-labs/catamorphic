@@ -27,6 +27,19 @@ import {
 import { afterAll, describe, expect, it } from "vitest";
 import { S3ObjectStore } from "../s3-object-store.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -90,7 +103,7 @@ describeIf("ObjectRemoteBackend (integration)", () => {
       secretAccessKey: SECRET_ACCESS_KEY,
     },
   });
-  const backend = new ObjectRemoteBackend({
+  const backend = newOrigin({
     store,
     keyPrefix: KEY_PREFIX,
     cachePath: originCache(),
@@ -104,6 +117,7 @@ describeIf("ObjectRemoteBackend (integration)", () => {
   }
 
   afterAll(async () => {
+    await closeOrigins();
     await store.deletePrefix(KEY_PREFIX).catch(() => {});
     for (const dir of tmpDirs) {
       await rm(dir, { recursive: true, force: true });

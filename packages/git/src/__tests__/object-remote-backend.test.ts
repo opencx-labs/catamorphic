@@ -17,6 +17,19 @@ import {
 import { nativeGitBytes } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -64,7 +77,7 @@ describe("git object codec", () => {
 
 describe("ObjectRemoteBackend lifecycle", () => {
   it("initRemote is idempotent and exists/deleteRemote work", async () => {
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -77,7 +90,7 @@ describe("ObjectRemoteBackend lifecycle", () => {
   });
 
   it("rejects non-uuid tenant/project ids", async () => {
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -92,7 +105,7 @@ describe("ObjectOriginRepo ref CAS", () => {
   const SHA_2 = "b".repeat(40);
 
   async function origin() {
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -172,7 +185,7 @@ describe("git-sync over ObjectRemoteBackend", () => {
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-s3-"));
-    remote = new ObjectRemoteBackend({
+    remote = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
       keyPrefix: "test/",
@@ -185,6 +198,7 @@ describe("git-sync over ObjectRemoteBackend", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await repoA.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });

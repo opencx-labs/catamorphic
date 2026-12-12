@@ -32,6 +32,19 @@ import {
 } from "../workspace-mirror.js";
 import { saveSession, sessionFile } from "./session-saves.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
 const SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
@@ -221,6 +234,7 @@ describe("values that reach Git are what they claim to be", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(directory, { recursive: true, force: true });
   });
 
@@ -367,7 +381,7 @@ describe.each([
       remote: RemoteBackend;
     } {
       const made: RemoteBackend = store
-        ? new ObjectRemoteBackend({
+        ? newOrigin({
             store,
             keyPrefix: "origins/",
             cachePath: path.join(directory, name, "origin-cache"),
@@ -403,6 +417,7 @@ describe.each([
     });
 
     afterEach(async () => {
+      await closeOrigins();
       await fs.rm(directory, { recursive: true, force: true });
     });
 
@@ -846,7 +861,7 @@ describe("an origin in an object store (ADR 0356)", () => {
   let directory: string;
   let store: InMemoryObjectStore;
   const backend = (name: string) =>
-    new ObjectRemoteBackend({
+    newOrigin({
       store,
       cachePath: path.join(directory, name),
     });
@@ -859,6 +874,7 @@ describe("an origin in an object store (ADR 0356)", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(directory, { recursive: true, force: true });
   });
 
@@ -924,7 +940,7 @@ describe("an origin in an object store (ADR 0356)", () => {
     const refilling = gate();
     const secondLooked = gate();
     const release = gate();
-    const cold = new ObjectRemoteBackend({
+    const cold = newOrigin({
       store: watchedStore(store, {
         // The first read of a pack's bytes is the first reader's refill,
         // held part way.
@@ -962,7 +978,7 @@ describe("an origin in an object store (ADR 0356)", () => {
     const { large } = await mixedHistory();
     const looking = gate();
     const release = gate();
-    const cold = new ObjectRemoteBackend({
+    const cold = newOrigin({
       store: watchedStore(store, {
         // The first question of the store about the object is the waiting
         // reader's, held after it found the cache without it.
@@ -1022,7 +1038,7 @@ describe("an origin in an object store (ADR 0356)", () => {
     const manager = () =>
       new ProjectManager(
         new FsBackend(path.join(directory, "reader-projects")),
-        new ObjectRemoteBackend({ store, cachePath }),
+        newOrigin({ store, cachePath }),
       );
     const main = {
       tenantId: TENANT,
@@ -1263,6 +1279,7 @@ describe("a host that keeps projects without an origin", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(directory, { recursive: true, force: true });
   });
 
@@ -1347,6 +1364,7 @@ describe("Git in a repository Work manages runs with Work's environment, not the
   });
 
   afterEach(async () => {
+    await closeOrigins();
     for (const [name, value] of Object.entries(saved))
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
@@ -1448,6 +1466,7 @@ describe("a tree too wide for one buffer", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(directory, { recursive: true, force: true });
   });
 
@@ -1515,6 +1534,7 @@ describe.skipIf(process.env.WORK_TEST_LARGE_HISTORY !== "1")(
     });
 
     afterEach(async () => {
+      await closeOrigins();
       await fs.rm(directory, { recursive: true, force: true });
     });
 

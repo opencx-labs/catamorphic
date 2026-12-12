@@ -40,6 +40,19 @@ import {
   serializeTree,
 } from "../origin-objects.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** An origin whose read of an object fails with what `fail` answers. */
 function failingReads(
   origin: RemoteBackend,
@@ -202,7 +215,7 @@ describe("store conformance probe", () => {
     expect(await inner.has("conformance/x")).toBe(false);
     const manager = new ProjectManager(
       new FsBackend(await fs.mkdtemp(path.join(os.tmpdir(), "lax-"))),
-      new ObjectRemoteBackend({ store: lax, cachePath: originCache() }),
+      newOrigin({ store: lax, cachePath: originCache() }),
     );
     await expect(
       manager.openDraft({
@@ -231,7 +244,7 @@ describe("store conformance probe", () => {
     };
     const manager = new ProjectManager(
       new FsBackend(await fs.mkdtemp(path.join(os.tmpdir(), "flaky-"))),
-      new ObjectRemoteBackend({ store: flaky, cachePath: originCache() }),
+      newOrigin({ store: flaky, cachePath: originCache() }),
     );
     await expect(manager.draftSupport()).rejects.toThrow("store unreachable");
     expect(await manager.draftSupport()).toEqual({ supported: true });
@@ -250,7 +263,7 @@ for (const [label, makeOrigin] of [
   [
     "object store",
     () =>
-      new ObjectRemoteBackend({
+      newOrigin({
         store: new InMemoryObjectStore(),
         cachePath: originCache(),
       }),
@@ -344,6 +357,7 @@ for (const [label, makeOrigin] of [
     });
 
     afterEach(async () => {
+      await closeOrigins();
       vi.useRealTimers();
       await fs.rm(dir, { recursive: true, force: true });
     });
