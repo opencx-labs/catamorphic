@@ -433,9 +433,12 @@ const TYPED_PERMISSIONS: Record<TypedAction, GithubPermissions | "by-call"> = {
  * token: `pull_requests: write` alone, or with `contents: read` or `issues:
  * write`, answers FORBIDDEN, even for the App that opened the thread; with
  * `contents: write` it resolves. Contents write reaches the repository's
- * files, so this token is minted per call, for the one repository, used for
- * the mutation alone (thread reads and replies keep pull_requests), and like
- * every token never leaves the control plane for an agent or a sandbox.
+ * files, so this token is minted for the mutation alone (thread reads and
+ * replies keep pull_requests), for the one repository. The installation
+ * token cache keeps it up to its hour only under that exact repository and
+ * permission set, which no other connection action asks for (the code
+ * host's merge, on the control plane too, asks the same set). Like every
+ * token, it never reaches an agent or a sandbox.
  */
 const RESOLVE_THREAD_PERMISSIONS: GithubPermissions = {
   pull_requests: "write",

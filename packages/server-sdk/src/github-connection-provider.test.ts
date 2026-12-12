@@ -1821,6 +1821,76 @@ describe("GitHub connections: the permissions GitHub asks of each action", () =>
       expect(entry.authorization).toBe(tokenOf({ pull_requests: "write" }));
   });
 
+  it("mints no contents write token when every thread is already resolved", async () => {
+    const { github, call, mints } = await setup();
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_done" }],
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_done", isResolved: true, replied: false }],
+    });
+    expect(mints()).toEqual([{ pull_requests: "write" }]);
+    expect(
+      github.calls.some((entry) =>
+        /^mutation /.test(
+          String((entry.body as { query?: unknown } | undefined)?.query),
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("lets a member resolve a thread they opened with their own token, minting nothing", async () => {
+    // Ada opened PRRT_human; the member connection is hers.
+    const github = permissionedGithub({
+      routes: {
+        "GET /user": () =>
+          Response.json({ login: "ada", id: 5, avatar_url: "", name: "Ada" }),
+      },
+    });
+    const provider = defineGithubConnectionProvider({
+      fetch: github.fetch,
+      now: () => NOW,
+    });
+    const { material } = await provider.authorizeUser({
+      tokens: {
+        accessToken: "ghu_ada",
+        expiresAt: null,
+        refreshToken: null,
+        refreshTokenExpiresAt: null,
+      },
+    });
+    await expect(
+      provider.invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action: "resolve_review_thread",
+        input: {
+          repository: "octo/hello",
+          number: 7,
+          threads: [{ threadId: "PRRT_human" }],
+        },
+        capabilities: ALL,
+        repositories: REPOS,
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_human", isResolved: true, replied: false }],
+    });
+    const graphql = github.calls.filter((entry) =>
+      entry.url.endsWith("/graphql"),
+    );
+    // The thread read, then the resolve mutation, both as Ada.
+    expect(graphql.map((entry) => entry.authorization)).toEqual([
+      "Bearer ghu_ada",
+      "Bearer ghu_ada",
+    ]);
+    expect(
+      github.calls.some((entry) => entry.url.endsWith("/access_tokens")),
+    ).toBe(false);
+  });
+
   it("refuses to resolve before replying when the installation cannot write contents", async () => {
     const { github, call } = await setup({
       installation: { ...PRODUCTION_PERMISSIONS, contents: "read" },

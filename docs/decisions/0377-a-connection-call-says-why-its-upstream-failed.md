@@ -59,10 +59,15 @@ added, even for the App that opened the thread; it accepts
 this on alpha.47). `resolve_review_thread` reads threads and posts replies
 with `pull_requests: write`, and mints that wider token for the mutation
 alone. Contents write reaches the repository's files, so the token is
-minted per call, for the one repository, before anything is written, used
-only for the mutation, and never handed to an agent or a sandbox. The other
-GraphQL operations (the `ReviewThreads`, `ThreadComments` and
-`ReviewThread` queries) need `pull_requests` alone.
+minted for the mutation alone, for the one repository, before anything is
+written, and never handed to an agent or a sandbox. The installation token
+cache keeps it for up to its hour only under that exact repository and
+permission set, which no other connection action asks for; the code host's
+merge, also on the control plane, asks the same set and may share it. A
+reply can post and the resolve then fail (a 5xx, a timeout, a FORBIDDEN);
+a retry completes it, since it skips threads already resolved and a reply
+already last. The other GraphQL operations (the `ReviewThreads`,
+`ThreadComments` and `ReviewThread` queries) need `pull_requests` alone.
 
 **A permission an owner grants takes effect without a restart.** The
 provider caches an installation's details, whose permissions shape its
