@@ -9,11 +9,14 @@ import { useSidebarMotion } from "./sidebar-motion.js";
 const settles: Array<() => void> = [];
 /** Whether the content beside the panel can move with it. */
 let light = false;
+/** Whether heavy content beside the panel keeps its edge on the panel's. */
+let rides = false;
 vi.mock("./sidebar-transition.js", () => ({
   settleSidebarContent: ({ update }: { update: () => void }) => {
     settles.push(update);
   },
   contentMovesWithSidebar: () => light,
+  contentRidesSidebar: () => rides,
 }));
 
 /** The slide a real panel would run: one transform transition at a time. */
@@ -37,7 +40,7 @@ let runsSlides = true;
 
 function Sidebar({ open, dock }: { open: boolean; dock: boolean }) {
   const panel = useRef<HTMLDivElement>(null);
-  const { phase, docked, push, settled } = useSidebarMotion({
+  const { phase, docked, push, ride, settled } = useSidebarMotion({
     open,
     dock,
     panel,
@@ -47,6 +50,7 @@ function Sidebar({ open, dock }: { open: boolean; dock: boolean }) {
       data-phase={phase}
       data-docked={docked}
       data-push={push}
+      data-ride={ride}
       data-settled={settled}
     >
       <div
@@ -109,6 +113,7 @@ describe("useSidebarMotion", () => {
     settles.length = 0;
     runsSlides = true;
     light = false;
+    rides = false;
     vi.stubGlobal("CSSTransition", FakeTransition);
     container = document.createElement("div");
     document.body.append(container);
@@ -162,6 +167,8 @@ describe("useSidebarMotion", () => {
     render(true, true);
     render(false, false);
     expect(state()).toEqual({ phase: "closing", docked: true });
+    // Not on the toggle itself, before the phase has followed it.
+    expect(settles).toHaveLength(0);
     await finishSlide();
     applySettle();
     expect(state()).toEqual({ phase: "closed", docked: false });
@@ -288,6 +295,74 @@ describe("useSidebarMotion", () => {
     expect(pushing()).toBe(false);
     await finishSlide();
     expect(state()).toEqual({ phase: "open", docked: false });
+  });
+
+  const riding = () =>
+    container.querySelector<HTMLElement>("[data-phase]")?.dataset.ride ===
+    "true";
+
+  it("lets heavy content ride the panel in, then docks it where it is", async () => {
+    render(false);
+    rides = true;
+    render(true);
+    // It moves with the panel by a translate; it lays out only at rest.
+    expect(state()).toEqual({ phase: "opening", docked: false });
+    expect(riding()).toBe(true);
+    expect(pushing()).toBe(false);
+    await finishSlide();
+    expect(state()).toEqual({ phase: "open", docked: false });
+    expect(riding()).toBe(true);
+    applySettle();
+    // The settle that docks it ends the ride in the same render.
+    expect(state()).toEqual({ phase: "open", docked: true });
+    expect(riding()).toBe(false);
+    expect(settled()).toBe(true);
+  });
+
+  it("gives heavy content the space under the panel before it slides away", async () => {
+    rides = true;
+    render(true);
+    render(false);
+    expect(state()).toEqual({ phase: "closing", docked: false });
+    expect(riding()).toBe(false);
+    await finishSlide();
+    expect(state()).toEqual({ phase: "closed", docked: false });
+    expect(settled()).toBe(true);
+    expect(settles).toHaveLength(0);
+  });
+
+  it("brings a riding panel back without leaving the content behind", async () => {
+    render(false);
+    rides = true;
+    render(true);
+    render(false);
+    // Still riding: the content goes back with the panel.
+    expect(state()).toEqual({ phase: "closing", docked: false });
+    expect(riding()).toBe(true);
+    await finishSlide();
+    expect(state()).toEqual({ phase: "closed", docked: false });
+    expect(riding()).toBe(false);
+    expect(settles).toHaveLength(0);
+  });
+
+  it("prefers moving light content to riding", async () => {
+    render(false);
+    light = true;
+    rides = true;
+    render(true);
+    expect(pushing()).toBe(true);
+    expect(riding()).toBe(false);
+    expect(state()).toEqual({ phase: "opening", docked: true });
+  });
+
+  it("never rides for an overlay", async () => {
+    rides = true;
+    render(false, false);
+    render(true, false);
+    expect(riding()).toBe(false);
+    await finishSlide();
+    expect(state()).toEqual({ phase: "open", docked: false });
+    expect(settles).toHaveLength(0);
   });
 
   it("ends a slide that never runs, as in a panel that is not rendered", () => {

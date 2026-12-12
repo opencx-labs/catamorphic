@@ -143,7 +143,9 @@ ordinary documents, privacy, or the existence of a proposal.
    Work Light or Work Dark. An explicit theme selection stays
    fixed until the user changes it.
 2. **Flat depth.** Hierarchy comes from surface steps and 1px borders, not drop
-   shadows. Shadows are reserved for true overlays (menus, dialogs).
+   shadows. Shadows are reserved for true overlays (menus, dialogs), and for
+   one thing in the sidebar: the row in front lifts off it as a pill with a
+   hairline shadow, as in Arc (design log, 2026-12-12).
 3. **One accent.** A single Catamorphic orange. If something needs to stand
    out beyond the accent, the layout is wrong, not the palette.
 4. **Desktop density.** 13px base type, 28px list rows, 4px spacing grid. This
@@ -513,8 +515,9 @@ screen, or under reduced motion.
 | `question-in` (ask_user panel) | 260ms | — |
 | `pane-in-left` / `pane-in-right` (keyboard tab cycling; an agent's open or close changing the tab in front of a visible workspace) | 200ms | — (content-changed signal on a persistent wrapper; no exit to pair; a person's click stays instant) |
 | `agent-pointer-in` / `agent-pointer-out` (`point_at`'s ring and its note) | 200ms | each other (exact mirror; the entrance's fill holds the ring steady, `agent-pointer-held` puts it back unanimated after a re-render rewrites the element's classes, nothing loops) |
-| `content-fade-out` / `content-fade-in` (content settling beside a still sidebar, view transition: the old snapshot fades where it was, the new one fades in) | 300ms, linear (a sanctioned exception) | each other (the old snapshot leaves as the new one arrives) |
-| `dock-float` / `dock-rail` / `workspace-tabs` groups (a floating chat, the bubble strip and the tab strip gliding while the content settles, view transition) | 200ms | within the content's 300ms fade; a chat tab (`dock-tab`) fades in place with `content-fade-out` / `content-fade-in` from its own place |
+| `content-fade-out` (content settling beside a still sidebar, view transition: the new content shows whole at once and the old snapshot, on top, fades away where it was) | 200ms, linear (a sanctioned exception) | — (nothing fades in, so nothing behind the content shows through) |
+| `dock-float` / `dock-rail` / `workspace-tabs` groups (a floating chat, the bubble strip and the tab strip gliding while the content settles, view transition) | 200ms | the content's 200ms fade; a chat tab (`dock-tab`) fades in place with `content-fade-out` from its own place |
+| Content `translate` riding the left panel (`[data-ride]`: heavy content whose header is in the sidebar keeps its edge on the opening panel's, and lays out once at rest) | 200ms, the panel's easing | the panel's own slide, reversing with it; dropped without a transition in the frame the content docks |
 | Tab strip `translate` (the horizontal strip slides with the left sidebar's panel, to where the settle puts it) | 200ms, the panel's easing and item wait | the panel's own slide; dropped without a transition when the content settles |
 | `.tabbed-sidebar[data-push]` width (the sidebar's place growing or shrinking with its panel beside content Work draws, so that content rides the panel's edge) | 200ms, the panel's easing and item wait | the panel's own slide, reversing with it |
 | `.chrome-toggle-slot` fold (the chrome's sidebar toggle folding away as a pushing panel arrives and unfolding as it leaves, its gap with it; `@starting-style` for arrival) | 200ms, the panel's easing and item wait | the panel's own slide; gone or at its own width once the panel is still |
@@ -559,9 +562,9 @@ resting spot before the slide starts.
 - `veil-touch` (760ms): a press on a held surface shows the veil, which
   gives where it was touched and clears; shorter, the wobble reads as a
   flicker.
-- `content-fade-out` / `content-fade-in` (rule 1): linear, over 300ms. A
-  cross-fade in place moves nothing, and the standard curve does most of
-  an opacity change in its first quarter, so a fade on it reads as a snap.
+- `content-fade-out` (rule 1): linear, over 200ms. A fade in place moves
+  nothing, and the standard curve does most of an opacity change in its
+  first quarter, so a fade on it reads as a snap.
 - Sidebar close (rule 4): closing from open runs 100ms longer than opening,
   since the items leave before the panel slides; the slide itself is 200ms
   both ways. Not an `.animate-*` class, so the test allowlist doesn't
@@ -886,6 +889,64 @@ the historical log explains how it arrived here.
 - [Performance](docs/performance.md): idle lifecycle checks and sustained measurement.
 
 ## Design log
+
+### 2026-12-12: A sidebar uncovers the page, and the page rides it in
+
+With the header in the sidebar, toggling it with a page beside it was two
+motions: the panel slid, stopped, and only then did the page dissolve into
+its new place, 500ms to 650ms in all. Closing was worse: the panel left the
+window's background behind it, a pale slab where the sidebar had been,
+which the page then faded up through. Now the page never waits (ADR 0200,
+amended):
+
+- **Closing**, the page takes its full width under the still panel the
+  moment it is toggled, and the panel slides off it. The slide is the
+  whole close.
+- **Opening**, the page rides the panel's edge on the same 200ms curve, so
+  the panel's arrival is the page's arrival. It lays out once at rest,
+  where it already is: a page laid out from its left edge doesn't change
+  at all, and a centered one dissolves the difference.
+- **The settle dissolves one way.** Everywhere a page settles, its new
+  layout shows whole at once and the old snapshot fades away on top of it
+  over 200ms, not a 300ms pair fading across each other.
+
+Not taken: a gliding selected pill and a sliding page for Cmd+1 through
+Cmd+9. Moving between tabs happens dozens of times an hour, much of it by
+keyboard; motion there would only delay it.
+
+### 2026-12-12: The sidebar reads like Arc's; tabs go by number; a page's link copies
+
+Arc closes on 22 December 2026, and Dia and Zen carry its sidebar on. We
+measured Zen's source and Dia's changelog against Work's sidebar layout
+(tabs and address in the sidebar, ADR 0105) and closed the gaps that make
+theirs look finished:
+
+- **The row in front is a pill.** On a light sidebar it is the raised
+  surface with a 0.5px edge and a 0.8px by 1.5px shadow, Arc's white pill.
+  On a dark one it is the text color at 12% over the sidebar, with the same
+  edge. Hover is the text color at 7%, and a press gives to 98% over 100ms.
+  Before, the row in front was the overlay surface, two steps from the dark
+  sidebar and hard to find. Everything mixes the theme's own tokens, so
+  every preset and override keeps it; no new token.
+- **Pinned tiles are wells, not cards.** 44px tall, the panel radius, no
+  border: the text color at 9% on a dark sidebar, white at half strength on
+  a light one, as Arc's favorites are.
+- **The address shows the site.** At rest the sidebar's field shows
+  `en.wikipedia.org` on a soft well with no outline; focused, it shows the
+  whole address and is a field like any other. The top toolbar keeps the
+  full address, as Chrome does.
+- **A tab reads by its title.** A tab row's address waits for the pointer,
+  so a title gets the row's width.
+- **Shortcuts Arc, Dia, Zen and Chrome share.** Cmd+1 through Cmd+8 go to
+  the tab in that place and Cmd+9 to the last, as a press on it would.
+  Cmd+Shift+C copies the page's address and Cmd+Alt+Shift+C copies it as a
+  Markdown link; a "Link copied" pill confirms, since nothing else on screen
+  moves. All are ordinary actions, so Settings rebinds them and pages pass
+  them on.
+
+Not taken yet: a space's color gradient behind the frame (it would be a
+second accent and needs its own decision), Ctrl+Tab through recent tabs,
+and Ctrl+1 through Ctrl+9 between projects.
 
 ### 2026-12-03: Selected text shows on every page, whatever the accent
 

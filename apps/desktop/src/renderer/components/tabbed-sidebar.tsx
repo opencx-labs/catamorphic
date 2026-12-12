@@ -614,6 +614,7 @@ export function TabbedSidebar({
       data-items-lead={itemsLead || undefined}
       data-docked={motion.docked}
       data-push={motion.push || undefined}
+      data-ride={motion.ride || undefined}
       data-settled={motion.settled}
       data-tab-motion={tabMotion}
       data-resizing={resizing || undefined}
