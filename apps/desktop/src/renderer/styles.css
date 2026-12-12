@@ -2681,6 +2681,21 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   right: auto;
   width: var(--push-pinned-width);
 }
+/* Heavy content whose header is in the sidebar rides the left panel's edge
+   as it opens (lib/sidebar-motion.ts, ride): a translate with the panel's
+   duration and easing, so the content arrives where the settle docks it.
+   Docking drops the translate and this transition together, so it ends at
+   once instead of sliding back. */
+[data-sidebar="left"][data-ride][data-docked="false"] ~ .workspace-surface {
+  transition: translate 200ms var(--ease-standard);
+}
+[data-sidebar="left"][data-ride][data-docked="false"]:is(
+    [data-motion="opening"],
+    [data-motion="open"]
+  )
+  ~ .workspace-surface {
+  translate: var(--left-sidebar-width, 0px) 0;
+}
 .sidebar-traces {
   position: absolute;
   inset: 0;
@@ -2893,15 +2908,17 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   pointer-events: none;
 }
 /* The content taking or giving back a still sidebar's space
-   (lib/sidebar-transition.ts) cross-fades in place: its box takes its new
-   place at once, the old snapshot stays where the content was (a rule the
-   transition writes) and fades out as the new one fades in. Neither is
-   scaled or moved, so nothing in the content slides or stretches. A chat
-   tab over the content does the same from its own place. Linear over
-   300ms (a sanctioned exception, DESIGN.md): the standard curve does most
-   of a fade in its first quarter, which reads as a snap. The pair blends
-   plus-lighter, as a browser cross-fade does, so the content never dims
-   toward what is behind it midway (a custom animation drops that). */
+   (lib/sidebar-transition.ts) dissolves in place: its box takes its new
+   place at once and the new content shows there whole, while the old
+   snapshot stays where the content was (a rule the transition writes), on
+   top, and fades away. Neither is scaled or moved, so nothing in the
+   content slides or stretches, and nothing fades in from what is behind
+   the content: a pair fading across each other showed the window's
+   background, a pale slab where the sidebar had been, until the new
+   content came up (amended 2026-12-12). A chat tab over the content does
+   the same from its own place. Linear over 200ms (a sanctioned exception,
+   DESIGN.md): the standard curve does most of a fade in its first
+   quarter, which reads as a snap. */
 ::view-transition-group(workspace-content),
 ::view-transition-group(*.dock-tab) {
   animation: none;
@@ -2912,26 +2929,15 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 ::view-transition-new(*.dock-tab) {
   inline-size: auto;
   block-size: auto;
-  mix-blend-mode: plus-lighter;
-  animation-duration: 300ms;
-  animation-timing-function: linear;
-  animation-fill-mode: both;
+  animation: none;
 }
 ::view-transition-old(workspace-content),
 ::view-transition-old(*.dock-tab) {
-  animation-name: content-fade-out;
-}
-::view-transition-new(workspace-content),
-::view-transition-new(*.dock-tab) {
-  animation-name: content-fade-in;
+  z-index: 1;
+  animation: content-fade-out 200ms linear both;
 }
 @keyframes content-fade-out {
   to {
-    opacity: 0;
-  }
-}
-@keyframes content-fade-in {
-  from {
     opacity: 0;
   }
 }
