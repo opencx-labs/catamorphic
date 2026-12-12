@@ -219,6 +219,21 @@ import {
 } from "./lib/keybindings.js";
 import { prefersReducedMotion } from "./lib/motion.js";
 import { notifyDesktop, playChime } from "./lib/notify.js";
+import {
+  equalizePanes,
+  hasPane,
+  neighborPane,
+  type PaneDirection,
+  type PaneDivider,
+  type PaneSide,
+  paneDividers,
+  paneInnerBorders,
+  paneInsets,
+  paneKeys,
+  resizePane,
+  setPaneRatio,
+  tilePane,
+} from "./lib/pane-tree.js";
 import { isMoving, useUnsavedFilesForMove } from "./lib/project-move.js";
 import { quiet } from "./lib/quiet.js";
 import {
@@ -2087,7 +2102,7 @@ export function App({
       const exists = ws.tabs.some((existing) => tabKey(existing) === key);
       const split =
         mode === "side" && ws.activeTabKey && ws.activeTabKey !== key
-          ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+          ? tilePane(ws.split, ws.activeTabKey, key)
           : null;
       return {
         ...ws,
@@ -2121,11 +2136,12 @@ export function App({
   };
 
   // Chrome's New Tab analog: a fresh tab whose content is the palette.
-  const openPaletteTab = () => {
+  const openPaletteTab = (side?: PaneSide) => {
     updateWorkspace((ws) =>
       transitionWorkspace(ws, {
         type: "new-palette",
         name: crypto.randomUUID(),
+        ...(side ? { side } : {}),
       }),
     );
     setNewTabFocusRequest((request) => request + 1);
@@ -2281,7 +2297,7 @@ export function App({
         // Side: tile the new page to the right of the current view.
         const split =
           opts?.side && ws.activeTabKey
-            ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+            ? tilePane(ws.split, ws.activeTabKey, key)
             : opts?.background
               ? ws.split
               : null;
@@ -2343,7 +2359,8 @@ export function App({
   /** Open a shell beside the work in focus: its chat's workspace or the project. */
   const openTerminalTab = (opts?: {
     chatLocalId?: string;
-    side?: boolean;
+    /** Beside the focused pane, splitting it: true for its right. */
+    side?: boolean | PaneSide;
     floatingTool?: "terminal";
     macroId?: string;
     floating?: boolean;
@@ -2397,9 +2414,16 @@ export function App({
           : ws.chats,
         activeTabKey: floating ? ws.activeTabKey : key,
         floatingKey: floating ? key : undefined,
-        split:
-          opts?.side && ws.activeTabKey
-            ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+        // A floating terminal leaves the tiling under it as it is.
+        split: floating
+          ? ws.split
+          : opts?.side && ws.activeTabKey
+            ? tilePane(
+                hasPane(ws.split, ws.activeTabKey) ? ws.split : null,
+                ws.activeTabKey,
+                key,
+                opts.side === true ? "right" : opts.side,
+              )
             : null,
       };
     });
@@ -2427,7 +2451,7 @@ export function App({
         floatingKey: opts?.floating ? key : undefined,
         split:
           opts?.side && ws.activeTabKey
-            ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+            ? tilePane(ws.split, ws.activeTabKey, key)
             : null,
       };
     });
@@ -3157,11 +3181,11 @@ export function App({
               mode === "side" &&
               targetWorkspace.activeTabKey &&
               targetWorkspace.activeTabKey !== chatTabKey(entry.localId)
-                ? {
-                    leftKey: targetWorkspace.activeTabKey,
-                    rightKey: chatTabKey(entry.localId),
-                    ratio: 0.5,
-                  }
+                ? tilePane(
+                    targetWorkspace.split,
+                    targetWorkspace.activeTabKey,
+                    chatTabKey(entry.localId),
+                  )
                 : null,
           }),
         };
@@ -3754,10 +3778,9 @@ export function App({
         (placement === "split" || placement === "side") &&
         ws.activeTabKey &&
         ws.activeTabKey !== key
-          ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+          ? tilePane(ws.split, ws.activeTabKey, key)
           : placement === "tab" ||
-              (mode === "partial" &&
-                (ws.split?.leftKey === key || ws.split?.rightKey === key))
+              (mode === "partial" && hasPane(ws.split, key))
             ? null
             : ws.split;
       return {
@@ -4235,7 +4258,7 @@ export function App({
             // nothing focused it simply becomes the active tab.
             const split =
               ws.activeTabKey && ws.activeTabKey !== key
-                ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+                ? tilePane(ws.split, ws.activeTabKey, key)
                 : null;
             return {
               ...ws,
@@ -4655,10 +4678,7 @@ export function App({
     const keys = orderedTabKeys(ws);
     const active = ws.activeTabKey;
     if (!active || !keys.includes(active)) return;
-    if (
-      ws.split &&
-      (active === ws.split.leftKey || active === ws.split.rightKey)
-    ) {
+    if (hasPane(ws.split, active)) {
       updateWorkspace((current) => ({ ...current, split: null }));
       return;
     }
@@ -4670,9 +4690,38 @@ export function App({
     if (!partner) return;
     updateWorkspace((current) => ({
       ...current,
-      split: { leftKey: active, rightKey: partner, ratio: 0.5 },
+      split: tilePane(null, active, partner, "right"),
     }));
   };
+
+  /**
+   * Ghostty's new split: the focused pane halves and a new tab takes the
+   * side given. From a terminal it is a terminal, as in Ghostty; from
+   * anything else a New Tab, to open a page, chat or file there.
+   */
+  const splitFocusedPane = (side: PaneSide) => {
+    const active = workspaceRef.current.activeTabKey;
+    if (!active) return;
+    if (active.startsWith("terminal:")) openTerminalTab({ side });
+    else openPaletteTab(side);
+  };
+  /** Ghostty's goto_split: focus the pane beside the focused one. */
+  const focusPane = (side: PaneSide) => {
+    const ws = workspaceRef.current;
+    const target =
+      ws.activeTabKey && neighborPane(ws.split, ws.activeTabKey, side);
+    if (target) selectTab(target);
+  };
+  /** Ghostty's resize_split: move the focused pane's divider a step. */
+  const resizeFocusedPane = (side: PaneSide) =>
+    updateWorkspace((ws) =>
+      ws.split && ws.activeTabKey && hasPane(ws.split, ws.activeTabKey)
+        ? { ...ws, split: resizePane(ws.split, ws.activeTabKey, side) }
+        : ws,
+    );
+  /** Ghostty's split zoom: the focused pane alone, then its splits again. */
+  const toggleZoomPane = () =>
+    updateWorkspace((ws) => transitionWorkspace(ws, { type: "zoom-pane" }));
 
   /** User claims an agent-driven surface; the agent is told on its next
       action and may reclaim or move on. */
@@ -4872,30 +4921,36 @@ export function App({
 
   // Divider drag: ratio updates live; the overlay keeps webviews from
   // swallowing the mousemoves.
-  const [dividerDragging, setDividerDragging] = useState(false);
-  const startDividerDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const region = event.currentTarget.parentElement;
-    if (!region) return;
-    const rect = region.getBoundingClientRect();
-    setDividerDragging(true);
-    const onMove = (move: globalThis.MouseEvent) => {
-      const ratio = Math.min(
-        0.8,
-        Math.max(0.2, (move.clientX - rect.left) / rect.width),
-      );
-      updateWorkspace((ws) =>
-        ws.split ? { ...ws, split: { ...ws.split, ratio } } : ws,
-      );
+  const [dividerAxis, setDividerAxis] = useState<PaneDirection | null>(null);
+  const dividerDragging = dividerAxis !== null;
+  const startDividerDrag =
+    (divider: PaneDivider) => (event: ReactMouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const region = event.currentTarget.parentElement;
+      if (!region) return;
+      const rect = region.getBoundingClientRect();
+      setDividerAxis(divider.direction);
+      const { area, direction, path } = divider;
+      const onMove = (move: globalThis.MouseEvent) => {
+        // The branch's own area, in pixels, is what its ratio divides.
+        const ratio =
+          direction === "row"
+            ? (move.clientX - rect.left - area.left * rect.width) /
+              Math.max(1, area.width * rect.width)
+            : (move.clientY - rect.top - area.top * rect.height) /
+              Math.max(1, area.height * rect.height);
+        updateWorkspace((ws) =>
+          ws.split ? { ...ws, split: setPaneRatio(ws.split, path, ratio) } : ws,
+        );
+      };
+      const onUp = () => {
+        setDividerAxis(null);
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
     };
-    const onUp = () => {
-      setDividerDragging(false);
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
 
   /**
    * Open an attached surface: "tab" focuses it full-width; "split" tiles
@@ -4951,14 +5006,17 @@ export function App({
       return;
     }
     const current = workspaceRef.current;
-    if (
-      mode === "tab" &&
-      current.split &&
-      (key === current.split.leftKey || key === current.split.rightKey)
-    ) {
+    // A pane beside one other grows across it before the split drops; in
+    // a deeper tiling it takes the view at once.
+    const root =
+      current.split && "direction" in current.split ? current.split : null;
+    const firstKey = root && "key" in root.first ? root.first.key : undefined;
+    const secondKey =
+      root && "key" in root.second ? root.second.key : undefined;
+    if (mode === "tab" && root && (key === firstKey || key === secondKey)) {
       const expandingSplit = {
-        ...current.split,
-        ratio: key === current.split.leftKey ? 1 : 0,
+        ...root,
+        ratio: key === firstKey ? 1 : 0,
       };
       updateWorkspace((ws) => ({
         ...ws,
@@ -5204,7 +5262,7 @@ export function App({
     "browser-reload-hard": () => runBrowserCommand("reloadIgnoringCache"),
     "browser-back": () => runBrowserCommand("back"),
     "browser-forward": () => runBrowserCommand("forward"),
-    "new-tab": openPaletteTab,
+    "new-tab": () => openPaletteTab(),
     "command-palette": () => {
       setModeRequest(null);
       setPaletteOpen((value) => !value);
@@ -5285,6 +5343,21 @@ export function App({
     "copy-page-link": () => copyPageLink("url"),
     "copy-page-markdown-link": () => copyPageLink("markdown"),
     "split-view": toggleSplit,
+    "split-right": () => splitFocusedPane("right"),
+    "split-down": () => splitFocusedPane("down"),
+    "focus-pane-left": () => focusPane("left"),
+    "focus-pane-right": () => focusPane("right"),
+    "focus-pane-up": () => focusPane("up"),
+    "focus-pane-down": () => focusPane("down"),
+    "resize-pane-left": () => resizeFocusedPane("left"),
+    "resize-pane-right": () => resizeFocusedPane("right"),
+    "resize-pane-up": () => resizeFocusedPane("up"),
+    "resize-pane-down": () => resizeFocusedPane("down"),
+    "equalize-panes": () =>
+      updateWorkspace((ws) =>
+        ws.split ? { ...ws, split: equalizePanes(ws.split) } : ws,
+      ),
+    "zoom-pane": toggleZoomPane,
     "new-browser-tab": (mode) =>
       openBrowserTab("", {
         side: mode === "side",
@@ -6964,12 +7037,15 @@ export function App({
   // change, a plain tab open) silently falls back to the single view —
   // no updater needs to know about splits.
   chatLabelsRef.current = chatLabels;
-  const { split, viewSlots } = workspaceLayout(workspace);
-  const splitRatio = split?.ratio ?? 0.5;
+  const {
+    split,
+    viewSlots,
+    rects: paneRectsByKey,
+  } = workspaceLayout(workspace);
+  const tiledKeys = paneKeys(split);
   const SLOT_CLASSES = {
     full: "absolute inset-0 flex flex-col",
-    left: "absolute inset-y-0 left-0 flex flex-col border-r border-border",
-    right: "absolute inset-y-0 right-0 flex flex-col",
+    pane: "absolute flex flex-col",
     floating:
       "absolute z-30 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-bg shadow-2xl",
   } as const;
@@ -6978,9 +7054,16 @@ export function App({
   // pointer 1:1.
   const paneGeometryTransition = dividerDragging
     ? ""
-    : " transition-[left,right] duration-200 ease-standard";
+    : " transition-[left,right,top,bottom] duration-200 ease-standard";
   const paneClass = (key: string) => {
     const slot = viewSlots[key];
+    if (slot === "pane") {
+      // A hairline between panes: each draws its own right and bottom
+      // edge unless that edge is the tiled area's.
+      const rect = paneRectsByKey[key];
+      const edges = rect ? paneInnerBorders(rect) : "";
+      return `${SLOT_CLASSES.pane}${edges ? ` ${edges} border-border` : ""}${paneGeometryTransition}`;
+    }
     if (slot) return SLOT_CLASSES[slot] + paneGeometryTransition;
     // What a floating chat grows over as it becomes a tab stays in place
     // beneath it until the chat covers it (useRecedingSurface).
@@ -6992,17 +7075,16 @@ export function App({
       ? `${heldBrowser(key.slice("browser:".length)) ? "opacity-0" : "invisible"} absolute inset-0 flex flex-col`
       : "hidden";
   };
-  /** Ratio-driven pane geometry (50/50 until the divider is dragged). */
+  /** Each pane's place in the tiled area, from the split tree. */
   const paneStyle = (key: string): React.CSSProperties | undefined => {
     const slot = viewSlots[key];
-    if (slot === "left") return { right: `${(1 - splitRatio) * 100}%` };
-    if (slot === "right") return { left: `${splitRatio * 100}%` };
+    const rect = paneRectsByKey[key];
+    if (slot === "pane" && rect) return paneInsets(rect);
     if (slot === "floating") return { inset: "max(12px, 8%) max(12px, 8%)" };
     return undefined;
   };
   /** Clicking anywhere in an unfocused pane focuses it. */
-  const isSplitSlot = (key: string) =>
-    viewSlots[key] === "left" || viewSlots[key] === "right";
+  const isSplitSlot = (key: string) => viewSlots[key] === "pane";
   const paneFocusProps = (key: string) => ({
     // A pane out of sight takes none of the person's input, whatever it
     // holds: a page an agent works in stays laid out over the shown one,
@@ -7014,6 +7096,12 @@ export function App({
         ? true
         : undefined,
     "data-workspace-slot": viewSlots[key],
+    "data-pane-place":
+      viewSlots[key] === "pane" ? tiledKeys.indexOf(key) + 1 : undefined,
+    "data-pane-focused":
+      viewSlots[key] === "pane" && workspace.activeTabKey === key
+        ? true
+        : undefined,
     "data-surface-key": key,
     "data-floating-surface": viewSlots[key] === "floating" ? key : undefined,
     "data-floating-state":
@@ -7041,11 +7129,9 @@ export function App({
     )
       selectTab(key);
   };
-  const splitCompanionKey = split
-    ? workspace.activeTabKey === split.leftKey
-      ? split.rightKey
-      : split.leftKey
-    : undefined;
+  const splitCompanionKeys = tiledKeys.filter(
+    (key) => key !== workspace.activeTabKey,
+  );
   const floatingBar = (key: string) =>
     workspace.floatingKey === key ? (
       <FloatingPanelBar
@@ -7355,6 +7441,18 @@ export function App({
     "browser-back": workspace.activeTabKey?.startsWith("browser:") === true,
     "browser-forward": workspace.activeTabKey?.startsWith("browser:") === true,
     "split-view": workspace.split !== null || paletteTabKeys.length > 1,
+    "split-right": workspace.activeTabKey !== undefined,
+    "split-down": workspace.activeTabKey !== undefined,
+    "focus-pane-left": split !== null,
+    "focus-pane-right": split !== null,
+    "focus-pane-up": split !== null,
+    "focus-pane-down": split !== null,
+    "resize-pane-left": split !== null,
+    "resize-pane-right": split !== null,
+    "resize-pane-up": split !== null,
+    "resize-pane-down": split !== null,
+    "equalize-panes": split !== null,
+    "zoom-pane": split !== null || workspace.zoomedSplit !== undefined,
     "close-tab":
       workspace.activeTabKey !== null ||
       workspace.chats.some((chat) => chat.mode === "partial"),
@@ -8211,7 +8309,7 @@ export function App({
       overflow={prefs?.tabOverflow ?? "scroll"}
       tabs={allTabs}
       activeKey={focusedTabKey}
-      secondaryKey={splitCompanionKey}
+      secondaryKeys={splitCompanionKeys}
       highlightKey={targetedTabKey}
       groups={tabGroups}
       onSelect={tabStrip.onSelect}
@@ -9302,23 +9400,54 @@ export function App({
 
                   {/* Split divider: drag to resize. The full-region overlay
                   during a drag keeps webviews from swallowing the moves. */}
-                  {split && (
-                    // biome-ignore lint/a11y/noStaticElementInteractions: pointer-only resize handle; the split is keyboard-reachable via Cmd+\ and tab focus
+                  {paneDividers(split).map((divider) => {
+                    const { area, direction, ratio } = divider;
+                    const row = direction === "row";
+                    return (
+                      // biome-ignore lint/a11y/noStaticElementInteractions: pointer-only resize handle; panes resize from the keyboard too (Resize split)
+                      <div
+                        key={`${direction}:${divider.path.join("/")}`}
+                        data-split-divider={direction}
+                        onMouseDown={startDividerDrag(divider)}
+                        className={`absolute z-40 ${
+                          row
+                            ? "w-[7px] -translate-x-1/2 cursor-col-resize"
+                            : "h-[7px] -translate-y-1/2 cursor-row-resize"
+                        } ${
+                          dividerDragging
+                            ? ""
+                            : "transition-[left,top,width,height] duration-200 ease-standard"
+                        }`}
+                        style={
+                          row
+                            ? {
+                                left: `${(area.left + area.width * ratio) * 100}%`,
+                                top: `${area.top * 100}%`,
+                                height: `${area.height * 100}%`,
+                              }
+                            : {
+                                top: `${(area.top + area.height * ratio) * 100}%`,
+                                left: `${area.left * 100}%`,
+                                width: `${area.width * 100}%`,
+                              }
+                        }
+                      >
+                        <div
+                          className={`${
+                            row ? "mx-auto h-full w-px" : "my-auto h-px w-full"
+                          } bg-transparent transition-colors duration-150 hover:bg-accent/60`}
+                        />
+                      </div>
+                    );
+                  })}
+                  {dividerAxis && (
                     <div
-                      data-split-divider
-                      onMouseDown={startDividerDrag}
-                      className={`absolute inset-y-0 z-40 w-[7px] -translate-x-1/2 cursor-col-resize ${
-                        dividerDragging
-                          ? ""
-                          : "transition-[left] duration-200 ease-standard"
+                      className={`absolute inset-0 z-50 ${
+                        dividerAxis === "row"
+                          ? "cursor-col-resize"
+                          : "cursor-row-resize"
                       }`}
-                      style={{ left: `${splitRatio * 100}%` }}
-                    >
-                      <div className="mx-auto h-full w-px bg-transparent transition-colors duration-150 hover:bg-accent/60" />
-                    </div>
-                  )}
-                  {dividerDragging && (
-                    <div className="absolute inset-0 z-50 cursor-col-resize" />
+                    />
                   )}
 
                   {/* Dragging a tab: side drop zones tile it left or right. While
@@ -9396,14 +9525,7 @@ export function App({
                         entry.localId === workspace.activeChatId &&
                         chatVisible(workspace, entry)
                       }
-                      slot={
-                        viewSlots[chatTabKey(entry.localId)] === "left"
-                          ? "left"
-                          : viewSlots[chatTabKey(entry.localId)] === "right"
-                            ? "right"
-                            : "full"
-                      }
-                      splitRatio={splitRatio}
+                      paneRect={paneRectsByKey[chatTabKey(entry.localId)]}
                       splitResizing={dividerDragging}
                       bubbleClearance="strip"
                       backdropTab={

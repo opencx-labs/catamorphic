@@ -1,12 +1,19 @@
-/** Two existing tabs tiled side by side; activeTabKey determines focus. */
-export interface SplitView {
-  leftKey: string;
-  rightKey: string;
-  /** Left pane's fraction of the width. */
-  ratio: number;
-}
+import {
+  isLeaf,
+  type PaneRect,
+  type PaneTree,
+  paneKeys,
+  paneRects,
+  prunePanes,
+} from "./pane-tree.js";
 
-type ViewSlot = "full" | "left" | "right" | "floating";
+/**
+ * Tabs tiled as Ghostty's splits, as a tree any pane of which splits right
+ * or down again; activeTabKey is the focused pane. See pane-tree.ts.
+ */
+export type SplitView = PaneTree;
+
+type ViewSlot = "full" | "pane" | "floating";
 
 /** Resolve actual visibility independently of tab-strip grouping/collapse. */
 export function resolveWorkspaceLayout({
@@ -22,22 +29,25 @@ export function resolveWorkspaceLayout({
   split: SplitView | null;
 }) {
   const keys = new Set(tabKeys);
+  // Panes whose tab closed leave the tree; it shows while its focus is in it.
+  const pruned = prunePanes(requestedSplit, (key) => keys.has(key));
+  const shown = paneKeys(pruned);
   const split =
-    requestedSplit &&
-    requestedSplit.leftKey !== requestedSplit.rightKey &&
-    keys.has(requestedSplit.leftKey) &&
-    keys.has(requestedSplit.rightKey) &&
-    (activeTabKey === requestedSplit.leftKey ||
-      activeTabKey === requestedSplit.rightKey)
-      ? requestedSplit
+    pruned &&
+    !isLeaf(pruned) &&
+    new Set(shown).size === shown.length &&
+    activeTabKey !== undefined &&
+    shown.includes(activeTabKey)
+      ? pruned
       : null;
+  const rects: Record<string, PaneRect> = split ? paneRects(split) : {};
   const viewSlots: Record<string, ViewSlot> = split
-    ? { [split.leftKey]: "left", [split.rightKey]: "right" }
+    ? Object.fromEntries(paneKeys(split).map((key) => [key, "pane" as const]))
     : activeTabKey && keys.has(activeTabKey)
       ? { [activeTabKey]: "full" }
       : {};
   if (floatingKey && keys.has(floatingKey) && !viewSlots[floatingKey]) {
     viewSlots[floatingKey] = "floating";
   }
-  return { split, viewSlots };
+  return { split, viewSlots, rects };
 }

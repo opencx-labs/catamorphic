@@ -385,3 +385,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0378](0378-a-closing-chat-runs-nothing-more.md) | A closing chat runs nothing more | Accepted (amends 0173, 0193) |
 | [0379](0379-a-lost-thread-is-replaced-in-the-same-attempt.md) | A lost thread is replaced in the same attempt, told the conversation | Accepted (amends 0198, 0241, 0245) |
 | [0380](0380-guards-can-review-connection-discovery.md) | Guards can review connection discovery | Accepted (amends 0162, 0175) |
+| [0381](0381-panes-tile-as-a-tree.md) | Panes tile as a tree, as Ghostty's splits | Accepted |
