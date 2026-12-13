@@ -12,6 +12,33 @@ import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import type { ObjectStore } from "../object-store.js";
 import { ProjectManager } from "../project-manager.js";
 import type { OriginRepo, RemoteBackend } from "../types.js";
+import {
+  type BaseHistory,
+  mirrorPins,
+  pinInMirror,
+  unpinMirrorRef,
+} from "../workspace-mirror.js";
+
+/**
+ * Every origin a seed opened, by where its cache is: closed, their refills
+ * stopped, before the seed's folder goes (ADR 0383). Seeds run at once, so
+ * each closes only its own.
+ */
+const opened = new Map<ObjectRemoteBackend, string>();
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.set(origin, opts.cachePath);
+  return origin;
+}
+async function closeOrigins(folder: string): Promise<void> {
+  const under = [...opened].filter(([, cachePath]) =>
+    cachePath.startsWith(`${folder}${path.sep}`),
+  );
+  for (const [origin] of under) opened.delete(origin);
+  await Promise.all(under.map(([origin]) => origin.close()));
+}
 
 /*
  * Compaction never loses what something reaches (ADR 0376), checked over
@@ -22,6 +49,10 @@ import type { OriginRepo, RemoteBackend } from "../types.js";
  * just before a compaction deletes an object, a save writes that very
  * object again. After every compaction, and at the end, every ref and every
  * root must be readable whole from a replica that has nothing on its disk.
+ * Replicas pin pull requests' heads in their project mirrors as chats do,
+ * through what they borrow from the origin; after every compaction, once
+ * a mirror forgets what the origin no longer keeps for it, every ref of
+ * every mirror must be readable whole (ADR 0384).
  */
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -96,6 +127,7 @@ async function inFolder<T>(body: (temp: string) => Promise<T>): Promise<T> {
   try {
     return await body(temp);
   } finally {
+    await closeOrigins(temp);
     await fs.rm(temp, { recursive: true, force: true });
   }
 }
@@ -403,7 +435,7 @@ describe("compacting an object-store origin, over random histories", () => {
           let made = 0;
           const replica = () => {
             const name = `replica-${++made}`;
-            const backend = new ObjectRemoteBackend({
+            const backend = newOrigin({
               store,
               cachePath: path.join(temp, name, "cache"),
             });
@@ -625,6 +657,21 @@ describe("compacting an object-store origin, over random histories", () => {
               await draft.dispose();
               return `${step} draft`;
             }
+            if (roll < 68 && openChats().length > 0 && w.rng.chance(0.5)) {
+              // A pull request's head, pinned in a replica's mirror for an
+              // open chat as a chat's start or a comparison pins it.
+              const pinning = w.rng.pick(openChats());
+              const head = w.rng.pick([...w.heads, w.start]);
+              await git(w.work, ["branch", "--force", "pull", head]);
+              const history: BaseHistory = w.rng.chance(0.5) ? "none" : "whole";
+              await pinMirror({
+                on,
+                chat: pinning,
+                ref: "refs/heads/pull",
+                history,
+              });
+              return `${step} mirror pin ${head.slice(0, 8)} ${history}`;
+            }
             if (roll < 68 && openChats().length > 0) {
               // A pin of another open chat's commit, kept by its session.
               const chat = w.rng.pick(openChats());
@@ -658,6 +705,123 @@ describe("compacting an object-store origin, over random histories", () => {
             }
             skew += w.rng.between(1, 40) * HOUR;
             return `${step} time`;
+          };
+
+          /** A replica's project mirror. */
+          const mirrorOf = (on: (typeof replicas)[number]) => {
+            const mirror = on.manager.mirrorPath({
+              tenantId: TENANT,
+              projectId: PROJECT,
+            });
+            if (!mirror) throw new Error("No mirror");
+            return mirror;
+          };
+          /** Where a chat's comparisons are pinned, in a mirror and the origin. */
+          const comparedPin = (chat: Chat) => `refs/work/compared/${chat.id}`;
+          const keptPin = (chat: string, commit: string) =>
+            `refs/work/pins/${chat}/compared/${commit}`;
+          /**
+           * Forget the mirror's pins the origin no longer keeps, as a chat's
+           * fetch does first (ADR 0384).
+           */
+          const forgetUnkept = async (on: (typeof replicas)[number]) => {
+            const mirror = mirrorOf(on);
+            if (
+              !(await fs.access(mirror).then(
+                () => true,
+                () => false,
+              ))
+            )
+              return;
+            const pins = await mirrorPins({
+              mirrorPath: mirror,
+              prefixes: ["refs/work/compared/"],
+            });
+            const kept = await on.manager.originRefs({
+              tenantId: TENANT,
+              projectId: PROJECT,
+              prefix: "refs/work/pins/",
+            });
+            for (const { pin, commit } of pins) {
+              const chat = pin.slice("refs/work/compared/".length);
+              if (kept?.get(keptPin(chat, commit)) !== commit)
+                await unpinMirrorRef({
+                  mirrorPath: mirror,
+                  pin,
+                  expected: commit,
+                });
+            }
+          };
+          /** A chat pins what `ref` of the work repository names, in a mirror. */
+          const pinMirror = async (input: {
+            on: (typeof replicas)[number];
+            chat: Chat;
+            ref: string;
+            history: BaseHistory;
+          }) => {
+            await input.on.manager.lendToMirror({
+              tenantId: TENANT,
+              projectId: PROJECT,
+            });
+            const mirror = mirrorOf(input.on);
+            await forgetUnkept(input.on);
+            await pinInMirror({
+              mirrorPath: mirror,
+              url: `file://${w.work}`,
+              ref: input.ref,
+              pin: comparedPin(input.chat),
+              history: input.history,
+              keep: (commit) =>
+                input.on.manager.keepInOrigin({
+                  tenantId: TENANT,
+                  projectId: PROJECT,
+                  from: mirror,
+                  commit,
+                  ref: keptPin(input.chat.id, commit),
+                }),
+            });
+          };
+          /**
+           * Every ref of every replica's mirror reads whole, once its cache
+           * is brought up to the store and the mirror forgot what the
+           * origin no longer keeps for it (ADR 0384).
+           */
+          const checkMirrors = async (where: string) => {
+            for (const on of replicas) {
+              const mirror = mirrorOf(on);
+              if (
+                !(await fs.access(mirror).then(
+                  () => true,
+                  () => false,
+                ))
+              )
+                continue;
+              // Any save brings a replica's cache up to the store first.
+              await on.backend.withOrigin(TENANT, PROJECT, (origin) =>
+                origin.receive({ repoPath: w.work, commit: w.start }),
+              );
+              await forgetUnkept(on);
+              const refs = (
+                await git(mirror, [
+                  "for-each-ref",
+                  "--format=%(refname)",
+                  "refs/",
+                ])
+              )
+                .split("\n")
+                .filter(Boolean);
+              for (const ref of refs)
+                await git(mirror, [
+                  "rev-list",
+                  "--objects",
+                  "--quiet",
+                  ref,
+                ]).catch((error: unknown) => {
+                  throw new Error(
+                    `seed ${seed}, ${where}: the mirror of ${on.folder} cannot read ${ref} whole: ${error instanceof Error ? error.message : String(error)}`,
+                  );
+                });
+            }
           };
 
           /** A chat closes: its ref and its pins go. */
@@ -737,6 +901,45 @@ describe("compacting an object-store origin, over random histories", () => {
             return `${step} pin ${commit.slice(0, 8)} across a compaction`;
           };
 
+          /**
+           * A chat pins, in a replica's mirror, a commit the mirror reads
+           * only through what it borrows (its cache holds it after a
+           * compaction); then the chat closes on another replica and a
+           * compaction removes the commit. The mirror forgets the pin
+           * before anything reads it (ADR 0384).
+           */
+          const mirrorAcross = async (step: string): Promise<string> => {
+            const on = w.rng.pick(replicas);
+            const owner = await chatTurn(on, undefined, true);
+            const commit = owner.tip ?? w.start;
+            skew += GRACE + HOUR;
+            await compactNow(0);
+            await on.backend.withOrigin(TENANT, PROJECT, (origin) =>
+              origin.receive({ repoPath: w.work, commit: w.start }),
+            );
+            const pinning: Chat = {
+              id: `chat-${w.chats.length}`,
+              tip: null,
+              checkpoints: [],
+              closedAt: null,
+            };
+            w.chats.push(pinning);
+            await git(w.work, ["branch", "--force", "pull", commit]);
+            await pinMirror({
+              on,
+              chat: pinning,
+              ref: "refs/heads/pull",
+              history: "whole",
+            });
+            const elsewhere = w.rng.pick(replicas);
+            await close(elsewhere, pinning);
+            await close(elsewhere, owner);
+            skew += LAPSE + GRACE + HOUR;
+            await compactNow(0);
+            await checkMirrors(`${step}, a pin's commit gone from the origin`);
+            return `${step} mirror pin ${commit.slice(0, 8)} across a compaction`;
+          };
+
           const check = async (where: string) => {
             const cold = replica();
             const tips = await cold.backend.withOrigin(
@@ -750,6 +953,8 @@ describe("compacting an object-store origin, over random histories", () => {
               where: `seed ${seed}, ${where}`,
               temp,
             });
+            // The replica goes, its refills stopped first.
+            await closeOrigins(cold.folder);
             await fs.rm(cold.folder, { recursive: true, force: true });
           };
 
@@ -802,10 +1007,13 @@ describe("compacting an object-store origin, over random histories", () => {
               );
               interleave = async () => {};
               await check(`after the compaction at step ${step}`);
+              await checkMirrors(`after the compaction at step ${step}`);
             } else {
               const did = w.rng.chance(0.04)
                 ? await pinAcross(`${step}`)
-                : await act(`${step}`);
+                : w.rng.chance(0.05)
+                  ? await mirrorAcross(`${step}`)
+                  : await act(`${step}`);
               // Reading, closing a chat and time passing store nothing:
               // what was read whole is still.
               if (!/ (read|close|time)\b/.test(did))

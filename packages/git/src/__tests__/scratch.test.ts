@@ -9,6 +9,19 @@ import { ObjectRemoteBackend } from "../object-remote-backend.js";
 import { ProjectManager } from "../project-manager.js";
 import { prepareScratchRoot, scratchRoot } from "../scratch.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
 
@@ -23,6 +36,7 @@ describe("the folder operations work in", () => {
   // file's alone.
   const dir = mkdtempSync(path.join(os.tmpdir(), "scratch-test-"));
   afterAll(async () => {
+    await closeOrigins();
     await fs.rm(dir, { recursive: true, force: true });
   });
 
@@ -37,7 +51,7 @@ describe("the folder operations work in", () => {
 
     const manager = new ProjectManager(
       new FsBackend(path.join(dir, "projects")),
-      new ObjectRemoteBackend({
+      newOrigin({
         store: new InMemoryObjectStore(),
         cachePath: mkdtempSync(join(tmpdir(), "work-origin-cache-")),
       }),

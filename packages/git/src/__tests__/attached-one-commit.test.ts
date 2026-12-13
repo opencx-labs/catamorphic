@@ -25,8 +25,21 @@ import {
   ProjectManager,
 } from "../project-manager.js";
 import type { RemoteBackend } from "../types.js";
-import { type BaseHistory, fetchIntoMirror } from "../workspace-mirror.js";
+import { type BaseHistory, pinInMirror } from "../workspace-mirror.js";
 import { inSession, saveSession, sessionFile } from "./session-saves.js";
+
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
 
 const TENANT = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 const PROJECT = "f1e2d3c4-b5a6-7890-dcba-fedcba987654";
@@ -188,7 +201,7 @@ async function makeFixture(kind: Kind): Promise<Fixture> {
     const backend: RemoteBackend =
       kind === "filesystem"
         ? new FsRemoteBackend(path.join(temp, "origin"))
-        : new ObjectRemoteBackend({
+        : newOrigin({
             store: counted.store,
             cachePath: path.join(temp, name, "cache"),
           });
@@ -366,6 +379,7 @@ describe.each<Kind>(["filesystem", "object-store"])(
     });
 
     afterEach(async () => {
+      await closeOrigins();
       await fs.rm(fixture.temp, { recursive: true, force: true });
     });
 
@@ -1134,7 +1148,8 @@ describe.each<Kind>(["filesystem", "object-store"])(
       if (!mirrorPath) throw new Error("no mirror");
       const pin = input.pin ?? `refs/sessions/${input.sessionId}`;
       await input.on.lendToMirror(args);
-      const { commit } = await fetchIntoMirror({
+      const { commit } = await pinInMirror({
+        keep: async () => {},
         mirrorPath,
         url: fixture.host.url,
         ref: input.ref,
@@ -1781,6 +1796,7 @@ describe("an object-store origin whose save stopped after a mark (ADR 0371)", ()
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(fixture.temp, { recursive: true, force: true });
   });
 

@@ -20,6 +20,19 @@ import {
   originRootsInDatabase,
 } from "../services/origin-roots.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 const connectionString = process.env.DATABASE_URL ?? "";
 const describeIf = connectionString ? describe : describe.skip;
 const schema = `catamorphic_roots_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -296,6 +309,7 @@ describeIf("the commits a compaction keeps (ADR 0376)", () => {
   });
 
   afterAll(async () => {
+    await closeOrigins();
     await sql`DROP SCHEMA IF EXISTS ${sql.id(schema)} CASCADE`.execute(db);
     await db.destroy();
   });
@@ -384,7 +398,7 @@ describeIf("the commits a compaction keeps (ADR 0376)", () => {
         now: () => Date.now() - 2 * DAY,
       });
       const backend = (name: string) =>
-        new ObjectRemoteBackend({ store, cachePath: path.join(temp, name) });
+        newOrigin({ store, cachePath: path.join(temp, name) });
       const manager = new ProjectManager(
         new FsBackend(path.join(temp, "copies")),
         backend("cache"),
@@ -449,6 +463,7 @@ describeIf("the commits a compaction keeps (ADR 0376)", () => {
       // Due once per interval, across replicas.
       expect(await service.compactDue({ limit: 10 })).toBe(0);
     } finally {
+      await closeOrigins();
       await fs.rm(temp, { recursive: true, force: true });
     }
   });

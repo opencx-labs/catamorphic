@@ -11,6 +11,7 @@ import {
   wrapObject,
 } from "./git-object-codec.js";
 import {
+  closeObjectReaders,
   OBJECT_MAX_BYTES,
   ObjectNotFoundError,
   ObjectTooLargeError,
@@ -27,7 +28,12 @@ import {
   objectsDirectory,
   TRANSFER_TIMEOUT_MS,
 } from "./native-git.js";
-import { newObjects, ObjectOriginCache } from "./object-origin-cache.js";
+import {
+  cacheWorkSettled,
+  newObjects,
+  ObjectOriginCache,
+  parseManifest,
+} from "./object-origin-cache.js";
 import { type ObjectStore, PreconditionFailedError } from "./object-store.js";
 import {
   compactObjectOrigin,
@@ -41,6 +47,7 @@ import { InvalidRefNameError, isValidRefName } from "./ref-names.js";
 import type {
   CommitInfo,
   DraftSupport,
+  OriginOptions,
   OriginRepo,
   RemoteBackend,
 } from "./types.js";
@@ -177,6 +184,14 @@ export class ObjectRemoteBackend implements RemoteBackend {
   private readonly keyPrefix: string;
   private draftCheck: Promise<DraftSupport> | undefined;
   private readonly cachePath: string;
+  /**
+   * Replica memory (a): the refills of this machine's caches that chat
+   * starts set going, by project, so each runs once and none is waited
+   * for (ADR 0383). Lost with the process, the next start begins another.
+   */
+  private readonly warming = new Map<string, Promise<void>>();
+  /** Aborted by {@link close}: stops this backend's work in its caches. */
+  private readonly closing = new AbortController();
 
   constructor(opts: ObjectRemoteBackendOpts) {
     this.store = opts.store;
@@ -193,12 +208,18 @@ export class ObjectRemoteBackend implements RemoteBackend {
     return Promise.resolve(path.join(this.cachePath, tenantId, projectId));
   }
 
-  private cache(tenantId: string, projectId: string): ObjectOriginCache {
+  private cache(
+    tenantId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): ObjectOriginCache {
     return new ObjectOriginCache({
       store: this.store,
       bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
       directory: () => this.cacheDirectory(tenantId, projectId),
+      ...(signal ? { signal } : {}),
+      stop: this.closing.signal,
     });
   }
 
@@ -264,8 +285,9 @@ export class ObjectRemoteBackend implements RemoteBackend {
     tenantId: string,
     projectId: string,
     fn: (origin: OriginRepo) => Promise<T>,
+    options?: OriginOptions,
   ): Promise<T> {
-    const origin = this.origin(tenantId, projectId);
+    const origin = this.origin(tenantId, projectId, options?.signal);
     try {
       return await fn(origin);
     } finally {
@@ -275,13 +297,115 @@ export class ObjectRemoteBackend implements RemoteBackend {
     }
   }
 
-  private origin(tenantId: string, projectId: string): ObjectOriginRepo {
+  private origin(
+    tenantId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): ObjectOriginRepo {
     return new ObjectOriginRepo({
       store: this.store,
       bytes: this.bytes,
       basePath: this.basePath(tenantId, projectId),
-      cache: this.cache(tenantId, projectId),
+      cache: this.cache(tenantId, projectId, signal),
+      ready: () => this.cacheReady(tenantId, projectId),
+      ...(signal ? { signal } : {}),
     });
+  }
+
+  /**
+   * Whether this machine's cache holds the project's `main`, so a mirror
+   * can borrow it with nothing to bring (ADR 0383). When it does not, or a
+   * refill is under way here, one refill starts in the background, at most
+   * one per project in this process, and the answer is no at once: a chat
+   * start never waits for a cache to fill.
+   */
+  async readyToLend(tenantId: string, projectId: string): Promise<boolean> {
+    const key = this.basePath(tenantId, projectId);
+    if (this.warming.has(key)) return false;
+    const origin = this.origin(tenantId, projectId);
+    const main = await origin.resolveRef("refs/heads/main");
+    const cache = this.cache(tenantId, projectId);
+    if ((!main || (await cache.has(main))) && (await cache.upToDate()))
+      return true;
+    this.warm({ key, projectId, cache, main });
+    return false;
+  }
+
+  /**
+   * Whether a save may read this machine's copy of the origin (ADR 0383):
+   * it holds `main` and is at the store's last compaction. A copy behind
+   * the store is brought up to it in the background. One at the last
+   * compaction that lacks `main` (an empty one, or one `main` moved past)
+   * is filled by a chat's start ({@link readyToLend}) or a read that
+   * misses, never by a save, which answers from the store alone.
+   */
+  private async cacheReady(
+    tenantId: string,
+    projectId: string,
+  ): Promise<boolean> {
+    const key = this.basePath(tenantId, projectId);
+    if (this.warming.has(key)) return false;
+    const cache = this.cache(tenantId, projectId);
+    const main = await this.origin(tenantId, projectId).resolveRef(
+      "refs/heads/main",
+    );
+    if (!(await cache.upToDate())) {
+      this.warm({ key, projectId, cache, main });
+      return false;
+    }
+    return !main || (await cache.has(main));
+  }
+
+  /**
+   * Bring a copy up to the store's last compaction, read every listed
+   * pack, and gather `main`: in the background, once per project in this
+   * process, never by a chat's start.
+   */
+  private warm(input: {
+    key: string;
+    projectId: string;
+    cache: ObjectOriginCache;
+    main: string | null;
+  }): void {
+    const { key, cache, main } = input;
+    if (this.warming.has(key) || this.closing.signal.aborted) return;
+    const warm = (async () => {
+      await cache.renew();
+      await cache.refreshPacks();
+      if (main) await cache.materialize(main);
+    })()
+      .catch((error: unknown) => {
+        // Stopped by close: nothing failed.
+        if (this.closing.signal.aborted) return;
+        console.warn(
+          `[catamorphic] Bringing the origin of project ${input.projectId} to this machine failed; the next chat start tries again`,
+          error,
+        );
+      })
+      .finally(() => this.warming.delete(key));
+    this.warming.set(key, warm);
+  }
+
+  /**
+   * Stop the work this backend set going in this machine's caches, and
+   * wait until it has stopped (ADR 0383): the refills chat starts and
+   * saves began, and every pack being read. A pack read part way is
+   * removed, and what a cache holds stays whole. Nothing is written under
+   * `cachePath` after this, and no refill starts again. For a host that is
+   * shutting down: after it stops taking requests, before its store goes.
+   */
+  async close(): Promise<void> {
+    this.closing.abort(new Error("The project origins were closed"));
+    await Promise.allSettled([...this.warming.values()]);
+    await cacheWorkSettled(this.cachePath);
+    closeObjectReaders(this.cachePath);
+  }
+
+  /** The refill {@link readyToLend} started for a project, if one runs. */
+  warmed(tenantId: string, projectId: string): Promise<void> {
+    return (
+      this.warming.get(this.basePath(tenantId, projectId)) ?? Promise.resolve()
+    );
   }
 
   /**
@@ -377,6 +501,9 @@ export class ObjectOriginRepo implements OriginRepo {
   readonly gitdir: string;
   /** The records of what this origin's saves took for stored (ADR 0376). */
   private readonly holdings: string[] = [];
+  private readonly ready: (() => Promise<boolean>) | undefined;
+  /** The caller's: what it stores stops when it aborts (ADR 0383). */
+  private readonly signal: AbortSignal | undefined;
 
   constructor(opts: {
     store: ObjectStore;
@@ -384,12 +511,21 @@ export class ObjectOriginRepo implements OriginRepo {
     basePath: string;
     /** This origin's packs on this machine. */
     cache: ObjectOriginCache;
+    /**
+     * Whether {@link cache} is filled and up to the store, so a save may
+     * read it; when not, it fills in the background (ADR 0383). Left out,
+     * a save brings the cache up to the store itself first.
+     */
+    ready?: () => Promise<boolean>;
+    signal?: AbortSignal;
   }) {
     this.store = opts.store;
     this.bytes = opts.bytes ?? opts.store;
     this.basePath = opts.basePath;
     this.gitdir = `objectstore://${opts.basePath}`;
     this.cache = opts.cache;
+    this.ready = opts.ready;
+    this.signal = opts.signal;
   }
 
   private refKey(ref: string): string {
@@ -634,11 +770,16 @@ export class ObjectOriginRepo implements OriginRepo {
         attributes: { "catamorphic.git.origin": "object-store" },
       },
       async (span) => {
-        // A cache made before a compaction drops what it removed first
-        // (ADR 0376). What a save takes for stored is decided by the
-        // store's refs and held until its ref moves, never by this cache.
-        await this.cache.renew();
-        await this.receiveOnce({ ...input, span });
+        // What a save takes for stored is decided by the store's refs and
+        // held until its ref moves, never by this cache (ADR 0376). A
+        // cache that is empty, filling or behind the store is never waited
+        // for: this save answers from the store alone, and stores again
+        // what it cannot show a root reaches (ADR 0383).
+        let cold = false;
+        if (this.ready) cold = !(await this.ready());
+        else await this.cache.renew();
+        if (cold) span.setAttribute("catamorphic.git.cold", 1);
+        await this.receiveOnce({ ...input, span, cold });
       },
     );
   }
@@ -651,10 +792,10 @@ export class ObjectOriginRepo implements OriginRepo {
    * ends, or, left by a save that stopped, with a compaction a grace
    * period on.
    */
-  private async reliedOn(commit: string): Promise<boolean> {
+  private async reliedOn(commit: string, cold: boolean): Promise<boolean> {
     const key = `${this.cache.holdingPrefix()}${randomUUID()}`;
     await this.store.put(key, new TextEncoder().encode(commit));
-    if (await this.rootReaches(commit)) {
+    if (await this.rootReaches(commit, cold)) {
       this.holdings.push(key);
       return true;
     }
@@ -680,6 +821,8 @@ export class ObjectOriginRepo implements OriginRepo {
     commit: string;
     ref?: string;
     span: { setAttribute(key: string, value: number): unknown };
+    /** This machine's cache is not to be read: see {@link rootReaches}. */
+    cold: boolean;
   }): Promise<void> {
     const { span } = input;
     const held = async (sha: string | null) =>
@@ -709,6 +852,7 @@ export class ObjectOriginRepo implements OriginRepo {
       repoPath: input.repoPath,
       commit: input.commit,
       bases,
+      cold: input.cold,
     }).catch((error: unknown) => {
       throw new Error(
         `Could not store the history of ${input.commit.slice(0, 12)}: ${gitErrorText(error)}`,
@@ -724,6 +868,7 @@ export class ObjectOriginRepo implements OriginRepo {
       // stands on it is stored on it, as on any base. One whose mark
       // was all the store held is not a base: it is stored here.
       bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
+      cold: input.cold,
     });
     // Stored now with its parents: its lone mark goes last.
     for (const commit of lone)
@@ -748,18 +893,19 @@ export class ObjectOriginRepo implements OriginRepo {
    * 0376). A commit the store does not hold is no root's, not even when a
    * ref names it. Asked of Git in this machine's cache, once for every
    * root: an ancestry, which no cache can answer wrongly.
+   *
+   * `cold`: the cache is empty, filling or behind the store, and is not
+   * filled for this (ADR 0383). The answer comes from what the store and
+   * the cache hold now: a commit held there that a ref names, or that one
+   * the cache holds reaches. Anything else is no, and stored again.
    */
-  private async rootReaches(commit: string): Promise<boolean> {
+  private async rootReaches(commit: string, cold: boolean): Promise<boolean> {
+    if (cold) return this.rootReachesCold(commit);
     const held = async (sha: string) =>
       (await this.readObject(sha).catch(absentObject))?.type === "commit";
     if (!(await held(commit))) return false;
     if (await this.wasMain(commit)) return true;
-    const tips = new Set<string>();
-    const main = await this.resolveRef("refs/heads/main");
-    if (main) tips.add(main);
-    for (const sha of await this.mainHistories()) tips.add(sha);
-    for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
-      for (const { sha } of await this.listRefs(prefix)) tips.add(sha);
+    const tips = await this.rootTips();
     if (tips.has(commit)) return true;
     const gathered: string[] = [];
     for (const tip of tips) {
@@ -776,6 +922,61 @@ export class ObjectOriginRepo implements OriginRepo {
   }
 
   /**
+   * {@link rootReaches} on a copy that is empty, filling or behind the
+   * store, which is never filled for it (ADR 0383). A commit marked as a
+   * snapshot is stored again with its mark, which changes nothing. One
+   * `main` stood on, or that a ref names, is reached: a compaction keeps
+   * every ref's and record's commit whole, or stops. Otherwise, one that a
+   * tip this copy holds reaches. Anything else is stored again, with a
+   * mark where its history ends in the repository it comes from. A mark on
+   * a commit the origin holds whole cuts nothing: no copy that holds its
+   * parents applies it, and a compaction removes it.
+   */
+  private async rootReachesCold(commit: string): Promise<boolean> {
+    if (await this.isBoundary(commit)) return false;
+    if (await this.wasMain(commit)) return true;
+    // A ref's own commit only where the store is seen to hold it: here, one
+    // at a time, or as what a listed pack was built for. A ref that names a
+    // commit the store lost is never taken for stored (ADR 0376).
+    const here =
+      (await this.cache.has(commit)) ||
+      (await this.bytes.has(this.objectKey(commit)));
+    const tips = await this.rootTips();
+    if (tips.has(commit) && (here || (await this.packTip(commit)))) return true;
+    if (!(await this.cache.has(commit))) return false;
+    const gathered: string[] = [];
+    for (const tip of tips) if (await this.cache.has(tip)) gathered.push(tip);
+    if (gathered.length === 0) return false;
+    return reachedFrom({
+      directory: await this.cache.directory(),
+      commit,
+      tips: gathered,
+    });
+  }
+
+  /** Whether a listed pack was built for `commit`, which it then holds. */
+  private async packTip(commit: string): Promise<boolean> {
+    const prefix = `${this.basePath}/packs/`;
+    for (const key of await this.store.list(prefix)) {
+      if (!key.endsWith(".json")) continue;
+      const entry = await this.store.get(key);
+      if (entry && parseManifest(entry.data).tip === commit) return true;
+    }
+    return false;
+  }
+
+  /** The commits every compaction keeps whole: refs, `main`, its records. */
+  private async rootTips(): Promise<Set<string>> {
+    const tips = new Set<string>();
+    const main = await this.resolveRef("refs/heads/main");
+    if (main) tips.add(main);
+    for (const sha of await this.mainHistories()) tips.add(sha);
+    for (const prefix of ["refs/heads/", "refs/sessions/", "refs/work/"])
+      for (const { sha } of await this.listRefs(prefix)) tips.add(sha);
+    return tips;
+  }
+
+  /**
    * Store `commit` and what it reaches from the repository at `repoPath`,
    * leaving out what `bases` reach there: marks first, then a few objects
    * one by one, or one pack. Answers how many objects it found to store,
@@ -785,12 +986,14 @@ export class ObjectOriginRepo implements OriginRepo {
     repoPath: string;
     commit: string;
     bases: readonly string[];
+    cold: boolean;
   }): Promise<{ objects: number; packBytes?: number }> {
     const bases = [...input.bases];
     const boundary = await this.recordBoundary({
       repoPath: input.repoPath,
       commit: input.commit,
       bases,
+      cold: input.cold,
     }).catch((error: unknown) => {
       throw new Error(
         `Could not read the history of ${input.commit.slice(0, 12)} to publish it: ${gitErrorText(error)}`,
@@ -847,6 +1050,7 @@ export class ObjectOriginRepo implements OriginRepo {
     repoPath: string;
     commit: string;
     bases: readonly string[];
+    cold: boolean;
   }): Promise<{ cured: string[]; lone: string[] }> {
     const none = { cured: [], lone: [] };
     const ends = await readBoundary(
@@ -886,7 +1090,10 @@ export class ObjectOriginRepo implements OriginRepo {
       // Only a commit a root reaches (a base is a ref's) is taken for
       // stored (ADR 0376). Any other is stored again, with its parents, by
       // the arriving range, and its mark goes after.
-      if (!input.bases.includes(commit) && !(await this.reliedOn(commit))) {
+      if (
+        !input.bases.includes(commit) &&
+        !(await this.reliedOn(commit, input.cold))
+      ) {
         lone.push(commit);
         continue;
       }
@@ -895,6 +1102,7 @@ export class ObjectOriginRepo implements OriginRepo {
           repoPath: input.repoPath,
           commit: parent,
           bases: [...bases, ...cured],
+          cold: input.cold,
         });
       await this.store.delete(this.cache.boundaryKey(commit));
       cured.push(commit);
@@ -958,6 +1166,7 @@ export class ObjectOriginRepo implements OriginRepo {
     repoPath: string;
     commit: string;
     bases: readonly string[];
+    cold: boolean;
   }): Promise<{ recorded: string[]; held: string[] }> {
     const ends = await readBoundary(
       boundaryFileBeside(await objectsDirectory(input.repoPath)),
@@ -980,7 +1189,7 @@ export class ObjectOriginRepo implements OriginRepo {
       // keeps it. Otherwise stored again, whatever the store or a
       // replica's cache still holds (ADR 0376); a snapshot's mark is
       // written again, which keeps it until this save's ref has moved.
-      if (await this.reliedOn(commit)) held.push(commit);
+      if (await this.reliedOn(commit, input.cold)) held.push(commit);
       else {
         await this.store.put(
           this.cache.boundaryKey(commit),
@@ -1025,6 +1234,7 @@ export class ObjectOriginRepo implements OriginRepo {
       contents: true,
     });
     const store = async (oid: string) => {
+      this.signal?.throwIfAborted();
       const object = await contents.ask(oid);
       if (!object)
         throw new Error(`Object ${oid} is missing from the copy being saved`);

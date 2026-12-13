@@ -17,6 +17,19 @@ import {
 import { CommitNotPublishedError, ProjectManager } from "../project-manager.js";
 import { saveSession, sessionFile } from "./session-saves.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -33,6 +46,7 @@ describe("ProjectManager", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
@@ -67,7 +81,7 @@ describe("ProjectManager", () => {
 
   it("discards temporary work without touching a host-mapped project folder", async () => {
     const rootPath = path.join(tmpDir, "user-project");
-    const remote = new ObjectRemoteBackend({
+    const remote = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -117,7 +131,7 @@ describe("ProjectManager", () => {
       const remote =
         kind === "filesystem"
           ? new FsRemoteBackend(path.join(tmpDir, "origins"))
-          : new ObjectRemoteBackend({
+          : newOrigin({
               cachePath: originCache(),
               store: new InMemoryObjectStore(),
             });
@@ -212,7 +226,7 @@ describe("ProjectManager", () => {
       const remote =
         kind === "filesystem"
           ? new FsRemoteBackend(path.join(tmpDir, "origins"))
-          : new ObjectRemoteBackend({
+          : newOrigin({
               cachePath: originCache(),
               store: new InMemoryObjectStore(),
             });
@@ -354,7 +368,7 @@ describe("ProjectManager", () => {
 
 it("moves session checkpoints between machine caches without publishing or mixing sessions", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cat-session-work-"));
-  const remote = new ObjectRemoteBackend({
+  const remote = newOrigin({
     store: new InMemoryObjectStore(),
     cachePath: originCache(),
   });
@@ -407,6 +421,7 @@ it("moves session checkpoints between machine caches without publishing or mixin
       "original",
     );
   } finally {
+    await closeOrigins();
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

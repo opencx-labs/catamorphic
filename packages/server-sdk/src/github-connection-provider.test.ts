@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { ConnectionUpstreamError } from "@catamorphic/core";
 import { describe, expect, it } from "vitest";
 import {
@@ -1181,8 +1182,13 @@ describe("GitHub connections: the actions a review poster needs", () => {
         Array.from({ length: 21 }, (_, index) => ({ threadId: `T_${index}` })),
       ),
     ).rejects.toThrow();
+    // Reads and replies, then the resolve mutation's own token.
     expect(mints()).toEqual([
       { repositories: ["hello"], permissions: { pull_requests: "write" } },
+      {
+        repositories: ["hello"],
+        permissions: { contents: "write", pull_requests: "write" },
+      },
     ]);
   });
 
@@ -1781,6 +1787,159 @@ describe("GitHub connections: the permissions GitHub asks of each action", () =>
         .map((entry) => (entry.body as { permissions?: unknown }).permissions);
     return { github, call, mints };
   }
+
+  it("resolves a thread with a token of its own that may write contents, and reads and replies with pull_requests", async () => {
+    const { github, call, mints } = await setup();
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_own", reply: "Fixed in abc." }],
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_own", isResolved: true, replied: true }],
+    });
+    // The fake mints ghs_1, ghs_2, ... in order.
+    const tokenOf = (permissions: Record<string, string>) =>
+      `Bearer ghs_${mints().findIndex((minted) => isDeepStrictEqual(minted, permissions)) + 1}`;
+    const isMutation = (entry: { body: unknown }) =>
+      /^mutation /.test(
+        String((entry.body as { query?: unknown } | undefined)?.query),
+      );
+    const graphql = github.calls.filter((entry) =>
+      entry.url.endsWith("/graphql"),
+    );
+    expect(
+      graphql.filter(isMutation).map((entry) => entry.authorization),
+    ).toEqual([tokenOf({ pull_requests: "write", contents: "write" })]);
+    const others = [
+      ...graphql.filter((entry) => !isMutation(entry)),
+      ...github.calls.filter((entry) => entry.url.endsWith("/replies")),
+    ];
+    expect(others).toHaveLength(2);
+    for (const entry of others)
+      expect(entry.authorization).toBe(tokenOf({ pull_requests: "write" }));
+  });
+
+  it("mints no contents write token when every thread is already resolved", async () => {
+    const { github, call, mints } = await setup();
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_done" }],
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_done", isResolved: true, replied: false }],
+    });
+    expect(mints()).toEqual([{ pull_requests: "write" }]);
+    expect(
+      github.calls.some((entry) =>
+        /^mutation /.test(
+          String((entry.body as { query?: unknown } | undefined)?.query),
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("lets a member resolve a thread they opened with their own token, minting nothing", async () => {
+    // Ada opened PRRT_human; the member connection is hers.
+    const github = permissionedGithub({
+      routes: {
+        "GET /user": () =>
+          Response.json({ login: "ada", id: 5, avatar_url: "", name: "Ada" }),
+      },
+    });
+    const provider = defineGithubConnectionProvider({
+      fetch: github.fetch,
+      now: () => NOW,
+    });
+    const { material } = await provider.authorizeUser({
+      tokens: {
+        accessToken: "ghu_ada",
+        expiresAt: null,
+        refreshToken: null,
+        refreshTokenExpiresAt: null,
+      },
+    });
+    await expect(
+      provider.invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action: "resolve_review_thread",
+        input: {
+          repository: "octo/hello",
+          number: 7,
+          threads: [{ threadId: "PRRT_human" }],
+        },
+        capabilities: ALL,
+        repositories: REPOS,
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_human", isResolved: true, replied: false }],
+    });
+    const graphql = github.calls.filter((entry) =>
+      entry.url.endsWith("/graphql"),
+    );
+    // The thread read, then the resolve mutation, both as Ada.
+    expect(graphql.map((entry) => entry.authorization)).toEqual([
+      "Bearer ghu_ada",
+      "Bearer ghu_ada",
+    ]);
+    expect(
+      github.calls.some((entry) => entry.url.endsWith("/access_tokens")),
+    ).toBe(false);
+  });
+
+  it("refuses to resolve before replying when the installation cannot write contents", async () => {
+    const { github, call } = await setup({
+      installation: { ...PRODUCTION_PERMISSIONS, contents: "read" },
+    });
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_own", reply: "Fixed in abc." }],
+      }),
+    ).rejects.toMatchObject({
+      code: "connection_upstream_failed",
+      message:
+        "GitHub answered 422: The permissions requested are not granted to this installation. (asked for contents=write; pull_requests=write)",
+    });
+    expect(github.calls.some((entry) => entry.url.endsWith("/replies"))).toBe(
+      false,
+    );
+  });
+
+  it("says GitHub's GraphQL refusal of a resolve", async () => {
+    const { call } = await setup({
+      routes: {
+        "POST /graphql": (body) =>
+          /^mutation ResolveReviewThread/.test(
+            String((body as { query?: unknown }).query),
+          )
+            ? Response.json({
+                data: null,
+                errors: [
+                  {
+                    type: "FORBIDDEN",
+                    message: "Resource not accessible by integration",
+                  },
+                ],
+              })
+            : Response.json({ data: graphqlFixture(body) }),
+      },
+    });
+    const failure = await call("resolve_review_thread", {
+      repository: "octo/hello",
+      number: 7,
+      threads: [{ threadId: "PRRT_own" }],
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ConnectionUpstreamError);
+    expect(failure).toMatchObject({
+      message: "GitHub GraphQL: Resource not accessible by integration",
+    });
+  });
 
   it("edits and deletes the App's conversation comment on a pull request with pull_requests", async () => {
     const { call, mints } = await setup();
@@ -2415,8 +2574,11 @@ describe("GitHub connections: members (user-to-server OAuth)", () => {
       "https://ghe.acme.test/api/graphql",
       "https://ghe.acme.test/api/graphql",
     ]);
-    expect(graphql.every((call) => call.authorization === "Bearer ghs_1")).toBe(
-      true,
-    );
+    // The thread is read with the action's token; the resolve mutation
+    // takes its own, which may write contents.
+    expect(graphql.map((call) => call.authorization)).toEqual([
+      "Bearer ghs_1",
+      "Bearer ghs_2",
+    ]);
   });
 });

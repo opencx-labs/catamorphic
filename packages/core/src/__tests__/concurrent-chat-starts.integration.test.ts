@@ -23,6 +23,19 @@ import { basePin, originPins } from "../services/session-workspaces.js";
 import { RecordingAdapter } from "./recording-adapter.js";
 import { testEnvironmentProvider } from "./test-environment.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 const execFileAsync = promisify(execFile);
 const git = async (cwd: string, args: string[]) =>
   (
@@ -184,7 +197,7 @@ describe("chats started at once on different refs", () => {
           plugins: [new WithSchemaPlugin(schema)],
         });
     await migrateToLatest({ db, schema });
-    origins = new ObjectRemoteBackend({
+    origins = newOrigin({
       store: new InMemoryObjectStore(),
       cachePath: path.join(tmpDir, "origin-cache"),
     });
@@ -211,6 +224,7 @@ describe("chats started at once on different refs", () => {
   }, 120_000);
 
   afterAll(async () => {
+    await closeOrigins();
     await core?.agentSessions?.stopLocalTurns();
     await sql.raw(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).execute(db);
     await db.destroy();

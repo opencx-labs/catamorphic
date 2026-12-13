@@ -29,6 +29,19 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { S3ObjectStore } from "../s3-object-store.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 const ENDPOINT = process.env.WORK_TEST_S3_ENDPOINT ?? "";
 const ACCESS_KEY_ID = process.env.WORK_TEST_S3_ACCESS_KEY_ID ?? "";
 const SECRET_ACCESS_KEY = process.env.WORK_TEST_S3_SECRET_ACCESS_KEY ?? "";
@@ -80,7 +93,7 @@ async function codeHost(name: string): Promise<string> {
 
 /** One replica: its own disk, the shared records store and bucket. */
 function replica(input: { records: InMemoryObjectStore; name: string }) {
-  const backend = new ObjectRemoteBackend({
+  const backend = newOrigin({
     store: input.records,
     bytes: bucket,
     keyPrefix: "origins/",
@@ -131,6 +144,7 @@ describeIf(
     });
 
     afterAll(async () => {
+      await closeOrigins();
       await bucket.deletePrefix("");
       await new S3Client({
         endpoint: ENDPOINT,
@@ -257,7 +271,7 @@ describeIf(
       const project = crypto.randomUUID();
       const records = new InMemoryObjectStore();
       // Written before the bucket was set: everything in the records store.
-      const before = new ObjectRemoteBackend({
+      const before = newOrigin({
         store: records,
         keyPrefix: "origins/",
         cachePath: path.join(temp, "before", "cache"),

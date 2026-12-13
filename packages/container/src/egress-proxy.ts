@@ -289,7 +289,9 @@ export async function startEgressProxy(args: {
   const sockets = new Set<net.Socket>();
   const clients = new Set<net.Socket>();
 
-  const server = net.createServer((client) => {
+  // Half-open: an end in one direction is passed on as an end while the
+  // other direction still flows ({@link relay}).
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
     sockets.add(client);
     clients.add(client);
     client.once("close", () => {
@@ -303,10 +305,22 @@ export async function startEgressProxy(args: {
     }
     readHead(client, args.headTimeoutMs ?? HEAD_TIMEOUT_MS)
       .then(async (request) => {
-        if (!request) return;
+        // Gone, or ended before a whole head: nothing to answer.
+        if (!request) {
+          client.destroy();
+          return;
+        }
+        // Until its tunnel opens or it is answered, a client that ends has
+        // left; from then on an end is half of a connection, relayed.
+        const left = () => client.destroy();
+        client.once("end", left);
+        const reply = (status: number, reason: string) => {
+          client.off("end", left);
+          answer(client, status, reason);
+        };
         const target = requestTarget(request);
         if ("error" in target) {
-          answer(client, 400, target.error);
+          reply(400, target.error);
           return;
         }
         const decided = current;
@@ -325,31 +339,35 @@ export async function startEgressProxy(args: {
         }
         if (!decision.allowed) {
           args.onRefused?.(`${target.host}:${target.port}`, decision.reason);
-          answer(client, decision.status, decision.reason);
+          reply(decision.status, decision.reason);
           return;
         }
         const upstream = net.connect({
           host: decision.address,
           port: decision.port,
+          allowHalfOpen: true,
         });
         sockets.add(upstream);
-        let connected = false;
         upstream.once("close", () => sockets.delete(upstream));
-        upstream.on("error", (error) => {
-          if (connected || client.destroyed) client.destroy();
-          else answer(client, 502, `${target.host}: ${error.message}`);
-        });
-        client.once("close", () => upstream.destroy());
+        // Until it connects, a client that leaves takes the connection
+        // attempt with it, and a failed attempt is answered; from then on
+        // the relay decides how the two close.
+        const abandon = () => upstream.destroy();
+        const failed = (error: Error) =>
+          reply(502, `${target.host}: ${error.message}`);
+        client.once("close", abandon);
+        upstream.once("error", failed);
         upstream.once("connect", () => {
-          connected = true;
+          client.off("close", abandon);
+          client.off("end", left);
+          upstream.off("error", failed);
           if (request.method === "CONNECT") {
             client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
           } else {
             upstream.write(forwardedHead(request, target));
           }
           if (request.rest.length > 0) upstream.write(request.rest);
-          client.pipe(upstream);
-          upstream.pipe(client);
+          relay({ client, upstream });
         });
       })
       .catch(() => client.destroy());
@@ -382,6 +400,28 @@ export async function startEgressProxy(args: {
         fs.rmSync(args.socketPath, { force: true });
       }),
   };
+}
+
+/**
+ * Carry bytes both ways between two connected sockets made with
+ * `allowHalfOpen`, as a TCP relay must: an end in one direction is passed
+ * on as an end while the other direction flows on (the last bytes of a
+ * response, a TLS close_notify), and each socket closes by itself once both
+ * of its directions have ended, so neither is closed with bytes still to
+ * read or to write. A socket that closes any other way (an error, a reset,
+ * a destroy) was aborted, and the other side is aborted with it.
+ * {@link FORWARDER_SOURCE} relays the same way inside the sandbox.
+ */
+function relay(args: { client: net.Socket; upstream: net.Socket }): void {
+  const carry = (from: net.Socket, to: net.Socket) => {
+    from.pipe(to);
+    from.on("error", () => from.destroy());
+    from.once("close", () => {
+      if (!(from.readableEnded && from.writableFinished)) to.destroy();
+    });
+  };
+  carry(args.client, args.upstream);
+  carry(args.upstream, args.client);
 }
 
 function refused(host: string, port: number): EgressDecision {
@@ -561,11 +601,15 @@ function answer(socket: net.Socket, status: number, reason: string): void {
   socket.end(
     `HTTP/1.1 ${status} ${text}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
   );
+  // Read on to the client's end, discarding the rest of its request: the
+  // socket closes once both directions have ended.
+  socket.resume();
 }
 
 /**
  * The forwarder a sandbox runs with its own Bun or Node: TCP on
- * `<listen>:<port>` piped to the proxy's socket. Arguments: socket path,
+ * `<listen>:<port>` relayed to the proxy's socket, one Unix connection per
+ * TCP connection, closing as {@link relay} does. Arguments: socket path,
  * listen address, port, and a file it writes its pid to once listening.
  * It listens on one address; a sandbox that runs containers starts a
  * second one on its Docker bridge's gateway, never on every address.
@@ -573,14 +617,20 @@ function answer(socket: net.Socket, status: number, reason: string): void {
 export const FORWARDER_SOURCE = `import fs from "node:fs";
 import net from "node:net";
 const [socketPath, host, port, ready] = process.argv.slice(2);
-const server = net.createServer((client) => {
-  const upstream = net.connect(socketPath);
-  client.on("error", () => upstream.destroy());
-  upstream.on("error", () => client.destroy());
-  client.on("close", () => upstream.destroy());
-  upstream.on("close", () => client.destroy());
-  client.pipe(upstream);
-  upstream.pipe(client);
+// Half-open, and relayed as the proxy relays (see relay in egress-proxy.ts):
+// an end is passed on as an end, each socket closes by itself once both of
+// its directions have ended, and only an abort aborts the other side.
+const carry = (from, to) => {
+  from.pipe(to);
+  from.on("error", () => from.destroy());
+  from.once("close", () => {
+    if (!(from.readableEnded && from.writableFinished)) to.destroy();
+  });
+};
+const server = net.createServer({ allowHalfOpen: true }, (client) => {
+  const upstream = net.connect({ path: socketPath, allowHalfOpen: true });
+  carry(client, upstream);
+  carry(upstream, client);
 });
 server.listen(Number(port), host, () =>
   fs.writeFileSync(ready, String(process.pid)),

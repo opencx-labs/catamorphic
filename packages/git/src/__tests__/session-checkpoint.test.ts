@@ -26,6 +26,19 @@ import {
 } from "../workspace-save.js";
 import { inSession, saveSession, sessionFile } from "./session-saves.js";
 
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
+
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
 
@@ -254,6 +267,7 @@ describe("the commits a save brings (ADR 0344)", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(dir, { recursive: true, force: true });
   });
 
@@ -585,7 +599,7 @@ describe("a session's checkpoints (ADR 0344)", () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "work-checkpoint-"));
     manager = new ProjectManager(
       new FsBackend(path.join(dir, "a")),
-      new ObjectRemoteBackend({
+      newOrigin({
         store: new InMemoryObjectStore(),
         cachePath: originCache(),
       }),
@@ -599,6 +613,7 @@ describe("a session's checkpoints (ADR 0344)", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(dir, { recursive: true, force: true });
   });
 

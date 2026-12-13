@@ -23,9 +23,13 @@ export const PRODUCTION_PERMISSIONS: Readonly<Record<string, string>> = {
  *   id) with pull_requests on a pull request and issues on an issue;
  * - `/pulls/...` with pull_requests;
  * - check runs and suites with checks;
- * - commit statuses with statuses.
+ * - commit statuses with statuses;
+ * - GraphQL review thread queries with pull_requests, and the
+ *   `resolveReviewThread` mutation with pull_requests and contents write,
+ *   as GitHub enforces it (pull_requests alone is FORBIDDEN).
  *
- * A refusal is GitHub's 403 with `x-accepted-github-permissions`. A token
+ * A REST refusal is GitHub's 403 with `x-accepted-github-permissions`; a
+ * GraphQL one is a 200 whose `errors` say FORBIDDEN, with no data. A token
  * minted for some repositories finds any other one missing (404), and so
  * does every token a conversation comment `commentOn` does not place.
  * Paths the rules do not name pass to the wrapped fake, as do tokens it did
@@ -104,6 +108,26 @@ export function enforceGithubPermissions(args: {
       .get("authorization")
       ?.replace(/^Bearer /, "");
     const grant = token ? granted.get(token) : undefined;
+    if (method === "POST" && path.replace(/^\/api/, "") === "/graphql") {
+      const query: unknown = JSON.parse(String(init?.body ?? "{}")).query;
+      const required = graphqlNeeds(typeof query === "string" ? query : "");
+      if (
+        grant &&
+        Object.entries(required).some(
+          ([name, level]) => rank(grant.permissions[name]) < rank(level),
+        )
+      )
+        return Response.json({
+          data: null,
+          errors: [
+            {
+              type: "FORBIDDEN",
+              message: "Resource not accessible by integration",
+            },
+          ],
+        });
+      return args.fetch(input, init);
+    }
     const repository = /^\/repos\/[^/]+\/([^/]+)/.exec(path)?.[1];
     if (
       grant?.repositories &&
@@ -130,6 +154,20 @@ export function enforceGithubPermissions(args: {
       );
     return args.fetch(input, init);
   };
+}
+
+/**
+ * What a GraphQL operation needs: the `resolveReviewThread` mutation asks
+ * contents write besides pull_requests (the App's own tokens showed it);
+ * the review thread queries ask pull_requests alone.
+ */
+function graphqlNeeds(query: string): Record<string, string> {
+  const operation = /^\s*(query|mutation)\s+(\w+)/.exec(query);
+  if (operation?.[1] === "mutation")
+    return operation[2] === "ResolveReviewThread"
+      ? { pull_requests: "write", contents: "write" }
+      : { pull_requests: "write" };
+  return { pull_requests: "read" };
 }
 
 function rank(level: string | undefined): number {

@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-11-28
 - **Amends:** 0257, 0324, 0331, 0352, 0354 (and 0039 in spirit)
-- **Amended by:** [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md): a waited event's dispatcher, workers and emitter are woken by hints rather than at their next poll, and `setup.secrets` may name a secret that is the setup's alone
+- **Amended by:** [0358](0358-chats-sharing-a-workspace-start-together-setup-time-in-parts-and-a-secret-for-setup-alone.md): a waited event's dispatcher, workers and emitter are woken by hints rather than at their next poll, and `setup.secrets` may name a secret that is the setup's alone; [0381](0381-a-waited-events-runs-never-outlive-its-wait.md): a waited event's wait ends and is recorded ended however it ended, its runs are cancelled with it, the dispatcher starts none after it, and a setup's run told so is refused with `SetupEndedError`
 
 ## Context
 
@@ -47,7 +47,8 @@ the Environment's `setup.command`, with the chat's snapshot and, in `detail`,
 sandbox last set up on) and `sandbox: "new" | "kept"`. The turn waits for its
 runs within `setup.timeoutMinutes`. A failed, canceled or unstarted run, or
 the deadline (its runs are then canceled), is a failed setup as before: the
-agent is told and it is asked again next turn. Only runs this event started
+agent is told and it is asked again next turn. However it ends, its runs end
+with it, and a delivery that comes later starts none (ADR 0381). Only runs this event started
 for a project automation may `exec` with `in: "setup"`, while it is waited for;
 the stamp replaces `setup_session_id` and `setup_build`. A chat in a folder
 on a person's computer records none, as no setup workflow ran there.
