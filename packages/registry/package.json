@@ -1,6 +1,6 @@
 {
   "name": "@catamorphic/registry",
-  "version": "0.1.0-alpha.51",
+  "version": "0.1.0-alpha.52",
   "type": "module",
   "scripts": {
     "build": "bun run scripts/build.ts",
