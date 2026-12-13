@@ -4499,3 +4499,17 @@ off: its window hides as before and closes once no chat in it works, unless
 it was brought back meanwhile. Quit, update restart and moving a project to
 a window of its own are unchanged. See
 [ADR 0386](../../docs/decisions/0386-closing-a-window-can-close-its-tabs.md).
+
+### 2026-12-13: Agents draw in the chat, by hand
+
+An agent's answer could only be prose, tables and code. Now an agent can put
+a picture in its reply: a `visual` block of HTML that Work draws right in
+the chat, sized to fit, in the current theme. A kit comes with it in the
+register of a whiteboard sketch, Excalidraw's: rough.js strokes, the Virgil
+hand, Lucide icons, and plain controls (pill buttons, tabs, tooltips), so a
+flow, a sequence or a chart reads as a sketch and can switch between cases
+in place. The visual runs in a sandbox with no network and no reach into
+Work; its links go through the same trusted-host check as a reply's. While
+the block still streams, a quiet "Drawing" placeholder holds its place. The
+`visualize` skill teaches agents the kit, with one worked example. See
+[ADR 0387](../../docs/decisions/0387-agents-draw-inline-in-a-sandbox.md).

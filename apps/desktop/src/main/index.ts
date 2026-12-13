@@ -103,6 +103,7 @@ import {
   type DesktopUpdaterService,
   registerDesktopUpdater,
 } from "./updater.js";
+import { visualTheme } from "./visuals.js";
 import { registerVoiceSupport } from "./voice/index.js";
 import { WindowButtons } from "./window-buttons.js";
 import {
@@ -1035,6 +1036,23 @@ app.whenReady().then(async () => {
         typeof input.url === "string"
       )
         guestDocuments?.close({ ownerId: event.sender.id, url: input.url });
+    },
+  );
+  shellIpcMain.handle(
+    "catamorphic:visual-guest-document",
+    (event, input: unknown) => {
+      if (
+        !input ||
+        typeof input !== "object" ||
+        !("source" in input) ||
+        typeof input.source !== "string"
+      )
+        throw new Error("Invalid visual");
+      return guestDocuments?.visualUrl({
+        ownerId: event.sender.id,
+        source: input.source,
+        theme: visualTheme("theme" in input ? input.theme : undefined),
+      });
     },
   );
   shellIpcMain.handle(

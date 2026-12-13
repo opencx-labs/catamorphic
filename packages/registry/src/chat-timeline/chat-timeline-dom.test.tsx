@@ -216,6 +216,66 @@ describe("ChatTimeline DOM contract", () => {
     );
   });
 
+  it("hands a reply's visual block to the host, closed or still streaming", async () => {
+    const visual = '<svg class="flow"></svg>\n<script>draw()</script>';
+    const items = [
+      input("t1", "Draw the flow"),
+      reply(
+        "a1",
+        "t1",
+        `Here it is:\n\n\`\`\`visual\n${visual}\n\`\`\`\n\nDone.`,
+      ),
+    ];
+    const renderVisual = vi.fn(
+      ({ complete }: { source: string; complete: boolean }) => (
+        <figure data-visual={complete ? "complete" : "streaming"} />
+      ),
+    );
+    await render({
+      timeline: timelineOf({ turns: [turn("t1", 1)], items }),
+      renderVisual,
+    });
+    expect(renderVisual).toHaveBeenLastCalledWith({
+      source: `${visual}\n`,
+      complete: true,
+    });
+    expect($("article figure")?.dataset.visual).toBe("complete");
+    expect($$("article pre")).toEqual([]);
+
+    // The same reply, cut off before the closing fence.
+    await render({
+      timeline: timelineOf({
+        turns: [turn("t1", 1)],
+        items: [
+          input("t1", "Draw the flow"),
+          reply("a1", "t1", `Here it is:\n\n\`\`\`visual\n<svg class="flow">`),
+        ],
+      }),
+      renderVisual,
+    });
+    expect($("article figure")?.dataset.visual).toBe("streaming");
+
+    // Without a host, the block stays code.
+    await render({ timeline: timelineOf({ turns: [turn("t1", 1)], items }) });
+    expect($("article pre code")?.textContent).toContain('<svg class="flow">');
+  });
+
+  it("draws only visual blocks, not other code", async () => {
+    const renderVisual = vi.fn(() => <figure />);
+    await render({
+      timeline: timelineOf({
+        turns: [turn("t1", 1)],
+        items: [
+          input("t1", "Show code"),
+          reply("a1", "t1", "```html\n<p>hi</p>\n```"),
+        ],
+      }),
+      renderVisual,
+    });
+    expect(renderVisual).not.toHaveBeenCalled();
+    expect($("article pre code")?.textContent).toContain("<p>hi</p>");
+  });
+
   it("lets the host lead the person's message with its own element", async () => {
     await render({
       timeline: timelineOf({

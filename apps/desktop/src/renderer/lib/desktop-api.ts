@@ -1529,6 +1529,11 @@ export interface CatamorphicDesktopApi {
     projectId: string;
     filePath: string;
   }) => Promise<string>;
+  /** An agent's inline visual, drawn on the guest origin (ADR 0386). */
+  visualGuestDocument: (input: {
+    source: string;
+    theme: Record<string, string>;
+  }) => Promise<string>;
   mcpAppsUiTools: () => Promise<Record<string, string>>;
   mcpAppsView: (input: {
     projectId: string;

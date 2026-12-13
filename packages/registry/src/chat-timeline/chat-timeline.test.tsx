@@ -4,7 +4,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { plainLine } from "./chat-steps.js";
-import { ChatTimeline } from "./chat-timeline.js";
+import {
+  ChatTimeline,
+  fenceClosed,
+  visualFenceSource,
+} from "./chat-timeline.js";
 import {
   inbound,
   input,
@@ -880,5 +884,37 @@ describe("ChatTimeline queue sending", () => {
       [{ translate: "0px -40px" }, { translate: "0px 0px" }],
       expect.objectContaining({ duration: 250 }),
     );
+  });
+});
+
+describe("visual fences", () => {
+  it("knows a fence is closed only by a matching closing line", () => {
+    const closed = "```visual\n<p>a</p>\n```";
+    expect(fenceClosed(closed, 0, closed.length)).toBe(true);
+    const open = "```visual\n<p>a</p>";
+    expect(fenceClosed(open, 0, open.length)).toBe(false);
+    const short = "````visual\n<p>a</p>\n```";
+    expect(fenceClosed(short, 0, short.length)).toBe(false);
+    const tilde = "~~~visual\n<p>a</p>\n```";
+    expect(fenceClosed(tilde, 0, tilde.length)).toBe(false);
+    const bare = "```visual";
+    expect(fenceClosed(bare, 0, bare.length)).toBe(false);
+  });
+
+  it("reads a visual fence's source from its parsed node", () => {
+    const pre = (className: unknown) => ({
+      tagName: "pre",
+      children: [
+        {
+          tagName: "code",
+          properties: { className },
+          children: [{ type: "text", value: "<svg></svg>\n" }],
+        },
+      ],
+    });
+    expect(visualFenceSource(pre(["language-visual"]))).toBe("<svg></svg>\n");
+    expect(visualFenceSource(pre(["language-html"]))).toBeUndefined();
+    expect(visualFenceSource(pre(undefined))).toBeUndefined();
+    expect(visualFenceSource(null)).toBeUndefined();
   });
 });
