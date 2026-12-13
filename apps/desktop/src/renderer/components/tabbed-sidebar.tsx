@@ -823,55 +823,53 @@ export function TabbedSidebar({
       </div>
       {/* On the edge between the sidebar and the content, across the gap
           between them; outside the panel, which clips what it holds. */}
-      {open && (
-        // biome-ignore lint/a11y/useSemanticElements: interactive resize separator, not a thematic break
-        <div
-          role="separator"
-          aria-label={`Resize ${side} sidebar`}
-          aria-orientation="vertical"
-          aria-valuemin={220}
-          aria-valuemax={520}
-          aria-valuenow={layout.width}
-          tabIndex={0}
-          className="sidebar-resizer"
-          style={{
-            [side]: layout.width - 3,
-            width: (motion.docked ? contentGap : 0) + 5,
-          }}
-          onKeyDown={(event) => {
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-            event.preventDefault();
-            const delta =
-              (event.key === "ArrowRight" ? 20 : -20) *
-              (side === "left" ? 1 : -1);
+      {/* biome-ignore lint/a11y/useSemanticElements: interactive resize separator, not a thematic break */}
+      <div
+        role="separator"
+        aria-label={`Resize ${side} sidebar`}
+        aria-orientation="vertical"
+        aria-valuemin={220}
+        aria-valuemax={520}
+        aria-valuenow={layout.width}
+        tabIndex={open ? 0 : -1}
+        className="sidebar-resizer"
+        style={{
+          [side]: layout.width - 3,
+          width: (motion.docked ? contentGap : 0) + 5,
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          const delta =
+            (event.key === "ArrowRight" ? 20 : -20) *
+            (side === "left" ? 1 : -1);
+          setLayout((current) => ({
+            ...current,
+            width: Math.max(220, Math.min(520, current.width + delta)),
+          }));
+        }}
+        onPointerDown={(event) => {
+          event.currentTarget.setPointerCapture(event.pointerId);
+          // Where in the handle it was taken: across the gap, the sidebar
+          // must not jump to the pointer.
+          grabOffset.current = pointerWidth(event.clientX) - layout.width;
+          setResizing(true);
+        }}
+        onPointerMove={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const width = pointerWidth(event.clientX) - grabOffset.current;
+          if (Number.isFinite(width))
             setLayout((current) => ({
               ...current,
-              width: Math.max(220, Math.min(520, current.width + delta)),
+              width: Math.max(220, Math.min(520, width)),
             }));
-          }}
-          onPointerDown={(event) => {
-            event.currentTarget.setPointerCapture(event.pointerId);
-            // Where in the handle it was taken: across the gap, the sidebar
-            // must not jump to the pointer.
-            grabOffset.current = pointerWidth(event.clientX) - layout.width;
-            setResizing(true);
-          }}
-          onPointerMove={(event) => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            const width = pointerWidth(event.clientX) - grabOffset.current;
-            if (Number.isFinite(width))
-              setLayout((current) => ({
-                ...current,
-                width: Math.max(220, Math.min(520, width)),
-              }));
-          }}
-          onPointerUp={(event) => {
-            event.currentTarget.releasePointerCapture(event.pointerId);
-            setResizing(false);
-          }}
-          onLostPointerCapture={() => setResizing(false)}
-        />
-      )}
+        }}
+        onPointerUp={(event) => {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+          setResizing(false);
+        }}
+        onLostPointerCapture={() => setResizing(false)}
+      />
     </aside>
   );
 }
