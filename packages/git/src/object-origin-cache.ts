@@ -21,6 +21,7 @@ import {
   removeBoundary,
 } from "./history-boundary.js";
 import {
+  borrowObjects,
   gitErrorText,
   initManagedRepository,
   nativeGit,
@@ -890,6 +891,46 @@ export class ObjectOriginCache {
   }
 
   /**
+   * Only main snapshots whose record survives every compaction may
+   * supply shared objects (ADR 0388). A closed session can lose its pin.
+   * On a fresh machine bring the compacted pack with that base first.
+   */
+  private async snapshotBase(directory: string, pending: string[]) {
+    if (pending.length === 0) return;
+    const prefix = `${this.basePath}/followed/`;
+    const followed = new Set(
+      (await this.store.list(prefix))
+        .map((key) => key.slice(prefix.length))
+        .filter((sha) => OBJECT_ID.test(sha)),
+    );
+    if (!followed.size) return;
+    const current = await this.store.get(`${this.basePath}/refs/heads/main`);
+    const main = current && new TextDecoder().decode(current.data).trim();
+    if (main && followed.has(main) && (await this.has(main))) return main;
+    for (const commit of await readBoundary(path.join(directory, "shallow"))) {
+      if (followed.has(commit) && (await this.has(commit))) return commit;
+    }
+    for (const [index, id] of pending.entries()) {
+      this.stop?.throwIfAborted();
+      const entry = await this.store.get(this.manifestKey(id));
+      if (!entry) continue;
+      const manifest = parseManifest(entry.data);
+      // Before the first compaction a recorded snapshot may still be
+      // in the self-contained pack that first published it.
+      const base = manifest.compacted
+        ? (manifest.shallow?.find((sha) => followed.has(sha)) ??
+          (main && followed.has(main) ? main : undefined))
+        : manifest.tip && !manifest.bases.length && followed.has(manifest.tip)
+          ? manifest.tip
+          : undefined;
+      if (!base) continue;
+      pending.splice(index, 1);
+      pending.unshift(id);
+      return base;
+    }
+  }
+
+  /**
    * Read every pack the store lists that this cache lacks, each once in
    * this process whoever asks: one being read is waited for. `installing`
    * names those this chain of installs is reading already, whose bases
@@ -903,7 +944,9 @@ export class ObjectOriginCache {
   }): Promise<void> {
     const { directory, installing, until } = input;
     const listed = await this.missingPacks(installing);
+    if (until && (await until())) return;
     const pending = until ? listed.reverse() : listed;
+    const base = await this.snapshotBase(directory, pending);
     let vanished = false;
     for (const id of pending) {
       this.stop?.throwIfAborted();
@@ -912,7 +955,7 @@ export class ObjectOriginCache {
       const install = once({
         directory,
         id,
-        read: () => this.installListed({ directory, id, installing }),
+        read: () => this.installListed({ directory, id, installing, base }),
       });
       if ((await install) === "vanished") vanished = true;
     }
@@ -924,6 +967,7 @@ export class ObjectOriginCache {
     directory: string;
     id: string;
     installing: Set<string>;
+    base: string | undefined;
   }): Promise<"installed" | "vanished"> {
     const { directory, id, installing } = input;
     const entry = await this.store.get(this.manifestKey(id));
@@ -936,7 +980,7 @@ export class ObjectOriginCache {
     // first, so nothing here is ever found without what it reaches.
     for (const base of manifest.bases)
       await this.gather({ directory, commit: base, installing });
-    await this.installPack({ directory, id, manifest });
+    await this.installPack({ directory, id, manifest, base: input.base });
     return "installed";
   }
 
@@ -948,6 +992,7 @@ export class ObjectOriginCache {
     directory: string;
     id: string;
     manifest: PackManifest;
+    base?: string | undefined;
   }): Promise<void> {
     return packReads.run(() => this.readPack(input));
   }
@@ -956,6 +1001,7 @@ export class ObjectOriginCache {
     directory: string;
     id: string;
     manifest: PackManifest;
+    base?: string | undefined;
   }): Promise<void> {
     const { directory, id, manifest } = input;
     const { stop } = this;
@@ -1040,12 +1086,52 @@ export class ObjectOriginCache {
         printed.join(""),
       )?.[1];
       if (!hash) throw new Error("Git did not say which pack it indexed");
+      let local = written;
+      let name = `pack-${hash}`;
+      const { base } = input;
+      if (
+        base &&
+        manifest.tip &&
+        manifest.tip !== base &&
+        manifest.shallow?.length &&
+        !manifest.compacted &&
+        manifest.bases.length === 0 &&
+        (await this.has(base))
+      ) {
+        // Standalone snapshots have no other bases. Walk only the incoming
+        // history and the recorded main tree in an isolated bare repository.
+        await initManagedRepository({ path: scratch, bare: true });
+        await placePack({ directory: scratch, pack: written, name });
+        await borrowObjects({
+          repoPath: scratch,
+          objects: path.join(directory, "objects"),
+          commits: [],
+        });
+        await addBoundary({
+          file: path.join(scratch, "shallow"),
+          commits: [base, ...manifest.shallow],
+        });
+        local = await writePack({
+          repoPath: scratch,
+          args: ["--delta-base-offset", `--threads=${INDEX_THREADS}`],
+          input: objectLines({
+            repoPath: scratch,
+            commit: manifest.tip,
+            bases: [base],
+            ...(stop ? { signal: stop } : {}),
+          }),
+          into: scratch,
+          background: true,
+          ...(stop ? { signal: stop } : {}),
+        });
+        name = path.basename(local.pack, ".pack");
+      }
       await withCacheLock(directory, async () => {
-        await placePack({ directory, pack: written, name: `pack-${hash}` });
+        await placePack({ directory, pack: local, name });
         await this.markInstalled({
           directory,
           id,
-          pack: `pack-${hash}`,
+          pack: name,
           tip: manifest.tip,
         });
       });
@@ -1554,11 +1640,13 @@ export async function* newObjects(input: {
   repoPath: string;
   commit: string;
   bases: readonly string[];
+  signal?: AbortSignal;
 }): AsyncGenerator<string> {
   for (const id of [input.commit, ...input.bases])
     if (!OBJECT_ID.test(id)) throw new Error(`Invalid object sha: ${id}`);
   for await (const line of nativeGitLines({
     cwd: input.repoPath,
+    ...(input.signal ? { signal: input.signal } : {}),
     args: [
       "rev-list",
       "--objects-edge-aggressive",
@@ -1577,6 +1665,7 @@ async function* objectLines(input: {
   repoPath: string;
   commit: string;
   bases: readonly string[];
+  signal?: AbortSignal;
 }): AsyncGenerator<Uint8Array> {
   const encoder = new TextEncoder();
   let pending = "";
@@ -1602,6 +1691,7 @@ async function writePack(input: {
   /** What `git pack-objects` reads: object ids, each on a line. */
   input: string | AsyncIterable<Uint8Array>;
   into: string;
+  background?: boolean;
   /** The caller's, for a pack only it waits for. */
   signal?: AbortSignal;
 }): Promise<WrittenPack> {
@@ -1609,6 +1699,7 @@ async function writePack(input: {
   const decoder = new TextDecoder();
   await nativeGitStream({
     ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.background ? { background: true } : {}),
     cwd: input.repoPath,
     args: [
       "pack-objects",

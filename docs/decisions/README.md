@@ -392,3 +392,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0385](0385-panes-tile-as-a-tree.md) | Panes tile as a tree, as Ghostty's splits | Accepted |
 | [0386](0386-closing-a-window-can-close-its-tabs.md) | Closing a workspace window can close its tabs | Accepted (amends 0284) |
 | [0387](0387-reuse-main-during-an-origin-refill.md) | Reuse main during an origin refill | Accepted (refines 0383, 0384) |
+| [0388](0388-reuse-recorded-main-trees-in-the-origin-cache.md) | Reuse recorded main trees in the origin cache | Accepted (refines 0376, 0387) |
