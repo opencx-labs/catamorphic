@@ -509,6 +509,11 @@ const api = {
     projectId: string;
     filePath: string;
   }): Promise<string> => invoke("catamorphic:pdf-guest-document", input),
+  /** An agent's inline visual, drawn on the guest origin (ADR 0386). */
+  visualGuestDocument: (input: {
+    source: string;
+    theme: Record<string, string>;
+  }): Promise<string> => invoke("catamorphic:visual-guest-document", input),
   mcpAppsUiTools: (): Promise<unknown> =>
     invoke("catamorphic:mcp-apps-ui-tools"),
   mcpAppsView: (input: {

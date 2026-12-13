@@ -52,6 +52,9 @@ function loadDotEnv(): Record<string, string> {
 export default defineConfig({
   test: {
     passWithNoTests: true,
+    // Vitest empties CSS by default; Work's inline-visual kit serves its
+    // stylesheet's text (ADR 0386), so its tests read the real file.
+    css: { include: [/visual-kit\/.*\.css/] },
     exclude: [...configDefaults.exclude, "**/.claude/worktrees/**"],
     env: loadDotEnv(),
     // apps/desktop's tests run with --pool=forks: in worker threads, Node

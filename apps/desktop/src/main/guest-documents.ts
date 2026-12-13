@@ -5,6 +5,16 @@ import { session } from "electron";
 import type { McpAppViews } from "./mcp-app-view-authorization.js";
 import { mcpAppViewCsp, mcpAppViewDocument } from "./mcp-apps.js";
 import { DESKTOP_API_TOKEN_HEADER } from "./server/local-api-guard.js";
+import {
+  VISUAL_CSP,
+  VISUAL_MAX_BYTES,
+  type VisualTheme,
+  visualDocument,
+  visualKitResponse,
+} from "./visuals.js";
+
+/** Visuals a window keeps drawn at once; the oldest goes first past it. */
+const VISUALS_PER_OWNER = 64;
 
 export const mcpAppViewUrl = (mountId: string) =>
   `work-guest://mcp/${encodeURIComponent(mountId)}`;
@@ -22,6 +32,10 @@ export class GuestDocuments {
   private readonly pdfs = new Map<
     string,
     { ownerId: number; projectId: string; file: string }
+  >();
+  private readonly visuals = new Map<
+    string,
+    { ownerId: number; document: string }
   >();
   constructor(
     private readonly deps: {
@@ -98,12 +112,38 @@ export class GuestDocuments {
     return `work-guest://${id}/document`;
   }
 
+  /** An agent's inline visual (ADR 0386), drawn for one window. */
+  visualUrl(input: {
+    ownerId: number;
+    source: string;
+    theme: VisualTheme;
+  }): string {
+    if (Buffer.byteLength(input.source) > VISUAL_MAX_BYTES)
+      throw new Error("This visual is too large to draw.");
+    const owned = [...this.visuals].filter(
+      ([, visual]) => visual.ownerId === input.ownerId,
+    );
+    for (const [id] of owned.slice(
+      0,
+      Math.max(0, owned.length - VISUALS_PER_OWNER + 1),
+    ))
+      this.visuals.delete(id);
+    const id = `v-${randomUUID()}`;
+    this.visuals.set(id, {
+      ownerId: input.ownerId,
+      document: visualDocument({ source: input.source, theme: input.theme }),
+    });
+    return `work-guest://${id}/document`;
+  }
+
   close(input: { ownerId: number; url: string }): void {
     try {
       const id = new URL(input.url).hostname;
       if (this.documents.get(id)?.ownerId === input.ownerId)
         this.documents.delete(id);
       if (this.pdfs.get(id)?.ownerId === input.ownerId) this.pdfs.delete(id);
+      if (this.visuals.get(id)?.ownerId === input.ownerId)
+        this.visuals.delete(id);
     } catch {
       /* A stale mount has no grant. */
     }
@@ -114,6 +154,8 @@ export class GuestDocuments {
       if (grant.ownerId === ownerId) this.documents.delete(id);
     for (const [id, grant] of this.pdfs)
       if (grant.ownerId === ownerId) this.pdfs.delete(id);
+    for (const [id, visual] of this.visuals)
+      if (visual.ownerId === ownerId) this.visuals.delete(id);
   }
 
   serve(): void {
@@ -121,6 +163,20 @@ export class GuestDocuments {
       if (request.method !== "GET") return new Response(null, { status: 405 });
       try {
         const url = new URL(request.url);
+        if (url.hostname === "visual-kit")
+          return await visualKitResponse(url.pathname.slice(1));
+        const visual = this.visuals.get(url.hostname);
+        if (visual)
+          return url.pathname === "/document"
+            ? new Response(visual.document, {
+                headers: {
+                  "content-type": "text/html; charset=utf-8",
+                  "content-security-policy": VISUAL_CSP,
+                  "x-content-type-options": "nosniff",
+                  "cache-control": "no-store",
+                },
+              })
+            : new Response(null, { status: 404 });
         const pdf = this.pdfs.get(url.hostname);
         if (pdf) {
           if (

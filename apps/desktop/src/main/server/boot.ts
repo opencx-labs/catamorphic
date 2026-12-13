@@ -130,6 +130,7 @@ import {
   DESKTOP_TRIGGER_KINDS,
   DesktopTriggers,
 } from "./triggers.js";
+import { VISUALIZE_SKILL } from "./visualize-skill.js";
 import {
   isolationConflictPeerSessionIds,
   type ProjectSessionContext,
@@ -703,6 +704,7 @@ export async function startEmbeddedServer(
       "configuring-catamorphic-desktop/SKILL.md": DESKTOP_SETTINGS_SKILL,
       "desktop-workspace/SKILL.md": DESKTOP_WORKSPACE_SKILL,
       "remote-environment/SKILL.md": REMOTE_ENVIRONMENT_SKILL,
+      "visualize/SKILL.md": VISUALIZE_SKILL,
     }),
     hostId,
     database: { db },

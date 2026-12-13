@@ -41,6 +41,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  type ComponentProps,
   createContext,
   Fragment,
   memo,
@@ -259,6 +260,12 @@ export interface ChatTimelineProps {
    */
   renderImage?: (props: { src: string; alt: string }) => ReactNode;
   /**
+   * An agent's ```visual block (ADR 0386): the HTML fragment it holds, and
+   * whether the reply has closed it yet. Hosts draw it in a sandbox;
+   * without one it stays a code block.
+   */
+  renderVisual?: (props: { source: string; complete: boolean }) => ReactNode;
+  /**
    * A file path in the steps was clicked ("Edited docs/plan.md"). Hosts
    * open the file; without it the rows stay text.
    */
@@ -364,8 +371,13 @@ const ActionsContext = createContext<TimelineActions>({
 // alive; the context hands each link the latest callbacks, so it is
 // provided once at the root and updates without re-rendering any message.
 const LinkContext = createContext<
-  Pick<ChatTimelineProps, "onLinkClick" | "renderLink" | "renderImage">
+  Pick<
+    ChatTimelineProps,
+    "onLinkClick" | "renderLink" | "renderImage" | "renderVisual"
+  >
 >({});
+/** The Markdown a block was parsed from: a fence is closed when it ends. */
+const MarkdownSourceContext = createContext("");
 function TimelineLink({
   href,
   children,
@@ -394,8 +406,85 @@ function TimelineImage({ src, alt }: { src?: string; alt?: string }) {
   if (src && renderImage) return renderImage({ src, alt: alt ?? "" });
   return <span className="text-fg-muted">{alt || "Image"}</span>;
 }
-const IMAGE_COMPONENTS = { img: TimelineImage };
-const LINK_COMPONENTS = { a: TimelineLink, img: TimelineImage };
+/** A hast node's text. */
+function nodeText(node: unknown): string {
+  if (!node || typeof node !== "object") return "";
+  const value: unknown = Reflect.get(node, "value");
+  if (typeof value === "string") return value;
+  const children: unknown = Reflect.get(node, "children");
+  return Array.isArray(children) ? children.map(nodeText).join("") : "";
+}
+
+/** The source of a fenced ```visual block, or undefined for any other. */
+export function visualFenceSource(node: unknown): string | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  const children: unknown = Reflect.get(node, "children");
+  const code: unknown = Array.isArray(children) ? children[0] : undefined;
+  if (
+    !code ||
+    typeof code !== "object" ||
+    Reflect.get(code, "tagName") !== "code"
+  )
+    return undefined;
+  const properties: unknown = Reflect.get(code, "properties");
+  const className: unknown =
+    properties && typeof properties === "object"
+      ? Reflect.get(properties, "className")
+      : undefined;
+  const classes = Array.isArray(className) ? className : [className];
+  return classes.includes("language-visual") ? nodeText(code) : undefined;
+}
+
+/** Whether the fence at [start, end) of `markdown` has its closing line. */
+export function fenceClosed(markdown: string, start: number, end: number) {
+  const lines = markdown.slice(start, end).trimEnd().split("\n");
+  const opener = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0] ?? "")?.[1];
+  const closer = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(lines.at(-1) ?? "")?.[1];
+  return Boolean(
+    opener &&
+      closer &&
+      lines.length > 1 &&
+      closer[0] === opener[0] &&
+      closer.length >= opener.length,
+  );
+}
+
+function TimelinePre({
+  node,
+  children,
+  ...props
+}: ComponentProps<"pre"> & { node?: unknown }) {
+  const { renderVisual } = useContext(LinkContext);
+  const markdown = useContext(MarkdownSourceContext);
+  const source = renderVisual ? visualFenceSource(node) : undefined;
+  if (renderVisual && source !== undefined) {
+    const position: unknown =
+      node && typeof node === "object"
+        ? Reflect.get(node, "position")
+        : undefined;
+    const start: unknown =
+      position && typeof position === "object"
+        ? Reflect.get(Reflect.get(position, "start") ?? {}, "offset")
+        : undefined;
+    const end: unknown =
+      position && typeof position === "object"
+        ? Reflect.get(Reflect.get(position, "end") ?? {}, "offset")
+        : undefined;
+    const complete =
+      typeof start === "number" &&
+      typeof end === "number" &&
+      fenceClosed(markdown, start, end);
+    return renderVisual({ source, complete });
+  }
+  return <pre {...props}>{children}</pre>;
+}
+
+const IMAGE_COMPONENTS = { img: TimelineImage, pre: TimelinePre };
+const LINK_COMPONENTS = {
+  a: TimelineLink,
+  img: TimelineImage,
+  pre: TimelinePre,
+};
 
 /** Links the host opens itself keep their scheme through sanitizing. */
 const HOST_LINK =
@@ -413,13 +502,15 @@ const TimelineMarkdown = memo(function TimelineMarkdown({
   opensLinks: boolean;
 }) {
   return (
-    <Markdown
-      remarkPlugins={REMARK_PLUGINS}
-      urlTransform={opensLinks ? hostUrlTransform : defaultUrlTransform}
-      components={opensLinks ? LINK_COMPONENTS : IMAGE_COMPONENTS}
-    >
-      {text}
-    </Markdown>
+    <MarkdownSourceContext.Provider value={text}>
+      <Markdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={opensLinks ? hostUrlTransform : defaultUrlTransform}
+        components={opensLinks ? LINK_COMPONENTS : IMAGE_COMPONENTS}
+      >
+        {text}
+      </Markdown>
+    </MarkdownSourceContext.Provider>
   );
 });
 
@@ -601,6 +692,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     onLinkClick,
     renderLink,
     renderImage,
+    renderVisual,
     onFileClick,
     resolveToolIcon,
     backgroundCommands,
@@ -763,8 +855,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const clockTimes = useMemo(() => ({ startedAt }), [startedAt]);
   // Links re-render with their message, unless the host's handlers change.
   const links = useMemo(
-    () => ({ onLinkClick, renderLink, renderImage }),
-    [onLinkClick, renderLink, renderImage],
+    () => ({ onLinkClick, renderLink, renderImage, renderVisual }),
+    [onLinkClick, renderLink, renderImage, renderVisual],
   );
   const { folding, folded } = useFoldingNotes(views);
   // Work that joins the timeline on screen opens its own height, while

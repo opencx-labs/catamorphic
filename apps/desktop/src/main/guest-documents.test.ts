@@ -510,3 +510,93 @@ describe("project PDF document grants", () => {
     expect((await fetchDocument(second)).status).toBe(403);
   });
 });
+
+describe("inline visual documents", () => {
+  it("serves a window's visual with the kit and an offline CSP", async () => {
+    const { documents, fetchDocument } = fixture();
+    const url = documents.visualUrl({
+      ownerId: 1,
+      source: '<svg class="flow"></svg>',
+      theme: { foreground: "rgb(20, 20, 20)" },
+    });
+    expect(url).toMatch(/^work-guest:\/\/v-[a-f0-9-]+\/document$/);
+    const response = await fetchDocument(url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe(
+      "text/html; charset=utf-8",
+    );
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("connect-src 'none'");
+    expect(csp).not.toMatch(/https?:/);
+    const html = await response.text();
+    expect(html).toContain('<svg class="flow"></svg>');
+    expect(html).toContain("--foreground: rgb(20, 20, 20);");
+    expect(html).toContain('src="work-guest://visual-kit/kit.js"');
+    expect(
+      await fetchDocument(url.replace("/document", "/other")),
+    ).toHaveProperty("status", 404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("serves the kit's own files and nothing else", async () => {
+    const { fetchDocument } = fixture();
+    for (const [name, type] of [
+      ["kit.css", "text/css"],
+      ["kit.js", "text/javascript"],
+      ["rough.js", "text/javascript"],
+      ["lucide.js", "text/javascript"],
+      ["virgil.woff2", "font/woff2"],
+    ]) {
+      const response = await fetchDocument(`work-guest://visual-kit/${name}`);
+      expect(response.status, name).toBe(200);
+      expect(response.headers.get("content-type")).toBe(type);
+      expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(100);
+    }
+    for (const name of ["../package.json", "kit.ts", ""])
+      expect(
+        (await fetchDocument(`work-guest://visual-kit/${name}`)).status,
+      ).toBe(404);
+  });
+
+  it("closes a visual for its window only, and drops a closed window's", async () => {
+    const { documents, fetchDocument } = fixture();
+    const url = documents.visualUrl({
+      ownerId: 1,
+      source: "<p>a</p>",
+      theme: {},
+    });
+    documents.close({ ownerId: 2, url });
+    expect((await fetchDocument(url)).status).toBe(200);
+    documents.close({ ownerId: 1, url });
+    expect((await fetchDocument(url)).status).not.toBe(200);
+    const other = documents.visualUrl({
+      ownerId: 3,
+      source: "<p>b</p>",
+      theme: {},
+    });
+    documents.closeOwner(3);
+    expect((await fetchDocument(other)).status).not.toBe(200);
+  });
+
+  it("refuses an oversized visual and keeps a bounded number per window", async () => {
+    const { documents, fetchDocument } = fixture();
+    expect(() =>
+      documents.visualUrl({
+        ownerId: 1,
+        source: "x".repeat(1_000_001),
+        theme: {},
+      }),
+    ).toThrow("too large");
+    const first = documents.visualUrl({
+      ownerId: 1,
+      source: "<p>0</p>",
+      theme: {},
+    });
+    for (let index = 1; index < 64; index++)
+      documents.visualUrl({ ownerId: 1, source: `<p>${index}</p>`, theme: {} });
+    expect((await fetchDocument(first)).status).toBe(200);
+    documents.visualUrl({ ownerId: 1, source: "<p>64</p>", theme: {} });
+    expect((await fetchDocument(first)).status).not.toBe(200);
+  });
+});

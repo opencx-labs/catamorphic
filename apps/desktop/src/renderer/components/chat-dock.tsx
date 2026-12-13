@@ -189,6 +189,7 @@ import { chatActivity, firstWaiting } from "./chat-signals.js";
 import { ComposerInput, type ComposerInputHandle } from "./composer-input";
 import { ComposerMenu } from "./composer-menu.js";
 import { EnvironmentConnections } from "./environment-connections.js";
+import { InlineVisual } from "./inline-visual.js";
 import { LinkTrustDialog } from "./link-trust-dialog.js";
 import { Modal } from "./modal.js";
 import { ResourceLinkBoundary } from "./open-resource-button.js";
@@ -596,6 +597,14 @@ function ChatDockContent({
       else openLinkDirectly?.(url, modifiers);
     },
     [trustedHosts, openLinkDirectly],
+  );
+  // An agent's ```visual block, drawn in a sandbox (ADR 0386); a link in
+  // it opens in a tab, asking first for a host the project doesn't trust.
+  const renderVisual = useCallback(
+    (props: { source: string; complete: boolean }) => (
+      <InlineVisual {...props} onOpenLink={(url) => onLinkClick(url, "tab")} />
+    ),
+    [onLinkClick],
   );
   const authority = useRemoteAuthority();
   const catalog = useAgentCatalog(authority ? projectId : undefined);
@@ -3436,6 +3445,7 @@ function ChatDockContent({
               onLinkClick={onLinkClick}
               renderLink={renderLink}
               renderImage={renderImage}
+              renderVisual={renderVisual}
               onFileClick={onFileClick}
               resolveToolIcon={resolveToolIcon}
               onFork={entry.sessionId ? onFork : undefined}

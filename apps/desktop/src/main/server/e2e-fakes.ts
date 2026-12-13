@@ -44,6 +44,7 @@ import { z } from "zod";
 import type { desktopSettingsContext } from "./desktop-settings-context.js";
 import { reviewAppFiles, reviewAppSource } from "./e2e-review-app.js";
 import { localAgentWorkspace } from "./local-agent-workspace.js";
+import { VISUAL_EXAMPLE } from "./visual-example.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1257,6 +1258,14 @@ async function* fakeScript(turn: FakeTurn): AsyncGenerator<FakeStep> {
       content: String(result).startsWith("Stopped listening")
         ? "Talk soon."
         : `Voice was not on: ${String(result)}`,
+    };
+    return;
+  }
+  // An inline visual (ADR 0386): prose, then a ```visual block.
+  if (prompt.includes("draw the order flow")) {
+    yield {
+      type: "text",
+      content: `**Order tracking**: switch between the two outcomes to see both diagrams change.\n\n\`\`\`visual\n${VISUAL_EXAMPLE}\n\`\`\`\n`,
     };
     return;
   }
