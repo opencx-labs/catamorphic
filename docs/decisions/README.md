@@ -389,3 +389,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0382](0382-a-policy-in-a-constant-reads-as-if-inline.md) | A policy in a constant reads as if inline, and one that cannot be read fails the check | Accepted (refines 0295) |
 | [0383](0383-a-chat-start-never-waits-for-the-origin-to-fill.md) | A chat start never waits for this machine's copy of the origin to fill | Proposed (amends 0356, 0376, 0384) |
 | [0384](0384-a-mirror-pin-stands-only-where-the-origin-keeps-it.md) | A mirror pin stands only where the origin keeps it | Accepted (amends 0376; amended by 0383) |
+| [0385](0385-panes-tile-as-a-tree.md) | Panes tile as a tree, as Ghostty's splits | Accepted |

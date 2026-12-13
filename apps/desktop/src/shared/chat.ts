@@ -117,12 +117,11 @@ export interface ChatDockProps {
   /** Latest requested attention from the host's session list, if still unseen. */
   attentionRevision?: number;
   /**
-   * Where the tab sits in the content view: the full area, or one half
-   * of a split. Floating/minimized modes ignore it.
+   * The tab's pane while the content view is tiled, as fractions of the
+   * view; absent when it has the full area. Floating/minimized modes
+   * ignore it.
    */
-  slot?: "full" | "left" | "right";
-  /** Left pane's width fraction while the view is split. */
-  splitRatio?: number;
+  paneRect?: { left: number; top: number; width: number; height: number };
   /** True while the split divider is being dragged (disables tweens). */
   splitResizing?: boolean;
   /**
