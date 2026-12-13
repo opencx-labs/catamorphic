@@ -1,4 +1,4 @@
-# 0381 — Panes tile as a tree, as Ghostty's splits
+# 0385 — Panes tile as a tree, as Ghostty's splits
 
 - **Status:** Accepted
 - **Date:** 2026-12-12

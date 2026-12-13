@@ -4485,4 +4485,4 @@ Ghostty, Cmd+Alt+arrows move between panes, Cmd+Ctrl+arrows resize,
 Cmd+Ctrl+= evens them out and Cmd+Shift+Enter zooms one. Each pane draws a
 hairline to its neighbors only, and each divider drags along its own axis.
 Panes still tween as they move, never on a drag. A chat in a pane rounds only
-the corners it shares with the view (ADR 0381).
+the corners it shares with the view (ADR 0385).
