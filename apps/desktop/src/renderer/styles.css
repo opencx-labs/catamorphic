@@ -3002,9 +3002,12 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 }
 
 /* With the header in the sidebar, the right toggle shares the toolbar row
-   of the full or right pane. Keep that corner clear of content actions. */
+   of the full view or the pane in its top right corner. Keep that corner clear of content actions. */
 [data-header-placement="sidebar"]
-  :is([data-workspace-slot="full"], [data-workspace-slot="right"])
+  :is(
+    [data-workspace-slot="full"],
+    [data-workspace-slot="pane"][data-pane-edges~="top"][data-pane-edges~="right"]
+  )
   :is([data-editor-toolbar], [data-browser-toolbar], [data-settings] > header) {
   padding-right: 52px;
 }
@@ -3027,7 +3030,10 @@ div:has(> button:focus-visible) > [data-menu-focus] {
    of the sidebar toggle and of a floating surface's own controls; an open
    workflow panel takes that corner instead, its header making the room. */
 [data-header-placement="sidebar"]
-  :where([data-workspace-slot="full"], [data-workspace-slot="right"])
+  :where(
+    [data-workspace-slot="full"],
+    [data-workspace-slot="pane"][data-pane-edges~="top"][data-pane-edges~="right"]
+  )
   .workflow-controls {
   right: 52px;
 }
@@ -3178,23 +3184,36 @@ div:has(> button:focus-visible) > [data-menu-focus] {
    clips nothing of it: it takes the frame's corners where they meet
    (--content-frame-radius, 0 with the frame off). Below, always; above,
    only when nothing sits over the content (the header in the sidebar). A
-   split's side by the divider stays square. */
+   pane's corners by a divider stay square: data-pane-edges names the
+   view's edges a tiled chat reaches. */
 [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="right"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="left"][data-pane-edges~="bottom"]
+  ) {
   border-bottom-left-radius: var(--content-frame-radius, 0px);
 }
 [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="left"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="right"][data-pane-edges~="bottom"]
+  ) {
   border-bottom-right-radius: var(--content-frame-radius, 0px);
 }
 [data-chat-header-in-sidebar]
   [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="right"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="left"][data-pane-edges~="top"]
+  ) {
   border-top-left-radius: var(--content-frame-radius, 0px);
 }
 [data-chat-header-in-sidebar]
   [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="left"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="right"][data-pane-edges~="top"]
+  ) {
   border-top-right-radius: var(--content-frame-radius, 0px);
 }
 [data-dock-placement="left"] [data-floating-chat] {

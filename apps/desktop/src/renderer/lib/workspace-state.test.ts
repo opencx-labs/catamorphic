@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { paneKeys } from "./pane-tree.js";
 import {
   agentOpenInFront,
   attachBlocker,
@@ -187,10 +188,10 @@ it.each([false, true])(
 it("preserves chat identity and presentation across all resource opening modes", () => {
   const ws = initial();
   const opened = transitionWorkspace(ws, { type: "side", key: "palette:a" });
-  expect(workspaceLayout(opened).viewSlots).toEqual({
-    "chat:c": "left",
-    "palette:a": "right",
-  });
+  expect(paneKeys(workspaceLayout(opened).split)).toEqual([
+    "chat:c",
+    "palette:a",
+  ]);
   const floating = transitionWorkspace(ws, { type: "float", key: "palette:a" });
   expect(floating.chats).toEqual(ws.chats);
   expect(floating.activeTabKey).toBe("chat:c");
@@ -443,10 +444,10 @@ it("closing and reopening a split pane restores its partner and resource identit
     sessionId: "session",
     mode: "tab",
   });
-  expect(workspaceLayout(ws).viewSlots).toEqual({
-    "palette:a": "left",
-    "chat:restored": "right",
-  });
+  expect(paneKeys(workspaceLayout(ws).split)).toEqual([
+    "palette:a",
+    "chat:restored",
+  ]);
 });
 
 it("keeps incognito pages for the running app only", () => {
@@ -683,10 +684,10 @@ it("keeps a New Tab with typed input, or one still on screen", () => {
     { ...ws, tabs: [{ kind: "palette", name: "b" }], activeTabKey: "chat:c" },
     { type: "side", key: "palette:b" },
   );
-  expect(workspaceLayout(split).viewSlots).toEqual({
-    "chat:c": "left",
-    "palette:b": "right",
-  });
+  expect(paneKeys(workspaceLayout(split).split)).toEqual([
+    "chat:c",
+    "palette:b",
+  ]);
   const focused = transitionWorkspace(split, { type: "select", key: "chat:c" });
   expect(workspaceLayout(focused).viewSlots["palette:b"]).toBeTruthy();
   expect(focused.tabs.map((tab) => tab.name)).toEqual(["b"]);
@@ -791,21 +792,33 @@ it("opens a chat asked for from a New Tab in that tab's place", () => {
   // As one pane of a split, it takes that pane.
   const split: Workspace = {
     ...ws,
-    split: { leftKey: "history:history", rightKey: "palette:a", ratio: 0.4 },
+    split: {
+      direction: "row",
+      ratio: 0.4,
+      first: { key: "history:history" },
+      second: { key: "palette:a" },
+    },
   };
   expect(openChatInNewTab(split, withChat(split), "chat:new").split).toEqual({
-    leftKey: "history:history",
-    rightKey: "chat:new",
+    direction: "row",
     ratio: 0.4,
+    first: { key: "history:history" },
+    second: { key: "chat:new" },
   });
   const left: Workspace = {
     ...ws,
-    split: { leftKey: "palette:a", rightKey: "settings:settings", ratio: 0.5 },
+    split: {
+      direction: "row",
+      ratio: 0.5,
+      first: { key: "palette:a" },
+      second: { key: "settings:settings" },
+    },
   };
   expect(openChatInNewTab(left, withChat(left), "chat:new").split).toEqual({
-    leftKey: "chat:new",
-    rightKey: "settings:settings",
+    direction: "row",
     ratio: 0.5,
+    first: { key: "chat:new" },
+    second: { key: "settings:settings" },
   });
   // A surface floating over it is what the person looks at: it stays.
   expect(newTabInFront({ ...ws, floatingKey: "settings:settings" })).toBe(
@@ -968,7 +981,12 @@ function terminalControlWorkspace(
       },
     ],
     activeTabKey: "terminal:held",
-    split: { leftKey: "chat:owner", rightKey: "terminal:held", ratio: 0.6 },
+    split: {
+      direction: "row",
+      ratio: 0.6,
+      first: { key: "chat:owner" },
+      second: { key: "terminal:held" },
+    },
   };
 }
 
@@ -1408,4 +1426,40 @@ describe("pinned tabs", () => {
       [],
     );
   });
+});
+
+it("splits the focused pane again, right or down, and zooms a pane", () => {
+  let ws = initial();
+  ws = transitionWorkspace(ws, {
+    type: "new-palette",
+    name: "r",
+    side: "right",
+  });
+  ws = transitionWorkspace(ws, {
+    type: "new-palette",
+    name: "d",
+    side: "down",
+  });
+  expect(paneKeys(workspaceLayout(ws).split)).toEqual([
+    "chat:c",
+    "palette:r",
+    "palette:d",
+  ]);
+  expect(ws.activeTabKey).toBe("palette:d");
+  // Zoomed, the New Tabs set aside stay open; the next zoom brings them back.
+  const zoomed = transitionWorkspace(ws, { type: "zoom-pane" });
+  expect(workspaceLayout(zoomed).viewSlots).toEqual({ "palette:d": "full" });
+  const back = transitionWorkspace(zoomed, { type: "zoom-pane" });
+  expect(paneKeys(workspaceLayout(back).split)).toEqual([
+    "chat:c",
+    "palette:r",
+    "palette:d",
+  ]);
+  // Closing a pane collapses its branch; focus lands beside it.
+  const closed = transitionWorkspace(back, { type: "close", key: "palette:d" });
+  expect(paneKeys(workspaceLayout(closed).split)).toEqual([
+    "chat:c",
+    "palette:r",
+  ]);
+  expect(closed.activeTabKey).toBe("palette:r");
 });

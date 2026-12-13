@@ -124,6 +124,11 @@ import {
   useKeybindings,
 } from "../lib/keybindings.js";
 import { EASE_STANDARD, motionMs } from "../lib/motion.js";
+import {
+  paneInnerBorders,
+  paneInsets,
+  paneOuterEdges,
+} from "../lib/pane-tree.js";
 import { usePopoverDismiss } from "../lib/popover-dismiss.js";
 import { usePullRequestStatuses } from "../lib/pr-status.js";
 import { aroundQuestionBody } from "../lib/question-fit.js";
@@ -467,8 +472,7 @@ function ChatSurfaceError({
   entry,
   title,
   tabActive,
-  slot = "full",
-  splitRatio = 0.5,
+  paneRect,
   onClose,
   onEntryChange,
   onFocusRequest,
@@ -492,10 +496,9 @@ function ChatSurfaceError({
       }`}
       style={
         isTab
-          ? {
-              left: slot === "right" ? `${splitRatio * 100}%` : 0,
-              right: slot === "left" ? `${(1 - splitRatio) * 100}%` : 0,
-            }
+          ? paneRect
+            ? paneInsets(paneRect)
+            : { left: 0, right: 0 }
           : undefined
       }
     >
@@ -531,8 +534,7 @@ function ChatDockContent({
   tabActive,
   refreshWhileIdle = false,
   attentionRevision,
-  slot = "full",
-  splitRatio = 0.5,
+  paneRect,
   splitResizing = false,
   bubbleClearance,
   backdropTab = false,
@@ -2727,7 +2729,7 @@ function ChatDockContent({
     pillCount === 0;
   // In a split, a tabbed chat occupies only its (ratio-sized) share of
   // the view; floating chats always overlay the full area.
-  const splitPane = presentsAsTab && tabActive && slot !== "full";
+  const splitPane = presentsAsTab && tabActive && paneRect !== undefined;
   const workDisplay = useWorkDisplay();
   const lurking =
     entry.mode === "partial" &&
@@ -2786,23 +2788,15 @@ function ChatDockContent({
           ? "transition-none"
           : splitResizing
             ? "transition-[padding] duration-250 ease-standard"
-            : "transition-[padding,left,right] duration-250 ease-standard"
+            : "transition-[padding,left,right,top,bottom] duration-250 ease-standard"
       } ${
-        splitPane && slot === "left"
-          ? "inset-y-0 left-0 border-r border-border p-0"
-          : splitPane && slot === "right"
-            ? "inset-y-0 right-0 p-0"
-            : presentsAsTab
-              ? "inset-0 p-0"
-              : "inset-0 px-6 pb-16 pt-3"
+        splitPane && paneRect
+          ? `border-border p-0 ${paneInnerBorders(paneRect)}`
+          : presentsAsTab
+            ? "inset-0 p-0"
+            : "inset-0 px-6 pb-16 pt-3"
       }`}
-      style={
-        splitPane
-          ? slot === "left"
-            ? { right: `${(1 - splitRatio) * 100}%` }
-            : { left: `${splitRatio * 100}%` }
-          : undefined
-      }
+      style={splitPane && paneRect ? paneInsets(paneRect) : undefined}
     >
       <section
         ref={sectionRef}
@@ -2910,7 +2904,9 @@ function ChatDockContent({
         data-chat-tab={(presentsAsTab && tabActive) || undefined}
         // Which half of a split it fills: its side by the divider stays
         // square when it takes the frame's corners (styles.css).
-        data-split-slot={splitPane ? slot : undefined}
+        data-pane-edges={
+          splitPane && paneRect ? paneOuterEdges(paneRect) : undefined
+        }
         data-lurking={lurking || undefined}
         data-chat-local-id={entry.localId}
         data-chat-project={projectId}

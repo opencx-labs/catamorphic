@@ -245,7 +245,7 @@ it.skipIf(process.platform !== "linux")(
       })()`);
     }
     await app.waitFor(
-      `!!document.querySelector(${JSON.stringify(`[data-workspace-slot="right"][data-surface-key="${tiled}"]`)}) && !document.querySelector('[data-tab-drop-sides]')`,
+      `!!document.querySelector(${JSON.stringify(`[data-pane-place="2"][data-surface-key="${tiled}"]`)}) && !document.querySelector('[data-tab-drop-sides]')`,
       { label: "the tab tiled on the right" },
     );
     expect(app.getRendererErrors()).toEqual([]);
