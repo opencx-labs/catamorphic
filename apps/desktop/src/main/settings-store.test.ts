@@ -206,6 +206,24 @@ it("validates workspace dimensions and preserves explicit zero and divider overr
     }),
   ).toThrow();
 });
+it("keeps closing a window's tabs a profile choice, off until turned on", () => {
+  const paths = files();
+  expect(loadSettings(paths).values.closeWindowClosesTabs).toBe(false);
+  expect(() =>
+    saveSettings({
+      files: paths,
+      scope: "personal",
+      patch: { closeWindowClosesTabs: true },
+    }),
+  ).toThrow("profile setting");
+  const saved = saveSettings({
+    files: paths,
+    scope: "profile",
+    patch: { closeWindowClosesTabs: true },
+  });
+  expect(saved.values.closeWindowClosesTabs).toBe(true);
+  expect(saved.sources.closeWindowClosesTabs).toBe("profile");
+});
 it("keeps window buttons a profile choice, shown until turned off", () => {
   const paths = files();
   expect(loadSettings(paths).values.windowButtons).toBe(true);

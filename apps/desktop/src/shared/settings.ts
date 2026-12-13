@@ -84,6 +84,13 @@ export const SETTINGS = {
     valid: boolean,
     macOnly: true,
   },
+  closeWindowClosesTabs: {
+    label: "Closing a window closes its tabs",
+    description:
+      "Off, a closed window only hides and comes back with all its tabs. On, its tabs close with it and its projects open fresh. A window with a chat still working stays out of sight until the chat is done.",
+    scopes: profileScope,
+    valid: boolean,
+  },
   sidebarDividers: {
     label: "Sidebar dividers",
     description: "Show a vertical separator beside each sidebar.",

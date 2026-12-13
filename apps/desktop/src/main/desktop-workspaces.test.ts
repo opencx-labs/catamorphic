@@ -45,7 +45,7 @@ vi.mock("electron", async () => {
   };
 });
 
-function fixture() {
+function fixture(prefs: Partial<typeof DEFAULT_PREFS> = {}) {
   const owned = new Map<WebContents, string>();
   let nextId = 0;
   const window = (profileId?: string) => {
@@ -88,16 +88,24 @@ function fixture() {
     },
     config: {
       onPrefsChanged: () => {},
-      forProfile: () => ({ prefs: { load: () => DEFAULT_PREFS } }),
+      forProfile: () => ({
+        prefs: { load: () => ({ ...DEFAULT_PREFS, ...prefs }) },
+      }),
     },
-    windowState: { changed: vi.fn() },
+    windowState: { changed: vi.fn(), freeze: vi.fn() },
     profileForProject: () => "profile",
     projectExists: async () => true,
     onQuitCancelled: () => {},
     createWindow: (profileId: string) => window(profileId),
+    dropWorkspaces: vi.fn(),
   } as unknown as ConstructorParameters<typeof DesktopWorkspaces>[0];
   const workspaces = new DesktopWorkspaces(options);
-  return { window, profileFor, workspaces };
+  return {
+    window,
+    profileFor,
+    workspaces,
+    dropWorkspaces: options.dropWorkspaces,
+  };
 }
 
 beforeEach(() => {
@@ -199,5 +207,132 @@ describe("activating a profile", () => {
     expect(focus).toHaveBeenCalledWith({ steal: true });
     expect(workspace.focus).toHaveBeenCalledOnce();
     expect(workspaces.activateProfile("missing")).toBe(false);
+  });
+});
+
+describe("closing a workspace window", () => {
+  /** A tracked workspace window that hides and shows like a native one. */
+  const workspaceWindow = (create: (profileId: string) => BrowserWindow) => {
+    let visible = true;
+    const window = Object.assign(create("profile"), {
+      isVisible: () => visible,
+      hide: vi.fn(() => {
+        visible = false;
+      }),
+      show: vi.fn(() => {
+        visible = true;
+        window.emit("show");
+      }),
+    });
+    return window;
+  };
+  /** The native close button: the window goes unless the close is prevented. */
+  const closeNatively = (window: BrowserWindow) => {
+    const event = {
+      defaultPrevented: false,
+      preventDefault() {
+        event.defaultPrevented = true;
+      },
+    };
+    window.emit("close", event);
+    if (!event.defaultPrevented) window.emit("closed");
+    return { closed: !event.defaultPrevented };
+  };
+  const claim = (window: BrowserWindow, projectId: string) =>
+    native.handlers.get("catamorphic:workspace-claim")?.(
+      { sender: window.webContents },
+      projectId,
+    );
+  const publish = (window: BrowserWindow, localId: string, working: boolean) =>
+    native.handlers.get("catamorphic:dock-publish")?.(
+      { sender: window.webContents },
+      { projectId: "chats", entry: { localId, mode: "tab" }, working },
+    );
+
+  it("hides with every tab still open while the setting is off", async () => {
+    const { window, workspaces, dropWorkspaces } = fixture();
+    const workspace = workspaceWindow(window);
+    workspaces.track(workspace);
+    await claim(workspace, "project");
+    expect(closeNatively(workspace).closed).toBe(false);
+    expect(workspace.hide).toHaveBeenCalledOnce();
+    expect(dropWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it("closes for good with its projects' tabs once the setting is on", async () => {
+    const { window, workspaces, dropWorkspaces } = fixture({
+      closeWindowClosesTabs: true,
+    });
+    const workspace = workspaceWindow(window);
+    const other = workspaceWindow(window);
+    workspaces.track(workspace);
+    workspaces.track(other);
+    await claim(workspace, "first");
+    await claim(workspace, "second");
+    await claim(other, "elsewhere");
+    expect(closeNatively(workspace).closed).toBe(true);
+    expect(workspace.hide).not.toHaveBeenCalled();
+    // Only what the closed window held: another window keeps its own.
+    expect(dropWorkspaces).toHaveBeenCalledExactlyOnceWith(["first", "second"]);
+  });
+
+  it("waits out a working chat out of sight, then closes", async () => {
+    const { window, workspaces, dropWorkspaces } = fixture({
+      closeWindowClosesTabs: true,
+    });
+    const workspace = workspaceWindow(window);
+    workspaces.track(workspace);
+    await claim(workspace, "chats");
+    await publish(workspace, "busy", true);
+    await publish(workspace, "idle", false);
+    expect(closeNatively(workspace).closed).toBe(false);
+    expect(workspace.hide).toHaveBeenCalledOnce();
+    expect(dropWorkspaces).not.toHaveBeenCalled();
+    // An idle chat changing does not close it; the working one finishing does.
+    await publish(workspace, "idle", false);
+    expect(workspace.close).not.toHaveBeenCalled();
+    await publish(workspace, "busy", false);
+    expect(workspace.close).toHaveBeenCalledOnce();
+    expect(closeNatively(workspace).closed).toBe(true);
+    expect(dropWorkspaces).toHaveBeenCalledExactlyOnceWith(["chats"]);
+  });
+
+  it("stays when shown again before its chat finishes", async () => {
+    const { window, workspaces } = fixture({ closeWindowClosesTabs: true });
+    const workspace = workspaceWindow(window);
+    workspaces.track(workspace);
+    await claim(workspace, "chats");
+    await publish(workspace, "busy", true);
+    closeNatively(workspace);
+    workspace.show();
+    await publish(workspace, "busy", false);
+    expect(workspace.close).not.toHaveBeenCalled();
+  });
+
+  it("closes once a working chat is closed instead of finishing", async () => {
+    const { window, workspaces } = fixture({ closeWindowClosesTabs: true });
+    const workspace = workspaceWindow(window);
+    workspaces.track(workspace);
+    await claim(workspace, "chats");
+    await publish(workspace, "busy", true);
+    closeNatively(workspace);
+    await native.handlers.get("catamorphic:dock-remove")?.(
+      { sender: workspace.webContents },
+      "chats",
+      "busy",
+    );
+    expect(workspace.close).toHaveBeenCalledOnce();
+  });
+
+  it("keeps every project's tabs when Quit or an update restart closes it", async () => {
+    const { window, workspaces, dropWorkspaces } = fixture({
+      closeWindowClosesTabs: true,
+    });
+    const workspace = workspaceWindow(window);
+    workspaces.track(workspace);
+    await claim(workspace, "project");
+    autoUpdater.emit("before-quit-for-update");
+    expect(closeNatively(workspace).closed).toBe(true);
+    expect(dropWorkspaces).not.toHaveBeenCalled();
   });
 });

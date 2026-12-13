@@ -82,6 +82,7 @@ function chat(projectId: string, localId: string, fork = false): DockData {
     fork,
     unread: true,
     attention: true,
+    working: false,
     menu: [],
     visible: false,
   };

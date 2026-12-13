@@ -9376,6 +9376,7 @@ export function App({
                       fork={chatForks[entry.localId] ?? false}
                       unread={unreadByChat[entry.localId] ?? false}
                       attention={attentionByChat[entry.localId] ?? false}
+                      working={signalsByChat[entry.localId]?.working ?? false}
                       attentionRevision={
                         attentionByChat[entry.localId]
                           ? sessionsById.get(entry.sessionId ?? "")

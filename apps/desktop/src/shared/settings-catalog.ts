@@ -87,6 +87,9 @@ export const SETTINGS_CATALOG: readonly SettingsEntry[] = [
         ...(key === "windowButtons"
           ? ["traffic lights", "close", "minimize", "zoom", "title bar"]
           : []),
+        ...(key === "closeWindowClosesTabs"
+          ? ["window", "close", "hide", "background", "quit", "tabs"]
+          : []),
       ],
       ...("macOnly" in definition ? { macOnly: definition.macOnly } : {}),
     };

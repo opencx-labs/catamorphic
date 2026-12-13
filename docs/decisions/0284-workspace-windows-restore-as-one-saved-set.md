@@ -1,6 +1,6 @@
 # 0284: Workspace windows restore as one saved set
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [0385](0385-closing-a-window-can-close-its-tabs.md): with `closeWindowClosesTabs` on, an occupied window closes for good once no chat in it works)
 - **Date:** 2026-10-25
 
 ## Context

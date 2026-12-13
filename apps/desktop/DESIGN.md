@@ -4476,3 +4476,16 @@ the tab in front and quieter behind, never gone. A tab's stretch of the line
 draws in once the tab has arrived, so an unfolded group's line sweeps from
 the chat across its tabs; its ends glide as tabs come and go, and a change of
 colour or focus fades. With reduced motion the line is simply there.
+
+### 2026-12-13: Closing a window can close its tabs
+
+A closed workspace window only hid: every tab stayed mounted, its pages and
+scans kept running, and it came back after a restart. A hidden Usage tab
+once froze the app that way (#562). Settings > Workspace > Window now has
+"Closing a window closes its tabs", off by default. On, closing a window
+closes it for good: its projects' saved tabs go, so each opens fresh next
+time, and the window is not restored. A chat still working is never cut
+off: its window hides as before and closes once no chat in it works, unless
+it was brought back meanwhile. Quit, update restart and moving a project to
+a window of its own are unchanged. See
+[ADR 0385](../../docs/decisions/0385-closing-a-window-can-close-its-tabs.md).
