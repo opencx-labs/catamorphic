@@ -28,8 +28,8 @@ For project-overridable settings, lowest to highest priority:
 Layout, framed content, bookmarks presentation and link defaults support all three
 editable scopes. Notifications, terminal appearance, terminal macros,
 switching to a page's open tab (`switchToOpenTab`), browser tab sleep
-(`browserTabSleep`, ADR 0194) and window buttons (`windowButtons`) are profile
-choices. `SETTINGS` is the executable scope allowlist. A shared project
+(`browserTabSleep`, ADR 0194), window buttons (`windowButtons`) and closing a
+window's tabs with it (`closeWindowClosesTabs`, ADR 0386) are profile choices. `SETTINGS` is the executable scope allowlist. A shared project
 file is ordinary committed project configuration; a personal override never enters
 team git history. Without a local project root, shared-file editing is unavailable.
 
@@ -239,6 +239,18 @@ row beside its toggle, across it, unless the header shares that row. The
 window then drags by the chrome's empty room, as Chrome's does (the tab
 strip's spare end, or the title row). The menu bar still
 closes (File > Close Window), minimizes and enters full screen.
+
+## Closing a window's tabs
+
+`closeWindowClosesTabs` (default false, every platform, Settings > Workspace >
+Window) decides what closing an occupied workspace window does. Off, it hides
+with every tab mounted and returns after a restart (ADR 0284). On,
+`DesktopWorkspaces` lets the native close go ahead, then hands the window's
+project ids to the host, which deletes their saved workspaces, so each project
+opens fresh; the window leaves `window-state.json` like any closed window. A
+window with a chat whose turn runs (`DockData.working`) hides instead and
+closes once none does, unless shown again. Quit and update restart never drop
+anything (ADR 0386).
 
 ## macOS Dock icon
 

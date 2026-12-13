@@ -122,6 +122,13 @@ export class DesktopWorkspaces {
    * once. Kept here, never on disk: a restart opens the saved workspace.
    */
   private readonly handoffs = new Map<string, unknown>();
+  /**
+   * Workspace windows closing for good (prefs `closeWindowClosesTabs`), by
+   * webContents id: their projects' tabs go with them once they have.
+   */
+  private readonly closing = new Set<number>();
+  /** Closed while a chat in them worked: hidden until none does, then closed. */
+  private readonly closeWhenIdle = new Set<BrowserWindow>();
   /** Moves under way, settled once the project shows somewhere again. */
   private readonly arrivals = new Map<
     string,
@@ -151,6 +158,11 @@ export class DesktopWorkspaces {
        * new window to take them over (terminal.ts handOff).
        */
       onReleased?: (projectId: string, from: WebContents) => void;
+      /**
+       * A workspace window closed for good: its projects' saved tabs go, so
+       * each opens fresh wherever it opens next.
+       */
+      dropWorkspaces: (projectIds: string[]) => void;
     },
   ) {
     ipcMain.on(SHELL_WINDOW_CLOSE_CHANNEL, (event) => {
@@ -397,6 +409,8 @@ export class DesktopWorkspaces {
       if (this.owner(data.projectId) !== event.sender) return;
       const previous = this.chats.get(data.entry.localId);
       this.chats.set(data.entry.localId, { owner: event.sender, data });
+      if (previous?.data.working && !data.working)
+        this.closeIfIdle(event.sender);
       const profileId = options.windows.profileFor(event.sender);
       if (
         data.entry.mode === "partial" &&
@@ -422,6 +436,7 @@ export class DesktopWorkspaces {
         if (this.activeChats.get(profileId) === localId)
           this.activeChats.delete(profileId);
         this.broadcast(profileId);
+        this.closeIfIdle(event.sender);
       },
     );
     ipcMain.handle("catamorphic:dock-snapshot", (event) =>
@@ -934,7 +949,8 @@ export class DesktopWorkspaces {
     if (dock) return;
     this.workspaces.add(window);
     this.lastWindows.set(profileId, window);
-    const contentsId = window.webContents.id;
+    const contents = window.webContents;
+    const contentsId = contents.id;
     window.webContents.on("did-start-loading", () =>
       this.renderers.delete(contentsId),
     );
@@ -966,6 +982,14 @@ export class DesktopWorkspaces {
         }),
       });
     window.on("closed", () => {
+      // Closed for good, not by Quit: what it held of its projects goes.
+      if (this.closing.delete(contentsId) && !this.quitting) {
+        const projectIds = [...this.owners]
+          .filter(([, owner]) => owner === contents)
+          .map(([projectId]) => projectId);
+        if (projectIds.length > 0) this.options.dropWorkspaces(projectIds);
+      }
+      this.closeWhenIdle.delete(window);
       this.dockRegions.delete(contentsId);
       this.activeProjects.delete(contentsId);
       this.renderers.delete(contentsId);
@@ -980,20 +1004,66 @@ export class DesktopWorkspaces {
         this.lastWindows.delete(profileId);
       this.broadcast(profileId);
     });
+    // Shown again before its chats finished: the person is back, it stays.
+    window.on("show", () => this.closeWhenIdle.delete(window));
     window.on("close", (event) => {
+      // A close the page cancelled (beforeunload) dropped nothing.
+      this.closing.delete(contentsId);
       if (this.quitting) {
         setImmediate(() => {
           if (event.defaultPrevented) this.resume();
         });
         return;
       }
-      // Explicit Quit owns teardown. Closing a workspace only hides its presentation.
-      if ([...this.owners.values()].includes(window.webContents)) {
-        event.preventDefault();
-        window.hide();
+      // Explicit Quit owns teardown. Closing a workspace hides its
+      // presentation, every tab still open, unless the person chose to
+      // have its tabs close with it: then it closes, once no chat in it is
+      // working (a running agent is never cut off).
+      if (![...this.owners.values()].includes(contents)) return;
+      if (
+        this.options.config
+          .forProfile(this.options.windows.profileFor(contents))
+          .prefs.load().closeWindowClosesTabs
+      ) {
+        if (!this.working(contents)) {
+          this.closeWhenIdle.delete(window);
+          this.closing.add(contentsId);
+          return;
+        }
+        this.closeWhenIdle.add(window);
       }
+      event.preventDefault();
+      window.hide();
     });
     this.syncFloating(profileId);
+  }
+
+  /** A turn runs in one of this window's chats. */
+  private working(owner: WebContents): boolean {
+    return [...this.chats.values()].some(
+      (chat) => chat.owner === owner && chat.data.working,
+    );
+  }
+
+  /**
+   * A window hidden only because a chat in it worked closes once none
+   * does, unless it has been shown again meanwhile.
+   */
+  private closeIfIdle(owner: WebContents) {
+    for (const window of this.closeWhenIdle) {
+      if (window.isDestroyed()) {
+        this.closeWhenIdle.delete(window);
+        continue;
+      }
+      if (
+        window.webContents !== owner ||
+        window.isVisible() ||
+        this.working(owner)
+      )
+        continue;
+      this.closeWhenIdle.delete(window);
+      window.close();
+    }
   }
 
   private sameProfile(left: WebContents, right: WebContents) {
