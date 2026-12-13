@@ -846,6 +846,18 @@ export class ObjectOriginRepo implements OriginRepo {
     const bases = [moving, main].filter((sha): sha is string => sha !== null);
     for (const sha of [...bases])
       if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
+    if (
+      input.cold &&
+      main &&
+      bases.includes(main) &&
+      input.ref?.startsWith("refs/work/pins/")
+    ) {
+      const ends = await readBoundary(
+        boundaryFileBeside(await objectsDirectory(input.repoPath)),
+      );
+      if (ends.has(main) && (await this.isBoundary(main)))
+        await this.cache.seedSnapshot(input.repoPath, main);
+    }
     // A commit first stored here as a snapshot that arrives now with
     // its parents stops being one, before anything above it is stored.
     const { cured, lone } = await this.cureBoundaries({

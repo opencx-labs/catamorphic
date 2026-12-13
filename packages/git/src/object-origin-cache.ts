@@ -1341,6 +1341,34 @@ export class ObjectOriginCache {
   }
 
   /**
+   * A cold mirror fetched main together with its review (ADR 0387). Keep
+   * the base here once so the first workspace can read the delta without
+   * waiting for the store. No remote pack is uploaded or marked installed.
+   */
+  async seedSnapshot(repoPath: string, commit: string): Promise<void> {
+    const directory = await this.ensure();
+    await this.locked(path.join(directory, "seed"), async () => {
+      if (await this.has(commit)) return;
+      const scratch = await fs.mkdtemp(path.join(directory, "incoming-"));
+      try {
+        const pack = await writePack({
+          repoPath,
+          args: ["--delta-base-offset"],
+          input: objectLines({ repoPath, commit, bases: [] }),
+          into: scratch,
+          ...(this.waits ? { signal: this.waits } : {}),
+        });
+        await this.locked(directory, async () => {
+          await this.endHistoryAt(directory, [commit]);
+          await placePack({ directory, pack });
+        });
+      } finally {
+        await fs.rm(scratch, { recursive: true, force: true });
+      }
+    });
+  }
+
+  /**
    * Store what `commit` reaches beyond `bases` as one pack, built by Git in
    * the repository at `repoPath` and written in parts, so neither side
    * ever holds it in memory. The pack is kept here too. `shallow` names

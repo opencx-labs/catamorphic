@@ -63,6 +63,7 @@ afterEach(async () => {
  */
 function fetchIntoMirror(opts: {
   mirrorPath: string;
+  coldMain?: string;
   url: string;
   ref: string;
   pin: string;
@@ -236,6 +237,121 @@ function coldReplica(store: ObjectStore) {
 }
 
 describe("a chat start while this machine's copy of the origin fills (ADR 0383)", () => {
+  it("still fetches a shallow review if the remote has no default branch", async () => {
+    const host = await codeHost();
+    const remote = path.join(temp, "host.git");
+    const mirrorPath = path.join(temp, "unborn.git");
+    git(remote, ["symbolic-ref", "HEAD", "refs/heads/gone"]);
+    const fetch = (ref: string) =>
+      fetchIntoMirror({
+        mirrorPath,
+        coldMain: host.main,
+        url: host.url,
+        ref,
+        pin: "refs/work/base/first",
+        history: "none",
+      });
+    await expect(fetch("pr")).resolves.toEqual({ commit: host.head });
+    await expect(fetch("missing")).rejects.toThrow("Could not fetch 'missing'");
+    expect(git(mirrorPath, ["rev-parse", "refs/work/base/first"])).toBe(
+      host.head,
+    );
+  });
+
+  it("keeps only the change for each shallow review while the origin is still filling", async () => {
+    const host = await codeHost();
+    const gated = gatedStore();
+    git(host.work, ["commit", "-qm", "Advance main", "--allow-empty"]);
+    git(host.work, ["push", "-q", host.url, "main"]);
+    const snapshot = path.join(temp, "snapshot");
+    git(temp, ["clone", "-q", "--depth=1", host.url, snapshot]);
+    const main = git(snapshot, ["rev-parse", "HEAD"]);
+    await originOf({ host: { work: snapshot, main }, inner: gated.inner });
+    const { backend, manager, mirror } = coldReplica(gated.store);
+    const packs = () => gated.inner.list(`${TENANT}/${PROJECT}/packs/`);
+    const original = await packs();
+    expect(original).toHaveLength(1);
+    try {
+      for (const session of ["first", "second"]) {
+        await fs.writeFile(path.join(host.work, "review.txt"), session);
+        git(host.work, ["add", "review.txt"]);
+        git(host.work, ["commit", "-qm", session]);
+        const head = git(host.work, ["rev-parse", "HEAD"]);
+        const ref = `refs/pull/${session}/head`;
+        git(host.work, ["push", "-q", host.url, `HEAD:${ref}`]);
+        const coldMain = await within(
+          5000,
+          manager.lendToMirror(args),
+          "Lending",
+        );
+        expect(coldMain).toBe(main);
+        const pin = `refs/work/pins/${session}/base`;
+        const { commit } = await within(
+          10000,
+          pinInMirror({
+            mirrorPath: mirror,
+            coldMain,
+            url: host.url,
+            ref,
+            pin: `refs/work/base/${session}`,
+            history: "none",
+            keep: (arrived) =>
+              manager.keepInOrigin({
+                ...args,
+                from: mirror,
+                commit: arrived,
+                ref: pin,
+              }),
+          }),
+          "Starting a review",
+        );
+        expect(commit).toBe(head);
+        expect(git(mirror, ["show", `${commit}:review.txt`])).toBe(session);
+        const scope = { ...args, sessionId: session };
+        await within(
+          10000,
+          manager.setSessionBase({
+            ...scope,
+            pin: `refs/work/base/${session}`,
+            commit,
+            history: "none",
+          }),
+          "Pinning the workspace",
+        );
+        const workspace = await within(
+          10000,
+          manager.openSessionRepository(scope),
+          "Seeding the workspace",
+        );
+        try {
+          expect(
+            new TextDecoder().decode(
+              (await workspace.readFile("review.txt")) ?? undefined,
+            ),
+          ).toBe(session);
+          expect(
+            new TextDecoder().decode(
+              (await workspace.readFile("file-0.ts")) ?? undefined,
+            ),
+          ).toBe("export const value0 = 0;\n");
+        } finally {
+          await workspace.dispose();
+        }
+        expect(
+          await backend.withOrigin(TENANT, PROJECT, (origin) =>
+            origin.resolveRef(pin),
+          ),
+        ).toBe(head);
+        expect(await packs()).toEqual(original);
+      }
+      expect(git(mirror, ["rev-parse", "refs/work/origin/main"])).toBe(main);
+      expect(await backend.readyToLend(TENANT, PROJECT)).toBe(false);
+    } finally {
+      gated.open();
+      await backend.warmed(TENANT, PROJECT);
+    }
+  }, 60000);
+
   it("starts a chat on a pull request, its base kept and its workspace seeded, while the copy cannot fill", async () => {
     const host = await codeHost();
     const gated = gatedStore();

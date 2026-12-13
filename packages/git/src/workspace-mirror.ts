@@ -227,7 +227,7 @@ function missingIsFalse(error: unknown): false {
  * the value it had when the commit arrived. When anything fails, the pin is
  * as it was. A mirror ref therefore never names what the origin does not
  * keep, with a history that ends where the origin's does: with `history:
- * "none"` one commit arrives (ADR 0371), and a commit the mirror already
+ * "none"` only snapshots arrive (ADR 0371), and a commit the mirror already
  * held is a snapshot there too. The fetch is incremental: the mirror keeps
  * what earlier sessions fetched and borrows what the origin holds, so a
  * pull request head costs the files that differ. Credentials are sent as a
@@ -235,6 +235,8 @@ function missingIsFalse(error: unknown): false {
  * configuration.
  */
 export async function pinInMirror(opts: {
+  /** The project main when the origin is still filling (ADR 0387). */
+  coldMain?: string | undefined;
   mirrorPath: string;
   url: string;
   credentials?: GitCredentials;
@@ -297,9 +299,12 @@ async function refValue(repoPath: string, ref: string): Promise<string | null> {
 
 /**
  * Make the commit `ref` names readable in the mirror, with where its
- * history ends there, and return it. Writes no ref. Under the mirror's lock.
+ * history ends there, and return it. Only the project's confirmed main
+ * can be recorded here. The pin waits for the keep. Under the mirror's lock.
  */
 async function arrive(opts: {
+  /** The project main when the origin is still filling (ADR 0387). */
+  coldMain?: string | undefined;
   mirrorPath: string;
   url: string;
   credentials?: GitCredentials;
@@ -399,19 +404,25 @@ async function arrive(opts: {
     return ref;
   }
   // What the remote is told the mirror has: the project's main, or
-  // nothing in a mirror that never borrowed it. No pin is read to fetch
+  // nothing in a mirror that lacks it. No pin is read to fetch
   // another, so none can stop a fetch it is not part of.
   const main = await refValue(opts.mirrorPath, "refs/work/origin/main");
-  // The commit arrives as `FETCH_HEAD`, never as a ref: until the origin
-  // keeps it, no ref of the mirror names it. A fetch that ends history at
+  // A cold snapshot fetch can bring the base in the same pack as the
+  // change. Only a match with the project's own main saves any objects
+  // when the pin is kept. HEAD itself is never pinned (ADR 0387).
+  const coldMain = opts.history === "none" ? opts.coldMain : undefined;
+  const includeHead =
+    coldMain !== undefined && coldMain !== main && ref !== "HEAD";
+  // Ask for the requested ref first so it remains FETCH_HEAD even when
+  // the remote default differs from main. A fetch that ends history at
   // what it fetches rewrites the mirror's record of where its history
   // ends, and so takes its turn with every other writer of it.
   await withBoundaryFile(path.join(opts.mirrorPath, "shallow"), async () => {
     // Only a fetch that can be stopped can leave a lock behind.
     const locks = signal ? await lockSnapshot(opts.mirrorPath) : null;
     let killed = false;
-    try {
-      await nativeGit(
+    const fetchRefs = (refs: string[]) =>
+      nativeGit(
         opts.mirrorPath,
         [
           // Whether an update would be forced is never asked: no ref is
@@ -426,7 +437,7 @@ async function arrive(opts: {
           ...(main ? ["--negotiation-tip=refs/work/origin/main"] : []),
           "--end-of-options",
           opts.url,
-          ref,
+          ...refs,
         ],
         auth,
         {
@@ -439,6 +450,21 @@ async function arrive(opts: {
                 },
               }
             : {}),
+        },
+      );
+    try {
+      await fetchRefs(includeHead ? [ref, "HEAD"] : [ref]).catch(
+        (error: unknown) => {
+          // A remote can still serve a PR after its default branch went.
+          if (
+            !includeHead ||
+            signal?.aborted ||
+            !/could(?:n't| not) find remote ref HEAD\b/i.test(
+              gitErrorText(error),
+            )
+          )
+            throw error;
+          return fetchRefs([ref]);
         },
       );
     } catch (error) {
@@ -454,6 +480,16 @@ async function arrive(opts: {
   const fetched = await refValue(opts.mirrorPath, "FETCH_HEAD");
   if (!fetched)
     throw new Error(`The project's remote sent no commit for '${ref}'`);
+  if (
+    coldMain &&
+    coldMain !== main &&
+    (await readBoundary(path.join(opts.mirrorPath, "shallow"))).has(coldMain)
+  )
+    await nativeGit(opts.mirrorPath, [
+      "update-ref",
+      "refs/work/origin/main",
+      coldMain,
+    ]);
   return fetched;
 }
 
