@@ -8619,6 +8619,7 @@ export function App({
               }}
             />
             <TabbedSidebar
+              contentGap={prefs?.contentFrame ? prefs.contentPadding : 0}
               key={`left:${activeProfile?.id}:${projectId}:${sidebarPoseKey}`}
               side="left"
               scope={`${activeProfile?.id}:${projectId}`}
@@ -9881,6 +9882,7 @@ export function App({
               )}
             </main>
             <TabbedSidebar
+              contentGap={prefs?.contentFrame ? prefs.contentPadding : 0}
               key={`right:${activeProfile?.id}:${projectId}:${sidebarPoseKey}`}
               side="right"
               headerActions={

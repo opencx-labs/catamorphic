@@ -811,6 +811,26 @@ function materializeSurface(ws: Workspace, key: string): Workspace {
 }
 
 /**
+ * A New Tab in a split is that pane's: what it opens takes its place there
+ * (ADR 0385), however the opening placed it. Openers that show their tab
+ * alone leave the split behind; this puts it back, the tab in the pane.
+ */
+function takeNewTabsPane(previous: Workspace, changed: Workspace): Workspace {
+  const from = previous.activeTabKey;
+  const to = changed.activeTabKey;
+  if (!from || !to || from === to || !previous.split) return changed;
+  if (!hasPane(previous.split, from) || hasPane(previous.split, to))
+    return changed;
+  if (changed.split && hasPane(changed.split, to)) return changed;
+  if (changed.floatingKey === to) return changed;
+  const newTab = previous.tabs.some(
+    (tab) => tab.kind === "palette" && tabKey(tab) === from,
+  );
+  if (!newTab) return changed;
+  return { ...changed, split: replacePaneKey(previous.split, from, to) };
+}
+
+/**
  * An untyped New Tab is a way to somewhere, not a place: once something else
  * is shown in its place, it closes, so empty New Tabs do not pile up. One
  * still on screen (the other side of a split took focus) stays, and so does
@@ -939,7 +959,9 @@ export function reconcileWorkspace(
 ): Workspace {
   if (previous === changed) return previous;
   const updated = unpinClosed(
-    releaseOrphanedSurfaces(closeLeftNewTabs(previous, changed)),
+    releaseOrphanedSurfaces(
+      closeLeftNewTabs(previous, takeNewTabsPane(previous, changed)),
+    ),
   );
   const keys = orderedTabKeys(updated, { includeCollapsed: true });
   const floatingKey =

@@ -1463,3 +1463,42 @@ it("splits the focused pane again, right or down, and zooms a pane", () => {
   ]);
   expect(closed.activeTabKey).toBe("palette:r");
 });
+
+it("opens what a split New Tab chose in its pane, not alone", () => {
+  // Split right from the chat: a fresh New Tab beside it, focused.
+  const split = transitionWorkspace(
+    { ...initial(), tabs: [] },
+    { type: "new-palette", name: "n", side: "right" },
+  );
+  expect(paneKeys(split.split)).toEqual(["chat:c", "palette:n"]);
+  // The New Tab opens a page the way every opener does: shown alone.
+  const page = {
+    localId: "p",
+    profileId: "profile",
+    initialUrl: "https://example.com/",
+    url: "https://example.com/",
+    title: "Example",
+    faviconUrl: null,
+  };
+  const opened = reconcileWorkspace(split, {
+    ...split,
+    browsers: [...split.browsers, page],
+    activeTabKey: "browser:p",
+    split: null,
+  });
+  expect(paneKeys(workspaceLayout(opened).split)).toEqual([
+    "chat:c",
+    "browser:p",
+  ]);
+  expect(opened.activeTabKey).toBe("browser:p");
+  // The New Tab it took the place of is gone.
+  expect(opened.tabs.some((tab) => tab.kind === "palette")).toBe(false);
+  // Opening from a page pane keeps opening it alone.
+  const fromPage = reconcileWorkspace(opened, {
+    ...opened,
+    tabs: [...opened.tabs, { kind: "history", name: "history" }],
+    activeTabKey: "history:history",
+    split: null,
+  });
+  expect(fromPage.split).toBeNull();
+});
