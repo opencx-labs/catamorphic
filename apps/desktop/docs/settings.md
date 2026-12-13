@@ -29,7 +29,7 @@ Layout, framed content, bookmarks presentation and link defaults support all thr
 editable scopes. Notifications, terminal appearance, terminal macros,
 switching to a page's open tab (`switchToOpenTab`), browser tab sleep
 (`browserTabSleep`, ADR 0194), window buttons (`windowButtons`) and closing a
-window's tabs with it (`closeWindowClosesTabs`, ADR 0385) are profile choices. `SETTINGS` is the executable scope allowlist. A shared project
+window's tabs with it (`closeWindowClosesTabs`, ADR 0386) are profile choices. `SETTINGS` is the executable scope allowlist. A shared project
 file is ordinary committed project configuration; a personal override never enters
 team git history. Without a local project root, shared-file editing is unavailable.
 
@@ -250,7 +250,7 @@ project ids to the host, which deletes their saved workspaces, so each project
 opens fresh; the window leaves `window-state.json` like any closed window. A
 window with a chat whose turn runs (`DockData.working`) hides instead and
 closes once none does, unless shown again. Quit and update restart never drop
-anything (ADR 0385).
+anything (ADR 0386).
 
 ## macOS Dock icon
 

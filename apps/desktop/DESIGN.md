@@ -4477,6 +4477,16 @@ draws in once the tab has arrived, so an unfolded group's line sweeps from
 the chat across its tabs; its ends glide as tabs come and go, and a change of
 colour or focus fades. With reduced motion the line is simply there.
 
+### 2026-12-12: Panes split as Ghostty's do
+
+The view tiled two tabs side by side at most. Now any pane splits again, right
+or down, without limit: Cmd+D splits right and Cmd+Shift+D down, as in
+Ghostty, Cmd+Alt+arrows move between panes, Cmd+Ctrl+arrows resize,
+Cmd+Ctrl+= evens them out and Cmd+Shift+Enter zooms one. Each pane draws a
+hairline to its neighbors only, and each divider drags along its own axis.
+Panes still tween as they move, never on a drag. A chat in a pane rounds only
+the corners it shares with the view (ADR 0385).
+
 ### 2026-12-13: Closing a window can close its tabs
 
 A closed workspace window only hid: every tab stayed mounted, its pages and
@@ -4488,4 +4498,4 @@ time, and the window is not restored. A chat still working is never cut
 off: its window hides as before and closes once no chat in it works, unless
 it was brought back meanwhile. Quit, update restart and moving a project to
 a window of its own are unchanged. See
-[ADR 0385](../../docs/decisions/0385-closing-a-window-can-close-its-tabs.md).
+[ADR 0386](../../docs/decisions/0386-closing-a-window-can-close-its-tabs.md).

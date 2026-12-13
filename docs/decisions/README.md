@@ -289,7 +289,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0280](0280-terminals-use-the-project-theme-and-chat-workspace.md) | Terminals use the project theme and chat workspace | Accepted (builds on 0209, 0215) |
 | [0281](0281-secret-storage-has-one-encrypted-format.md) | Secret storage has one encrypted format | Accepted (amends 0162, 0206) |
 | [0283](0283-linux-modules-use-namespaces-and-seccomp.md) | Linux modules use namespaces and seccomp | Accepted (extends 0277) |
-| [0284](0284-workspace-windows-restore-as-one-saved-set.md) | Workspace windows restore as one saved set | Accepted (amended by 0385) |
+| [0284](0284-workspace-windows-restore-as-one-saved-set.md) | Workspace windows restore as one saved set | Accepted (amended by 0386) |
 | [0285](0285-one-version-for-work-and-the-framework.md) | One version for Work and the framework | Accepted (extends 0082, 0085, 0159) |
 | [0286](0286-agents-request-chip-refresh-from-the-owning-chat.md) | Agents request chip refresh from the owning chat | Accepted (extends 0239) |
 | [0287](0287-better-auth-17-preserves-work-grants.md) | Better Auth 1.7 preserves Work's OAuth grants | Accepted (implements 0055, 0161; runtime compatibility superseded by 0296) |
@@ -389,4 +389,5 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0382](0382-a-policy-in-a-constant-reads-as-if-inline.md) | A policy in a constant reads as if inline, and one that cannot be read fails the check | Accepted (refines 0295) |
 | [0383](0383-a-chat-start-never-waits-for-the-origin-to-fill.md) | A chat start never waits for this machine's copy of the origin to fill | Proposed (amends 0356, 0376, 0384) |
 | [0384](0384-a-mirror-pin-stands-only-where-the-origin-keeps-it.md) | A mirror pin stands only where the origin keeps it | Accepted (amends 0376; amended by 0383) |
-| [0385](0385-closing-a-window-can-close-its-tabs.md) | Closing a workspace window can close its tabs | Accepted (amends 0284) |
+| [0385](0385-panes-tile-as-a-tree.md) | Panes tile as a tree, as Ghostty's splits | Accepted |
+| [0386](0386-closing-a-window-can-close-its-tabs.md) | Closing a workspace window can close its tabs | Accepted (amends 0284) |

@@ -356,7 +356,7 @@ from the one it came from and carries its project's name, so the macOS Window
 menu lists it and Cmd+` reaches it. Closing an occupied window hides it;
 explicit Quit owns shutdown. With **Closing a window closes its tabs** on, it
 closes for good instead, its projects' tabs with it, once no chat in it is
-working (ADR 0385). The palette's **Close current Work window** uses
+working (ADR 0386). The palette's **Close current Work window** uses
 that same lifecycle, including in an empty window. Cmd+W continues to close the
 focused tab or chat. Selecting a profile brings its existing workspace window
 forward, including one hidden by Close window. An empty window changes profiles

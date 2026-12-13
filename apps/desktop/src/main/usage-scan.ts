@@ -301,8 +301,13 @@ export function createUsageScanner(deps: UsageScannerDeps): UsageScanner {
       let carry = "";
       for await (const chunk of stream as AsyncIterable<string>) {
         carry += chunk;
-        let newlineAt = carry.indexOf("\n");
-        while (newlineAt !== -1) {
+        // The next newline is found in the loop's update, so a line the
+        // prefilter skips still moves on to the line after it.
+        for (
+          let newlineAt = carry.indexOf("\n");
+          newlineAt !== -1;
+          newlineAt = carry.indexOf("\n")
+        ) {
           const line = carry.slice(0, newlineAt);
           carry = carry.slice(newlineAt + 1);
           parsedBytes += Buffer.byteLength(line, "utf8") + 1;
@@ -312,7 +317,6 @@ export function createUsageScanner(deps: UsageScannerDeps): UsageScanner {
               ? parseClaudeLine(line)
               : parseCodexLine(line, state);
           if (record) records.push(record);
-          newlineAt = carry.indexOf("\n");
         }
       }
       return { records, parsedBytes };

@@ -40,6 +40,36 @@ describe("custom shortcuts", () => {
     }
   });
 
+  it("reads Cmd beside Ctrl as Super off a Mac, never as Ctrl alone", () => {
+    const left: ShortcutEvent = {
+      key: "ArrowLeft",
+      code: "ArrowLeft",
+      metaKey: false,
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: false,
+    };
+    const binding = "Cmd+Ctrl+ArrowLeft";
+    // Ctrl+Left moves by a word on Linux; resizing a split must not take it.
+    expect(matchesShortcut({ event: left, binding, mac: false })).toBe(false);
+    expect(
+      matchesShortcut({
+        event: { ...left, metaKey: true },
+        binding,
+        mac: false,
+      }),
+    ).toBe(true);
+    expect(
+      matchesShortcut({
+        event: { ...left, metaKey: true },
+        binding,
+        mac: true,
+      }),
+    ).toBe(true);
+    expect(toAccelerator(binding)).toBe("Super+Ctrl+Left");
+    expect(toAccelerator("Cmd+ArrowLeft")).toBe("CmdOrCtrl+Left");
+  });
+
   it("uses the platform command key consistently with native menus", () => {
     expect(matchesShortcut({ event, binding: "Cmd+B", mac: true })).toBe(true);
     expect(

@@ -1,4 +1,4 @@
-# 0385: Closing a workspace window can close its tabs
+# 0386: Closing a workspace window can close its tabs
 
 - **Status:** Accepted (amends 0284)
 - **Date:** 2026-12-13
