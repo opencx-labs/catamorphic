@@ -823,8 +823,8 @@ export function TabbedSidebar({
       </div>
       {/* On the edge between the sidebar and the content, across the gap
           between them; outside the panel, which clips what it holds. */}
-      {/* biome-ignore lint/a11y/useSemanticElements: interactive resize separator, not a thematic break */}
       {open && (
+        // biome-ignore lint/a11y/useSemanticElements: interactive resize separator, not a thematic break
         <div
           role="separator"
           aria-label={`Resize ${side} sidebar`}
