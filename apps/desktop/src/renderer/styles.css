@@ -2879,23 +2879,35 @@ div:has(> button:focus-visible) > [data-menu-focus] {
     translate: 0;
   }
 }
+/* The handle spans the gap from the sidebar's edge to the content's and
+   2px into the content; its line is drawn on the content's edge itself. Its
+   place and width are set inline (tabbed-sidebar.tsx). Above the content,
+   whose pages and panes stack up to z-40. */
 .sidebar-resizer {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 5px;
+  z-index: 45;
   cursor: col-resize;
   touch-action: none;
 }
-[data-sidebar="left"] > .sidebar-inner > .sidebar-resizer {
-  right: 0;
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color 150ms ease;
 }
-[data-sidebar="right"] > .sidebar-inner > .sidebar-resizer {
-  left: 0;
+[data-sidebar="left"] > .sidebar-resizer::after {
+  right: 1px;
 }
-.sidebar-resizer:hover,
-.sidebar-resizer:active {
-  background: color-mix(in srgb, var(--color-accent) 25%, transparent);
+[data-sidebar="right"] > .sidebar-resizer::after {
+  left: 1px;
+}
+.sidebar-resizer:hover::after,
+.tabbed-sidebar[data-resizing] > .sidebar-resizer::after {
+  background: color-mix(in srgb, var(--color-accent) 60%, transparent);
 }
 /* Config reload snapshots crossfade only the sidebars; the live workspace
    stays put. Every open project renders a workspace (inactive ones are

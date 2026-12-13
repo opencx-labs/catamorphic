@@ -255,6 +255,7 @@ export function TabbedSidebar({
   side,
   sidebarRef,
   overlay = false,
+  contentGap = 0,
   revealed = false,
   tabs: configuredTabs,
   surface = { kind: "none" },
@@ -273,6 +274,9 @@ export function TabbedSidebar({
   sidebarRef?: Ref<HTMLElement>;
   /** Open over the content instead of beside it. */
   overlay?: boolean;
+  /** The space between this sidebar and the content's edge: the resize
+   *  handle spans it, so it sits on the edge between the two. */
+  contentGap?: number;
   revealed?: boolean;
   tabs: SidebarTabConfig[];
   surface?: SidebarSurface;
@@ -303,6 +307,13 @@ export function TabbedSidebar({
   const [layout, setLayout] = useState(() => readLayout(storageKey, side));
   const [visited, setVisited] = useState<Set<string>>(() => new Set());
   const [resizing, setResizing] = useState(false);
+  const grabOffset = useRef(0);
+  /** The sidebar width a pointer at this x would give, taken at its edge. */
+  const pointerWidth = (clientX: number) => {
+    const rect = root.current?.getBoundingClientRect();
+    if (!rect) return Number.NaN;
+    return side === "left" ? clientX - rect.left : rect.right - clientX;
+  };
   const [tabMotion, setTabMotion] = useState(false);
   const root = useRef<HTMLElement>(null);
   const id = useId();
@@ -809,7 +820,11 @@ export function TabbedSidebar({
           )}
         </div>
         {footer}
-        {/* biome-ignore lint/a11y/useSemanticElements: interactive resize separator, not a thematic break */}
+      </div>
+      {/* On the edge between the sidebar and the content, across the gap
+          between them; outside the panel, which clips what it holds. */}
+      {/* biome-ignore lint/a11y/useSemanticElements: interactive resize separator, not a thematic break */}
+      {open && (
         <div
           role="separator"
           aria-label={`Resize ${side} sidebar`}
@@ -817,8 +832,12 @@ export function TabbedSidebar({
           aria-valuemin={220}
           aria-valuemax={520}
           aria-valuenow={layout.width}
-          tabIndex={open ? 0 : -1}
+          tabIndex={0}
           className="sidebar-resizer"
+          style={{
+            [side]: layout.width - 3,
+            width: (motion.docked ? contentGap : 0) + 5,
+          }}
           onKeyDown={(event) => {
             if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
             event.preventDefault();
@@ -832,23 +851,18 @@ export function TabbedSidebar({
           }}
           onPointerDown={(event) => {
             event.currentTarget.setPointerCapture(event.pointerId);
+            // Where in the handle it was taken: across the gap, the sidebar
+            // must not jump to the pointer.
+            grabOffset.current = pointerWidth(event.clientX) - layout.width;
             setResizing(true);
           }}
           onPointerMove={(event) => {
             if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            const rect = root.current?.getBoundingClientRect();
-            if (rect)
+            const width = pointerWidth(event.clientX) - grabOffset.current;
+            if (Number.isFinite(width))
               setLayout((current) => ({
                 ...current,
-                width: Math.max(
-                  220,
-                  Math.min(
-                    520,
-                    side === "left"
-                      ? event.clientX - rect.left
-                      : rect.right - event.clientX,
-                  ),
-                ),
+                width: Math.max(220, Math.min(520, width)),
               }));
           }}
           onPointerUp={(event) => {
@@ -857,7 +871,7 @@ export function TabbedSidebar({
           }}
           onLostPointerCapture={() => setResizing(false)}
         />
-      </div>
+      )}
     </aside>
   );
 }
