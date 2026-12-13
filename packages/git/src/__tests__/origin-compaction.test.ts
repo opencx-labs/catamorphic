@@ -704,6 +704,122 @@ function replicaWithCache(store: ObjectStore) {
 }
 
 describe("what a replica's cache may answer after a compaction", () => {
+  it("stores the shared files of old standalone snapshots once across refill, restart and compaction", async () => {
+    const { store, backend, repo, main } = await project();
+    const followed = await repo.commit({
+      files: { "tracked.txt": "permanent" },
+      message: "Follow",
+      on: main,
+    });
+    const base = await snapshotOf({ work: repo.work, commit: followed });
+    await save({
+      backend,
+      work: base.snapshot,
+      commit: followed,
+      ref: "refs/heads/main",
+    });
+    await origin(backend, (o) => o.recordMain({ commit: followed }));
+    skew += 2 * DAY;
+    await compact(backend);
+    expect(await packsListed(store)).toBe(1);
+    const blob = await repo.blob(followed, "tracked.txt");
+    const heads: string[] = [];
+    for (const i of [1, 2, 3]) {
+      const commit = await repo.commit({
+        files: { "review.txt": String(i) },
+        message: "Review",
+        on: followed,
+      });
+      const copy = await snapshotOf({ work: repo.work, commit });
+      // A checkout saved a second full pack on top of the snapshot.
+      const head = i === 3 ? await copy.commit("note.txt", "later") : commit;
+      await save({
+        backend,
+        work: copy.snapshot,
+        commit: head,
+        ref: `refs/sessions/r${i}`,
+      });
+      heads.push(head);
+    }
+    const manifests = await store.list(`${TENANT}/${PROJECT}/packs/`);
+    expect(manifests).toHaveLength(4);
+    const { backend: reader, folder } = replicaWithCache(store);
+    expect(await reader.readyToLend(TENANT, PROJECT)).toBe(false);
+    await reader.warmed(TENANT, PROJECT);
+    for (const head of heads) await readsWhole(reader, head);
+    const generation = (
+      await fs.readFile(path.join(folder, "current"), "utf8")
+    ).trim();
+    const cache = path.join(folder, `${generation}.git`);
+    const packDir = path.join(cache, "objects/pack");
+    const indexes = (await fs.readdir(packDir)).filter((file) =>
+      file.endsWith(".idx"),
+    );
+    const records = await Promise.all(
+      indexes.map((file) =>
+        git(cache, ["verify-pack", "-v", path.join(packDir, file)]),
+      ),
+    );
+    expect(records.filter((record) => record.includes(blob))).toHaveLength(1);
+    for (const [index, head] of heads.entries()) {
+      expect(await git(cache, ["show", `${head}:tracked.txt`])).toBe(
+        "permanent",
+      );
+      expect(await git(cache, ["show", `${head}:review.txt`])).toBe(
+        String(index + 1),
+      );
+    }
+    expect(await store.list(`${TENANT}/${PROJECT}/packs/`)).toEqual(manifests);
+    await reader.close();
+    const restarted = newOrigin({
+      store,
+      cachePath: path.dirname(path.dirname(folder)),
+    });
+    for (const head of heads) await readsWhole(restarted, head);
+    skew += 2 * DAY;
+    await compact(backend);
+    await restarted.readyToLend(TENANT, PROJECT);
+    await restarted.warmed(TENANT, PROJECT);
+    expect(await packsListed(store)).toBe(1);
+    for (const head of heads) await readsWhole(restarted, head);
+  }, 60000);
+
+  it("keeps a standalone snapshot intact when the only matching tree is a disposable pin", async () => {
+    const { store, backend, repo, main } = await project();
+    const old = await repo.commit({
+      files: { "shared.txt": "kept by another snapshot" },
+      message: "Old pin",
+      on: main,
+    });
+    const oldCopy = await snapshotOf({ work: repo.work, commit: old });
+    const ref = "refs/sessions/closed";
+    await save({ backend, work: oldCopy.snapshot, commit: old, ref });
+    const head = await repo.commit({
+      files: { "fresh.txt": "new", "shared.txt": "kept by another snapshot" },
+      message: "Next pin",
+      on: main,
+    });
+    const copy = await snapshotOf({ work: repo.work, commit: head });
+    await save({
+      backend,
+      work: copy.snapshot,
+      commit: head,
+      ref: "refs/sessions/fresh",
+    });
+    const reader = replicaWithCache(store);
+    await readsWhole(reader.backend, head);
+    await origin(backend, (o) => o.deleteRef({ ref, expected: old }));
+    skew += 2 * DAY;
+    await compact(backend);
+    await reader.backend.readyToLend(TENANT, PROJECT);
+    await reader.backend.warmed(TENANT, PROJECT);
+    expect(await holds(reader.backend, old)).toBe(false);
+    await readsWhole(reader.backend, head);
+    expect(
+      await holds(reader.backend, await repo.blob(head, "shared.txt")),
+    ).toBe(true);
+  }, 60_000);
+
   it("stores again a snapshot a compaction removed, whatever a replica's cache holds", async () => {
     const watched = watchedStore();
     const backend = replica({ store: watched.store });
