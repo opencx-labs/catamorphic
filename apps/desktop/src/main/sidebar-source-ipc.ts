@@ -14,6 +14,7 @@ import {
 import { isHostAction, SOURCE_ACTION_PATTERN } from "../shared/sidebar.js";
 import {
   type SidebarSourceWorkCall,
+  SURFACE_URL_MAX,
   sidebarSourceEffect,
 } from "../shared/sidebar-source.js";
 import {
@@ -73,7 +74,16 @@ export const sourceRequestSchema = identity
       .object({
         kind: z.string().min(1).max(40),
         key: z.string().max(8192).optional(),
-        url: z.string().max(8192).optional(),
+        // Context, not a command: a page whose address is too long to
+        // pass (an OAuth redirect) leaves it out, never the request.
+        url: z
+          .string()
+          .optional()
+          .transform((url) =>
+            url !== undefined && url.length <= SURFACE_URL_MAX
+              ? url
+              : undefined,
+          ),
         projectId: z.string().max(200).optional(),
         sessionId: z.string().max(200).optional(),
         path: z.string().max(8192).optional(),
