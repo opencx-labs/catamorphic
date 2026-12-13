@@ -37,3 +37,16 @@ bergamot-translator
   (https://github.com/mozilla/translations). It is subject to the terms of the
   Mozilla Public License, v. 2.0. You can obtain a copy of the MPL at
   http://mozilla.org/MPL/2.0/. Its source form is the file itself.
+
+Inline visual kit
+  Agents' inline visuals (apps/desktop/src/main/visuals.ts) are drawn with
+  these packages, served unmodified from node_modules under their own
+  licenses, which ship beside them:
+  - rough.js (https://github.com/rough-stuff/rough), MIT License,
+    Copyright (c) 2019 Preet Shihn.
+  - Lucide (https://github.com/lucide-icons/lucide), ISC License,
+    Copyright (c) 2026 Lucide Icons and Contributors.
+  - Virgil, the hand-drawn typeface from Excalidraw, through
+    @fontsource/virgil (https://github.com/fontsource/font-files),
+    SIL Open Font License, Version 1.1, Copyright (c) 2021 - Present,
+    Ellinor Rapp, with Reserved Font Name Virgil.

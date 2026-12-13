@@ -391,3 +391,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0384](0384-a-mirror-pin-stands-only-where-the-origin-keeps-it.md) | A mirror pin stands only where the origin keeps it | Accepted (amends 0376; amended by 0383) |
 | [0385](0385-panes-tile-as-a-tree.md) | Panes tile as a tree, as Ghostty's splits | Accepted |
 | [0386](0386-closing-a-window-can-close-its-tabs.md) | Closing a workspace window can close its tabs | Accepted (amends 0284) |
+| [0387](0387-agents-draw-inline-in-a-sandbox.md) | Agents draw inline visuals in a sandbox, in a hand-drawn register | Accepted |

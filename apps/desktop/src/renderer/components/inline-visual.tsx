@@ -159,7 +159,7 @@ export function InlineVisual({
           ref={frame}
           key={url}
           src={url}
-          title="Visual"
+          aria-label="Visual"
           // Scripts only: an opaque origin, no forms, popups or navigation
           // of Work's window. The document's own CSP keeps it offline.
           sandbox="allow-scripts"
