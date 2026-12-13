@@ -1344,6 +1344,12 @@ app.whenReady().then(async () => {
     },
     createWindow,
     onReleased: (projectId, from) => terminalSupport?.handOff(projectId, from),
+    dropWorkspaces: (projectIds) => {
+      const engine = server;
+      if (!engine) return;
+      for (const projectId of projectIds)
+        void engine.workspaceStates.delete(projectId).catch(() => {});
+    },
   });
   agentBridge = registerAgentBridge(
     terminalSupport.agentTerminals,

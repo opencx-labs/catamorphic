@@ -50,6 +50,16 @@ describe("PrefsStore", () => {
     expect(normalizePrefs({ windowButtons: "no" }).windowButtons).toBe(true);
   });
 
+  it("keeps closed windows' tabs unless turned on", () => {
+    expect(normalizePrefs({}).closeWindowClosesTabs).toBe(false);
+    expect(
+      normalizePrefs({ closeWindowClosesTabs: true }).closeWindowClosesTabs,
+    ).toBe(true);
+    expect(
+      normalizePrefs({ closeWindowClosesTabs: "yes" }).closeWindowClosesTabs,
+    ).toBe(false);
+  });
+
   it("keeps each choice for how a running turn reads, and only those", () => {
     for (const choice of ["all", "latest", "notes"])
       expect(normalizePrefs({ chatWorkLive: choice }).chatWorkLive).toBe(
