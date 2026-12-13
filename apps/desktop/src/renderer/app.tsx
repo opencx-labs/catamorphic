@@ -74,6 +74,7 @@ import {
   type SidebarSurface,
   workSourceName,
 } from "../shared/sidebar.js";
+import { sidebarSurfaceUrl } from "../shared/sidebar-source.js";
 import { siteHost, siteOrigin } from "../shared/site-settings.js";
 import {
   isBrowserFile,
@@ -7813,7 +7814,7 @@ export function App({
       projectId,
       sessionId: sidebarSessionChat?.sessionId ?? undefined,
       path: sidebarEditor?.filePath ?? undefined,
-      url: sidebarBrowser?.url || sidebarBrowser?.initialUrl || undefined,
+      url: sidebarSurfaceUrl(sidebarBrowser),
       selection: Boolean(sidebarEditor && sidebarHasSelection),
     },
     shallowEqual,

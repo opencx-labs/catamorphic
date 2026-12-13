@@ -81,3 +81,22 @@ describe("a module's requests of Work (ADR 0234, 0272)", () => {
     ).toThrow();
   });
 });
+
+describe("a section's request", () => {
+  it("leaves out a page address too long to carry, not the request", async () => {
+    const { sourceRequestSchema } = await import("./sidebar-source-ipc.js");
+    const request = (url: string) => ({
+      projectId: "p",
+      sectionId: "tabs",
+      requestId: "r1",
+      method: "load",
+      surface: { kind: "browser", key: "browser:1", url },
+    });
+    const long = `https://dash.cloudflare.com/oauth?state=${"x".repeat(9000)}`;
+    const parsed = sourceRequestSchema.parse(request(long));
+    expect(parsed.surface).toEqual({ kind: "browser", key: "browser:1" });
+    expect(
+      sourceRequestSchema.parse(request("https://example.com/")).surface?.url,
+    ).toBe("https://example.com/");
+  });
+});
