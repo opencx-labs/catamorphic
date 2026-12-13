@@ -230,6 +230,7 @@ import {
   paneInnerBorders,
   paneInsets,
   paneKeys,
+  paneOuterEdges,
   resizePane,
   setPaneRatio,
   tilePane,
@@ -7102,6 +7103,10 @@ export function App({
     "data-workspace-slot": viewSlots[key],
     "data-pane-place":
       viewSlots[key] === "pane" ? tiledKeys.indexOf(key) + 1 : undefined,
+    "data-pane-edges":
+      viewSlots[key] === "pane" && paneRectsByKey[key]
+        ? paneOuterEdges(paneRectsByKey[key])
+        : undefined,
     "data-pane-focused":
       viewSlots[key] === "pane" && workspace.activeTabKey === key
         ? true

@@ -25,6 +25,9 @@ strip and the agent's view of the screen keep working on tab keys.
   Cmd+Alt+arrows move focus, Cmd+Ctrl+arrows resize, Cmd+Ctrl+= equalizes,
   Cmd+Shift+Enter zooms. From a terminal the new pane is a terminal; from
   anything else a New Tab. All of them are rebindable actions.
+- Off a Mac, Cmd is Ctrl, so Cmd+Ctrl would collapse into Ctrl and take
+  Ctrl+arrow (a word) from text fields. A binding naming both reads Cmd as
+  the Super key there, as Ghostty's ctrl+super binds do.
 - A stored two-pane split reads as one `row` branch.
 
 Cmd+D used to end a terminal's shell. Ghostty, iTerm and Terminal.app all

@@ -3002,9 +3002,12 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 }
 
 /* With the header in the sidebar, the right toggle shares the toolbar row
-   of the full or right pane. Keep that corner clear of content actions. */
+   of the full view or the pane in its top right corner. Keep that corner clear of content actions. */
 [data-header-placement="sidebar"]
-  :is([data-workspace-slot="full"], [data-workspace-slot="right"])
+  :is(
+    [data-workspace-slot="full"],
+    [data-workspace-slot="pane"][data-pane-edges~="top"][data-pane-edges~="right"]
+  )
   :is([data-editor-toolbar], [data-browser-toolbar], [data-settings] > header) {
   padding-right: 52px;
 }
@@ -3027,7 +3030,10 @@ div:has(> button:focus-visible) > [data-menu-focus] {
    of the sidebar toggle and of a floating surface's own controls; an open
    workflow panel takes that corner instead, its header making the room. */
 [data-header-placement="sidebar"]
-  :where([data-workspace-slot="full"], [data-workspace-slot="right"])
+  :where(
+    [data-workspace-slot="full"],
+    [data-workspace-slot="pane"][data-pane-edges~="top"][data-pane-edges~="right"]
+  )
   .workflow-controls {
   right: 52px;
 }

@@ -79,7 +79,10 @@ const KEY_SYMBOLS: Record<string, string> = {
 /** Display Mac key symbols with a narrow, non-breaking gap between keys. */
 export function formatBinding(binding: string): string {
   const mac = /Mac/.test(navigator.platform);
-  if (!mac) return binding.replaceAll("Cmd", "Ctrl");
+  if (!mac)
+    return binding.includes("Ctrl")
+      ? binding.replaceAll("Cmd", "Super")
+      : binding.replaceAll("Cmd", "Ctrl");
   return binding
     .split("+")
     .map((part) => MOD_SYMBOLS[part] ?? KEY_SYMBOLS[part] ?? part.toUpperCase())
