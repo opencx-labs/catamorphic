@@ -778,13 +778,15 @@ export class ProjectManager {
    * downloaded a second time: fetching a ref into the mirror brings only
    * what the origin lacks. A mirror whose lender is gone is emptied; it is
    * a cache, and the next fetch pins what a chat stands on again.
+   * During a refill return the main the mirror can look for in the
+   * shallow fetch, without waiting for a loan (ADR 0387).
    */
   async lendToMirror(args: {
     tenantId: string;
     projectId: string;
     /** The caller's: its waits for the mirror stop when it aborts. */
     signal?: AbortSignal;
-  }): Promise<void> {
+  }): Promise<string | undefined> {
     const mirrorPath = this.mirrorPath(args);
     const remote = this.remote;
     const { signal } = args;
@@ -804,7 +806,15 @@ export class ProjectManager {
       remote.readyToLend &&
       !(await remote.readyToLend(args.tenantId, args.projectId))
     )
-      return;
+      return remote.withOrigin(
+        args.tenantId,
+        args.projectId,
+        async (origin) => {
+          const main = await origin.resolveRef("refs/heads/main");
+          return main && (await origin.isBoundary(main)) ? main : undefined;
+        },
+        { signal },
+      );
     // Its writes into the mirror (where it borrows from, a ref) take the
     // mirror's turn, as a fetch's do.
     const lend = (work: (origin: OriginRepo) => Promise<void>) =>

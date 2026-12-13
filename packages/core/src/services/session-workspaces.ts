@@ -449,7 +449,7 @@ export class SessionWorkspaces {
         const credentials = viaBinding ?? origin.credentials;
         // What the project's origin already holds is not downloaded again
         // (ADR 0356). Lending is a saving, never a condition of the fetch.
-        await Promise.resolve()
+        const coldMain = await Promise.resolve()
           .then(() =>
             this.deps.projectManager.lendToMirror({
               tenantId: input.identity.tenantId,
@@ -478,6 +478,7 @@ export class SessionWorkspaces {
         });
         const { commit } = await pinInMirror({
           mirrorPath,
+          ...(coldMain ? { coldMain } : {}),
           url: origin.url,
           ...(credentials ? { credentials } : {}),
           ref: input.ref,
