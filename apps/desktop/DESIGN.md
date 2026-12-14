@@ -892,9 +892,10 @@ the historical log explains how it arrived here.
 
 ### 2026-12-14: The floating chat takes the size it is dragged to
 
-The floating chat's top edge, sides and top corners drag its size; it
-stays on its anchor (centred, a side grows both ways; docked to a side,
-only the far side drags). Every floating chat shares the size, in every
+The floating chat's top edge and top corners drag its size (not its
+sides, where the transcript's and a terminal's scrollbars run); it stays
+on its anchor (centred, it grows both ways; docked to a side, only the far
+corner drags). Every floating chat shares the size, in every
 window and across restarts; a double-click on an edge goes back to the
 default (52rem by up to 560px). A terminal inside refits as it goes.
 

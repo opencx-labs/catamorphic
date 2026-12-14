@@ -3201,7 +3201,7 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 [data-floating-chat][data-resizing] {
   transition: none;
 }
-/* Docked to a side, that side stays put: only the far one resizes. */
+/* Docked to a side, that side stays put: only the far corner resizes. */
 [data-dock-placement="left"] [data-resize-edge$="left"],
 [data-dock-placement="right"] [data-resize-edge$="right"] {
   display: none;
