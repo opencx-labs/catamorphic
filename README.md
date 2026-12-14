@@ -30,7 +30,7 @@ brew install --cask opencx-labs/tap/work
 ```
 
 You can also download the signed and notarized
-[Preview DMG](https://downloads.work.software/desktop/preview/Work-arm64.dmg)
+[Preview DMG](https://downloads.opencx.work/desktop/preview/Work-arm64.dmg)
 directly and drag Work into Applications. Installed builds let you choose when to download and
 restart, and a restart never waits on running agents: they continue where they
 left off once Work reopens. Switch channels under **Help > Update Channel**, or

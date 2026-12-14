@@ -18,7 +18,7 @@ const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 /** Public origin of the desktop downloads bucket (ADR 0393). */
-export const DESKTOP_DOWNLOADS_ORIGIN = "https://downloads.work.software";
+export const DESKTOP_DOWNLOADS_ORIGIN = "https://downloads.opencx.work";
 /** A published version's objects never change, so caches may keep them. */
 export const VERSIONED_CACHE_CONTROL = "public, max-age=31536000, immutable";
 /** A channel's fixed-name copy moves with every release of that channel. */

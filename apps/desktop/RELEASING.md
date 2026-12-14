@@ -7,7 +7,7 @@ with Stable and Preview channels defined by
 [ADR 0085](../../docs/decisions/0085-desktop-stable-and-preview-channels.md)
 and integrity-pinned, on-demand harness components defined by
 [ADR 0091](../../docs/decisions/0091-on-demand-desktop-harness-components.md).
-The downloads bucket at `https://downloads.work.software` is the canonical
+The downloads bucket at `https://downloads.opencx.work` is the canonical
 binary source
 ([ADR 0393](../../docs/decisions/0393-desktop-downloads-are-served-from-our-own-bucket.md)).
 The Homebrew casks install the same notarized DMG, and the public tap carries
@@ -31,10 +31,13 @@ There is no separate library release or package version bump.
 3. Create the public `opencx-labs/homebrew-tap` repository with `main` as its
    default branch. The workflow maintains its `Casks` and `updates`
    directories.
-4. Add the `work.software` zone to Cloudflare (its DNS served by Cloudflare).
+4. Use the active `opencx.work` zone in the same Cloudflare account as R2.
    In R2, create the downloads bucket and connect the custom domain
-   `downloads.work.software` to it. Leave the bucket's `r2.dev` address
-   disabled; the custom domain is the only public address.
+   `downloads.opencx.work` to it. Leave the bucket's `r2.dev` address
+   disabled. When DNS for `work.software` is active on Cloudflare, attach
+   `downloads.work.software` to the same bucket and verify an existing
+   download over HTTPS before changing the release origin. Keep
+   `downloads.opencx.work` connected for previously published links.
 5. Create an R2 API token with **Object Read & Write** permission, applied to
    that bucket only. Record its access key id and secret access key, and the
    Cloudflare account id.
@@ -146,7 +149,7 @@ not match the desktop package version. It then:
    Gatekeeper assessment, stapled ticket, bundle id,
    URL scheme, the icon's asset catalog, DMG, and ZIP.
 5. Rewrites generated update metadata to the version's download URLs,
-   `https://downloads.work.software/desktop/<version>/...`.
+   `https://downloads.opencx.work/desktop/<version>/...`.
 6. Uploads the DMG, ZIP, blockmaps, update metadata, and SHA-256 checksums to
    `desktop/<version>/` in the downloads bucket, checksums last, and confirms
    each public URL serves the expected size. Then it points the channel's
@@ -281,7 +284,7 @@ does not supply release tooling. See [dependency patch provenance](../../patches
 Each object records its SHA-256 as `sha256` object metadata, which the
 workflow compares before writing. The fixed-name downloads keep the versioned
 file name for the browser (`Content-Disposition`). The website's Download
-button links to `https://downloads.work.software/desktop/preview/Work-arm64.dmg`
+button links to `https://downloads.opencx.work/desktop/preview/Work-arm64.dmg`
 until the first Stable release, then to the Stable one.
 
 Versions published before the bucket existed are not in it. Their blockmaps
@@ -302,7 +305,7 @@ There is no stock server image publication or image release gate.
 | Preview | `x.y.z-alpha.n` | `opencx-labs/tap/work@alpha` | `alpha-mac.yml` |
 
 The DMG for each channel is also at
-`https://downloads.work.software/desktop/<stable|preview>/Work-arm64.dmg`.
+`https://downloads.opencx.work/desktop/<stable|preview>/Work-arm64.dmg`.
 
 Installed builds default to Stable for stable versions and Preview for alpha
 versions. The persisted machine-wide choice is available under **Help > Update

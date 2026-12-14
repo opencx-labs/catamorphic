@@ -7,7 +7,7 @@ description: "Use when preparing, dry-running, publishing, repairing, or verifyi
 
 Publish the signed, notarized macOS app and npm libraries from one
 immutable tag and version, keeping the downloads bucket
-(`https://downloads.work.software`), npm and the Homebrew Stable and Preview
+(`https://downloads.opencx.work`), npm and the Homebrew Stable and Preview
 channels in step.
 
 ## Read first
@@ -60,7 +60,7 @@ confirmation. "Release" alone does not mean Stable.
 - the dry run for that exact commit did not succeed;
 - the `desktop-release` environment lacks one of the ten secret names in
   RELEASING.md or its reviewer and branch/tag protection;
-- the tag already exists, or `https://downloads.work.software/desktop/<version>/SHA256SUMS.txt`
+- the tag already exists, or `https://downloads.opencx.work/desktop/<version>/SHA256SUMS.txt`
   already answers;
 - `docs/releases/next.md` on the release commit still has notes
   (`bun run release:verify` refuses it);
@@ -154,7 +154,7 @@ when enabling this permission. Ordinary dry runs remain read-only.
 ## 4. Verify the public release
 
 Use a temporary directory for downloads and a tap clone. Confirm, with anonymous
-requests to `https://downloads.work.software`:
+requests to `https://downloads.opencx.work`:
 
 - the DMG, ZIP, both blockmaps, the channel feed and `SHA256SUMS.txt` exist under
   `desktop/<version>/`, downloaded files match the checksums, and they are served
@@ -163,7 +163,7 @@ requests to `https://downloads.work.software`:
   also `desktop/stable/Work-arm64.dmg`) has the version's DMG checksum;
 - the tap files for the channel (above) all advanced in one commit made after the
   tag run published the downloads, each cask names the version and DMG checksum,
-  and each feed points only at `https://downloads.work.software/desktop/<version>/`;
+  and each feed points only at `https://downloads.opencx.work/desktop/<version>/`;
 - every public library has the same npm version and its published integrity
   matches the retained tarball; Preview advances `alpha` without changing
   `latest`, and Stable advances `latest`;

@@ -19,7 +19,7 @@ later release.
 
 ## Decision
 
-A Cloudflare R2 bucket, served at `https://downloads.work.software`, is the
+A Cloudflare R2 bucket, served at `https://downloads.opencx.work`, is the
 canonical home of desktop binaries. Each version publishes
 `desktop/<version>/` with the DMG, ZIP, both blockmaps, that version's channel
 metadata and `SHA256SUMS.txt`. Versioned objects are write-once: an object

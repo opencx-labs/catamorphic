@@ -115,7 +115,7 @@ describe("renderHomebrewCask", () => {
     expect(cask).toContain('version "0.1.0-alpha.1"');
     expect(cask).toContain(`sha256 "${"a".repeat(64)}"`);
     expect(cask).toContain(
-      'url "https://downloads.work.software/desktop/#{version}/Work-#{version}-arm64.dmg"',
+      'url "https://downloads.opencx.work/desktop/#{version}/Work-#{version}-arm64.dmg"',
     );
     expect(cask).toContain("depends_on arch: :arm64");
     expect(cask).toContain("depends_on macos: :ventura");
@@ -166,10 +166,10 @@ describe("desktop update metadata", () => {
     });
 
     expect(metadata).toContain(
-      `url: https://downloads.work.software/desktop/${version}/Work-${version}-arm64.zip\n`,
+      `url: https://downloads.opencx.work/desktop/${version}/Work-${version}-arm64.zip\n`,
     );
     expect(metadata).toContain(
-      `path: https://downloads.work.software/desktop/${version}/Work-${version}-arm64.dmg\n`,
+      `path: https://downloads.opencx.work/desktop/${version}/Work-${version}-arm64.dmg\n`,
     );
     expect(metadata).toContain("sha512: zip-sha");
     expect(metadata).toContain("sha512: dmg-sha");
@@ -318,7 +318,7 @@ function publicOrigin(sizes: Map<string, number>, ignoreRange = false) {
 
 describe("public download verification", () => {
   it("accepts the full size from a ranged or a whole answer", async () => {
-    const url = "https://downloads.work.software/desktop/1.0.0/x";
+    const url = "https://downloads.opencx.work/desktop/1.0.0/x";
     for (const ignoreRange of [false, true])
       await verifyPublicDownload({
         url,
@@ -329,7 +329,7 @@ describe("public download verification", () => {
   });
 
   it("retries, then fails with what the origin last said", async () => {
-    const url = "https://downloads.work.software/desktop/1.0.0/x";
+    const url = "https://downloads.opencx.work/desktop/1.0.0/x";
     const origin = publicOrigin(new Map([[url, 4]]));
     const waits: number[] = [];
     await expect(
@@ -401,7 +401,7 @@ class MemoryStore implements DesktopDownloadStore {
     return {
       fetch: (async (url) => {
         const object = this.objects.get(
-          url.replace("https://downloads.work.software/", ""),
+          url.replace("https://downloads.opencx.work/", ""),
         );
         return {
           status: object ? 206 : 404,
