@@ -3523,7 +3523,6 @@ function ChatDockContent({
               entry={entry}
               cli={terminalCli}
               visible={expanded && frontSurface && !lurking}
-              tab={isTab}
               className={lurking ? "hidden" : "min-h-0 flex-1"}
               onTmuxSession={setTerminalTmux}
               onEntryChange={onEntryChange}
