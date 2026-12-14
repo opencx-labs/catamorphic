@@ -14,6 +14,7 @@ import {
   type TerminalChatsDeps,
   terminalChatCommand,
   terminalChatSettings,
+  terminalChatTmuxName,
   terminalChatTools,
 } from "./terminal-chats.js";
 
@@ -79,16 +80,21 @@ describe("terminalChatCommand", () => {
     });
     expect(launch.file).toBe("/opt/homebrew/bin/tmux");
     expect(launch.args).toEqual([
+      "-L",
+      "work",
       "new-session",
       "-A",
       "-s",
-      "work-session-1",
+      "work-session1",
       "-c",
       "/work/web",
       "/bin/sh",
       "/data/launch.sh",
     ]);
-    expect(launch.tmuxSession).toBe("work-session-1");
+    expect(launch.tmuxSession).toBe("work-session1");
+    expect(terminalChatTmuxName("d3e7b14c-7ec2-424a-9751-49229ca89384")).toBe(
+      "work-d3e7b14c",
+    );
     expect(launch.env).toEqual({});
     expect(launch.args.join(" ")).not.toContain("sk-ant");
     expect(launch.script?.file).toBe("/data/launch.sh");
@@ -309,7 +315,7 @@ describe("TerminalChats", () => {
     });
     const launch = await terminal.launch({ projectId: "project-1", sessionId });
     expect(launch).not.toHaveProperty("script");
-    expect(launch.tmuxSession).toBe(`work-${sessionId}`);
+    expect(launch.tmuxSession).toBe(terminalChatTmuxName(sessionId));
     // Nothing written yet: the CLI starts the session rather than resuming.
     const folder = path.join(dir, "terminal-chats", sessionId);
     const script = await fs.readFile(path.join(folder, "launch.sh"), "utf8");
@@ -334,7 +340,7 @@ describe("TerminalChats", () => {
     await terminal.release({ projectId: "project-1", sessionId });
     expect(terminal.holds(sessionId)).toBe(false);
     expect(settled).toEqual([{ projectId: "project-1", sessionId }]);
-    expect(killed).toEqual([`work-${sessionId}`]);
+    expect(killed).toEqual([terminalChatTmuxName(sessionId)]);
     await expect(fs.access(folder)).rejects.toThrow();
   });
 

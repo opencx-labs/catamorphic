@@ -207,7 +207,11 @@ import {
   SurfaceError,
   SurfaceErrorBoundary,
 } from "./surface-error-boundary.js";
-import { ChatViewToggle, TerminalChatPane } from "./terminal-chat-pane.js";
+import {
+  ChatViewToggle,
+  TerminalChatPane,
+  TerminalChips,
+} from "./terminal-chat-pane.js";
 import { VoiceButton } from "./voice-button.js";
 
 /** Images in replies wait for the person to show them (ADR 0277). */
@@ -3019,7 +3023,7 @@ function ChatDockContent({
           data-testid="chat-status-chrome"
           // Its controls open popovers that keep focus while they are open.
           {...{ [OWN_FOCUS_ATTR]: "" }}
-          className={`flex shrink-0 items-center gap-2 border-b px-3 transition-[height,border-color] duration-250 ease-standard ${presentsAsTab ? "h-0 border-transparent" : "h-12 border-border"}`}
+          className={`flex shrink-0 items-center gap-2 border-b px-3 transition-[height,border-color] duration-250 ease-standard ${presentsAsTab ? "h-0 border-transparent" : terminalView ? "h-10 border-border" : "h-12 border-border"}`}
         >
           <header
             // Fades with the header's collapse rather than vanishing first.
@@ -3052,7 +3056,7 @@ function ChatDockContent({
                     </ShortcutHint>
                   )}
                 </span>
-                {projectName && (
+                {projectName && !terminalView && (
                   <span className="max-w-40 truncate text-[10px] font-normal text-fg-faint">
                     {projectName}
                   </span>
@@ -3072,6 +3076,22 @@ function ChatDockContent({
               useDismiss={usePopoverDismiss}
             />
             <span className="flex items-center gap-0.5 rounded-lg border border-border bg-bg-raised p-0.5">
+              {terminalView && chipSession && chipView.chips.length > 0 && (
+                <TerminalChips count={chipView.chips.length}>
+                  <ChipRail
+                    chips={chipView.chips}
+                    visible={expanded && frontSurface && !lurking}
+                    source={chipView.source}
+                    session={chipView.session}
+                    failure={chipView.failure}
+                    {...(chipView.access ? { access: chipView.access } : {})}
+                    onOpen={openChipFromRail}
+                    onCustomize={customizeChips}
+                    onLeave={leaveChips}
+                    register={registerChipRail}
+                  />
+                </TerminalChips>
+              )}
               <ChatViewToggle
                 projectId={projectId}
                 entry={entry}
@@ -3080,6 +3100,7 @@ function ChatDockContent({
                 onEntryChange={onEntryChange}
               />
               <SessionInspector
+                compact={terminalView}
                 projectId={projectId}
                 onOpenArtifact={(target) => onLinkClick?.(target, "tab")}
                 awaitingInput={awaitingInput}
@@ -3552,17 +3573,13 @@ function ChatDockContent({
                         : ""
                   }`
                 : "mx-auto max-w-3xl"
-            } ${
-              // Under a terminal the chips run its width, with no composer
-              // after them to give them room below.
-              terminalView && chipSession ? "max-w-none px-2 py-1.5" : ""
             }`}
           >
             {/* The chips (ADR 0239): what the chat holds, recorded and
               made, above its composer. They yield while the dock lurks (its
               few rows belong to the latest activity), CSS-folded rather
               than unmounted so their motion state survives the lurk. */}
-            {chipSession && (
+            {chipSession && !terminalView && (
               // One column no wider than the composer: an auto column
               // would grow to a wide chip's whole title and spill past it.
               <div

@@ -27,6 +27,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { ClaudeCodePermissionMode } from "../../shared/agent-permissions.js";
+import { TERMINAL_CHAT_TMUX_SOCKET } from "../../shared/chat.js";
 import { readConfigObject, writeConfigFile } from "../config-file.js";
 
 /**
@@ -227,9 +228,12 @@ interface State {
   chats: Record<string, TerminalChatRecord>;
 }
 
-/** The tmux session a chat's CLI runs in. */
+/**
+ * The tmux session a chat's CLI runs in, on Work's own server: its id's
+ * first part, short enough to read in tmux's status line and picker.
+ */
 export function terminalChatTmuxName(sessionId: string): string {
-  return `work-${sessionId}`;
+  return `work-${sessionId.replaceAll("-", "").slice(0, 8)}`;
 }
 
 /** How Claude Code names a working directory's transcript folder. */
@@ -330,6 +334,8 @@ export function terminalChatCommand(input: {
   return {
     file: input.tmux,
     args: [
+      "-L",
+      TERMINAL_CHAT_TMUX_SOCKET,
       "new-session",
       "-A",
       "-s",
@@ -866,7 +872,11 @@ async function transcriptExists(
 async function killTmuxSession(tmux: string, name: string): Promise<void> {
   const { execFile } = await import("node:child_process");
   await new Promise<void>((resolve) => {
-    execFile(tmux, ["kill-session", "-t", `=${name}`], () => resolve());
+    execFile(
+      tmux,
+      ["-L", TERMINAL_CHAT_TMUX_SOCKET, "kill-session", "-t", `=${name}`],
+      () => resolve(),
+    );
   });
 }
 

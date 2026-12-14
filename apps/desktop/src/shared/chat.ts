@@ -8,6 +8,19 @@ import type { SidebarSourceItem } from "./sidebar-source.js";
  * sees; structured context for the agent travels as attachments (pills),
  * never as prose in the visible message.
  */
+/**
+ * Work's own tmux server (ADR 0390): terminal chats live apart from the
+ * person's sessions, so tmux's session picker inside a chat lists only
+ * Work's chats, and their own `tmux ls` stays theirs. It still reads their
+ * tmux configuration.
+ */
+export const TERMINAL_CHAT_TMUX_SOCKET = "work";
+
+/** The command that attaches any terminal to a terminal chat's session. */
+export function terminalChatTmuxAttach(session: string): string {
+  return `tmux -L ${TERMINAL_CHAT_TMUX_SOCKET} attach -t ${session}`;
+}
+
 export interface PendingChatMessage {
   text: string;
   attachments?: AgentChatAttachment[];

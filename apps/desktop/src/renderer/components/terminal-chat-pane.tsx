@@ -1,13 +1,25 @@
 import {
   Check,
   Copy,
+  Layers,
   LoaderCircle,
   MessageSquare,
   SquareTerminal,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChatDockEntry } from "../../shared/chat.js";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
+import {
+  type ChatDockEntry,
+  terminalChatTmuxAttach,
+} from "../../shared/chat.js";
 import { desktopApi } from "../lib/desktop-api.js";
+import { usePopoverDismiss } from "../lib/popover-dismiss.js";
 import { ipcErrorText } from "../lib/remote-workspace.js";
 import { TerminalScreen } from "../screens/terminal-screen.js";
 import { ShortcutHint } from "./shortcut-hint.js";
@@ -222,7 +234,7 @@ export function ChatViewToggle({
     }
   };
 
-  const attach = tmuxSession ? `tmux attach -t ${tmuxSession}` : undefined;
+  const attach = tmuxSession ? terminalChatTmuxAttach(tmuxSession) : undefined;
   return (
     <>
       {attach && (
@@ -267,5 +279,64 @@ export function ChatViewToggle({
         </button>
       </ShortcutHint>
     </>
+  );
+}
+
+/**
+ * A terminal chat's chips (ADR 0239), folded into one header button: the
+ * terminal keeps the chat's height, and what the chat holds opens as a
+ * menu. The rail stays mounted while closed, so its handle and motion
+ * state survive.
+ */
+export function TerminalChips({
+  count,
+  children,
+}: {
+  count: number;
+  /** The chat's chip rail. */
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLSpanElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+  usePopoverDismiss({
+    open,
+    within: [rootRef],
+    onDismiss: () => setOpen(false),
+    returnFocus: triggerRef,
+  });
+  return (
+    <span ref={rootRef} className="relative">
+      <ShortcutHint label="What this chat holds">
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label={`Chips: ${count}`}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={panelId}
+          data-testid="terminal-chat-chips"
+          onClick={() => setOpen((current) => !current)}
+          className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg ${open ? "bg-bg-overlay text-fg" : ""}`}
+        >
+          <Layers className="size-3.5" aria-hidden />
+          <span className="tabular-nums">{count}</span>
+        </button>
+      </ShortcutHint>
+      <div
+        id={panelId}
+        role="dialog"
+        aria-label="Chips"
+        inert={open ? undefined : true}
+        className={`absolute right-0 top-full z-30 mt-1.5 w-72 origin-top-right rounded-lg border border-border bg-bg-raised p-2 shadow-2xl transition-[opacity,translate,scale,visibility] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:translate-none motion-reduce:scale-100 motion-reduce:duration-100 ${
+          open
+            ? "visible translate-y-0 scale-100 opacity-100"
+            : "pointer-events-none invisible -translate-y-1 scale-[0.98] opacity-0"
+        }`}
+      >
+        {children}
+      </div>
+    </span>
   );
 }

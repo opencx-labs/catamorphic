@@ -34,9 +34,12 @@ or an imported Claude Code chat Work never ran a turn in can open in the
 terminal, from the header's toggle, the chat's command menu or the palette.
 
 **tmux keeps it, when it is installed.** The chat's terminal runs
-`tmux new-session -A -s work-<session id>` around the CLI, on the person's
-own tmux server and configuration: closing the view or quitting Work
-detaches, the next view (or `tmux attach` in any terminal) reattaches.
+`tmux -L work new-session -A -s work-<first 8 of the session id>` around
+the CLI: on Work's own tmux server, so tmux's session picker inside a chat
+lists only Work's chats and the person's own `tmux ls` stays theirs, with
+their tmux configuration all the same. Closing the view or quitting Work
+detaches; the next view (or `tmux -L work attach` in any terminal)
+reattaches.
 tmux starts a launch script in the chat's private folder that sets the
 sign-in and runs the CLI, so a key never shows in a process list.
 Without tmux the CLI runs in the terminal directly and resumes its session
