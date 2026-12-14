@@ -8,9 +8,12 @@ import {
   type CreateSandboxOpts,
   type EnvironmentBinding,
   type EnvironmentRuntimeBinding,
+  openTransfer,
   SANDBOX_CAPABILITIES,
   type SandboxCapability,
   type SandboxProvider,
+  sealTransfer,
+  TransferTooLargeError,
 } from "@catamorphic/sandbox";
 import { PROJECT_MANIFEST_PATH } from "@catamorphic/workflow/project-layout";
 import { sql } from "kysely";
@@ -24,9 +27,7 @@ import {
 import {
   type CacheArchiveKey,
   CacheArchivesService,
-  CacheArchiveTooLargeError,
   type CacheStore,
-  CacheTransferRefusedError,
   cacheArchiveLimitBytes,
 } from "../services/cache-store.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
@@ -37,6 +38,10 @@ import {
 import { MachinePreparationsService } from "../services/machine-preparations.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
+import {
+  TransferRefusedError,
+  TransfersService,
+} from "../services/transfers.js";
 import { WorkerNodesService } from "../services/worker-nodes-service.js";
 
 /**
@@ -47,6 +52,18 @@ import { WorkerNodesService } from "../services/worker-nodes-service.js";
  * Environment before a chat needs it: its image, then its caches. With no
  * store, nothing changes.
  */
+
+/** Bytes as a machine sends them: sealed with the transfer's key (ADR 0375). */
+const sealedFor = (
+  transfer: { id: string; key: string },
+  plaintext: AsyncIterable<Uint8Array>,
+) =>
+  sealTransfer({
+    key: transfer.key,
+    transferId: transfer.id,
+    direction: "upload",
+    plaintext,
+  });
 
 const connectionString = process.env.DATABASE_URL ?? "";
 const describeIf = connectionString ? describe : describe.skip;
@@ -149,6 +166,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
   let published: string;
   let nodes: WorkerNodesService;
   let archives: CacheArchivesService;
+  let transferService: TransfersService;
   let fills: CacheFillsService;
   let plainFills: CacheFillsService;
   /** Fills on a host that says which machines take which project's work. */
@@ -254,12 +272,21 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         transfers.push(`save ${key}`);
         const bytes = volumes.get(key);
         if (!bytes) throw new Error("This machine has no such generation");
-        return archives.receive({ ...transferOf(to), body: chunks(bytes) });
+        return transferService.receive({
+          ...transferOf(to),
+          body: sealedFor(to, chunks(bytes)),
+        });
       },
       restoreVolume: async ({ key, from }) => {
         transfers.push(`restore ${key}`);
-        const stream = await archives.send(transferOf(from));
-        if (!stream) throw new Error("The store has no archive of this cache");
+        const sealed = await transferService.send(transferOf(from));
+        if (!sealed) throw new Error("The store has no archive of this cache");
+        const stream = openTransfer({
+          key: from.key,
+          transferId: from.id,
+          direction: "download",
+          sealed,
+        });
         // Unpacked as it arrives, as a machine does: what came before a
         // stream failed is in the generation.
         const parts: Uint8Array[] = [];
@@ -359,11 +386,16 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
         return { kind: "placed", binding };
       },
     });
+    transferService = new TransfersService({
+      db,
+      secret: "transfers-test-secret-of-thirty-two-bytes",
+      url: ({ transferId }) =>
+        `https://work.example.test/api/transfers/${transferId}`,
+    });
     archives = new CacheArchivesService({
       db,
       store: shared.store,
-      transferUrl: ({ transferId }) =>
-        `https://work.example.test/api/cache-archives/${transferId}`,
+      transfers: transferService,
     });
     const fillDeps = {
       db,
@@ -522,9 +554,7 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     const [fill] = await fillRows();
     expect(fill).toMatchObject({ status: "succeeded", restored_from: null });
     // Its transfer is used up.
-    expect(
-      await db!.selectFrom("environment_cache_transfers").selectAll().execute(),
-    ).toEqual([]);
+    expect(await db!.selectFrom("transfers").selectAll().execute()).toEqual([]);
   });
 
   it("offers what a fill wrote to the store only once the work's preparation answered, off its path (ADR 0372)", async () => {
@@ -855,31 +885,35 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     );
     const body = () => chunks(Buffer.from("archive"));
     await expect(
-      archives.receive({
+      transferService.receive({
         transferId: offered.transferId,
         token: "wrong",
         body: body(),
       }),
-    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+    ).rejects.toBeInstanceOf(TransferRefusedError);
     await expect(
-      archives.send({ transferId: offered.transferId, token }),
-    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+      transferService.send({ transferId: offered.transferId, token }),
+    ).rejects.toBeInstanceOf(TransferRefusedError);
     await expect(
-      archives.receive({ transferId: "not-a-transfer", token, body: body() }),
-    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
-    await archives.receive({
-      transferId: offered.transferId,
-      token,
-      body: body(),
-    });
-    // Used up: a second stream under the same token is refused.
-    await expect(
-      archives.receive({
-        transferId: offered.transferId,
+      transferService.receive({
+        transferId: "not-a-transfer",
         token,
         body: body(),
       }),
-    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+    ).rejects.toBeInstanceOf(TransferRefusedError);
+    await transferService.receive({
+      transferId: offered.transferId,
+      token,
+      body: sealedFor(offered.to, body()),
+    });
+    // Used up: a second stream under the same token is refused.
+    await expect(
+      transferService.receive({
+        transferId: offered.transferId,
+        token,
+        body: sealedFor(offered.to, body()),
+      }),
+    ).rejects.toBeInstanceOf(TransferRefusedError);
     // A second fill of the same cache and revision does not save again.
     expect(
       await archives.offer({
@@ -923,19 +957,22 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       await held;
       yield Buffer.from("stream");
     })();
-    const first = archives.receive({
+    const first = transferService.receive({
       transferId: offered.transferId,
       token,
-      body: slow,
+      body: sealedFor(offered.to, slow),
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
     await expect(
-      archives.receive({
+      transferService.receive({
         transferId: offered.transferId,
         token,
-        body: chunks(Buffer.from("a second stream that would replace it")),
+        body: sealedFor(
+          offered.to,
+          chunks(Buffer.from("a second stream that would replace it")),
+        ),
       }),
-    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+    ).rejects.toBeInstanceOf(TransferRefusedError);
     release();
     const kept = await first;
     expect([...shared.kept.values()].map((bytes) => bytes.toString())).toEqual([
@@ -945,12 +982,12 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
     // After the digest is recorded the token still opens nothing.
     expect(await archives.saved({ ...offered, machine: kept })).toBe(true);
     await expect(
-      archives.receive({
+      transferService.receive({
         transferId: offered.transferId,
         token,
-        body: chunks(Buffer.from("replaced")),
+        body: sealedFor(offered.to, chunks(Buffer.from("replaced"))),
       }),
-    ).rejects.toBeInstanceOf(CacheTransferRefusedError);
+    ).rejects.toBeInstanceOf(TransferRefusedError);
     expect([...shared.kept.values()].map((bytes) => bytes.toString())).toEqual([
       "first stream",
     ]);
@@ -984,14 +1021,14 @@ describeIf("a shared cache store and prepared machines (ADR 0360)", () => {
       }
     })();
     await expect(
-      archives.receive({
+      transferService.receive({
         transferId: offered.transferId,
         token,
-        body: endless,
+        body: sealedFor(offered.to, endless),
       }),
-    ).rejects.toBeInstanceOf(CacheArchiveTooLargeError);
-    // Read no further than the chunk that passed the limit.
-    expect(produced).toBe(3);
+    ).rejects.toBeInstanceOf(TransferTooLargeError);
+    // Read no further than a sealed frame past the limit.
+    expect(produced * 40).toBeLessThanOrEqual(64 * 1024 + 120);
     expect(shared.kept.size).toBe(0);
     expect(
       await archives.saved({

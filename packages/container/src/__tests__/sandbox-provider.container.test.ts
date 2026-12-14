@@ -11,7 +11,9 @@ import {
   followProcess,
   machineSignInHome,
   measureDisk,
+  openTransfer,
   pendingSignInHome,
+  sealTransfer,
   volumeKey,
 } from "@catamorphic/sandbox";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -21,6 +23,7 @@ import {
   ContainerSandboxProvider,
 } from "../sandbox-provider.js";
 import { type ContainerRuntime, probeContainerSupport } from "../support.js";
+import { startTlsOrigin, TLS_LOAD_SCRIPT } from "./tls-load.js";
 
 // Real containers: WORK_TEST_CONTAINER=1 with a Docker daemon, ideally with
 // a `runsc` runtime registered with --host-uds=open --net-raw
@@ -387,6 +390,50 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
     10 * MINUTES,
   );
 
+  /** Write `content` to `file` inside a sandbox. */
+  const writeIn = async (
+    sandboxProvider: ContainerSandboxProvider,
+    id: string,
+    file: string,
+    content: string,
+  ) => {
+    const written = await sandboxProvider.executeCommand(
+      id,
+      `printf '%s' '${Buffer.from(content).toString("base64")}' | base64 -d > ${file}`,
+    );
+    expect(written.exitCode, written.result).toBe(0);
+  };
+
+  it(
+    "carries many concurrent TLS connections through its forwarder and proxy, none reset",
+    async () => {
+      const origin = await startTlsOrigin({ host: hostIp, directory: root });
+      try {
+        const sandboxProvider = provider({ setupCommand: "" });
+        const id = await created(sandboxProvider, {
+          egress: { mode: "allowlist", allow: [`${hostIp}:${origin.port}`] },
+        });
+        await writeIn(sandboxProvider, id, "/tmp/load.mjs", TLS_LOAD_SCRIPT);
+        await writeIn(sandboxProvider, id, "/tmp/ca.pem", origin.ca);
+        const tries = 1500;
+        const loaded = await sandboxProvider.executeCommand(
+          id,
+          `bun /tmp/load.mjs 127.0.0.1:3128 ${hostIp}:${origin.port} /tmp/ca.pem ${tries} 16`,
+          { timeout: 600 },
+        );
+        expect(loaded.exitCode, loaded.result).toBe(0);
+        expect(
+          JSON.parse(loaded.result),
+          JSON.stringify(origin.problems),
+        ).toEqual({ outcomes: { "200": tries }, failures: [] });
+        expect(origin.problems).toEqual([]);
+      } finally {
+        await origin.close();
+      }
+    },
+    15 * MINUTES,
+  );
+
   it(
     "runs Docker inside the sandbox: containers, published ports, the proxy",
     async () => {
@@ -695,9 +742,16 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           generation,
         });
       // The control plane's side of a transfer: it keeps what a machine
-      // sends and hands it back.
+      // sends and hands it back, as a control plane does: it opens what was
+      // uploaded and seals it anew for the download (ADR 0375).
       let archive = Buffer.alloc(0);
+      let kept = Buffer.alloc(0);
       const machinesUsed: ContainerSandboxProvider[] = [];
+      const collect = async (stream: AsyncIterable<Uint8Array>) => {
+        const parts: Uint8Array[] = [];
+        for await (const part of stream) parts.push(part);
+        return Buffer.concat(parts);
+      };
       const transfers = http.createServer((request, response) => {
         if (request.headers.authorization !== "Bearer transfer-token") {
           response.statusCode = 404;
@@ -705,21 +759,45 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           return;
         }
         if (request.method === "PUT") {
-          const parts: Buffer[] = [];
-          request.on("data", (part: Buffer) => parts.push(part));
-          request.on("end", () => {
-            archive = Buffer.concat(parts);
+          void (async () => {
+            archive = await collect(request);
+            kept = await collect(
+              openTransfer({
+                key: transfer.key,
+                transferId: transfer.id,
+                direction: "upload",
+                sealed: (async function* () {
+                  yield archive;
+                })(),
+              }),
+            );
             response.end("{}");
+          })().catch(() => {
+            response.statusCode = 400;
+            response.end("did not open");
           });
           return;
         }
-        response.end(archive);
+        void collect(
+          sealTransfer({
+            key: transfer.key,
+            transferId: transfer.id,
+            direction: "download",
+            plaintext: (async function* () {
+              yield kept;
+            })(),
+          }),
+        ).then((sealed) => response.end(sealed));
       });
       await new Promise<void>((resolve) =>
         transfers.listen(0, "127.0.0.1", () => resolve()),
       );
       const transfer = {
-        url: `http://127.0.0.1:${portOf(transfers)}/api/cache-archives/one`,
+        id: crypto.randomUUID(),
+        key: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+          "base64url",
+        ),
+        url: `http://127.0.0.1:${portOf(transfers)}/api/transfers/one`,
         headers: { authorization: "Bearer transfer-token" },
       };
       try {
@@ -748,8 +826,12 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
         const before = await a.executeCommand(fill, listing);
         await a.destroySandbox(fill);
         const sent = await a.saveVolume({ key: key(1), to: transfer });
-        expect(sent.sizeBytes).toBe(archive.byteLength);
         expect(sent.sizeBytes).toBeGreaterThan(5_000_000);
+        // Sealed on the wire with the transfer's key (ADR 0375): a little
+        // more than the archive, and none of it in the clear.
+        expect(kept.byteLength).toBe(sent.sizeBytes);
+        expect(archive.byteLength).toBeGreaterThan(sent.sizeBytes);
+        expect(archive.includes(Buffer.from("store/v3/package"))).toBe(false);
         // A wrong token streams nothing.
         await expect(
           a.saveVolume({
@@ -914,7 +996,13 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
       await new Promise<void>((resolve) =>
         transfers.listen(0, "127.0.0.1", () => resolve()),
       );
-      const from = { url: `http://127.0.0.1:${portOf(transfers)}/archive` };
+      const from = {
+        id: crypto.randomUUID(),
+        key: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+          "base64url",
+        ),
+        url: `http://127.0.0.1:${portOf(transfers)}/archive`,
+      };
       const exists = (container: string, target: string) =>
         docker
           .getArchive({ container, path: target })
@@ -930,7 +1018,18 @@ describe.skipIf(!enabled)("container sandboxes (ADR 0204)", () => {
           const generation = index + 1;
           const seen: Record<string, unknown> = {};
           observed[entry.name] = seen;
-          serving = entry.archive;
+          // Served as the control plane serves it: sealed (ADR 0375).
+          const sealed: Uint8Array[] = [];
+          for await (const frame of sealTransfer({
+            key: from.key,
+            transferId: from.id,
+            direction: "download",
+            plaintext: (async function* () {
+              yield entry.archive;
+            })(),
+          }))
+            sealed.push(frame);
+          serving = Buffer.concat(sealed);
           seen.unpack = await b
             .restoreVolume({ key: key(generation), from })
             .then(

@@ -63,9 +63,10 @@ export class DevSandboxService {
 
   /**
    * Make sure the sandbox exists. A chat's (`sessionId`) gets no project
-   * file here: its checkout is seeded as Git from its session's copy before
-   * the turn (ADR 0344). A member's, for an app build, gets their draft's
-   * files, cloned from the origin when the draft is in sync with it.
+   * file here: its checkout is seeded as Git from its session's ref before
+   * the turn (ADRs 0344, 0374). A member's, for an app build, gets their
+   * draft's files, cloned from the origin when the draft is in sync with
+   * it.
    */
   async ensure(opts: {
     identity: Identity;
@@ -78,33 +79,56 @@ export class DevSandboxService {
     populate?: boolean;
   }): Promise<PreparedDevSandbox> {
     const populate = opts.populate ?? true;
-    const session = this.deps.sessionId !== undefined;
-    const repo = this.deps.sessionId
-      ? await this.deps.projectManager.openSession({
-          tenantId: opts.identity.tenantId,
-          projectId: opts.projectId,
-          sessionId: this.deps.sessionId,
-          refresh: opts.refresh,
-        })
-      : await this.deps.projectManager.openDraft({
-          tenantId: opts.identity.tenantId,
-          projectId: opts.projectId,
-          externalUserId: opts.identity.externalUserId,
-        });
+    const sessionId = this.deps.sessionId;
+    // A chat's files are read at its checkpoint, from its ref: Work keeps
+    // no working tree of a chat on this machine (ADR 0374).
+    const source: {
+      head(): Promise<string | null>;
+      readFile(file: string): Promise<string | undefined>;
+      draft?: ProjectDraft;
+      dispose(): Promise<void>;
+    } = sessionId
+      ? await this.deps.projectManager
+          .openSessionRepository({
+            tenantId: opts.identity.tenantId,
+            projectId: opts.projectId,
+            sessionId,
+          })
+          .then((repo) => ({
+            head: async () => repo.checkpoint,
+            readFile: async (file: string) => {
+              const bytes = await repo.readFile(file).catch(() => null);
+              return bytes ? new TextDecoder().decode(bytes) : undefined;
+            },
+            dispose: () => repo.dispose(),
+          }))
+      : await this.deps.projectManager
+          .openDraft({
+            tenantId: opts.identity.tenantId,
+            projectId: opts.projectId,
+            externalUserId: opts.identity.externalUserId,
+          })
+          .then((draft) => ({
+            head: () => draft.resolveRef("HEAD").catch(() => null),
+            readFile: (file: string) =>
+              draft.readFile(file).catch(() => undefined),
+            draft,
+            dispose: () => draft.dispose(),
+          }));
     try {
-      const baseCommitSha = await repo.resolveRef("HEAD").catch(() => null);
+      const baseCommitSha = await source.head();
       const existing = await this.deps.store.findSandbox({
         projectId: opts.projectId,
         sandboxType: "dev",
         userId: opts.identity.externalUserId,
       });
       const cloneSource =
-        existing || session || !populate
+        existing || !source.draft || !populate
           ? undefined
           : await this.cloneSourceIfInSync({
               identity: opts.identity,
               projectId: opts.projectId,
-              repo,
+              repo: source.draft,
             });
       const handle = await this.manager.ensureDevSandbox({
         projectId: opts.projectId,
@@ -118,25 +142,20 @@ export class DevSandboxService {
           projectDirectory: this.projectDirectory,
           baseCommitSha,
         };
-      if (!session && !cloneSource && (!existing || opts.refresh)) {
+      if (source.draft && !cloneSource && (!existing || opts.refresh)) {
         await this.deps.provider.uploadFiles(
           handle.providerId,
-          await repo.readAllFiles(),
+          await source.draft.readAllFiles(),
           this.projectDirectory,
         );
       }
       const workflowPackage = await resolveWorkflowPackageFallback({
         hasLockfile: await Promise.all(
-          PROJECT_LOCKFILE_PATHS.map((file) =>
-            repo.readFile(file).then(
-              () => true,
-              () => false,
-            ),
+          PROJECT_LOCKFILE_PATHS.map(
+            async (file) => (await source.readFile(file)) !== undefined,
           ),
         ).then((present) => present.some(Boolean)),
-        packageJson: await repo
-          .readFile(PROJECT_WORKFLOWS_PACKAGE_PATH)
-          .catch(() => undefined),
+        packageJson: await source.readFile(PROJECT_WORKFLOWS_PACKAGE_PATH),
       });
       await uploadPluginPayloads({
         provider: this.deps.provider,
@@ -151,7 +170,7 @@ export class DevSandboxService {
         baseCommitSha,
       };
     } finally {
-      await repo.dispose();
+      await source.dispose();
     }
   }
 

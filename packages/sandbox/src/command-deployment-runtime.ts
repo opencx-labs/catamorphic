@@ -50,6 +50,9 @@ type CommandOutcome =
     }
   | { status: "rejected"; error: unknown };
 
+/** How much of a runtime's log an error carries: its end. */
+const SUPERVISOR_LOG_TAIL_BYTES = 64 * 1024;
+
 export class CommandDeploymentRuntimeProvider
   implements DeploymentRuntimeProvider
 {
@@ -271,12 +274,7 @@ export class CommandDeploymentRuntimeProvider
       if (outcome.status === "rejected") throw outcome.error;
       const result = outcome.result;
       if (result.exitCode !== 0) {
-        const logs = await this.options.provider
-          .downloadFile(
-            record.runtime.sandboxId,
-            `${record.runtimeDirectory}/supervisor.log`,
-          )
-          .catch(() => "");
+        const logs = await this.supervisorLogTail(record);
         throw new Error(
           `Deployment runtime invocation failed: ${result.result}\n${logs}`,
         );
@@ -357,13 +355,26 @@ export class CommandDeploymentRuntimeProvider
       await new Promise<void>((resolve) => setTimeout(resolve, 250));
     }
     const record = this.requireRuntime(args.runtimeId);
-    const logs = await this.options.provider
-      .downloadFile(
-        record.runtime.sandboxId,
-        `${record.runtimeDirectory}/supervisor.log`,
-      )
-      .catch(() => "");
+    const logs = await this.supervisorLogTail(record);
     throw new Error(`Deployment runtime failed health check: ${logs}`);
+  }
+
+  /**
+   * The end of a runtime's log, for an error: where a failure says what
+   * went wrong, and never the whole of a log that grew (ADR 0375).
+   */
+  private async supervisorLogTail(record: {
+    runtime: { sandboxId: string };
+    runtimeDirectory: string;
+  }): Promise<string> {
+    const tail = await this.options.provider
+      .executeCommand(
+        record.runtime.sandboxId,
+        `tail -c ${SUPERVISOR_LOG_TAIL_BYTES} ${shellQuote(`${record.runtimeDirectory}/supervisor.log`)} 2>/dev/null`,
+        { timeout: 30 },
+      )
+      .catch(() => undefined);
+    return tail?.exitCode === 0 ? tail.result : "";
   }
 
   /**

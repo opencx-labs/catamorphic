@@ -1,4 +1,4 @@
-# 0374 — Desktop downloads are served from our own bucket
+# 0393 — Desktop downloads are served from our own bucket
 
 - **Status:** Accepted
 - **Date:** 2026-12-06

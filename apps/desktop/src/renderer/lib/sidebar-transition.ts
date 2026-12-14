@@ -82,6 +82,34 @@ export function contentMovesWithSidebar(sidebar: Element | null): boolean {
 }
 
 /**
+ * Whether heavy content beside `sidebar` keeps its edge on the panel's
+ * while it slides (useSidebarMotion's ride and uncover), rather than wait
+ * beside or under it: only in the visible workspace, with motion allowed,
+ * when the content draws no chrome of its own (its header is in the
+ * sidebar, whose tab strip has its own choreography otherwise) and no chat
+ * shows over it.
+ */
+export function contentRidesSidebar(sidebar: Element | null): boolean {
+  const content = sidebar?.parentElement?.querySelector<HTMLElement>(
+    ":scope > .workspace-surface",
+  );
+  if (
+    !animate() ||
+    !content ||
+    sidebar?.closest('[data-workspace-visible="false"]') ||
+    content.querySelector(".workspace-chrome")
+  )
+    return false;
+  return ![...document.querySelectorAll(CHATS)].some(
+    (chat) =>
+      chat.checkVisibility({
+        opacityProperty: true,
+        visibilityProperty: true,
+      }) && chat.getBoundingClientRect().width > 0,
+  );
+}
+
+/**
  * The content beside a still sidebar takes or gives back its space with a
  * cross-fade in place: the content (a web page in its own process, a
  * terminal, the editor) lays out at its new size once, behind snapshots;

@@ -393,7 +393,8 @@ export function describeScreen(
   const data = overview as {
     tabs?: OverviewTab[];
     chats?: OverviewChat[];
-    split?: { leftKey?: string; rightKey?: string } | null;
+    /** The tiled panes: a tree of splits whose leaves name tabs. */
+    split?: unknown;
     previousTabKey?: string | null;
   };
   if (!data || !Array.isArray(data.tabs)) return undefined;
@@ -403,9 +404,12 @@ export function describeScreen(
   );
   const byKey = new Map(tabs.map((tab) => [tab.key, tab]));
   const active = tabs.find((tab) => tab.active);
-  const split = data.split;
-  const splitKeys =
-    split?.leftKey && split.rightKey ? [split.leftKey, split.rightKey] : [];
+  const splitKeys = splitPaneKeys(data.split);
+  // Of several panes, the one beside a pane is its reading-order neighbor.
+  const besidePane = (key: string) => {
+    const index = splitKeys.indexOf(key);
+    return splitKeys[index > 0 ? index - 1 : index + 1];
+  };
   let focus = active;
   let chat: Screen["chat"] = "elsewhere";
   let beside: OverviewTab | undefined;
@@ -415,16 +419,18 @@ export function describeScreen(
     // The chat is the front tab: "this" is the other half of a split, or
     // what they looked at just before opening the chat.
     const partner = splitKeys.includes(own.key)
-      ? splitKeys.find((key) => key !== own.key)
+      ? besidePane(own.key)
       : undefined;
     chat = partner ? "split" : "tab";
     focus =
       byKey.get(partner) ??
       (data.previousTabKey ? byKey.get(data.previousTabKey) : undefined);
   } else if (active?.key && splitKeys.includes(active.key)) {
-    const partnerKey = splitKeys.find((key) => key !== active.key);
-    if (own?.key && partnerKey === own.key) chat = "split";
-    else beside = byKey.get(partnerKey);
+    if (own?.key && splitKeys.includes(own.key)) chat = "split";
+    else {
+      const partnerKey = besidePane(active.key);
+      beside = partnerKey ? byKey.get(partnerKey) : undefined;
+    }
   }
   const shown = new Set([focus?.key, beside?.key, own?.key]);
   const rest = tabs.filter((tab) => !shown.has(tab.key));
@@ -435,6 +441,19 @@ export function describeScreen(
     others: rest.slice(0, MAX_OTHER_TABS),
     moreTabs: Math.max(0, rest.length - MAX_OTHER_TABS),
   };
+}
+
+/** Pane keys in reading order, from a split tree (or the former two-pane split). */
+function splitPaneKeys(split: unknown, depth = 0): string[] {
+  if (!split || typeof split !== "object" || depth > 64) return [];
+  const node = split as Record<string, unknown>;
+  if (typeof node.leftKey === "string" && typeof node.rightKey === "string")
+    return [node.leftKey, node.rightKey];
+  if (typeof node.key === "string") return [node.key];
+  return [
+    ...splitPaneKeys(node.first, depth + 1),
+    ...splitPaneKeys(node.second, depth + 1),
+  ];
 }
 
 interface Glance {

@@ -89,7 +89,7 @@ function needsMove(error: unknown): boolean {
 /**
  * What the state says about a release found. Notes come only from the
  * update feed: the source repository is private, so there is no public
- * release page to link to (ADR 0374).
+ * release page to link to (ADR 0393).
  */
 function release(info: UpdateInfoLike) {
   const notes =

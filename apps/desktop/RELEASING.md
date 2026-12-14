@@ -9,7 +9,7 @@ and integrity-pinned, on-demand harness components defined by
 [ADR 0091](../../docs/decisions/0091-on-demand-desktop-harness-components.md).
 The downloads bucket at `https://downloads.work.software` is the canonical
 binary source
-([ADR 0374](../../docs/decisions/0374-desktop-downloads-are-served-from-our-own-bucket.md)).
+([ADR 0393](../../docs/decisions/0393-desktop-downloads-are-served-from-our-own-bucket.md)).
 The Homebrew casks install the same notarized DMG, and the public tap carries
 the small metadata files packaged apps use to discover updates. Installed apps
 read those feeds from
@@ -114,7 +114,11 @@ account. Verify:
    or `x.y.z-alpha.n` for Preview. This updates every workspace manifest and
    `bun.lock`; `apps/desktop/package.json` remains the version source. Do not
    edit just the desktop version. `bun run release:verify` and the merge gate
-   reject drift.
+   reject drift. The same command renames the breaking notes collected in
+   `docs/releases/next.md`, when there are any, to
+   `docs/releases/<version>.md` and leaves an empty `next.md`;
+   `bun run release:verify` refuses a release that leaves notes in `next.md`
+   (see [docs/releases](../../docs/releases/README.md)).
 2. Merge the release change to `main` and wait for CI to pass.
 3. Create and push an annotated `desktop-v<version>` tag at that exact commit.
 

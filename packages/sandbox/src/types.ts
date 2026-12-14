@@ -35,6 +35,36 @@ export type SandboxSide = "agent" | "commands";
 /** Options naming the side of a file operation (ADR 0332). */
 export interface SandboxFileOpts {
   side?: SandboxSide;
+  /**
+   * `downloadFile`: read at most this many bytes from the file's start
+   * (ADR 0375). A remote machine sends no more; a provider that reads
+   * files whole may return more, so a caller keeps only what it needs.
+   */
+  maxBytes?: number;
+  /**
+   * `downloadFile`: the file may be appended to while it is read (a log);
+   * it is read as it was when the read began. Without it, a file that
+   * changes while a remote machine reads it is refused.
+   */
+  growing?: boolean;
+}
+
+/**
+ * One file of a sandbox as its commands address it (ADR 0375): `path`,
+ * relative to `cwd` or absolute, resolved the way a command run in `cwd`
+ * resolves it. `cwd` is a sandbox path as {@link ExecOpts.cwd} takes it.
+ */
+export interface SandboxFileAt {
+  sandboxId: string;
+  cwd: string;
+  path: string;
+  side?: SandboxSide;
+  /**
+   * The file may be appended to while it is read (a log a server writes):
+   * it is read as long as it was when the read began, and only a file
+   * that shrank is refused. Otherwise any change refuses the read.
+   */
+  growing?: boolean;
 }
 
 export type SandboxStatus =
@@ -540,6 +570,21 @@ export interface SandboxProvider {
   gitCheckout(sandboxId: string, path: string, ref: string): Promise<void>;
 
   /**
+   * Stream one file out of a sandbox (ADR 0375), as it is read: nothing
+   * sized by the file is collected. Optional: `readSandboxFile` reads
+   * through commands where a provider has no stream of its own. The file
+   * must not change while it streams.
+   */
+  readFile?(at: SandboxFileAt): AsyncIterable<Uint8Array>;
+  /**
+   * Write one file of a sandbox, replacing it, from `source`: a file on
+   * this process's disk, read as it is sent (ADR 0375). Optional:
+   * `writeSandboxFile` writes through uploads and commands where a
+   * provider has no stream of its own.
+   */
+  writeFile?(at: SandboxFileAt & { source: string }): Promise<void>;
+
+  /**
    * Widen a running sandbox's egress for one setup (ADR 0257), where the
    * provider lists `network.setup`. `id` names this widening, and `until`
    * (an ISO time) is when the provider itself returns the sandbox to the
@@ -625,10 +670,18 @@ export interface SandboxProvider {
 }
 
 /**
- * Where a machine streams a volume's archive to or from (ADR 0360): one
- * HTTP request the control plane handed it, which it makes itself.
+ * Where a machine streams bytes to or from (ADRs 0360, 0375): a cache's
+ * archive, a file of a sandbox, a set of files. One HTTP request the
+ * control plane handed it, which it makes itself, once.
  */
 export interface VolumeTransfer {
+  /** The transfer's id: what binds it to the one operation it serves. */
+  id: string;
+  /**
+   * The key its body is sealed with on the wire (ADR 0375): base64url, 32
+   * bytes. Only operations sealed to a machine carry it.
+   */
+  key: string;
   url: string;
   headers?: Readonly<Record<string, string>>;
 }

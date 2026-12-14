@@ -174,12 +174,18 @@ export class RemoteSyncService {
             remoteSha: followed.main,
           };
         }
-        const dev = await this.projectManager.openEphemeral({
+        // The repository's branch is fetched into a bare repository made
+        // for it, which borrows the origin: nothing is checked out on a
+        // server (ADR 0374).
+        const dev = await this.projectManager.openOrigin({
           tenantId: identity.tenantId,
           projectId,
+          refs: ["refs/heads/main"],
         });
         try {
-          const localSha = await dev.resolveRef();
+          const localSha = await dev
+            .resolveRef("refs/heads/main")
+            .catch(() => null);
           const fetched = await fetchFromRemote({
             repoPath: dev.repoPath,
             url: row.remote_url,

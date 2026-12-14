@@ -67,7 +67,13 @@ export function SessionInspector({
   onArchive,
   archived = false,
   onOpenParent,
+  compact = false,
 }: {
+  /**
+   * Only the status and the harness's icon (a terminal chat, whose CLI
+   * names itself); the menu and its label are the same.
+   */
+  compact?: boolean;
   projectId?: string;
   onOpenArtifact?: (target: string) => void;
   awaitingInput?: boolean;
@@ -231,7 +237,7 @@ export function SessionInspector({
           {...triggerProps}
           type="button"
           aria-label={`Session status: ${agentName}, ${state}, from ${source}${worktree ? ", in its own worktree" : ""}`}
-          className="flex h-7 max-w-56 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-fg-muted transition-colors hover:bg-bg-overlay hover:text-fg"
+          className={`flex h-7 max-w-56 cursor-pointer items-center gap-1.5 rounded-md text-[11px] font-medium text-fg-muted transition-colors hover:bg-bg-overlay hover:text-fg ${compact ? "px-1.5" : "px-2"}`}
           data-testid="session-inspector-trigger"
         >
           <span
@@ -258,7 +264,7 @@ export function SessionInspector({
             provider={provider}
             className="size-3.5"
           />
-          <span className="truncate">{agentName}</span>
+          {!compact && <span className="truncate">{agentName}</span>}
           {worktree ? (
             <GitBranch
               className="size-3 shrink-0 text-fg-faint"
@@ -266,9 +272,11 @@ export function SessionInspector({
               data-testid="session-inspector-worktree"
             />
           ) : null}
-          <span className="shrink-0 rounded bg-bg-inset px-1.5 py-0.5 text-[9px] font-medium text-fg-faint">
-            {source}
-          </span>
+          {!compact && (
+            <span className="shrink-0 rounded bg-bg-inset px-1.5 py-0.5 text-[9px] font-medium text-fg-faint">
+              {source}
+            </span>
+          )}
         </button>
       )}
     </ResourceInspector>

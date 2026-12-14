@@ -25,6 +25,7 @@ import {
   ProjectEventsService,
 } from "../services/project-events-service.js";
 import type { TriggersService } from "../services/triggers-service.js";
+import { WaitedEventsService } from "../services/waited-events.js";
 import {
   AUTOMATION_SUSPENDED_EVENT,
   WorkflowEnablementsService,
@@ -94,11 +95,35 @@ const enablements = new WorkflowEnablementsService(db, {
   notifications: { publish: async () => undefined },
   automationManagers: async () => [],
 });
-const dispatcher = new ProjectEventDispatcher(
+/**
+ * The runs the dispatcher cancelled, in order, and how many cancels fail
+ * before one works. One that works ends the run.
+ */
+const cancels = Object.assign([] as Array<{ runId: string; reason: string }>, {
+  failing: 0,
+});
+const dispatcher = new ProjectEventDispatcher({
   db,
-  { dispatchAtCommit } as unknown as TriggersService,
+  triggers: { dispatchAtCommit } as unknown as TriggersService,
   enablements,
-);
+  cancelRun: async ({ runId, reason }) => {
+    cancels.push({ runId, reason });
+    if (cancels.failing > 0) {
+      cancels.failing -= 1;
+      throw new Error("the run's row was locked");
+    }
+    await db
+      .updateTable("workflow_runs")
+      .set({
+        status: "canceled",
+        cancel_requested_at: new Date(),
+        cancel_reason: reason,
+        completed_at: new Date(),
+      })
+      .where("id", "=", runId)
+      .execute();
+  },
+});
 
 /** An automation bound to an event kind, in the given state. */
 async function automation(input: {
@@ -262,6 +287,8 @@ beforeEach(() => {
   admit.mockImplementation(async () => ({ environmentName: "review" }));
   dispatchAtCommit.mockClear();
   delivered.length = 0;
+  cancels.length = 0;
+  cancels.failing = 0;
   onRun = undefined;
   connectionUsable = true;
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -475,5 +502,150 @@ describe("project events and a suspended enablement (ADR 0368)", () => {
       "resumed",
     ]);
     await stop(...ids);
+  });
+});
+
+describe("a waited event whose wait has ended (ADR 0381)", () => {
+  /** Its emitter stopped waiting, saying why. */
+  const endWait = (eventId: string, reason: string) =>
+    db
+      .updateTable("project_events")
+      .set({ wait_ended_at: new Date(), wait_end_reason: reason })
+      .where("id", "=", eventId)
+      .execute();
+
+  it("starts no run for it, however late its delivery comes, and says why", async () => {
+    const { enablementId, activationId } = await automation({
+      workflowName: "prepareLate",
+      status: "active",
+      owner: "project",
+    });
+    const eventId = await emit({ waited: true });
+    await endWait(eventId, "Setup failed");
+    await dispatcher.dispatch();
+    expect(delivered).not.toContain(eventId);
+    expect(await delivery({ activationId, eventId })).toMatchObject({
+      status: "completed",
+      error: expect.stringMatching(/nobody waits for this event.*Setup failed/),
+    });
+    await stop(enablementId);
+  });
+
+  it("cancels a run of it that is still going, and tries again when a cancel fails", async () => {
+    const { enablementId } = await automation({
+      workflowName: "prepareRetried",
+      status: "active",
+      owner: "project",
+    });
+    await stop(enablementId);
+    const eventId = await emit({ waited: true });
+    const run = await db
+      .insertInto("workflow_runs")
+      .values({
+        project_id: projectId,
+        workflow_name: "prepareRetried",
+        workflow_enablement_id: enablementId,
+        provenance: {},
+        status: "running",
+        event_id: eventId,
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await endWait(eventId, "Setup failed");
+    cancels.failing = 1;
+    await dispatcher.dispatch();
+    await dispatcher.dispatch();
+    expect([...cancels]).toEqual([
+      { runId: run.id, reason: "Setup failed" },
+      { runId: run.id, reason: "Setup failed" },
+    ]);
+    // Asked to stop once it worked: nothing more is asked of it.
+    await dispatcher.dispatch();
+    expect(cancels).toHaveLength(2);
+  });
+
+  it("leaves a member's own automation alone: its held delivery runs on resume, and its run goes on", async () => {
+    const own = await automation({
+      workflowName: "watchSetupLate",
+      status: "suspended",
+      owner: "member",
+    });
+    admit.mockRejectedValueOnce(new EnvironmentNotFoundError("review"));
+    const waited = await emit({ waited: true });
+    expect(await dispatcher.dispatch()).toBe(0);
+    // The emitter stops waiting; nothing ever waited for the member's run.
+    await endWait(waited, "Setup failed");
+    const next = await emit();
+    expect(await dispatcher.dispatch()).toBe(2);
+    expect(delivered).toEqual([waited, next]);
+    expect(await delivery({ ...own, eventId: waited })).toMatchObject({
+      status: "completed",
+      error: null,
+    });
+    await stop(own.enablementId);
+  });
+
+  it("cancels only a project automation's run of it, by the emitter and the sweep alike", async () => {
+    const project = await automation({
+      workflowName: "prepareShared",
+      status: "active",
+      owner: "project",
+    });
+    const member = await automation({
+      workflowName: "watchShared",
+      status: "active",
+      owner: "member",
+    });
+    await stop(project.enablementId, member.enablementId);
+    const eventId = await emit({ waited: true });
+    const runOf = async (enablementId: string) =>
+      (
+        await db
+          .insertInto("workflow_runs")
+          .values({
+            project_id: projectId,
+            workflow_name: "prepareShared",
+            workflow_enablement_id: enablementId,
+            provenance: {},
+            status: "running",
+            event_id: eventId,
+          })
+          .returning("id")
+          .executeTakeFirstOrThrow()
+      ).id;
+    const ours = await runOf(project.enablementId);
+    const theirs = await runOf(member.enablementId);
+    const runIds = [ours, theirs];
+    // The emitter ends its wait: the project automation's run is cancelled.
+    await new WaitedEventsService({
+      db,
+      triggers: {} as unknown as TriggersService,
+      cancelRun: async ({ runId, reason }) => {
+        cancels.push({ runId, reason });
+      },
+    }).end({
+      tenantId,
+      event: { id: eventId, projectId },
+      reason: "Setup failed",
+    });
+    expect([...cancels]).toEqual([{ runId: ours, reason: "Setup failed" }]);
+    // The sweep cancels it too (its cancel above changed nothing), never
+    // the member's.
+    cancels.length = 0;
+    await dispatcher.dispatch();
+    expect([...cancels]).toEqual([{ runId: ours, reason: "Setup failed" }]);
+    expect(
+      await db
+        .selectFrom("workflow_runs")
+        .select(["id", "status"])
+        .where("id", "in", runIds)
+        .orderBy("id")
+        .execute(),
+    ).toEqual(
+      [
+        { id: ours, status: "canceled" },
+        { id: theirs, status: "running" },
+      ].sort((a, b) => a.id.localeCompare(b.id)),
+    );
   });
 });

@@ -26,10 +26,15 @@ export const WORKER_PROTOCOL_HEADER = "work-protocol";
  * of the Environment the sign-in is for, and a worker whose sandboxes run
  * images makes the login in a sandbox of it (ADR 0363); a worker of
  * protocol 5 ignores it and runs its machine's own CLI, as before.
+ * 7: files, packs and archives move on one-time transfer URLs and never in
+ * an operation or a receipt (ADR 0375): `upload` and `download` name a
+ * transfer, `file.read` and `file.write` are new, and nothing above 1 MiB
+ * travels the queue. A worker of protocol 6 could carry out none of it, so
+ * it is the oldest driven: a control plane and its workers are one release.
  */
 export const WORKER_PROTOCOL = {
-  server: 6,
-  minimum: 4,
+  server: 7,
+  minimum: 7,
 } as const;
 
 /** What a control plane answers a worker it cannot drive, with status 426. */

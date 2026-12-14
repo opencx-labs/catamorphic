@@ -83,6 +83,12 @@ export interface AppPrefs {
    * window's top-left corner, and the space the chrome keeps for them.
    */
   windowButtons: boolean;
+  /**
+   * Closing a workspace window closes it and its tabs, instead of hiding it
+   * with everything still open. A window with a chat still working hides
+   * until the chat is done, then closes.
+   */
+  closeWindowClosesTabs: boolean;
   contentPadding: number;
   contentRadius: number;
   linkOpenMode: "tab" | "floating";
@@ -166,6 +172,7 @@ export const DEFAULT_PREFS: AppPrefs = {
   contentFrame: false,
   sidebarDividers: false,
   windowButtons: true,
+  closeWindowClosesTabs: false,
   contentPadding: 6,
   contentRadius: 14,
   linkOpenMode: "tab",
@@ -276,6 +283,7 @@ export function normalizePrefs(raw: unknown): AppPrefs {
     contentFrame: record.contentFrame === true,
     sidebarDividers: record.sidebarDividers === true,
     windowButtons: record.windowButtons !== false,
+    closeWindowClosesTabs: record.closeWindowClosesTabs === true,
     contentPadding: dimension(record.contentPadding, 6, 48),
     contentRadius: dimension(record.contentRadius, 14, 48),
     codeTheme:

@@ -3366,7 +3366,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle(
     "catamorphic:workspace-state-set",
-    async (_event, projectId: string, snapshot: unknown) => {
+    async (event, projectId: string, snapshot: unknown) => {
       if (typeof projectId !== "string") return;
       const server = state.current;
       if (!server) throw new Error("The project server is unavailable.");
@@ -3377,6 +3377,9 @@ export function registerIpcHandlers(
         if (isNamedError(error, "ProjectNotFoundError")) return;
         throw error;
       }
+      // Nor does a save from a window already gone bring back the tabs its
+      // closing dropped (prefs `closeWindowClosesTabs`).
+      if (event.sender.isDestroyed()) return;
       await server.workspaceStates.set(projectId, snapshot);
     },
   );

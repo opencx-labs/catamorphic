@@ -1,6 +1,7 @@
 import type { CatamorphicCore, Identity, TokenScope } from "@catamorphic/core";
 import {
   AccessDeniedError,
+  AgentSessionClosedError,
   DeploymentBlockedError,
   EnvironmentPolicyInvalidError,
   FULL_TOKEN_SCOPE,
@@ -306,6 +307,12 @@ export const catamorphicPlugin: FastifyPluginAsync<
     ) {
       return reply.status(409).send({ error: err.message });
     }
+    // A closed chat takes no more work and is not forked: a chat closed a
+    // week ago no longer keeps the commit it stood on (ADR 0376).
+    if (err instanceof AgentSessionClosedError)
+      return reply
+        .status(409)
+        .send({ error: err.message, code: "session_closed" });
     // A publish that lost its race to another change of the project.
     if (err instanceof RefMovedError) {
       return reply.status(409).send({

@@ -24,6 +24,8 @@ Read these completely before changing or publishing anything:
   cask and feed rules.
 - [scripts/release-packages.ts](../../../scripts/release-packages.ts): workspace
   version synchronization, tarballs, standalone installs and npm publication.
+- [docs/releases/README.md](../../../docs/releases/README.md): the breaking
+  notes a release carries for operators and embedders.
 - `apps/desktop/package.json`: the version being released.
 
 When changing distribution, updates or harness packaging, also read ADRs
@@ -32,7 +34,7 @@ When changing distribution, updates or harness packaging, also read ADRs
 [0085](../../../docs/decisions/0085-desktop-stable-and-preview-channels.md),
 [0091](../../../docs/decisions/0091-on-demand-desktop-harness-components.md),
 [0146](../../../docs/decisions/0146-work-application-identity.md) and
-[0374](../../../docs/decisions/0374-desktop-downloads-are-served-from-our-own-bucket.md). When the release
+[0393](../../../docs/decisions/0393-desktop-downloads-are-served-from-our-own-bucket.md). When the release
 carries new migrations, use the `database-conventions` skill and read them; packaged
 apps back up the database before migrating (ADR 0083).
 
@@ -60,6 +62,8 @@ confirmation. "Release" alone does not mean Stable.
   RELEASING.md or its reviewer and branch/tag protection;
 - the tag already exists, or `https://downloads.work.software/desktop/<version>/SHA256SUMS.txt`
   already answers;
+- `docs/releases/next.md` on the release commit still has notes
+  (`bun run release:verify` refuses it);
 - the tap, the downloads bucket or their credentials are not ready (the dry run
   checks tap write access and bucket read access).
 - npm scope ownership and each library's trusted publisher are not ready.
@@ -74,7 +78,11 @@ confirmation. "Release" alone does not mean Stable.
 3. If the version needs a bump, run
    `bun run release:version --version <version>` on the release branch. This
    updates every library and private app plus `bun.lock`; do not edit just the
-   desktop manifest. Run `bun run release:verify`. Check the pair:
+   desktop manifest. It also renames a non-empty `docs/releases/next.md` to
+   `docs/releases/<version>.md` and leaves `next.md` empty. Read that note:
+   each entry says what breaks and what to do, and every breaking pull
+   request since the last release has one. Run `bun run release:verify`
+   (it refuses notes left in `next.md`). Check the pair:
    `bun scripts/desktop-release.ts verify --tag desktop-v<version> --package-version <version>`
    and `bun run test:file scripts/desktop-release.test.ts`.
 4. If Claude Code or Codex dependencies changed, update

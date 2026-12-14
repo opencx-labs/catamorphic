@@ -191,7 +191,7 @@ export const invalid = defineWorkflow(({ defineBatch }) => ({
     );
     expect(() =>
       parseWorkflow(source('{ mode: "continue", maxFailures: 0 }')),
-    ).toThrow("must be a positive integer literal");
+    ).toThrow("'failurePolicy.maxFailures' must be a positive integer");
   });
 
   it("parses an expression-bodied process", () => {

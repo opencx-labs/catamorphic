@@ -33,16 +33,24 @@ import { desktopAdapter } from "./harness-adapters.js";
  */
 
 /**
- * The CLI's request replay records (`api-request-shape`, `api-request-blob`,
- * `api-request`; Claude Code 2.1.300 and later) stay in its local file: it
- * never mirrors them to a session store.
+ * The CLI's request replay records (Claude Code 2.1.300 and later) stay in
+ * its local file: it never mirrors them to a session store. Named exactly,
+ * not by prefix: `api-request-route` (Claude Code 2.1.346 and later, the
+ * provider and credential kind a session's requests took) is mirrored.
  */
+const localOnlyEntryTypes: ReadonlySet<string> = new Set([
+  "api-request-shape",
+  "api-request-blob",
+  "api-request",
+]);
+
+/** Whether the CLI hands a transcript line to the session store. */
 function mirrored(entry: unknown): boolean {
   const type =
     typeof entry === "object" && entry !== null
       ? Reflect.get(entry, "type")
       : undefined;
-  return !(typeof type === "string" && type.startsWith("api-request"));
+  return !(typeof type === "string" && localOnlyEntryTypes.has(type));
 }
 
 const identity: Identity = {

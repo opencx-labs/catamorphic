@@ -7,6 +7,8 @@
 **The open-source core for agentic work environments.** Catamorphic brings
 projects, agents, documents, browser tabs, terminals, apps, and automations
 into products whose identity and deployment belong to their host.
+Hosts can check connection use before agents list tools, look up Git
+references or run actions. See [discovery guards](docs/decisions/0380-guards-can-review-connection-discovery.md).
 
 [Work](https://work.software) is the desktop, company brain, and mobile product
 built on Catamorphic. It is designed for anyone with work to do. This repository
@@ -417,6 +419,10 @@ and a chat's own worktree is a palette command away, set up before its first
 turn and brought back from the chat's status popup. Chats you start in Claude
 Code or Codex outside Work can appear among the project's chats, ready to
 continue with any agent, including another harness through a context handoff.
+A chat can also run in Claude Code's or Codex's own interface: a terminal in
+the chat's place, kept in tmux, with Work's browser, tabs, chips and session
+tools served to the CLI over MCP, so it stays a Work chat in every list and
+workflow; an agent's switch makes its new chats start there.
 Checkout management is harness-neutral, so Claude Code, Codex,
 and the built-in agent follow the same policy. Diff tabs render in Monaco;
 changed files and pull requests are sources any sidebar section or palette
@@ -1006,7 +1012,7 @@ Linux. Windows development orchestration is not supported.
 - **React Flow**: workflow visualization; **Jotai** + **TanStack Query**: frontend state
 - **ts-morph**: TypeScript AST parsing
 - **Kysely**: type-safe SQL
-- **Git**: every repository on disk is read and written with the Git program, 2.32 or newer, which the machine running Work must have (ADR 0356)
+- **Git**: every repository on disk is read and written with the Git program, 2.38 or newer, which the machine running Work must have (ADRs 0356, 0374)
 - **OpenTelemetry**: `@opentelemetry/api` instrumentation throughout
 - **Turborepo**: build orchestration
 

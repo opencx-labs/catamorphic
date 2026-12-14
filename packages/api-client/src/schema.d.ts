@@ -68,7 +68,7 @@ export interface paths {
                                 /** @enum {number} */
                                 session: 4;
                                 /** @enum {number} */
-                                runner: 4;
+                                runner: 5;
                             };
                         };
                     };

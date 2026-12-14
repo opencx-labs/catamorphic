@@ -1,6 +1,6 @@
 # 0371 — An attached repository is taken one commit at a time
 
-- **Status:** Proposed
+- **Status:** Proposed (amended by [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md): a chat's base is borrowed from the mirror into a bare repository made for each operation)
 - **Date:** 2026-12-03
 - **Amends:** 0012 (what an object-store origin stores), 0044 and 0170 (how an attached repository is followed), 0178 (what the mirror fetches), 0344 (a chat's base), 0353 (what a session's copy holds), 0356 (what attach copies, and what a borrower knows)
 

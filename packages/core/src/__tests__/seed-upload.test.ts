@@ -4,20 +4,24 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { SEED_PART_BYTES } from "@catamorphic/git";
 import type { SandboxProvider } from "@catamorphic/sandbox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { seedSandboxBase } from "../services/sandbox-git.js";
 
 const execFileAsync = promisify(execFile);
 
+/** The raw bytes one upload carries where a provider streams no files. */
+const SEED_PART_BYTES = 3 * 1024 * 1024;
+
 /*
  * The upload that remains where a sandbox cannot fetch its base (ADRs
- * 0353, 0366): the pack is on disk, and one part of it is read, encoded and
- * sent at a time, so nothing sized by the repository is held in this
- * process and no operation grows with it.
+ * 0353, 0366, 0375): the pack is on disk and is written into the sandbox
+ * as one file. A provider that streams files is handed the file; one that
+ * does not (an in-process provider) is sent one part at a time, read and
+ * encoded only when it is sent, so nothing sized by the repository is held
+ * in this process.
  */
-describe("a base uploaded in parts (ADR 0366)", () => {
+describe("a base written into its sandbox (ADRs 0366, 0375)", () => {
   let dir: string;
   let repo: string;
   let base: string;
@@ -131,9 +135,7 @@ describe("a base uploaded in parts (ADR 0366)", () => {
     // One part an upload, in order, none larger than a part.
     expect(uploads.map((upload) => upload.names)).toEqual(
       [0, 1, 2].map((index) => [
-        expect.stringMatching(
-          new RegExp(`^seed-.*\\.pack\\.b64\\.00000${index}$`),
-        ),
+        expect.stringMatching(new RegExp(`^\\.work-write-.*\\.00000${index}$`)),
       ]),
     );
     for (const upload of uploads)
@@ -146,13 +148,66 @@ describe("a base uploaded in parts (ADR 0366)", () => {
     expect(Buffer.from(uploads[2]?.content ?? "", "base64").byteLength).toBe(
       size - 2 * SEED_PART_BYTES,
     );
-    // Installed from its parts, and the pack is gone from this machine.
+    // Joined into one file, installed from it, and gone from this machine.
+    expect(commands.at(-2)).toMatch(/base64 -d > 'seed-.*\.pack'\.work-tmp/);
     expect(commands.at(-1)).toContain("git index-pack --stdin");
     expect(
       (await fs.readdir(process.env.TMPDIR ?? "")).filter((name) =>
         name.startsWith("work-seed-"),
       ),
     ).toEqual([]);
+  });
+
+  it("hands a provider that streams files the pack's file, whole", async () => {
+    const written: Array<{ cwd: string; path: string; bytes: number }> = [];
+    const commands: string[] = [];
+    let uploads = 0;
+    const provider: SandboxProvider = {
+      workspaceRoot: "/workspace",
+      createSandbox: async () => {
+        throw new Error("not used");
+      },
+      startSandbox: async () => {},
+      stopSandbox: async () => {},
+      destroySandbox: async () => {},
+      getSandboxStatus: async () => "started",
+      executeCommand: async (_sandboxId, command) => {
+        commands.push(command);
+        return { exitCode: 0, result: "" };
+      },
+      uploadFiles: async () => {
+        uploads += 1;
+      },
+      writeFile: async (at) => {
+        written.push({
+          cwd: at.cwd,
+          path: at.path,
+          bytes: (await fs.stat(at.source)).size,
+        });
+      },
+      downloadFile: async () => "",
+      gitClone: async () => {},
+      gitCheckout: async () => {},
+    };
+    await seedSandboxBase({
+      provider,
+      sandboxId: "sandbox-1",
+      projectDir: "/workspace/project",
+      repoPath: repo,
+      base,
+    });
+    expect(uploads).toBe(0);
+    expect(written).toEqual([
+      {
+        cwd: "/workspace/.work-session",
+        path: expect.stringMatching(/^seed-.*\.pack$/),
+        bytes: expect.any(Number),
+      },
+    ]);
+    expect(written[0]?.bytes).toBeGreaterThan(2 * SEED_PART_BYTES);
+    expect(commands.at(-1)).toContain(
+      `git index-pack --stdin --fix-thin < '../.work-session/${written[0]?.path}'`,
+    );
   });
 
   it("removes the pack when an upload fails part way", async () => {

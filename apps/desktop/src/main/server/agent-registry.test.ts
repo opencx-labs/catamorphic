@@ -505,6 +505,7 @@ function credentialHost(): AttemptHost {
     request: async () => {
       throw new Error("No questions in blocked attempts");
     },
+    replaceThread: async () => null,
     nativeState: {
       append: async () => {},
       load: async () => null,

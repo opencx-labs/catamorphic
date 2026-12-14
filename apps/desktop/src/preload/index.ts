@@ -1361,6 +1361,36 @@ const api = {
     invoke("catamorphic:terminal-resize", sessionId, cols, rows),
   terminalKill: (sessionId: string): Promise<void> =>
     invoke("catamorphic:terminal-kill", sessionId),
+  // --- terminal chats (ADR 0391): a chat's CLI in one shared terminal ---
+  terminalChatStart: (input: {
+    projectId: string;
+    agentId: string;
+  }): Promise<{ sessionId: string }> =>
+    invoke("catamorphic:terminal-chat-start", input),
+  terminalChatAdopt: (input: {
+    projectId: string;
+    sessionId: string;
+  }): Promise<void> => invoke("catamorphic:terminal-chat-adopt", input),
+  terminalChatOpen: (input: {
+    projectId: string;
+    sessionId: string;
+    cols?: number;
+    rows?: number;
+  }): Promise<{ terminalId: string }> =>
+    invoke("catamorphic:terminal-chat-open", input),
+  terminalChatRelease: (input: {
+    projectId: string;
+    sessionId: string;
+  }): Promise<void> => invoke("catamorphic:terminal-chat-release", input),
+  terminalChatHolds: (input: {
+    projectId: string;
+    sessionId: string;
+  }): Promise<boolean> => invoke("catamorphic:terminal-chat-holds", input),
+  terminalChatGroup: (input: {
+    projectId: string;
+    sessionId: string;
+    group: string;
+  }): Promise<void> => invoke("catamorphic:terminal-chat-group", input),
   /** What Work runs, by who it runs for (ADR 0266). */
   resourcesRead: (): Promise<ResourceSnapshot> =>
     invoke("catamorphic:resources-read"),

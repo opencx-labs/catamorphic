@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   createReadStream,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -16,7 +17,7 @@ const DESKTOP_TAG_PREFIX = "desktop-v";
 const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SHA256 = /^[a-f0-9]{64}$/;
-/** Public origin of the desktop downloads bucket (ADR 0374). */
+/** Public origin of the desktop downloads bucket (ADR 0393). */
 export const DESKTOP_DOWNLOADS_ORIGIN = "https://downloads.work.software";
 /** A published version's objects never change, so caches may keep them. */
 export const VERSIONED_CACHE_CONTROL = "public, max-age=31536000, immutable";
@@ -597,6 +598,68 @@ function environment(name: string): string {
   return value;
 }
 
+/** Pull requests that break an operator's or embedder's setup add here. */
+export const NEXT_RELEASE_NOTES = "docs/releases/next.md";
+
+export function releaseNotesPath(version: string): string {
+  desktopReleaseKind(version);
+  return `docs/releases/${version}.md`;
+}
+
+function readNotes(filename: string): string {
+  return existsSync(filename) ? readFileSync(filename, "utf8").trim() : "";
+}
+
+/**
+ * Versioning gives the collected notes their version and leaves an empty
+ * next.md. Returns the versioned file, or undefined when there were none.
+ */
+export function moveNextReleaseNotes(input: {
+  rootPath: string;
+  version: string;
+}): string | undefined {
+  const versioned = releaseNotesPath(input.version);
+  const next = path.join(input.rootPath, NEXT_RELEASE_NOTES);
+  const notes = readNotes(next);
+  if (!notes) return undefined;
+  const target = path.join(input.rootPath, versioned);
+  if (existsSync(target))
+    throw new Error(
+      `${versioned} already exists; merge ${NEXT_RELEASE_NOTES} into it by hand`,
+    );
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, `${notes}\n`);
+  writeFileSync(next, "");
+  return versioned;
+}
+
+/** A release cannot leave its notes behind in next.md. */
+export function verifyReleaseNotes(input: { rootPath: string }): void {
+  if (readNotes(path.join(input.rootPath, NEXT_RELEASE_NOTES)))
+    throw new Error(
+      `${NEXT_RELEASE_NOTES} has notes no release carries; run release:version to give them this release's version`,
+    );
+}
+
+const CHANNEL_NOTES: Record<DesktopReleaseKind, string> = {
+  preview:
+    "Apple silicon Preview release for macOS 13 or newer. Preview builds may contain regressions, so back up important projects before upgrading.",
+  stable: "Apple silicon Stable release for macOS 13 or newer.",
+};
+
+/**
+ * The text above GitHub's generated list of pull requests: the channel
+ * sentence, then the version's notes when it has any.
+ */
+export function assembleReleaseNotes(input: {
+  version: string;
+  notes?: string;
+}): string {
+  const channel = CHANNEL_NOTES[desktopReleaseKind(input.version)];
+  const notes = input.notes?.trim();
+  return notes ? `${channel}\n\n${notes}\n` : `${channel}\n`;
+}
+
 function option(name: string): string {
   const index = process.argv.indexOf(name);
   const value = index >= 0 ? process.argv[index + 1] : undefined;
@@ -661,8 +724,18 @@ async function main(): Promise<void> {
     });
     return;
   }
+  if (command === "release-notes") {
+    const version = option("--version");
+    const rootPath = path.resolve(import.meta.dirname, "..");
+    const notes = assembleReleaseNotes({
+      version,
+      notes: readNotes(path.join(rootPath, releaseNotesPath(version))),
+    });
+    writeFileSync(option("--output"), notes, "utf8");
+    return;
+  }
   throw new Error(
-    "Usage: desktop-release.ts <verify|release-kind|write-cask|update-metadata-name|prepare-update-metadata|publish-downloads> [options]",
+    "Usage: desktop-release.ts <verify|release-kind|write-cask|update-metadata-name|prepare-update-metadata|publish-downloads|release-notes> [options]",
   );
 }
 

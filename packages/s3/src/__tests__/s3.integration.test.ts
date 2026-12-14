@@ -17,6 +17,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import {
+  commitFiles,
   FsBackend,
   ObjectRemoteBackend,
   PreconditionFailedError,
@@ -25,6 +26,19 @@ import {
 } from "@catamorphic/git";
 import { afterAll, describe, expect, it } from "vitest";
 import { S3ObjectStore } from "../s3-object-store.js";
+
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -89,7 +103,7 @@ describeIf("ObjectRemoteBackend (integration)", () => {
       secretAccessKey: SECRET_ACCESS_KEY,
     },
   });
-  const backend = new ObjectRemoteBackend({
+  const backend = newOrigin({
     store,
     keyPrefix: KEY_PREFIX,
     cachePath: originCache(),
@@ -103,6 +117,7 @@ describeIf("ObjectRemoteBackend (integration)", () => {
   }
 
   afterAll(async () => {
+    await closeOrigins();
     await store.deletePrefix(KEY_PREFIX).catch(() => {});
     for (const dir of tmpDirs) {
       await rm(dir, { recursive: true, force: true });
@@ -153,19 +168,31 @@ describeIf("ObjectRemoteBackend (integration)", () => {
       new FsBackend(await tmp("s3-devA-")),
       backend,
     );
-    const repoA = await managerA.openEphemeral({
+    const repoA = await managerA.openOrigin({
       tenantId: TENANT,
       projectId: PROJECT,
+      refs: ["refs/heads/main"],
     });
-    await repoA.writeFile("src/feature.ts", "export const feature = 42;\n");
-    await repoA.commit("add feature", AUTHOR);
-    await push({
-      dev: repoA,
-      remote: backend,
-      tenantId: TENANT,
-      projectId: PROJECT,
-    });
-    await repoA.dispose();
+    try {
+      const sha = await commitFiles({
+        repoPath: repoA.repoPath,
+        parent: await repoA.resolveRef("refs/heads/main"),
+        changes: [
+          { path: "src/feature.ts", content: "export const feature = 42;\n" },
+        ],
+        message: "add feature",
+        author: AUTHOR,
+      });
+      await push({
+        dev: repoA,
+        remote: backend,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        localSha: sha,
+      });
+    } finally {
+      await repoA.dispose();
+    }
 
     const managerB = new ProjectManager(
       new FsBackend(await tmp("s3-devB-")),

@@ -5,9 +5,10 @@ export const PREVIEW_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
  * Responses larger than this leave the sandbox as a file read separately,
- * so no single command's output grows past what every backend carries.
+ * on a transfer of its own (ADR 0375): as base64 in a command's output it
+ * stays well under what one operation of the queue carries (1 MiB).
  */
-export const PREVIEW_INLINE_RESPONSE_BYTES = 4 * 1024 * 1024;
+export const PREVIEW_INLINE_RESPONSE_BYTES = 256 * 1024;
 
 /** The line the script answers with: this marker, then one JSON object. */
 export const PREVIEW_ANSWER_MARKER = "WORK-PREVIEW ";

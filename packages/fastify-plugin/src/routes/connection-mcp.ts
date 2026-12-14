@@ -1,6 +1,7 @@
 import {
   ConnectionActionDeniedError,
   ConnectionActionRefusedError,
+  isConnectionUpstreamError,
 } from "@catamorphic/core";
 import type { Json } from "@catamorphic/db";
 import type { FastifyInstance } from "fastify";
@@ -81,8 +82,14 @@ export function registerConnectionMcpRoutes(
                   ...action,
                   outputSchema: undefined,
                 }));
-          } catch {
-            throw new McpError(-32_000, "Connection action failed");
+          } catch (error) {
+            // The upstream system's own safe reason (ADR 0377) says why.
+            throw new McpError(
+              -32_000,
+              isConnectionUpstreamError(error)
+                ? error.message
+                : "Connection action failed",
+            );
           }
         },
         callTool: async (call) => {
@@ -104,10 +111,12 @@ export function registerConnectionMcpRoutes(
             return mcp ? output : toolValue(output);
           } catch (error) {
             // A policy refusal is information the agent can act on (narrow
-            // the query, ask differently); other failures stay opaque.
+            // the query, ask differently), and so is the upstream system's
+            // own safe reason (ADR 0377); other failures stay opaque.
             if (
               error instanceof ConnectionActionDeniedError ||
-              error instanceof ConnectionActionRefusedError
+              error instanceof ConnectionActionRefusedError ||
+              isConnectionUpstreamError(error)
             ) {
               return toolError(error.message);
             }

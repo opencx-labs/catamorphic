@@ -1,6 +1,6 @@
 # 0353 — A workspace's base arrives by Git, and the Environment says how it is checked out
 
-- **Status:** Proposed (amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): a cache fill's sandbox fetches too, a checkout may name the project at a commit of its `main`, and an uploaded pack is read from disk a part at a time)
+- **Status:** Proposed (amended by [0366](0366-a-cache-fills-base-arrives-by-git-and-the-queue-refuses-what-is-too-large.md): a cache fill's sandbox fetches too, a checkout may name the project at a commit of its `main`, and an uploaded pack is read from disk a part at a time; amended by [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md): the gateway serves a session's base from a bare repository that reads the chat's ref, and only a commit that ref reaches)
 - **Date:** 2026-11-25
 - **Amends:** 0178, 0208, 0257, 0343, 0344
 

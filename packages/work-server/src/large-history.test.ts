@@ -82,6 +82,22 @@ const MEMBER_ROLE = {
   documents: [{ path: "store/users/{user}/**", access: "write" }],
 };
 
+/** A working tree of the repository: its four large files. */
+const WORKING_TREE_BYTES = 4 * BLOB_BYTES;
+
+/** Bytes of every file under a folder, or 0 where there is none. */
+function folderBytes(folder: string): number {
+  if (!fs.existsSync(folder)) return 0;
+  let total = 0;
+  for (const entry of fs.readdirSync(folder, {
+    recursive: true,
+    withFileTypes: true,
+  }))
+    if (entry.isFile())
+      total += fs.statSync(path.join(entry.parentPath, entry.name)).size;
+  return total;
+}
+
 /** Bytes of the packs a repository holds itself, and of its largest. */
 function packBytes(objects: string): { total: number; largest: number } {
   const folder = path.join(objects, "pack");
@@ -396,6 +412,16 @@ describeIf(
         // Work says when a sandbox could not fetch its base and the base
         // is uploaded instead (ADR 0353): it must not say so here.
         const warn = vi.spyOn(console, "warn");
+        // The project's data folder on the server, where a chat's working
+        // tree was once kept (ADR 0374).
+        const projectFolder = path.join(
+          root,
+          "server",
+          "projects",
+          SERVER_TENANT_ID,
+          projectId,
+        );
+        const projectBytesBefore = folderBytes(projectFolder);
         const deliver = await measured(async () => {
           const session = await sessions.create(setup, projectId, {
             workspace: { ref: "feature" },
@@ -418,21 +444,20 @@ describeIf(
         expect(reply.turn.status, reply.content).toBe("completed");
         expect(reply.content).toContain("A pull request");
         expect(reply.content).toContain(feature);
-        // The chat's copy borrows the history: what it holds itself is the
-        // difference, not another 2 GB.
-        const copy = path.join(
-          root,
-          "server",
-          "projects",
-          SERVER_TENANT_ID,
-          projectId,
-          "dev",
-          `session-${sessionId}`,
-        );
-        expect(fs.existsSync(path.join(copy, ".git"))).toBe(true);
+        // The chat is a ref: the server keeps no working tree of it, and
+        // the project's data folder grew by far less than one.
+        const dev = path.join(projectFolder, "dev");
         expect(
-          packBytes(path.join(copy, ".git", "objects")).total,
-        ).toBeLessThan(64 * 1024 * 1024);
+          fs.existsSync(dev)
+            ? fs.readdirSync(dev).filter((name) => name.startsWith("session-"))
+            : [],
+        ).toEqual([]);
+        expect(fs.existsSync(path.join(dev, `session-${sessionId}`))).toBe(
+          false,
+        );
+        expect(folderBytes(projectFolder) - projectBytesBefore).toBeLessThan(
+          WORKING_TREE_BYTES / 4,
+        );
         console.log(
           `large-history deliver ${JSON.stringify({
             seconds: Number(deliver.seconds.toFixed(1)),

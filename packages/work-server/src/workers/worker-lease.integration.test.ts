@@ -509,6 +509,9 @@ it.skipIf(!process.env.DATABASE_URL)(
       });
       runner = startClientRunner({
         provider: machine.provider,
+        // Its files stream on transfers through the same balancer (ADR
+        // 0375), to whichever replica holds each.
+        fetch: balanced(() => false),
         keys: {
           executor: clientExecutor(runnerId),
           privateKeys: () => [laptopKeys.privateKey],

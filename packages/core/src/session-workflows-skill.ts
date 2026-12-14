@@ -290,7 +290,10 @@ Environment's own secrets reaches setup alone, never a turn or a command in the
 session) and only from a run the chat's setup
 event started (below) while Work sets the workspace up, ending by the setup's
 own time; anywhere else it is refused. When the setup ends, whatever it started
-there is stopped. Installing new dependencies
+there is stopped, and so are its runs: a run of a setup that has ended is
+canceled, one whose delivery came late never starts, and an in: "setup" call
+from one is refused with "The workspace setup that started this run has
+ended". Installing new dependencies
 while a turn runs is not possible: a sandbox in use never gets the setup's
 network. Reuse what setup installed, or move the workspace so setup is due again.
 
@@ -337,7 +340,8 @@ Environment's setup.timeoutMinutes (30 by default). Several listening workflows
 all run, and the turn goes on when all have ended. A run that fails or is
 canceled, a listener that could not start, or the deadline (runs still going
 are canceled) is a failed setup: the agent is told, the turn goes on, and setup
-is asked again before the next turn. A member's own automation may bind the
+is asked again before the next turn. However a setup ends, its event's runs end
+with it: a delivery that succeeds after the turn stopped waiting starts no run. A member's own automation may bind the
 event too: the turn never waits for it, and it may not run commands in:
 "setup". For a member's own chat a project automation hears the event only
 when it declares sessions:write, as for every session event; the project's own
@@ -384,7 +388,7 @@ is replaced as before. What happens next is the workflow's to say:
 
 changedPaths({ sessionId | key, from, to }) answers { paths, truncated,
 complete }: the paths that differ between two commits of the chat, read from
-the session's copy on the control plane, so nothing runs in the workspace. At
+the chat's ref on the control plane, so nothing runs in the workspace. At
 most 2000 paths come back (truncated says more differ). A commit of the
 project's repository the chat does not stand on (a pull request's base) is
 fetched from the code host by its id first. complete: false, with no paths,

@@ -83,6 +83,7 @@ class ObjectReader {
     null;
   private failure: Error | null = null;
   private idle: NodeJS.Timeout | undefined;
+  private retired = false;
 
   constructor(
     gitdir: string,
@@ -133,6 +134,7 @@ class ObjectReader {
   }
 
   ask(name: string): Promise<ObjectAnswer | null> {
+    if (this.retired) return Promise.reject(new ReaderRetired());
     if (this.failure) return Promise.reject(this.failure);
     if (/[\n\0]/.test(name) || !name)
       return Promise.reject(new Error("Invalid object name"));
@@ -151,6 +153,20 @@ class ObjectReader {
       this.stop();
     }, IDLE_MS);
     this.idle.unref?.();
+  }
+
+  /**
+   * Answer what was asked and stop; anyone who asks after reads through a
+   * new process (ADR 0383).
+   */
+  retire(): void {
+    this.retired = true;
+    if (this.waiting.length === 0) {
+      this.stop();
+      return;
+    }
+    clearTimeout(this.idle);
+    this.child.stdin.end();
   }
 
   stop(): void {
@@ -231,6 +247,14 @@ class ObjectReader {
   }
 }
 
+/** A reader that stopped taking questions: ask a new one. */
+class ReaderRetired extends Error {
+  constructor() {
+    super("The object reader was retired");
+    this.name = "ReaderRetired";
+  }
+}
+
 const readers = new Map<string, ObjectReader>();
 /** Readers being started, so two askers at once share one. */
 const starting = new Map<string, Promise<ObjectReader>>();
@@ -288,7 +312,23 @@ export async function objectHeader(input: {
   gitdir: string;
   name: string;
 }): Promise<ObjectAnswer | null> {
-  return (await reader(input.gitdir, false)).ask(input.name);
+  return ask({ gitdir: input.gitdir, contents: false, name: input.name });
+}
+
+/** Ask the shared reader, or a new one where it was retired meanwhile. */
+async function ask(input: {
+  gitdir: string;
+  contents: boolean;
+  name: string;
+}): Promise<ObjectAnswer | null> {
+  for (;;) {
+    const current = await reader(input.gitdir, input.contents);
+    try {
+      return await current.ask(input.name);
+    } catch (error) {
+      if (!(error instanceof ReaderRetired)) throw error;
+    }
+  }
 }
 
 /**
@@ -312,7 +352,24 @@ export async function objectContent(input: {
       throw new ObjectTooLargeError(header.oid, header.size, maxBytes);
   } else if (input.size > maxBytes)
     throw new ObjectTooLargeError(input.name, input.size, maxBytes);
-  return (await reader(input.gitdir, true)).ask(input.name);
+  return ask({ gitdir: input.gitdir, contents: true, name: input.name });
+}
+
+/**
+ * Have the Git processes reading the repository at `folder`, and any under
+ * it, answer what they were asked and stop, for a repository whose packs
+ * changed under them (ADR 0383): whoever asks next reads through a new
+ * process, and nobody waiting is turned away.
+ */
+export function retireObjectReaders(folder: string): void {
+  const resolved = path.resolve(folder);
+  for (const [key, entry] of readers) {
+    const read = key.slice(key.indexOf("\0") + 1);
+    if (read !== resolved && !read.startsWith(`${resolved}${path.sep}`))
+      continue;
+    readers.delete(key);
+    entry.retire();
+  }
 }
 
 /**
@@ -354,8 +411,12 @@ export async function writeWrappedObject(input: {
 }): Promise<void> {
   const directory = path.join(input.objects, input.sha.slice(0, 2));
   const target = path.join(directory, input.sha.slice(2));
+  // One already here is made new, as Git does: whoever writes it now may
+  // depend on it, and a compaction keeps what was written within its
+  // grace period (ADR 0376).
+  const now = new Date();
   if (
-    await fs.access(target).then(
+    await fs.utimes(target, now, now).then(
       () => true,
       () => false,
     )

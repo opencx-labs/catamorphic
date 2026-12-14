@@ -20,6 +20,7 @@ export function ChatRegistration(
     fork: boolean;
     unread: boolean;
     attention: boolean;
+    working: boolean;
     menu: DockData["menu"];
     onMenuAction: (entry: DockData["menu"][number]) => void;
   },
@@ -44,6 +45,7 @@ export function ChatRegistration(
       fork: props.fork,
       unread: props.unread,
       attention: props.attention,
+      working: props.working,
       attentionRevision: props.attentionRevision,
       menu: props.menu,
       archived: props.archived,
@@ -53,8 +55,7 @@ export function ChatRegistration(
       visible: workspace.visible,
       tabActive: props.tabActive,
       refreshWhileIdle: props.refreshWhileIdle,
-      slot: props.slot,
-      splitRatio: props.splitRatio,
+      paneRect: props.paneRect,
       splitResizing: props.splitResizing,
       bubbleClearance: props.bubbleClearance,
       backdropTab: props.backdropTab,

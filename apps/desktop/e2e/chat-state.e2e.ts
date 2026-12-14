@@ -392,7 +392,7 @@ it("preserves floating chats, their draft, and their bubble when opening links",
 it("opens beside a full chat and does not let an old expansion undo new navigation", async () => {
   await clickMessageLink((process.platform === "darwin" ? 4 : 2) | 8);
   await app.waitFor(
-    "!!document.querySelector('[aria-label=\"Full width\"]') && !!document.querySelector('[data-workspace-slot=right] webview')",
+    "!!document.querySelector('[aria-label=\"Full width\"]') && !!document.querySelector('[data-pane-place=\"2\"] webview')",
   );
   await app.screenshot("/tmp/chat-link-split.png");
   // A press inside the page reaches its guest, never the pane, yet it
@@ -401,7 +401,7 @@ it("opens beside a full chat and does not let an old expansion undo new navigati
     `!!document.querySelector('[data-point-key^="${kind}:"] [aria-current]')`;
   await pressCenter("[data-chat-local-id] [data-composer-input]");
   await app.waitFor(currentTab("chat"), { label: "the chat's side focused" });
-  await pressCenter("[data-workspace-slot=right] webview");
+  await pressCenter("[data-pane-place='2'] webview");
   await app.waitFor(currentTab("browser"), {
     label: "the page's side focused by a press inside the page",
   });
@@ -411,7 +411,7 @@ it("opens beside a full chat and does not let an old expansion undo new navigati
   // focused pane away. Exercise the ordinary browser tool and its control
   // handoff, rather than a synthetic DOM event.
   const browserKey = await app.eval<string>(
-    "document.querySelector('[data-workspace-slot=right] webview').closest('[data-surface-key]').dataset.surfaceKey",
+    "document.querySelector('[data-pane-place=\"2\"] webview').closest('[data-surface-key]').dataset.surfaceKey",
   );
   const agentPress = `E2E workspace tool ${JSON.stringify({
     name: "browser_act",

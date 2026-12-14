@@ -1,3 +1,4 @@
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -10,6 +11,7 @@ import {
   type EgressPolicy,
   egressDecision,
   egressRules,
+  FORWARDER_SOURCE,
   hostAllowed,
   machineLocal,
   normalizeAddress,
@@ -17,6 +19,7 @@ import {
   startEgressProxy,
   validHost,
 } from "../egress-proxy.js";
+import { startTlsOrigin, TLS_LOAD_SCRIPT } from "./tls-load.js";
 
 describe("egress rules", () => {
   it("parses domains, suffixes, IPs and ports", () => {
@@ -768,9 +771,110 @@ describe("egress proxy", () => {
   });
 });
 
+// The forwarder runs with the sandbox image's Bun or Node: each one here.
+const RUNTIMES = ["node", "bun"].filter(
+  (runtime) => spawnSync(runtime, ["--version"]).status === 0,
+);
+
+describe("the egress path, as plain processes", () => {
+  let directory: string;
+  const stops: Array<() => Promise<void>> = [];
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "work-egress-path-"));
+  });
+
+  afterEach(async () => {
+    for (const stop of stops.splice(0).reverse()) await stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  /** Run `runtime` on `script` with `args` to its exit; its stdout. */
+  function run(runtime: string, script: string, args: string[]) {
+    return new Promise<string>((resolve, reject) => {
+      const child = spawn(runtime, [script, ...args]);
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString();
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        err += chunk.toString();
+      });
+      child.on("error", reject);
+      child.on("close", (code) =>
+        code === 0
+          ? resolve(out)
+          : reject(new Error(`${runtime} ${script} exited ${code}: ${err}`)),
+      );
+    });
+  }
+
+  it.each(RUNTIMES)(
+    "carries many concurrent TLS connections through the forwarder under %s and the proxy, none reset, and closes every one",
+    async (runtime) => {
+      const origin = await startTlsOrigin({ host: "127.0.0.1", directory });
+      stops.push(() => origin.close());
+      // Few connections at once: a tunnel the proxy kept after it ended
+      // would soon turn the rest away. The limit leaves room for each try's
+      // last tunnel to finish closing while its next one opens.
+      const parallel = 12;
+      const proxy = await startEgressProxy({
+        socketPath: path.join(directory, "proxy.sock"),
+        policy: { allow: [`127.0.0.1:${origin.port}`] },
+        maxConnections: parallel * 4,
+      });
+      stops.push(() => proxy.close());
+      const free = net.createServer();
+      await new Promise<void>((resolve) =>
+        free.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const port = portOf(free);
+      await new Promise((resolve) => free.close(resolve));
+      const forwarder = path.join(directory, "forwarder.mjs");
+      const ready = path.join(directory, "forwarder.ready");
+      fs.writeFileSync(forwarder, FORWARDER_SOURCE);
+      const child = spawn(
+        runtime,
+        [forwarder, proxy.socketPath, "127.0.0.1", String(port), ready],
+        { stdio: "ignore" },
+      );
+      stops.push(async () => {
+        child.kill();
+        await new Promise((resolve) => child.once("exit", resolve));
+      });
+      await vitestPoll(() => fs.existsSync(ready), 10_000);
+
+      const load = path.join(directory, "load.mjs");
+      const ca = path.join(directory, "ca.pem");
+      fs.writeFileSync(load, TLS_LOAD_SCRIPT);
+      fs.writeFileSync(ca, origin.ca);
+      const tries = 600;
+      const report = JSON.parse(
+        await run(runtime, load, [
+          `127.0.0.1:${port}`,
+          `127.0.0.1:${origin.port}`,
+          ca,
+          String(tries),
+          String(parallel),
+        ]),
+      );
+      expect(report, JSON.stringify(origin.problems)).toEqual({
+        outcomes: { "200": tries },
+        failures: [],
+      });
+      expect(origin.problems).toEqual([]);
+    },
+    60_000,
+  );
+});
+
 /** Wait for a condition, polling with a deadline. */
-async function vitestPoll(check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5_000;
+async function vitestPoll(
+  check: () => boolean,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error("Timed out waiting");
     await new Promise((resolve) => setTimeout(resolve, 10));

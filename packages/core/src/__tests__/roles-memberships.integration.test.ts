@@ -2,12 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createDatabase, migrateToLatest } from "@catamorphic/db";
-import {
-  FsBackend,
-  FsRemoteBackend,
-  ProjectManager,
-  push,
-} from "@catamorphic/git";
+import { FsBackend, FsRemoteBackend, ProjectManager } from "@catamorphic/git";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CatamorphicCore } from "../core.js";
@@ -42,21 +37,13 @@ describeIf("RolesService + MembershipsService (ADR 0055)", () => {
   let builder: Identity;
 
   async function commitRoles(files: Record<string, string>) {
-    const repo = await projectManager.openEphemeral({
+    await projectManager.publishFiles({
       tenantId: root.tenantId,
-      projectId: projectId,
+      projectId,
+      files,
+      message: "roles",
+      author: { name: "root", email: "root@example.com" },
     });
-    try {
-      for (const [file, content] of Object.entries(files)) {
-        await repo.writeFile(file, content);
-      }
-      await repo.commit("roles", { name: "root", email: "root@example.com" });
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("expected a remote backend");
-      await push({ dev: repo, remote, tenantId: root.tenantId, projectId });
-    } finally {
-      await repo.dispose();
-    }
   }
 
   beforeAll(async () => {
@@ -314,35 +301,20 @@ describeIf("RolesService + MembershipsService (ADR 0055)", () => {
 
   it("resolves one user across every current project membership", async () => {
     const second = await core.projects.create(root, { name: "second" });
-    const secondRepo = await projectManager.openEphemeral({
+    await projectManager.publishFiles({
       tenantId: root.tenantId,
       projectId: second.id,
-    });
-    try {
-      await secondRepo.writeFile(
-        ".work/roles/viewer.json",
-        JSON.stringify({
+      files: {
+        ".work/roles/viewer.json": JSON.stringify({
           version: 1,
           name: "Viewer",
           workflows: ["reports"],
           environments: ["default"],
         }),
-      );
-      await secondRepo.commit("roles", {
-        name: "root",
-        email: "root@example.com",
-      });
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("expected a remote backend");
-      await push({
-        dev: secondRepo,
-        remote,
-        tenantId: root.tenantId,
-        projectId: second.id,
-      });
-    } finally {
-      await secondRepo.dispose();
-    }
+      },
+      message: "roles",
+      author: { name: "root", email: "root@example.com" },
+    });
 
     await core.memberships.grant({
       identity: admin,

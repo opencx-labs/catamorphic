@@ -119,17 +119,19 @@ describeIf("ArtifactsRemoteBackend (integration)", () => {
     expect(originMain).toBe(head);
   }, 120_000);
 
-  it("seeds a checkout from the Artifacts origin and refuses member drafts (ADR 0191)", async () => {
+  it("reads the Artifacts origin's main and refuses member drafts (ADR 0191)", async () => {
     const manager = new ProjectManager(
       new FsBackend(await tmp("artifacts-dev2-")),
       backend,
     );
-    const repo = await manager.openEphemeral({
+    const repo = await manager.openOrigin({
       tenantId: TENANT,
       projectId: PROJECT,
+      refs: ["refs/heads/main"],
     });
-    const files = await repo.readAllFiles();
-    await repo.dispose();
+    const files = await repo
+      .readAllFilesAtRef("refs/heads/main")
+      .finally(() => repo.dispose());
 
     expect(files["src/index.ts"]).toContain("artifacts");
     expect(files[".work/project.json"]).toContain("artifacts-e2e");

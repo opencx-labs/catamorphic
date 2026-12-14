@@ -16,7 +16,7 @@
     },
     "apps/desktop": {
       "name": "catamorphic-desktop",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@ai-sdk/anthropic": "^4.0.102",
         "@ai-sdk/openai": "^4.0.115",
@@ -126,7 +126,7 @@
     },
     "apps/pwa": {
       "name": "catamorphic-pwa",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/api-client": "workspace:*",
         "@catamorphic/react": "workspace:*",
@@ -154,7 +154,7 @@
     },
     "apps/server": {
       "name": "catamorphic-server",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "bin": {
         "work": "src/work.ts",
       },
@@ -182,7 +182,7 @@
     },
     "packages/acp": {
       "name": "@catamorphic/acp",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@agentclientprotocol/sdk": "2.6.0",
         "@catamorphic/agent-protocol": "workspace:*",
@@ -196,7 +196,7 @@
     },
     "packages/agent-protocol": {
       "name": "@catamorphic/agent-protocol",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "zod": "^4.6.7",
       },
@@ -206,7 +206,7 @@
     },
     "packages/agent-runner": {
       "name": "@catamorphic/agent-runner",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
@@ -217,7 +217,7 @@
     },
     "packages/ai-sdk": {
       "name": "@catamorphic/ai-sdk",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/mcp": "workspace:*",
@@ -239,7 +239,7 @@
     },
     "packages/api-client": {
       "name": "@catamorphic/api-client",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "openapi-fetch": "^0.17.0",
@@ -251,7 +251,7 @@
     },
     "packages/app": {
       "name": "@catamorphic/app",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "devDependencies": {
         "@testing-library/jest-dom": "^7.0.1",
         "@testing-library/react": "^16.3.3",
@@ -273,9 +273,9 @@
     },
     "packages/claude-code": {
       "name": "@catamorphic/claude-code",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
-        "@anthropic-ai/claude-agent-sdk": "0.3.332",
+        "@anthropic-ai/claude-agent-sdk": "0.3.346",
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.32.2",
@@ -288,7 +288,7 @@
     },
     "packages/cloudflare": {
       "name": "@catamorphic/cloudflare",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/git": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
@@ -299,7 +299,7 @@
     },
     "packages/cloudflare-sandbox-bridge": {
       "name": "@catamorphic/cloudflare-sandbox-bridge",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@cloudflare/sandbox": "^1.0.3",
       },
@@ -311,11 +311,11 @@
     },
     "packages/codex": {
       "name": "@catamorphic/codex",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
-        "@openai/codex-sdk": "0.172.0",
+        "@openai/codex-sdk": "0.177.3",
       },
       "devDependencies": {
         "@catamorphic/agent-runner": "workspace:*",
@@ -324,7 +324,7 @@
     },
     "packages/container": {
       "name": "@catamorphic/container",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/runtime": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
@@ -337,7 +337,7 @@
     },
     "packages/core": {
       "name": "@catamorphic/core",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/agent-runner": "workspace:*",
@@ -371,7 +371,7 @@
     },
     "packages/db": {
       "name": "@catamorphic/db",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "bin": {
         "catamorphic-db": "./dist/cli.js",
       },
@@ -387,7 +387,7 @@
     },
     "packages/fastify-plugin": {
       "name": "@catamorphic/fastify-plugin",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/app": "workspace:*",
@@ -418,7 +418,7 @@
     },
     "packages/git": {
       "name": "@catamorphic/git",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/otel": "workspace:*",
         "@catamorphic/workflow": "workspace:*",
@@ -431,14 +431,14 @@
     },
     "packages/github": {
       "name": "@catamorphic/github",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "devDependencies": {
         "@types/node": "^26.6.6",
       },
     },
     "packages/local-process": {
       "name": "@catamorphic/local-process",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/runtime": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
@@ -450,7 +450,7 @@
     },
     "packages/mcp": {
       "name": "@catamorphic/mcp",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/sandbox": "workspace:*",
         "@modelcontextprotocol/client": "^2.4.0",
@@ -462,7 +462,7 @@
     },
     "packages/microsandbox": {
       "name": "@catamorphic/microsandbox",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/runtime": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
@@ -475,7 +475,7 @@
     },
     "packages/otel": {
       "name": "@catamorphic/otel",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@opentelemetry/api": "^1.10.0",
       },
@@ -533,7 +533,7 @@
     },
     "packages/parser": {
       "name": "@catamorphic/parser",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/workflow": "workspace:*",
         "dagre": "^0.8.5",
@@ -545,7 +545,7 @@
     },
     "packages/plugins": {
       "name": "@catamorphic/plugins",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "zod": "^4.6.7",
       },
@@ -555,7 +555,7 @@
     },
     "packages/react": {
       "name": "@catamorphic/react",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/api-client": "workspace:*",
@@ -586,7 +586,7 @@
     },
     "packages/registry": {
       "name": "@catamorphic/registry",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/react": "workspace:*",
         "@catamorphic/ui": "workspace:*",
@@ -627,7 +627,7 @@
     },
     "packages/runner-bundle": {
       "name": "@catamorphic/runner-bundle",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/acp": "workspace:*",
         "@catamorphic/agent-protocol": "workspace:*",
@@ -642,7 +642,7 @@
     },
     "packages/runtime": {
       "name": "@catamorphic/runtime",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/workflow": "workspace:*",
       },
@@ -652,7 +652,7 @@
     },
     "packages/s3": {
       "name": "@catamorphic/s3",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@aws-sdk/client-s3": "^3.1166.0",
         "@catamorphic/git": "workspace:*",
@@ -663,7 +663,7 @@
     },
     "packages/sandbox": {
       "name": "@catamorphic/sandbox",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/app": "workspace:*",
         "@catamorphic/otel": "workspace:*",
@@ -677,7 +677,7 @@
     },
     "packages/server-sdk": {
       "name": "@catamorphic/server-sdk",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/app": "workspace:*",
         "@catamorphic/core": "workspace:*",
@@ -709,7 +709,7 @@
     },
     "packages/ui": {
       "name": "@catamorphic/ui",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/app": "workspace:*",
         "@catamorphic/parser": "workspace:*",
@@ -738,7 +738,7 @@
     },
     "packages/work-customization": {
       "name": "@catamorphic/work-customization",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@catamorphic/agent-protocol": "workspace:*",
         "@catamorphic/app": "workspace:*",
@@ -746,7 +746,7 @@
     },
     "packages/work-server": {
       "name": "@catamorphic/work-server",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "dependencies": {
         "@ai-sdk/anthropic": "^4.0.102",
         "@ai-sdk/openai": "^4.0.115",
@@ -765,6 +765,7 @@
         "@catamorphic/microsandbox": "workspace:*",
         "@catamorphic/otel": "workspace:*",
         "@catamorphic/registry": "workspace:*",
+        "@catamorphic/s3": "workspace:*",
         "@catamorphic/sandbox": "workspace:*",
         "@catamorphic/server-sdk": "workspace:*",
         "@catamorphic/workflow": "workspace:*",
@@ -786,7 +787,7 @@
     },
     "packages/workflow": {
       "name": "@catamorphic/workflow",
-      "version": "0.1.0-alpha.45",
+      "version": "0.1.0-alpha.56",
       "devDependencies": {
         "@types/node": "^26.6.6",
       },
@@ -849,23 +850,23 @@
 
     "@ai-sdk/provider-utils": ["@ai-sdk/provider-utils@5.0.79", "", { "dependencies": { "@ai-sdk/provider": "4.0.37", "@standard-schema/spec": "^1.1.0", "@workflow/serde": "4.1.0", "eventsource-parser": "^3.0.8", "undici": "^7.29.1" }, "peerDependencies": { "zod": "^3.25.76 || ^4.1.8" } }, "sha512-IYu6MT0NDE3JFWBWEJWAXjhskHTSj6NfRp9FuEAOcyS2Jrj3qBePu7OEoXVmoCWT3pYPgrF4DBKzjjjOMRyw9Q=="],
 
-    "@anthropic-ai/claude-agent-sdk": ["@anthropic-ai/claude-agent-sdk@0.3.332", "", { "optionalDependencies": { "@anthropic-ai/claude-agent-sdk-darwin-arm64": "0.3.332", "@anthropic-ai/claude-agent-sdk-darwin-x64": "0.3.332", "@anthropic-ai/claude-agent-sdk-linux-arm64": "0.3.332", "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": "0.3.332", "@anthropic-ai/claude-agent-sdk-linux-x64": "0.3.332", "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "0.3.332", "@anthropic-ai/claude-agent-sdk-win32-arm64": "0.3.332", "@anthropic-ai/claude-agent-sdk-win32-x64": "0.3.332" }, "peerDependencies": { "@anthropic-ai/sdk": ">=0.93.0", "@modelcontextprotocol/sdk": "^1.29.0", "zod": "^4.0.0" } }, "sha512-N0ejnrTLMNJYXkvhdmLEy8QSfjym2ljJCkUBCrLKesYNGgqooi8zHDHawNsi+An6zav/ImPnpi27sbRsRjfcOw=="],
+    "@anthropic-ai/claude-agent-sdk": ["@anthropic-ai/claude-agent-sdk@0.3.346", "", { "optionalDependencies": { "@anthropic-ai/claude-agent-sdk-darwin-arm64": "0.3.346", "@anthropic-ai/claude-agent-sdk-darwin-x64": "0.3.346", "@anthropic-ai/claude-agent-sdk-linux-arm64": "0.3.346", "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": "0.3.346", "@anthropic-ai/claude-agent-sdk-linux-x64": "0.3.346", "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "0.3.346", "@anthropic-ai/claude-agent-sdk-win32-arm64": "0.3.346", "@anthropic-ai/claude-agent-sdk-win32-x64": "0.3.346" }, "peerDependencies": { "@anthropic-ai/sdk": ">=0.93.0", "@modelcontextprotocol/sdk": "^1.29.0", "zod": "^4.0.0" } }, "sha512-WLrQu0V0WxareDXVlzk352Cv7Vmuri4GGyUIf1doTs9PfdIuk4zhbN6XzVbrNMJ0KIVIx6te/Fk0QcmPkCx0AQ=="],
 
-    "@anthropic-ai/claude-agent-sdk-darwin-arm64": ["@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.332", "", { "os": "darwin", "cpu": "arm64" }, "sha512-EFqYJyg1zpgQM3NxfOsOLCi2ktm8uYwgSR1DP9D6Z/InlQ0KSBbWAXL/s11itvLTAj6Pn15VeFtNJS7Ehw4xpg=="],
+    "@anthropic-ai/claude-agent-sdk-darwin-arm64": ["@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.346", "", { "os": "darwin", "cpu": "arm64" }, "sha512-dgpZvJPNB1QwztBSXsibH6nCFCc/XqT5+VI+GFxXle87+dU3HsWCSfA4aRPDkZnNxNBP1JQgnYJPfcNAjhmxLA=="],
 
-    "@anthropic-ai/claude-agent-sdk-darwin-x64": ["@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.332", "", { "os": "darwin", "cpu": "x64" }, "sha512-vHanIaflUZ5OGgkefYjLjUBfQfiduETCqFlnpvh3DjelEdpphDkBvVmYnPLgH1Lx/eAQBLbIwR8z0qry30u8Dw=="],
+    "@anthropic-ai/claude-agent-sdk-darwin-x64": ["@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.346", "", { "os": "darwin", "cpu": "x64" }, "sha512-0lTc7hpaeb0kZxQJb/TkLx3FBwwwPYZsPsKpGbDgGtZDB2nAt2Eae/+EFnv8E8GD48sCpermub6QVqlB1qisvA=="],
 
-    "@anthropic-ai/claude-agent-sdk-linux-arm64": ["@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.332", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-sFApHjuWc+1+1cPoEvC9OpSKv+1LxWQJisjgGK2zIVXE+tBGYSodbsVvhLfLHFKc3pWEnqm90QqUqEQ+v+5vWA=="],
+    "@anthropic-ai/claude-agent-sdk-linux-arm64": ["@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.346", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-KSK8+Ca6nPWW7FzmM49Q/G7xr62HOdz/cNZXQldhx0+xzOPx++mGGJpBOJo7dGQmWTbhJIcLb8t6SyUudqV2vg=="],
 
-    "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": ["@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.332", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-dlt1/pFZ4PNTsmSa/cS3m/DD4D17c5S7LEtlD0I8Ue4jbTIdYaNZOIUOYulhy9iD4Eoa47rWfP9L8MkmCrCMUg=="],
+    "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": ["@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.346", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-RbXYXpflQlVmfhHOV+Ze5gGRuiKqwEi3AMKxMc9kjsWwYKzhlMPvCATAoon1olvqNpJbsV0l19/R1YWlO4V1QA=="],
 
-    "@anthropic-ai/claude-agent-sdk-linux-x64": ["@anthropic-ai/claude-agent-sdk-linux-x64@0.3.332", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-jcy9+qHfZp8chlyAzugVCDSVoMv3lNIrDxuWo8ukM2SkZWJn0pr4K8sXhJIKbUIvbGrZhZeY5E68zPHNfpv6Sw=="],
+    "@anthropic-ai/claude-agent-sdk-linux-x64": ["@anthropic-ai/claude-agent-sdk-linux-x64@0.3.346", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-Ow0f4RksQnKRG1zPh9nevFpmY+fn8Z+VOaHAy6z7AB8TZF7qb0UVSaxrrpBnPcJHdigYEXNr9Q71RRjDQWZ86w=="],
 
-    "@anthropic-ai/claude-agent-sdk-linux-x64-musl": ["@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.332", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-weDfrdbgQVDuIKjk4kMoQA2x+/FPCpWno/5a9tDKeYg+jbqjIhlpvfvniteEjViL7GVf/U3SfTrjHljylsvSSg=="],
+    "@anthropic-ai/claude-agent-sdk-linux-x64-musl": ["@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.346", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-xmrdS5xDrXi22NYGnBMm+uWajmii9RKnylxG9bQkxGStjhPWv4jOCVNKv5Gw822N/A91kjABLWgPQORXQLSP6g=="],
 
-    "@anthropic-ai/claude-agent-sdk-win32-arm64": ["@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.332", "", { "os": "win32", "cpu": "arm64" }, "sha512-FWzNarl2AiOzNlF6FQZRFMN1t75elEdDsgVfrB+yIlMZeoMZG9OhFv38oWfgcVbZe4Hv+sR0VEQ5aYRtFDh0AQ=="],
+    "@anthropic-ai/claude-agent-sdk-win32-arm64": ["@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.346", "", { "os": "win32", "cpu": "arm64" }, "sha512-5tNmIIIiF8WrBMXt4t6VZG4iR/XuQ4aSnpARX+knObQ1bw/7bZsaIl5vtiiyS3HutuAHvLWwk5Rj/Kv6DEDL8g=="],
 
-    "@anthropic-ai/claude-agent-sdk-win32-x64": ["@anthropic-ai/claude-agent-sdk-win32-x64@0.3.332", "", { "os": "win32", "cpu": "x64" }, "sha512-UgAe9yBXZJU3km8SY2/jRetE16HpPtWhEcfmQscS4PQFwqGvKHbpUjIZ6J917gAKA8jpJ2PRtDNpDHvCcgrOqg=="],
+    "@anthropic-ai/claude-agent-sdk-win32-x64": ["@anthropic-ai/claude-agent-sdk-win32-x64@0.3.346", "", { "os": "win32", "cpu": "x64" }, "sha512-tYSWg3jXclYsZMFszL03jt7MqnF4wRnu4tdqLoeAfJ7x+zLMZbR8QHkbU2I61vppWgAFRnDCb9O989C+zb8paQ=="],
 
     "@anthropic-ai/sandbox-runtime": ["@anthropic-ai/sandbox-runtime@0.0.82", "", { "dependencies": { "@pondwader/socks5-server": "^1.0.10", "commander": "^12.1.0", "node-forge": "^1.4.0", "zod": "^3.25.0" }, "optionalDependencies": { "@microsoft/mxc-sdk": "^1.0.1" }, "bin": { "srt": "dist/cli.js" } }, "sha512-SCPWkuhLw4ieL+06Jp72yFevltS0s2GD1kMOZdSJ6XxeuqTcoyAa1EDwiLxuONp6szNEOD7x02+vYxPa0oAWwg=="],
 
@@ -1365,21 +1366,21 @@
 
     "@open-draft/until": ["@open-draft/until@3.0.1", "", {}, "sha512-s7/9ELP4aP9YZtW7RJaa0Xf3RISaRH9+EFN18FtykJYRHGNrl8f9ymvoNXzjhrjmftFvkQudtuDU9RYhk0xs3A=="],
 
-    "@openai/codex": ["@openai/codex@0.172.0", "", { "optionalDependencies": { "@openai/codex-darwin-arm64": "npm:@openai/codex@0.172.0-darwin-arm64", "@openai/codex-darwin-x64": "npm:@openai/codex@0.172.0-darwin-x64", "@openai/codex-linux-arm64": "npm:@openai/codex@0.172.0-linux-arm64", "@openai/codex-linux-x64": "npm:@openai/codex@0.172.0-linux-x64", "@openai/codex-win32-arm64": "npm:@openai/codex@0.172.0-win32-arm64", "@openai/codex-win32-x64": "npm:@openai/codex@0.172.0-win32-x64" }, "bin": { "codex": "bin/codex.js" } }, "sha512-yHf/6wbw4Zvha2M2ylDhDrU9FgfKLYgV6xSzSjlz3gxQNsiVLkXo+fPGwBqvP0A5geLtZs9wAbq+1v7+ZVWJ0g=="],
+    "@openai/codex": ["@openai/codex@0.177.3", "", { "optionalDependencies": { "@openai/codex-darwin-arm64": "npm:@openai/codex@0.177.3-darwin-arm64", "@openai/codex-darwin-x64": "npm:@openai/codex@0.177.3-darwin-x64", "@openai/codex-linux-arm64": "npm:@openai/codex@0.177.3-linux-arm64", "@openai/codex-linux-x64": "npm:@openai/codex@0.177.3-linux-x64", "@openai/codex-win32-arm64": "npm:@openai/codex@0.177.3-win32-arm64", "@openai/codex-win32-x64": "npm:@openai/codex@0.177.3-win32-x64" }, "bin": { "codex": "bin/codex.js" } }, "sha512-BsV11FZ+jcJCSurNPJjNBellFaer9zdc9V4U5JWDnxWuwxIyk7BiC3oVY8GSk4qF0Byewn3qf55TEDUqb98LPw=="],
 
-    "@openai/codex-darwin-arm64": ["@openai/codex@0.172.0-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ=="],
+    "@openai/codex-darwin-arm64": ["@openai/codex@0.177.3-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-/4rFPacshtHKmpRinmg62hWbwsz0B6Wyg9obRGdqMxrRzMMIGIgaqudqZ7mJQY2GbOa7dG251WDX8Lwq1zGEow=="],
 
-    "@openai/codex-darwin-x64": ["@openai/codex@0.172.0-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA=="],
+    "@openai/codex-darwin-x64": ["@openai/codex@0.177.3-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-ofzyeHvPpOqMtcl0W1pz3SqaC4mPsHNUe+w5agMqPE+ru1exL+w3JWpvoyxUCo5X/koE7LwvvWW0zbJPtVSR+A=="],
 
-    "@openai/codex-linux-arm64": ["@openai/codex@0.172.0-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA=="],
+    "@openai/codex-linux-arm64": ["@openai/codex@0.177.3-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-UKpOueFYuSQzb9g004tLHgrGbTTBSQ9NVU5AOLxI+urQkaXayKKrEUj5SJtnmdmm8ADSboSICNIT3EUplwoXPA=="],
 
-    "@openai/codex-linux-x64": ["@openai/codex@0.172.0-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg=="],
+    "@openai/codex-linux-x64": ["@openai/codex@0.177.3-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=="],
 
-    "@openai/codex-sdk": ["@openai/codex-sdk@0.172.0", "", { "dependencies": { "@openai/codex": "0.172.0" } }, "sha512-1kRbVEmN/WCBh5xr2gSK+UUiANhnOzaAPWtELHdxdycxf6Iv6fC14s/Z9rEgC5sBo9TzyC5Z6mfX3bU+Z1J4sQ=="],
+    "@openai/codex-sdk": ["@openai/codex-sdk@0.177.3", "", { "dependencies": { "@openai/codex": "0.177.3" } }, "sha512-3DCCo/eoL1KiJ1UP3KUGf5jBaDxVZP8vnIS9Qp0Sv6Dl/KcENd7rrJKqp10fz9EvbTZqEt+A9FE3fkCA0EvkUg=="],
 
-    "@openai/codex-win32-arm64": ["@openai/codex@0.172.0-win32-arm64", "", { "os": "win32", "cpu": "arm64" }, "sha512-lO+hS8rLV3xS5ZZZCBVfPTAqpI1VENId12qhzZ1jNPUBSzKQBOGKs+GHNplak1RHXXXpgK9UHkPQ3A2IvQ8lJg=="],
+    "@openai/codex-win32-arm64": ["@openai/codex@0.177.3-win32-arm64", "", { "os": "win32", "cpu": "arm64" }, "sha512-/0eb/Kjv35phOb7KxIETUL2rSA5loqpFgf232ZvYEcsa2z5uhT0A7UiuKmfmJyFrOMDqErzPgBCPT/u8yw4GJw=="],
 
-    "@openai/codex-win32-x64": ["@openai/codex@0.172.0-win32-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA=="],
+    "@openai/codex-win32-x64": ["@openai/codex@0.177.3-win32-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-g/Z110M+NO7JN0xbQlGmR5WnTWIDSmzReURfSeJ6T7SW96DLQfvYF4GWL8Bh6asHrnAIlUYHugz44W9AFswIfg=="],
 
     "@opentelemetry/api": ["@opentelemetry/api@1.10.0", "", {}, "sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ=="],
 
