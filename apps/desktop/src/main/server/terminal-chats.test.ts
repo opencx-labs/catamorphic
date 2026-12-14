@@ -96,6 +96,7 @@ describe("terminalChatCommand", () => {
     });
     expect(launch.file).toBe("/opt/homebrew/bin/tmux");
     expect(launch.args).toEqual([
+      "-u",
       "-L",
       "work",
       "new-session",
@@ -122,6 +123,10 @@ describe("terminalChatCommand", () => {
     );
     expect(launch.script?.content).toContain(
       `'--model' 'claude-opus-5-5' '--permission-mode' 'bypassPermissions'`,
+    );
+    // A server started without a locale still gives the CLI UTF-8.
+    expect(launch.script?.content).toContain(
+      '[ -n "$LC_ALL$LC_CTYPE$LANG" ] || export LANG=en_US.UTF-8',
     );
   });
 
