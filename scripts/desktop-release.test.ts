@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -12,7 +11,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  assembleReleaseNotes,
   CHANNEL_CACHE_CONTROL,
   type DesktopDownloadStore,
   desktopChannelDownloadKeys,
@@ -581,35 +579,6 @@ describe("release notes", () => {
   it("refuses a release whose notes were left in next.md", () => {
     expect(() => verifyReleaseNotes({ rootPath: notesRoot(breaking) })).toThrow(
       "docs/releases/next.md has notes no release carries",
-    );
-  });
-
-  it("puts the channel sentence and the version's notes above the generated list", () => {
-    expect(
-      assembleReleaseNotes({ version: "0.1.0-alpha.46", notes: breaking }),
-    ).toBe(
-      `Apple silicon Preview release for macOS 13 or newer. Preview builds may contain regressions, so back up important projects before upgrading.\n\n${breaking}\n`,
-    );
-    expect(assembleReleaseNotes({ version: "1.0.0", notes: " \n" })).toBe(
-      "Apple silicon Stable release for macOS 13 or newer.\n",
-    );
-    expect(assembleReleaseNotes({ version: "1.0.0" })).toBe(
-      "Apple silicon Stable release for macOS 13 or newer.\n",
-    );
-  });
-
-  it("writes the release notes file the workflow publishes", () => {
-    const output = path.join(notesRoot(), "release-notes.md");
-    execFileSync("bun", [
-      path.join(import.meta.dirname, "desktop-release.ts"),
-      "release-notes",
-      "--version",
-      "999.0.0-alpha.1",
-      "--output",
-      output,
-    ]);
-    expect(readFileSync(output, "utf8")).toBe(
-      assembleReleaseNotes({ version: "999.0.0-alpha.1" }),
     );
   });
 });

@@ -224,7 +224,7 @@ coverage and configuration. Injected sandbox providers are wrapped automatically
 ## Upgrading
 
 Before moving to a new version, read its release notes
-(`desktop-v<version>` on [GitHub Releases](https://github.com/opencx-labs/catamorphic/releases)). A release
+(`docs/releases/<version>.md` in the [Catamorphic repository](https://github.com/opencx-labs/catamorphic/tree/main/docs/releases)). A release
 that requires a host change says so under **Breaking changes**, with what to
 do.
 

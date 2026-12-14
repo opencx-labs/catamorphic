@@ -641,25 +641,6 @@ export function verifyReleaseNotes(input: { rootPath: string }): void {
     );
 }
 
-const CHANNEL_NOTES: Record<DesktopReleaseKind, string> = {
-  preview:
-    "Apple silicon Preview release for macOS 13 or newer. Preview builds may contain regressions, so back up important projects before upgrading.",
-  stable: "Apple silicon Stable release for macOS 13 or newer.",
-};
-
-/**
- * The text above GitHub's generated list of pull requests: the channel
- * sentence, then the version's notes when it has any.
- */
-export function assembleReleaseNotes(input: {
-  version: string;
-  notes?: string;
-}): string {
-  const channel = CHANNEL_NOTES[desktopReleaseKind(input.version)];
-  const notes = input.notes?.trim();
-  return notes ? `${channel}\n\n${notes}\n` : `${channel}\n`;
-}
-
 function option(name: string): string {
   const index = process.argv.indexOf(name);
   const value = index >= 0 ? process.argv[index + 1] : undefined;
@@ -724,18 +705,8 @@ async function main(): Promise<void> {
     });
     return;
   }
-  if (command === "release-notes") {
-    const version = option("--version");
-    const rootPath = path.resolve(import.meta.dirname, "..");
-    const notes = assembleReleaseNotes({
-      version,
-      notes: readNotes(path.join(rootPath, releaseNotesPath(version))),
-    });
-    writeFileSync(option("--output"), notes, "utf8");
-    return;
-  }
   throw new Error(
-    "Usage: desktop-release.ts <verify|release-kind|write-cask|update-metadata-name|prepare-update-metadata|publish-downloads|release-notes> [options]",
+    "Usage: desktop-release.ts <verify|release-kind|write-cask|update-metadata-name|prepare-update-metadata|publish-downloads> [options]",
   );
 }
 

@@ -1,9 +1,10 @@
 # Release notes
 
 What a release breaks for the people who run a Work server or embed the
-Catamorphic libraries, and what they must do about it. The release workflow
-puts a version's note at the top of its GitHub release, above the generated
-list of pull requests.
+Catamorphic libraries, and what they must do about it. A version's notes are
+its `<version>.md` file in this folder: releases are published to the
+downloads bucket and create no GitHub release
+([ADR 0393](../decisions/0393-desktop-downloads-are-served-from-our-own-bucket.md)).
 
 - `next.md` collects the next release's notes. A pull request that breaks an
   operator's or embedder's setup (configuration, deployment, storage, an
