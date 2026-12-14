@@ -811,7 +811,12 @@ export class ProjectManager {
         args.projectId,
         async (origin) => {
           const main = await origin.resolveRef("refs/heads/main");
-          return main && (await origin.isBoundary(main)) ? main : undefined;
+          // Only a snapshot or a main recorded while following this repository
+          // can supply the shared tree. Never negotiate with a private pin.
+          return main &&
+            ((await origin.isBoundary(main)) || (await origin.wasMain(main)))
+            ? main
+            : undefined;
         },
         { signal },
       );

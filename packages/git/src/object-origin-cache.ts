@@ -1431,21 +1431,36 @@ export class ObjectOriginCache {
    * the base here once so the first workspace can read the delta without
    * waiting for the store. No remote pack is uploaded or marked installed.
    */
-  async seedSnapshot(repoPath: string, commit: string): Promise<void> {
+  async seedSnapshot(
+    repoPath: string,
+    commit: string,
+    snapshot: boolean,
+  ): Promise<void> {
+    // A depth-one fetch does not have a whole main's parents. Cache its
+    // tree alone so a commit lookup cannot report incomplete history.
+    const root = snapshot
+      ? commit
+      : (
+          await nativeGit(repoPath, [
+            "rev-parse",
+            "--verify",
+            `${commit}^{tree}`,
+          ])
+        ).trim();
     const directory = await this.ensure();
     await this.locked(path.join(directory, "seed"), async () => {
-      if (await this.has(commit)) return;
+      if (await this.has(root)) return;
       const scratch = await fs.mkdtemp(path.join(directory, "incoming-"));
       try {
         const pack = await writePack({
           repoPath,
           args: ["--delta-base-offset"],
-          input: objectLines({ repoPath, commit, bases: [] }),
+          input: objectLines({ repoPath, commit: root, bases: [] }),
           into: scratch,
           ...(this.waits ? { signal: this.waits } : {}),
         });
         await this.locked(directory, async () => {
-          await this.endHistoryAt(directory, [commit]);
+          if (snapshot) await this.endHistoryAt(directory, [commit]);
           await placePack({ directory, pack });
         });
       } finally {

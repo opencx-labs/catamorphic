@@ -407,12 +407,13 @@ async function arrive(opts: {
   // nothing in a mirror that lacks it. No pin is read to fetch
   // another, so none can stop a fetch it is not part of.
   const main = await refValue(opts.mirrorPath, "refs/work/origin/main");
-  // A cold snapshot fetch can bring the base in the same pack as the
-  // change. Only a match with the project's own main saves any objects
-  // when the pin is kept. HEAD itself is never pinned (ADR 0387).
+  // Ask for the project's recorded base by id. The remote default may
+  // have moved since the last follow, even during the first fetch.
   const coldMain = opts.history === "none" ? opts.coldMain : undefined;
-  const includeHead =
-    coldMain !== undefined && coldMain !== main && ref !== "HEAD";
+  const base =
+    coldMain && coldMain !== main && coldMain !== ref && isCommitId(coldMain)
+      ? coldMain
+      : undefined;
   // Ask for the requested ref first so it remains FETCH_HEAD even when
   // the remote default differs from main. A fetch that ends history at
   // what it fetches rewrites the mirror's record of where its history
@@ -453,20 +454,20 @@ async function arrive(opts: {
         },
       );
     try {
-      await fetchRefs(includeHead ? [ref, "HEAD"] : [ref]).catch(
-        (error: unknown) => {
-          // A remote can still serve a PR after its default branch went.
-          if (
-            !includeHead ||
-            signal?.aborted ||
-            !/could(?:n't| not) find remote ref HEAD\b/i.test(
-              gitErrorText(error),
-            )
+      await fetchRefs(base ? [ref, base] : [ref]).catch((error: unknown) => {
+        // A remote may refuse an older object by id. The PR itself
+        // must still be fetched from that remote, never from a pin.
+        if (!base || signal?.aborted) throw error;
+        const reason = gitErrorText(error);
+        if (
+          !reason.includes(base) ||
+          !/not our ref|unadvertised object|could(?:n't| not) find remote ref|does not allow request/i.test(
+            reason,
           )
-            throw error;
-          return fetchRefs([ref]);
-        },
-      );
+        )
+          throw error;
+        return fetchRefs([ref]);
+      });
     } catch (error) {
       // A Git that had to be killed left the lock files it took: this
       // fetch's, still in its turn and under the mirror's lock, where

@@ -393,3 +393,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0386](0386-closing-a-window-can-close-its-tabs.md) | Closing a workspace window can close its tabs | Accepted (amends 0284) |
 | [0387](0387-reuse-main-during-an-origin-refill.md) | Reuse main during an origin refill | Accepted (refines 0383, 0384) |
 | [0388](0388-reuse-recorded-main-trees-in-the-origin-cache.md) | Reuse recorded main trees in the origin cache | Accepted (refines 0376, 0387) |
+| [0389](0389-reuse-the-recorded-main-tree.md) | Reuse the recorded main tree across a moving remote | Accepted (refines 0387, 0388) |
