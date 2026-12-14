@@ -900,13 +900,27 @@ export class TerminalChats {
    * any other group's), named for what the CLI titles it. Its own session
    * keeps it, so the view Work attaches is the same.
    */
-  async placeInGroup(sessionId: string): Promise<void> {
+  placeInGroup(sessionId: string): Promise<void> {
+    // One at a time: two at once could both find the window unlinked and
+    // link it twice into the same session.
+    const next = this.placing.then(() => this.placeInGroupNow(sessionId));
+    this.placing = next.catch(() => undefined);
+    return next;
+  }
+
+  private placing: Promise<void> = Promise.resolve();
+
+  private async placeInGroupNow(sessionId: string): Promise<void> {
     const tmux = await this.deps.tmux();
     if (!tmux || !this.state.chats[sessionId]) return;
     const own = terminalChatTmuxName(sessionId);
     const window = await this.tmuxWindow(tmux, own);
     if (!window) return;
     const target = terminalChatGroupSession(this.state.groups[sessionId]);
+    // A window in two sessions hangs tmux 3.6a's server when it closes with
+    // renumber-windows on (a tmux.conf may set it): this server is Work's
+    // alone, so its windows keep their numbers.
+    await this.runTmux(tmux, ["set-option", "-g", "renumber-windows", "off"]);
     await this.runTmux(tmux, [
       "set-option",
       "-w",
@@ -937,6 +951,7 @@ export class TerminalChats {
     if ((await this.runTmux(tmux, ["has-session", "-t", `=${target}`])).ok) {
       await this.runTmux(tmux, [
         "link-window",
+        "-d",
         "-s",
         window,
         "-t",
@@ -959,6 +974,7 @@ export class TerminalChats {
     if (!placeholder.ok) return;
     await this.runTmux(tmux, [
       "link-window",
+      "-d",
       "-s",
       window,
       "-t",
