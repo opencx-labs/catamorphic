@@ -465,4 +465,143 @@ describe("ExternalSessionImporter", () => {
     expect(imports).toHaveLength(2);
     expect(imports[1]?.transcript.turns[0]?.completedAt).not.toBeNull();
   });
+
+  it("reads a chat a terminal holds into its own chat, whatever the profile's sync (ADR 0391)", async () => {
+    // Sync is off, the session is old, and its sign-in writes elsewhere.
+    const root = path.join(dir, "agent-home", "projects");
+    const held = [
+      {
+        harness: "claude-code" as const,
+        nativeSessionId: OLD,
+        projectId: "project-1",
+        agentId: "terminal-agent",
+        root,
+      },
+    ];
+    importer = build({ held: async () => held });
+    importer.refresh();
+    await importer.idle();
+    expect(imports).toEqual([]);
+
+    const folder = path.join(root, "-work-web");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(
+      path.join(folder, `${OLD}.jsonl`),
+      `${claudeLines(projectRoot, ["From the terminal"], -600, OLD).join("\n")}\n`,
+    );
+    // The CLI's hook says it wrote: read without waiting for the watcher.
+    importer.hint(OLD);
+    await importer.idle();
+    expect(imports).toHaveLength(1);
+    expect(imports[0]).toMatchObject({
+      projectId: "project-1",
+      agentId: "terminal-agent",
+      transcript: { harness: "claude-code", nativeSessionId: OLD },
+    });
+
+    // Let go: no hint reads it any more.
+    held.length = 0;
+    importer.refresh();
+    await importer.idle();
+    importer.hint(OLD);
+    await importer.idle();
+    expect(imports).toHaveLength(1);
+  });
+
+  it("reads a chat a terminal let go a while longer, so a turn its CLI left open ends (ADR 0391)", async () => {
+    const root = path.join(dir, "agent-home", "projects");
+    const held = [
+      {
+        harness: "claude-code" as const,
+        nativeSessionId: OLD,
+        projectId: "project-1",
+        agentId: "terminal-agent",
+        root,
+      },
+    ];
+    importer = build({ held: async () => held });
+    importer.refresh();
+    await importer.idle();
+    // A prompt, and a CLI that was ended before it answered.
+    const folder = path.join(root, "-work-web");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(
+      path.join(folder, `${OLD}.jsonl`),
+      `${claudeLines(projectRoot, ["Still working?"], 1, OLD).slice(0, 1).join("\n")}\n`,
+    );
+    importer.hint(OLD);
+    await importer.idle();
+    expect(imports.at(-1)?.transcript.turns[0]?.completedAt).toBeNull();
+
+    // The terminal lets it go; the re-read that ends the open turn still
+    // comes through.
+    held.length = 0;
+    importer.refresh();
+    await importer.idle();
+    now = new Date(ENABLED_AT.getTime() + 10 * 60_000 + 30_000);
+    await importer.idle();
+    expect(imports.at(-1)?.transcript.turns[0]?.completedAt).not.toBeNull();
+    expect(imports.at(-1)).toMatchObject({
+      projectId: "project-1",
+      agentId: "terminal-agent",
+    });
+  });
+
+  it("reads a Codex thread a terminal holds from its own home, into its chat (ADR 0391)", async () => {
+    // Sync is off; an account's own CODEX_HOME, not the machine's.
+    const root = path.join(dir, "codex-account", "sessions");
+    const thread = "01a274b9-663c-78b2-b85d-857f1ed31381";
+    const held = [
+      {
+        harness: "codex" as const,
+        nativeSessionId: thread,
+        projectId: "project-1",
+        agentId: "codex-terminal-agent",
+        root,
+      },
+    ];
+    importer = build({ held: async () => held });
+    importer.refresh();
+    await importer.idle();
+    expect(imports).toEqual([]);
+
+    const folder = path.join(root, "2026", "10", "15");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(
+      path.join(folder, `rollout-2026-10-15T12-00-01-${thread}.jsonl`),
+      `${[
+        {
+          type: "session_meta",
+          payload: { id: thread, cwd: projectRoot, timestamp: after(1) },
+        },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "t1" } },
+        {
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "t1",
+            item: {
+              type: "UserMessage",
+              id: "u-1",
+              content: [{ type: "text", text: "From Codex's terminal" }],
+            },
+          },
+        },
+        {
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "t1" },
+        },
+      ]
+        .map((record) => JSON.stringify({ timestamp: after(2), ...record }))
+        .join("\n")}\n`,
+    );
+    importer.hint(thread);
+    await importer.idle();
+    expect(imports).toHaveLength(1);
+    expect(imports[0]).toMatchObject({
+      projectId: "project-1",
+      agentId: "codex-terminal-agent",
+      transcript: { harness: "codex", nativeSessionId: thread },
+    });
+  });
 });

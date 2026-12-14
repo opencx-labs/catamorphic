@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
 import { ClaudeCodeTranscriptReader } from "@catamorphic/claude-code";
 import { CodexRolloutReader } from "@catamorphic/codex";
 import {
+  AgentSessionNotFoundError,
   type ConnectionProvider,
   projectDataDirectory,
   startEventDispatcher,
@@ -126,6 +127,11 @@ import { mayRunAgain, SignInRecovery } from "./sign-in-recovery.js";
 import { syncReport } from "./sync-report.js";
 import { TableCompactor } from "./table-compaction.js";
 import {
+  findTmux,
+  TerminalChats,
+  terminalChatTools,
+} from "./terminal-chats.js";
+import {
   DESKTOP_MCP_TOOL_KINDS,
   DESKTOP_TRIGGER_KINDS,
   DesktopTriggers,
@@ -215,6 +221,8 @@ export interface EmbeddedServer {
   }) => Promise<string>;
   /** An agent's "Sync chats from" switch may have changed (ADR 0233). */
   refreshExternalSessions: () => void;
+  /** Chats a terminal holds (ADR 0391). */
+  terminalChats: TerminalChats;
   shutdown: () => Promise<void>;
 }
 
@@ -1617,6 +1625,114 @@ export async function startEmbeddedServer(
       for (const listener of sessionsListeners) listener();
     },
   });
+  // Chats a terminal holds (ADR 0391): Claude Code's or Codex's own
+  // interface in the chat's place, reaching Work through the chat's tools
+  // and its hooks.
+  const terminalChatIdentity = {
+    tenantId: DESKTOP_TENANT_ID,
+    externalUserId: DESKTOP_USER_ID,
+  };
+  const terminalChats = new TerminalChats({
+    stateFile: path.join(paths.root, "terminal-chats.json"),
+    agent: (agentId) => agentRegistry.terminalChatAgent(agentId),
+    createSession: async ({
+      projectId,
+      agentId,
+      harness,
+      nativeSessionId,
+      cwd,
+      sourcePath,
+    }) => {
+      const sessions = catamorphic.core.agentSessions;
+      if (!sessions) throw new Error("agent sessions unavailable");
+      const now = new Date().toISOString();
+      // An import with nothing in it yet: the chat is listed at once and
+      // bound to the session id the CLI is started with (ADR 0233), or to
+      // Codex's thread once it names it.
+      const created = await sessions.importTranscript(
+        terminalChatIdentity,
+        projectId,
+        {
+          transcript: {
+            harness,
+            nativeSessionId,
+            cwd,
+            title: null,
+            model: null,
+            startedAt: now,
+            turns: [],
+          },
+          sourcePath,
+          contentSha256: createHash("sha256").digest("hex"),
+          sourceModifiedAt: now,
+          agentId,
+          source: "desktop",
+        },
+      );
+      if (!created.sessionId) throw new Error("Work could not make this chat.");
+      sessionHints.hint();
+      return { sessionId: created.sessionId };
+    },
+    bindSession: async ({ projectId, ...input }) => {
+      const sessions = catamorphic.core.agentSessions;
+      if (!sessions) throw new Error("agent sessions unavailable");
+      const { outcome } = await sessions.bindImportedSession(
+        terminalChatIdentity,
+        projectId,
+        input,
+      );
+      return outcome;
+    },
+    importedSession: async ({ projectId, sessionId }) => {
+      const sessions = catamorphic.core.agentSessions;
+      if (!sessions) throw new Error("agent sessions unavailable");
+      const detail = await sessions
+        .get(terminalChatIdentity, projectId, sessionId)
+        .catch((error: unknown) => {
+          // A deleted chat is gone; anything else is asked again later.
+          if (error instanceof AgentSessionNotFoundError) return undefined;
+          throw error;
+        });
+      if (!detail?.imported) return undefined;
+      return {
+        harness: detail.imported.harness,
+        nativeSessionId: detail.imported.nativeSessionId,
+        agentId: detail.agentId,
+        continuedInWork: detail.snapshot.turns.some(
+          (turn) => turn.providerThreadId !== null,
+        ),
+        archived: detail.visibility === "archived",
+      };
+    },
+    projectRoot: (projectId) => projectRoots.getSync(projectId) ?? undefined,
+    workingDirectory: (input) => sessionCheckouts.resolve(input),
+    tools: async ({ projectId, sessionId, agentId }) => {
+      const surface = agentRegistry.capabilitySurface(agentId);
+      if (!surface) return [];
+      const workingDirectory = await sessionCheckouts
+        .resolve({ projectId, sessionId })
+        .catch(() => undefined);
+      return terminalChatTools({
+        tools: surface.tools,
+        context: {
+          projectId,
+          sessionId,
+          caller: terminalChatIdentity,
+          ...(workingDirectory ? { workingDirectory } : {}),
+        },
+      });
+    },
+    tmux: () => findTmux(),
+    heldChanged: () => externalSessions.refresh(),
+    hint: (nativeSessionId) => externalSessions.hint(nativeSessionId),
+    settled: ({ projectId, sessionId }) => {
+      // The tabs the CLI's turn drove go back to the person.
+      void workspaceBridge
+        ?.releaseTurn(projectId, { sessionId })
+        .catch(() => {});
+    },
+    log: (message, error) => console.warn(`[desktop] ${message}`, error),
+  });
   // Chats Claude Code and Codex ran outside Work, imported beside its own
   // (ADR 0233); off until an agent's "Sync chats from" switch turns it on.
   const externalSessions = new ExternalSessionImporter({
@@ -1667,10 +1783,28 @@ export async function startEmbeddedServer(
         { ...input, agentId, source: "desktop" },
       );
     },
+    held: () => terminalChats.held(),
     changed: () => sessionHints.hint(),
     log: (message, error) => console.warn(`[desktop] ${message}`, error),
   });
   externalSessions.refresh();
+  // CLIs still running in tmux from before reach Work again at once; a
+  // chat deleted, archived or continued by a Work turn lets its terminal go.
+  terminalChats.serveHeld();
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  const reconcileTerminalChats = () => {
+    if (reconcileTimer) return;
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined;
+      void terminalChats.reconcile();
+    }, 500);
+    reconcileTimer.unref?.();
+  };
+  const stopReconciling = [
+    catamorphic.core.wakeups.subscribe("chats", reconcileTerminalChats),
+    catamorphic.core.wakeups.subscribe("sessions", reconcileTerminalChats),
+  ];
+  reconcileTerminalChats();
   app.addHook("onResponse", (request, _reply, done) => {
     // A request that changes chats (from any window, tool or client) hints
     // beside core's own hints; other project requests never do.
@@ -1960,6 +2094,9 @@ export async function startEmbeddedServer(
       const compactionStopped = tableCompactor.stop();
       stopOriginCompaction();
       const sessionImports = externalSessions.dispose();
+      for (const stop of stopReconciling) stop();
+      clearTimeout(reconcileTimer);
+      const terminalChatsStopped = terminalChats.dispose();
       sessionHints.dispose();
       sessionsListeners.clear();
       clearInterval(scheduleTimer);
@@ -1969,6 +2106,7 @@ export async function startEmbeddedServer(
         steps: [
           // A read in flight stops before the services it imports into.
           { name: "session imports", dispose: () => sessionImports },
+          { name: "terminal chats", dispose: () => terminalChatsStopped },
           { name: "schedules", dispose: () => scheduleTick?.catch(() => {}) },
           {
             name: "notifications",
@@ -2050,6 +2188,7 @@ export async function startEmbeddedServer(
       sessionMirror.moveToServer(projectId, sessionId),
     openRemotePreview: (address) => remotePreviews.open(address),
     refreshExternalSessions: () => externalSessions.refresh(),
+    terminalChats,
     shutdown,
   };
 }

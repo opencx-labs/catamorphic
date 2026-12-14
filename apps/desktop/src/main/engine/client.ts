@@ -220,6 +220,7 @@ export async function connectEngine({
     },
     sessionCheckouts: api.sessionCheckouts,
     workspaceStates: api.workspaceStates,
+    terminalChats: api.terminalChats,
     agentRegistry: {
       ...api.agentRegistry,
       onHarnessDownloadProgress: (listener) =>

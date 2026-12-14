@@ -12944,6 +12944,113 @@ export class AgentSessionsService {
   }
 
   /**
+   * Bind an import made before its tool named its session (ADR 0391):
+   * Codex picks a thread's id itself and reports it when its first turn
+   * starts, so a terminal chat starts as an empty import and is bound to
+   * the thread here. Only an import with no turns moves, and never onto a
+   * session another import or one of Work's own threads holds.
+   */
+  async bindImportedSession(
+    identity: Identity,
+    projectId: string,
+    input: {
+      sessionId: string;
+      harness: string;
+      nativeSessionId: string;
+      sourcePath: string;
+    },
+  ): Promise<{ outcome: "bound" | "unchanged" | "refused" }> {
+    return withSpan(
+      {
+        tracer,
+        name: "agent.session.import.bind",
+        attributes: {
+          "catamorphic.tenant.id": identity.tenantId,
+          "user.id": identity.externalUserId,
+          "catamorphic.project.id": projectId,
+          "catamorphic.session.id": input.sessionId,
+          "catamorphic.agent.harness": input.harness,
+        },
+      },
+      async () => {
+        await this.requireProject(identity, projectId);
+        return this.db.transaction().execute(async (trx) => {
+          const row = await trx
+            .selectFrom("agent_sessions")
+            .selectAll()
+            .where("id", "=", input.sessionId)
+            .where("project_id", "=", projectId)
+            .where("external_user_id", "=", identity.externalUserId)
+            .forUpdate()
+            .executeTakeFirst();
+          const current = row ? importedSessionFromRow(row.imported) : null;
+          if (!row || current?.harness !== input.harness)
+            return { outcome: "refused" as const };
+          if (current.nativeSessionId === input.nativeSessionId)
+            return { outcome: "unchanged" as const };
+          const turn = await trx
+            .selectFrom("agent_turns")
+            .select("id")
+            .where("session_id", "=", row.id)
+            .limit(1)
+            .executeTakeFirst();
+          const other = await trx
+            .selectFrom("agent_sessions")
+            .select("id")
+            .where("project_id", "=", projectId)
+            .where("external_user_id", "=", identity.externalUserId)
+            .where(sql<string>`imported ->> 'harness'`, "=", input.harness)
+            .where(
+              sql<string>`imported ->> 'nativeSessionId'`,
+              "=",
+              input.nativeSessionId,
+            )
+            .limit(1)
+            .executeTakeFirst();
+          const own = await trx
+            .selectFrom("agent_provider_threads as thread")
+            .innerJoin(
+              "agent_sessions as session",
+              "session.id",
+              "thread.session_id",
+            )
+            .innerJoin(
+              "projects as project",
+              "project.id",
+              "session.project_id",
+            )
+            .select("thread.id")
+            .where("project.tenant_id", "=", identity.tenantId)
+            .where("thread.harness", "=", input.harness)
+            .where(
+              sql<string>`thread.native_ref ->> 'id'`,
+              "=",
+              input.nativeSessionId,
+            )
+            .limit(1)
+            .executeTakeFirst();
+          if (turn || other || own) return { outcome: "refused" as const };
+          const imported = {
+            harness: input.harness,
+            nativeSessionId: input.nativeSessionId,
+            sourcePath: input.sourcePath,
+            // Nothing read yet: the first read of the thread writes.
+            contentSha256: createHash("sha256").digest("hex"),
+            sourceModifiedAt: new Date().toISOString(),
+            nativeEntries: 0,
+          } satisfies ImportedSession & { nativeEntries: number };
+          await trx
+            .updateTable("agent_sessions")
+            .set({ imported: sql<Json>`${jsonbText(imported)}::jsonb` })
+            .where("id", "=", row.id)
+            .execute();
+          return { outcome: "bound" as const };
+        });
+      },
+    );
+  }
+
+  /**
    * The imported session's native thread (ADR 0233): the tool's own
    * session, its transcript stored with Work as any thread's is (ADR 0198),
    * marked as having seen every imported turn, so the first turn here

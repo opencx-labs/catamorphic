@@ -195,13 +195,19 @@ export interface Workspace {
 
 export const newChatEntry = (
   mode: ChatDockEntry["mode"],
-  opts?: { incognito?: boolean; worktree?: boolean; agentId?: string },
+  opts?: {
+    incognito?: boolean;
+    worktree?: boolean;
+    agentId?: string;
+    terminal?: boolean;
+  },
 ): ChatDockEntry => ({
   localId: crypto.randomUUID(),
   mode,
   ...(opts?.incognito ? { incognito: true } : {}),
   ...(opts?.worktree ? { worktree: true } : {}),
   ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+  ...(opts?.terminal ? { terminal: true } : {}),
 });
 
 // A fresh project workspace greets the user with a palette "New Tab" —
@@ -285,6 +291,7 @@ export const serializeWorkspace = (
         pendingMessage: _pending,
         draftMessage: _draft,
         focusMessageId: _focus,
+        terminalError: _terminalError,
         ...chat
       }) => chat,
     );

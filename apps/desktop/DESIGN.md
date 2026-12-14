@@ -890,6 +890,35 @@ the historical log explains how it arrived here.
 
 ## Design log
 
+### 2026-12-14: The floating chat takes the size it is dragged to
+
+The floating chat's top edge and top corners drag its size (not its
+sides, where the transcript's and a terminal's scrollbars run); it stays
+on its anchor (centred, it grows both ways; docked to a side, only the far
+corner drags). Every floating chat shares the size, in every
+window and across restarts; a double-click on an edge goes back to the
+default (52rem by up to 560px). A terminal inside refits as it goes.
+
+### 2026-12-14: A chat can run in its CLI's own interface
+
+A terminal chat (ADR 0391) is a Work chat shown as Claude Code's or Codex's
+own interface: the terminal takes the transcript's and the composer's place,
+flush under a slimmer header with no frame or second bar. The chat's chips
+fold into one count button in the header that opens them as a menu, so the
+terminal keeps every row. The header's controls group starts with one view
+toggle in the same place in both views (terminal icon in the chat view; copy
+`tmux attach` and a chat icon in the terminal), so switching never moves the
+pointer, and its hints name the chat's own CLI.
+Nothing else of the chat view is drawn there: the CLI asks its own
+questions and approvals. It is opt-in per Claude Code or Codex agent ("Open
+new chats in the terminal", off by default), so people who like the chat view
+see no change; "New terminal chat", "Open in terminal" and "Continue in chat
+view" switch one chat. The view attaches only while it is shown, and one
+terminal per chat lives in the main process, so every window shows the same
+CLI and a hidden chat costs nothing. On attaching, the terminal is resized
+by a row and back so the full-screen CLI redraws itself instead of showing
+a replay with its start cut off.
+
 ### 2026-12-12: Themes people make are kept
 
 A theme an agent or the user makes is a custom theme: a preset with colors on

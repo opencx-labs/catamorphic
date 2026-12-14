@@ -132,6 +132,12 @@ export interface AgentConfig {
    * them on this agent (ADR 0233). Absent means off.
    */
   syncSessions?: boolean;
+  /**
+   * New local chats with this agent run in Claude Code's own interface, in
+   * a terminal in the chat's place (ADR 0391). Absent means off: the chat
+   * view. Claude Code agents only.
+   */
+  opensInTerminal?: boolean;
   /** MCP connection assignment; absent means `{ mode: "all" }`. */
   connections?: AgentConnectionsSetting;
   /** Skills assignment; absent means `{ mode: "all" }`. */
@@ -173,6 +179,7 @@ const STORED_AGENT_FIELDS: Record<keyof StoredAgent, true> = {
   environment: true,
   memory: true,
   syncSessions: true,
+  opensInTerminal: true,
   connections: true,
   skills: true,
   toolPolicies: true,
@@ -225,6 +232,8 @@ export interface PublicAgentConfig {
   memory: boolean;
   /** Imports this tool's chats from outside Work (materialized; default false). */
   syncSessions: boolean;
+  /** New chats open in the terminal (materialized; default false). */
+  opensInTerminal: boolean;
   /** MCP connection assignment (always materialized; default "all"). */
   connections: AgentConnectionsSetting;
   /** Skills assignment (always materialized; default "all"). */
@@ -286,6 +295,7 @@ export interface CreateAgentInput {
   environment?: AgentEnvironmentPolicy;
   memory?: boolean;
   syncSessions?: boolean;
+  opensInTerminal?: boolean;
   connections?: AgentConnectionsSetting;
   skills?: AgentSkillsSetting;
   toolPolicies?: Record<string, McpToolPolicy>;
@@ -312,6 +322,7 @@ export interface UpdateAgentInput {
   environment?: AgentEnvironmentPolicy;
   memory?: boolean;
   syncSessions?: boolean;
+  opensInTerminal?: boolean;
   connections?: AgentConnectionsSetting;
   skills?: AgentSkillsSetting;
   /** Replace the per-connection tool policies (null clears them). */
@@ -522,6 +533,9 @@ export class AgentsStore {
       ...(input.syncSessions === true && syncsSessions(input.harness)
         ? { syncSessions: true }
         : {}),
+      ...(input.opensInTerminal === true && opensInTerminal(input.harness)
+        ? { opensInTerminal: true }
+        : {}),
       ...(input.connections ? { connections: input.connections } : {}),
       ...(input.skills ? { skills: input.skills } : {}),
       ...(input.toolPolicies ? { toolPolicies: input.toolPolicies } : {}),
@@ -585,6 +599,11 @@ export class AgentsStore {
         stored.syncSessions = true;
         this.soleSyncing(stored);
       } else delete stored.syncSessions;
+    }
+    if (patch.opensInTerminal !== undefined) {
+      if (patch.opensInTerminal && opensInTerminal(stored.harness))
+        stored.opensInTerminal = true;
+      else delete stored.opensInTerminal;
     }
     if (patch.connections !== undefined) stored.connections = patch.connections;
     if (patch.skills !== undefined) {
@@ -675,6 +694,11 @@ export class AgentsStore {
   }
 }
 
+/** Claude Code's and Codex's own interfaces run in a chat's terminal (ADR 0391). */
+function opensInTerminal(harness: AgentHarness): boolean {
+  return harness === "claude-code" || harness === "codex";
+}
+
 /** Only Claude Code and Codex keep sessions Work can import (ADR 0233). */
 function syncsSessions(harness: AgentHarness): boolean {
   return harness === "claude-code" || harness === "codex";
@@ -729,6 +753,7 @@ export function toPublicAgent(
     coordination: agent.coordination ?? "shared-first",
     memory: agent.memory === true,
     syncSessions: agent.syncSessions === true,
+    opensInTerminal: agent.opensInTerminal === true,
     connections: agent.connections ?? { mode: "all" },
     skills: agent.skills ?? { mode: "all" },
     toolPolicies: agent.toolPolicies ?? {},

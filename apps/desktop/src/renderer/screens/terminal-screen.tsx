@@ -50,6 +50,12 @@ export interface TerminalScreenProps {
   /** Viewing only — keystrokes don't reach the PTY (agent in control). */
   readOnly?: boolean;
   /**
+   * After attaching, change the size once and back: a full-screen program
+   * (tmux, Claude Code) redraws itself, where a replayed buffer may have
+   * shed the start of its screen (ADR 0391).
+   */
+  redrawOnAttach?: boolean;
+  /**
    * The chat whose working folder the shell opens in, locally or on its server.
    */
   chat?: TerminalChat;
@@ -79,6 +85,7 @@ export function TerminalScreen({
   restoreSessionId,
   adoptSessionId,
   readOnly = false,
+  redrawOnAttach = false,
   chat,
   onTitle,
   onExit,
@@ -109,6 +116,7 @@ export function TerminalScreen({
   onSessionRef.current = onSession;
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
+  const redrawOnAttachRef = useRef(redrawOnAttach);
   const initialCommandRef = useRef(initialCommand);
   // Fixed for the terminal's life, like the shell it names.
   const chatRef = useRef(chat);
@@ -317,6 +325,16 @@ export function TerminalScreen({
               onExitRef.current();
             }),
           );
+          if (attachSessionId && redrawOnAttachRef.current && term.rows > 2) {
+            const { cols, rows } = term;
+            const attached = sessionId;
+            void (async () => {
+              await desktopApi.terminalResize(attached, cols, rows - 1);
+              await new Promise((resolve) => window.setTimeout(resolve, 60));
+              if (!disposed && sessionId === attached)
+                void desktopApi.terminalResize(attached, cols, rows);
+            })();
+          }
         } else {
           onExitRef.current();
         }

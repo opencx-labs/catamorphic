@@ -22,6 +22,7 @@ function agent(overrides: Partial<AgentInfo>): AgentInfo {
     coordination: "shared-first",
     memory: false,
     syncSessions: false,
+    opensInTerminal: false,
     connections: { mode: "all" },
     skills: { mode: "all" },
     toolPolicies: {},

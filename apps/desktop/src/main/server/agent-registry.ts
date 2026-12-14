@@ -58,6 +58,7 @@ import { agentStateDirectory } from "../agent-state.js";
 import type { AgentConfig } from "../agents-store.js";
 import { readableAttachments } from "../composer-files.js";
 import type { ConnectorsService } from "../connectors.js";
+import { externalSessionHomes } from "../external-sessions.js";
 import {
   type ClaudeCodeInstallStatus,
   type DownloadableHarness,
@@ -105,6 +106,7 @@ import { composeSkillsNote, type HostSkillsRuntime } from "./host-skills.js";
 import { localAgentWorkspace } from "./local-agent-workspace.js";
 import { parseProjectAgentId } from "./project-agents.js";
 import { signInDebugLog } from "./sign-in-diagnostics.js";
+import type { TerminalChatAgent } from "./terminal-chats.js";
 import {
   type ProjectSessionContext,
   workspaceInstructions,
@@ -390,6 +392,85 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
     harness: DownloadableHarness,
   ): Promise<HarnessExecutable> {
     return this.harnessComponents.ensure(harness);
+  }
+
+  /**
+   * How a terminal chat runs this agent's Claude Code or Codex (ADR 0391):
+   * the same install its turns use, on its sign-in (an account's own home,
+   * its key, or the machine's login), and the home its transcripts land in.
+   */
+  async terminalChatAgent(agentId: string): Promise<TerminalChatAgent> {
+    const found = this.findConfig(agentId);
+    const harness = found?.config.harness;
+    if (!found || (harness !== "claude-code" && harness !== "codex"))
+      throw new Error(
+        "Only a Claude Code or Codex agent runs in the terminal.",
+      );
+    const { config } = found;
+    // Codex's interface takes a key only as a provider of its own: an
+    // agent on a key runs its chats in the chat view.
+    if (harness === "codex" && config.auth === "api-key")
+      throw new Error(
+        "A Codex agent that signs in with an API key runs its chats in the chat view. Sign it in with ChatGPT to run them in the terminal.",
+      );
+    // Without its key the CLI would fall back to the machine's own login.
+    if (config.auth === "api-key" && !config.apiKey)
+      throw new Error(
+        `The API key for "${config.name}" is unavailable. Unlock your system keychain or update the key in agent settings, then try again.`,
+      );
+    const { component, environment } =
+      await this.ensureNativeComponents(harness);
+    const permissions = effectiveHarnessPermissions({
+      harness,
+      permissions: config.harnessPermissions,
+    });
+    // What Work appends in its own chats: the agent's instructions, then
+    // Work's playbook (the registered agent's harness instructions).
+    const registered = this.get(agentId);
+    const instructions = [
+      registered?.systemPrompt,
+      registered?.harness.placement === "host"
+        ? registered.harness.instructions
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    const homes = externalSessionHomes();
+    const configDir =
+      config.auth === "account"
+        ? this.agentHome(config.id)
+        : harness === "codex"
+          ? homes.codex
+          : homes.claude;
+    return {
+      harness,
+      executablePath: component.executablePath,
+      environment: {
+        ...environment,
+        ...(config.auth === "account"
+          ? harness === "codex"
+            ? { CODEX_HOME: configDir }
+            : { CLAUDE_CONFIG_DIR: configDir }
+          : {}),
+        ...(harness === "claude-code" &&
+        config.auth === "api-key" &&
+        config.apiKey
+          ? { ANTHROPIC_API_KEY: config.apiKey }
+          : {}),
+      },
+      configDir,
+      ...(config.model ? { model: config.model } : {}),
+      ...(permissions.permissionMode
+        ? { permissionMode: permissions.permissionMode }
+        : {}),
+      ...(harness === "codex" && permissions.sandbox
+        ? { sandbox: permissions.sandbox }
+        : {}),
+      ...(harness === "codex" && permissions.approvals
+        ? { approvals: permissions.approvals }
+        : {}),
+      ...(instructions ? { instructions } : {}),
+    };
   }
 
   /** Which Claude Code runs: the person's own install or Work's copy. */
