@@ -55,15 +55,19 @@ export interface ImportingProfile {
 }
 
 /**
- * A chat a terminal holds (ADR 0391): its Claude Code session is read
- * wherever its sign-in keeps it, into the chat Work made for it, whatever
- * the agents' "Sync chats from" switches say.
+ * A chat a terminal holds (ADR 0391): its Claude Code session or Codex
+ * thread is read wherever its sign-in keeps it, into the chat Work made for
+ * it, whatever the agents' "Sync chats from" switches say.
  */
 export interface HeldSession {
+  harness: ImportedHarness;
   nativeSessionId: string;
   projectId: string;
   agentId: string;
-  /** `<config dir>/projects`: where the CLI keeps its transcripts. */
+  /**
+   * Where the CLI keeps its transcripts: Claude Code's
+   * `<config dir>/projects`, Codex's `<CODEX_HOME>/sessions`.
+   */
   root: string;
 }
 
@@ -175,7 +179,7 @@ export class ExternalSessionImporter {
   private readonly realRoots = new Map<string, string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly watchers = new Map<ImportedHarness, fs.FSWatcher>();
-  /** Chats terminals hold, by Claude Code's session id. */
+  /** Chats terminals hold, by their CLI's session id. */
   private held = new Map<string, HeldSession>();
   /** Their transcript folders, watched whether or not importing is on. */
   private readonly heldWatchers = new Map<string, fs.FSWatcher>();
@@ -249,10 +253,11 @@ export class ExternalSessionImporter {
     const list = (await this.deps.held?.()) ?? [];
     if (this.disposed) return;
     const next = new Map(list.map((held) => [held.nativeSessionId, held]));
-    for (const id of this.held.keys())
+    for (const [id, held] of this.held)
       if (!next.has(id)) {
-        this.sources.delete(`claude-code:${id}.jsonl`);
-        this.skipped.delete(`claude-code:${id}.jsonl`);
+        const key = heldKey(held);
+        this.sources.delete(key);
+        this.skipped.delete(key);
       }
     this.held = next;
     const roots = new Set(list.map((held) => held.root));
@@ -290,9 +295,11 @@ export class ExternalSessionImporter {
 
   /** A held chat's transcript, once the CLI wrote it. */
   private async heldFile(held: HeldSession): Promise<string | undefined> {
-    const name = `${held.nativeSessionId}.jsonl`;
-    const known = this.sources.get(`claude-code:${name}`)?.files.keys().next();
+    const known = this.sources.get(heldKey(held))?.files.keys().next();
     if (known && !known.done) return known.value;
+    if (held.harness === "codex")
+      return (await threadFiles(held.root, held.nativeSessionId)).at(-1);
+    const name = `${held.nativeSessionId}.jsonl`;
     const folders = await fsp
       .readdir(held.root, { withFileTypes: true })
       .catch(() => []);
@@ -446,6 +453,16 @@ export class ExternalSessionImporter {
     // A held chat's sign-in may keep its transcripts in a home of its own.
     for (const held of this.held.values()) {
       if (!file.startsWith(`${held.root}${path.sep}`)) continue;
+      if (held.harness === "codex") {
+        const thread = ROLLOUT.exec(path.basename(file))?.[1];
+        if (thread && this.held.get(thread)?.harness === "codex")
+          return {
+            harness: "codex",
+            key: `codex:${thread}`,
+            nativeSessionId: thread,
+          };
+        continue;
+      }
       const parts = path.relative(held.root, file).split(path.sep);
       const name = parts[1];
       if (parts.length !== 2 || !name?.endsWith(".jsonl")) continue;
@@ -465,9 +482,8 @@ export class ExternalSessionImporter {
     harness: ImportedHarness;
     nativeSessionId: string;
   }): HeldSession | undefined {
-    return id.harness === "claude-code"
-      ? this.held.get(id.nativeSessionId)
-      : undefined;
+    const held = this.held.get(id.nativeSessionId);
+    return held?.harness === id.harness ? held : undefined;
   }
 
   /**
@@ -552,10 +568,14 @@ export class ExternalSessionImporter {
       };
       this.sources.set(id.key, source);
     }
-    // A Codex thread may span segment files: the first read finds them all.
+    // A Codex thread may span segment files: the first read finds them all,
+    // in its held chat's home when a terminal holds it.
     const files =
       id.harness === "codex" && source.files.size === 0
-        ? await threadFiles(this.root("codex"), id.key.slice("codex:".length))
+        ? await threadFiles(
+            this.heldFor(id)?.root ?? this.root("codex"),
+            id.key.slice("codex:".length),
+          )
         : [...new Set([...source.files.keys(), file])].sort((a, b) =>
             path.basename(a).localeCompare(path.basename(b)),
           );
@@ -839,6 +859,13 @@ async function listFiles(root: string, depth: number): Promise<string[]> {
 }
 
 /** A Codex thread's rollout segments, oldest first. */
+/** The source key a held chat's transcript is read under. */
+function heldKey(held: HeldSession): string {
+  return held.harness === "codex"
+    ? `codex:${held.nativeSessionId}`
+    : `claude-code:${held.nativeSessionId}.jsonl`;
+}
+
 async function threadFiles(root: string, thread: string): Promise<string[]> {
   const candidates = await listFiles(root, 4);
   return candidates

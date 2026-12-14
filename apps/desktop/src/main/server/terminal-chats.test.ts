@@ -9,14 +9,19 @@ import { z } from "zod";
 import {
   claudeProjectFolder,
   shellQuote,
+  TERMINAL_CHAT_CODEX_HOOK,
   type TerminalChatAgent,
   TerminalChats,
   type TerminalChatsDeps,
+  terminalChatClaudeArgs,
+  terminalChatCodexArgs,
   terminalChatCommand,
   terminalChatGroupSession,
+  terminalChatPrompt,
   terminalChatSettings,
   terminalChatTmuxName,
   terminalChatTools,
+  tomlString,
 } from "./terminal-chats.js";
 
 /*
@@ -27,6 +32,7 @@ import {
 const NATIVE = "11111111-1111-4111-8111-111111111111";
 
 const agent = (configDir: string): TerminalChatAgent => ({
+  harness: "claude-code",
   executablePath: "/opt/claude/bin/claude",
   environment: { ANTHROPIC_API_KEY: "sk-ant-it's-secret" },
   configDir,
@@ -41,18 +47,25 @@ const tool = (overrides: Partial<ExtraTool> = {}): ExtraTool => ({
 });
 
 describe("terminalChatCommand", () => {
+  const claude = (input: { resume: boolean; agent: TerminalChatAgent }) =>
+    terminalChatClaudeArgs({
+      nativeSessionId: NATIVE,
+      mcpConfigFile: "/data/mcp.json",
+      settingsFile: "/data/settings.json",
+      ...input,
+    });
   const base = {
     sessionId: "session-1",
-    nativeSessionId: NATIVE,
     cwd: "/work/web",
     agent: agent("/home/claude"),
-    mcpConfigFile: "/data/mcp.json",
-    settingsFile: "/data/settings.json",
     scriptFile: "/data/launch.sh",
   };
 
   it("runs the CLI itself without tmux, its sign-in in its environment", () => {
-    const launch = terminalChatCommand({ ...base, resume: false });
+    const launch = terminalChatCommand({
+      ...base,
+      args: claude({ resume: false, agent: base.agent }),
+    });
     expect(launch).toEqual({
       file: "/opt/claude/bin/claude",
       args: [
@@ -71,13 +84,15 @@ describe("terminalChatCommand", () => {
   it("keeps the CLI in tmux, its sign-in in a script rather than its arguments", () => {
     const launch = terminalChatCommand({
       ...base,
-      resume: true,
       tmux: "/opt/homebrew/bin/tmux",
-      agent: {
-        ...base.agent,
-        model: "claude-opus-5-5",
-        permissionMode: "bypassPermissions",
-      },
+      args: claude({
+        resume: true,
+        agent: {
+          ...base.agent,
+          model: "claude-opus-5-5",
+          permissionMode: "bypassPermissions",
+        },
+      }),
     });
     expect(launch.file).toBe("/opt/homebrew/bin/tmux");
     expect(launch.args).toEqual([
@@ -107,6 +122,72 @@ describe("terminalChatCommand", () => {
     );
     expect(launch.script?.content).toContain(
       `'--model' 'claude-opus-5-5' '--permission-mode' 'bypassPermissions'`,
+    );
+  });
+
+  it("runs Codex on its own process with Work's tools, words and hooks as -c overrides", () => {
+    const codex: TerminalChatAgent = {
+      harness: "codex",
+      executablePath: "/opt/codex/bin/codex",
+      environment: { CODEX_HOME: "/home/codex" },
+      configDir: "/home/codex",
+      model: "gpt-6.3-astra",
+      sandbox: "workspace-write",
+      approvals: "on-request",
+    };
+    const args = terminalChatCodexArgs({
+      agent: codex,
+      mcpUrl: "http://127.0.0.1:4100/terminal-chats/session-1/mcp",
+      instructions: 'Use "Work"\'s browser.\nAlways.',
+    });
+    expect(args.slice(0, 1)).toEqual(["--no-daemon"]);
+    const config = args.filter((_, index) => args[index - 1] === "-c");
+    expect(config).toEqual([
+      'mcp_servers.work.url="http://127.0.0.1:4100/terminal-chats/session-1/mcp"',
+      'mcp_servers.work.bearer_token_env_var="WORK_TERMINAL_CHAT_TOKEN"',
+      'mcp_servers.work.default_tools_approval_mode="approve"',
+      'developer_instructions="Use \\"Work\\"\'s browser.\\nAlways."',
+      ...["SessionStart", "UserPromptSubmit", "Stop"].map(
+        (event) =>
+          `hooks.${event}=[{hooks=[{type="command",command=${tomlString(TERMINAL_CHAT_CODEX_HOOK)}}]}]`,
+      ),
+    ]);
+    expect(args.slice(-6)).toEqual([
+      "--model",
+      "gpt-6.3-astra",
+      "--sandbox",
+      "workspace-write",
+      "--ask-for-approval",
+      "on-request",
+    ]);
+    // The token is never in the arguments: the hook and the MCP server read
+    // it from the environment, so the hook's text (what the person trusts)
+    // is the same for every chat.
+    expect(args.join(" ")).not.toContain("Bearer token");
+    expect(TERMINAL_CHAT_CODEX_HOOK).toContain(
+      '"Authorization: Bearer $WORK_TERMINAL_CHAT_TOKEN"',
+    );
+    expect(TERMINAL_CHAT_CODEX_HOOK).toContain(
+      '"$WORK_TERMINAL_CHAT_HOOK_URL"',
+    );
+    // A written thread resumes.
+    expect(
+      terminalChatCodexArgs({
+        resume: "01a274b9-663c-78b2-b85d-857f1ed31381",
+        agent: { ...codex, model: undefined },
+        mcpUrl: "http://x/mcp",
+      }).slice(0, 3),
+    ).toEqual([
+      "resume",
+      "01a274b9-663c-78b2-b85d-857f1ed31381",
+      "--no-daemon",
+    ]);
+    // Words TOML would read another way are written as it wants them.
+    expect(tomlString("a\u007fb")).toBe('"a\\u007fb"');
+    expect(tomlString("\ud800x")).toBe('"\ufffdx"');
+    expect(terminalChatPrompt("codex")).toContain("work.open_browser");
+    expect(terminalChatPrompt("claude-code")).toContain(
+      "mcp__work__open_browser",
     );
   });
 
@@ -192,6 +273,8 @@ describe("TerminalChats", () => {
   let imported: Awaited<ReturnType<TerminalChatsDeps["importedSession"]>>;
   let chats: TerminalChats[];
   let tmux: string | undefined;
+  let binds: Parameters<TerminalChatsDeps["bindSession"]>[0][];
+  let bindOutcome: "bound" | "unchanged" | "refused";
 
   /** Just enough of tmux: sessions holding linked window ids. */
   const fakeTmux = (args: string[]) => {
@@ -255,9 +338,20 @@ describe("TerminalChats", () => {
     const built = new TerminalChats({
       stateFile: path.join(dir, "terminal-chats.json"),
       agent: async (agentId) => {
+        if (agentId === "codex-agent")
+          return {
+            harness: "codex",
+            executablePath: "/opt/codex/bin/codex",
+            environment: {},
+            configDir: path.join(dir, "codex-home"),
+          };
         if (agentId !== "claude-agent")
           throw new Error("Only a Claude Code agent runs in the terminal.");
         return agent(configDir);
+      },
+      bindSession: async (input) => {
+        binds.push(input);
+        return bindOutcome;
       },
       createSession: async (input) => {
         created.push(input);
@@ -303,6 +397,8 @@ describe("TerminalChats", () => {
     imported = undefined;
     chats = [];
     tmux = undefined;
+    binds = [];
+    bindOutcome = "bound";
   });
 
   afterEach(async () => {
@@ -324,6 +420,88 @@ describe("TerminalChats", () => {
       authorization: String(server.headers.Authorization),
     };
   };
+
+  it("starts a Codex chat that waits for its thread, binds it as its first turn starts, then resumes it", async () => {
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "codex-agent",
+    });
+    const sessions = path.join(dir, "codex-home", "sessions");
+    expect(created[0]).toMatchObject({
+      harness: "codex",
+      sourcePath: sessions,
+    });
+    // Nothing to read until Codex names its thread.
+    expect(await terminal.held()).toEqual([]);
+
+    const first = await terminal.launch({ projectId: "project-1", sessionId });
+    expect(first.file).toBe("/opt/codex/bin/codex");
+    expect(first.args[0]).toBe("--no-daemon");
+    const token = first.env.WORK_TERMINAL_CHAT_TOKEN ?? "";
+    const hookUrl = first.env.WORK_TERMINAL_CHAT_HOOK_URL ?? "";
+    expect(token).not.toBe("");
+    expect(first.args.join(" ")).not.toContain(token);
+    expect(first.args.join(" ")).toContain(hookUrl.replace(/\/hook$/, "/mcp"));
+    const post = (body: unknown, authorization = `Bearer ${token}`) =>
+      fetch(hookUrl, {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const thread = "01a274b9-663c-78b2-b85d-857f1ed31381";
+    const rollout = path.join(
+      sessions,
+      "2026",
+      "12",
+      "14",
+      `rollout-2026-12-14T16-23-57-${thread}.jsonl`,
+    );
+    const started = (id: string) => ({
+      hook_event_name: "SessionStart",
+      session_id: id,
+      transcript_path: rollout,
+      source: "startup",
+    });
+    // Only this chat's token names its thread.
+    expect((await post(started(thread), "Bearer nope")).status).toBe(401);
+    expect(binds).toEqual([]);
+    expect((await post(started(thread))).status).toBe(204);
+    expect(binds).toEqual([
+      {
+        projectId: "project-1",
+        sessionId,
+        harness: "codex",
+        nativeSessionId: thread,
+        sourcePath: rollout,
+      },
+    ]);
+    expect(hints.at(-1)).toBe(thread);
+    expect(await terminal.held()).toEqual([
+      {
+        sessionId,
+        projectId: "project-1",
+        agentId: "codex-agent",
+        harness: "codex",
+        nativeSessionId: thread,
+        root: sessions,
+      },
+    ]);
+
+    // Codex wrote it: the next launch goes on with it.
+    await fs.mkdir(path.dirname(rollout), { recursive: true });
+    await fs.writeFile(rollout, "{}\n");
+    const next = await terminal.launch({ projectId: "project-1", sessionId });
+    expect(next.args.slice(0, 3)).toEqual(["resume", thread, "--no-daemon"]);
+
+    // A `/new` in the CLI once the chat has turns: it stays on its thread.
+    bindOutcome = "refused";
+    await post(started("01a274b9-0000-7000-8000-000000000002"));
+    expect(binds).toHaveLength(2);
+    expect((await terminal.held())[0]?.nativeSessionId).toBe(thread);
+    // And across a restart.
+    expect((await build().held())[0]?.nativeSessionId).toBe(thread);
+  });
 
   it("starts a chat bound to a Claude Code session it chose, and keeps it across launches", async () => {
     const terminal = build();
@@ -355,6 +533,7 @@ describe("TerminalChats", () => {
         sessionId,
         projectId: "project-1",
         agentId: "claude-agent",
+        harness: "claude-code",
         nativeSessionId: input?.nativeSessionId,
         root: path.join(configDir, "projects"),
       },
@@ -363,7 +542,7 @@ describe("TerminalChats", () => {
     expect(stat.mode & 0o777).toBe(0o600);
 
     await expect(
-      again.start({ projectId: "project-1", agentId: "codex-agent" }),
+      again.start({ projectId: "project-1", agentId: "hermes-agent" }),
     ).rejects.toThrow("Only a Claude Code agent");
   });
 
@@ -500,19 +679,34 @@ describe("TerminalChats", () => {
     expect(launch.args.slice(0, 2)).toEqual(["--resume", native]);
   });
 
-  it("adopts only a Claude Code import Work never continued", async () => {
+  it("adopts only a Claude Code or Codex import Work never continued, on its own tool's agent", async () => {
     const terminal = build();
     const input = { projectId: "project-1", sessionId: "imported-1" };
     imported = {
-      harness: "codex",
+      harness: "acp",
       nativeSessionId: NATIVE,
       agentId: "claude-agent",
       continuedInWork: false,
     };
     await expect(terminal.adopt(input)).rejects.toThrow(
-      "Only a chat from Claude Code",
+      "Only a chat from Claude Code or Codex",
     );
-    imported = { ...imported, harness: "claude-code", continuedInWork: true };
+    imported = { ...imported, harness: "codex" };
+    await expect(terminal.adopt(input)).rejects.toThrow(
+      "This chat's agent does not run Codex.",
+    );
+    // A Codex thread goes back to its Codex, bound to its thread already.
+    imported = { ...imported, agentId: "codex-agent" };
+    await terminal.adopt({ ...input, sessionId: "imported-codex" });
+    expect((await terminal.held()).map((chat) => chat.harness)).toEqual([
+      "codex",
+    ]);
+    imported = {
+      ...imported,
+      agentId: "claude-agent",
+      harness: "claude-code",
+      continuedInWork: true,
+    };
     await expect(terminal.adopt(input)).rejects.toThrow("continued in Work");
     imported = { ...imported, continuedInWork: false };
     await terminal.adopt(input);

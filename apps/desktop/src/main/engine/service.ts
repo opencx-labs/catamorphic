@@ -239,7 +239,15 @@ export function engineService({
     ),
     terminalChats: allow(
       () => server.terminalChats,
-      ["start", "adopt", "launch", "release", "holds", "setGroup"],
+      [
+        "start",
+        "adopt",
+        "launch",
+        "release",
+        "holds",
+        "setGroup",
+        "placeInGroup",
+      ],
     ),
     agentRegistry: allow(
       () => server.agentRegistry,

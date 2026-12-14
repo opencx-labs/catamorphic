@@ -567,7 +567,7 @@ it("syncs a tool's chats on one agent of that tool at a time (ADR 0233)", () => 
   expect(synced).not.toContain(first.id);
 });
 
-it("opens a Claude Code agent's new chats in the terminal only when asked (ADR 0391)", () => {
+it("opens a Claude Code or Codex agent's new chats in the terminal only when asked (ADR 0391)", () => {
   const store = new AgentsStore(storeFile());
   const claude = store.create({ harness: "claude-code" });
   expect(claude.opensInTerminal).toBeUndefined();
@@ -581,18 +581,18 @@ it("opens a Claude Code agent's new chats in the terminal only when asked (ADR 0
   expect(
     store.update(claude.id, { opensInTerminal: false })?.opensInTerminal,
   ).toBeUndefined();
-  // Only Claude Code's own interface runs in a chat's terminal.
-  for (const harness of ["codex", "ai-sdk"] as const) {
+  // Only Claude Code's and Codex's own interfaces run in a chat's terminal.
+  for (const harness of ["ai-sdk"] as const) {
     const other = store.create({ harness, opensInTerminal: true });
     expect(other.opensInTerminal).toBeUndefined();
     expect(
       store.update(other.id, { opensInTerminal: true })?.opensInTerminal,
     ).toBeUndefined();
   }
-  expect(
-    store.create({ harness: "claude-code", opensInTerminal: true })
-      .opensInTerminal,
-  ).toBe(true);
+  for (const harness of ["claude-code", "codex"] as const)
+    expect(
+      store.create({ harness, opensInTerminal: true }).opensInTerminal,
+    ).toBe(true);
 });
 
 it("keeps an ACP agent's command, refuses one without, and gives it nothing of the CLIs' (ADR 0241)", () => {

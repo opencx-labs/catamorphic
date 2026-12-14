@@ -26,13 +26,17 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import type { ClaudeCodePermissionMode } from "../../shared/agent-permissions.js";
+import type {
+  ClaudeCodePermissionMode,
+  CodexApprovalPolicy,
+  CodexSandboxMode,
+} from "../../shared/agent-permissions.js";
 import { TERMINAL_CHAT_TMUX_SOCKET } from "../../shared/chat.js";
 import { readConfigObject, writeConfigFile } from "../config-file.js";
 
 /**
- * Terminal chats (ADR 0391): Work chats whose turns run in Claude Code's own
- * interface, in a terminal in the chat's place. The engine keeps which chats
+ * Terminal chats (ADR 0391): Work chats whose turns run in Claude Code's or
+ * Codex's own interface, in a terminal in the chat's place. The engine keeps which chats
  * a terminal holds, says how to launch each one, and serves what the CLI
  * reaches Work through: the chat's workspace tools as an MCP server, and its
  * hooks. Both sit on a loopback port kept across launches, because the CLI
@@ -46,32 +50,53 @@ import { readConfigObject, writeConfigFile } from "../config-file.js";
  */
 export const TERMINAL_CHAT_MCP_SERVER = "work";
 
+/** The tools whose own interface a chat runs in. */
+export type TerminalChatHarness = "claude-code" | "codex";
+
 /** One chat a terminal holds. */
 export interface TerminalChatRecord {
   projectId: string;
-  /** The Claude Code agent whose sign-in and install the CLI runs on. */
+  /** The agent whose sign-in and install the CLI runs on. */
   agentId: string;
-  /** Claude Code's own id for the session: `--session-id`, its file's name. */
+  harness: TerminalChatHarness;
+  /**
+   * The CLI's own id for the session. Claude Code takes the one Work
+   * chooses (`--session-id`, its file's name); Codex picks its thread's
+   * itself, so a new Codex chat's is a stand-in until its first turn says
+   * which (`waiting`).
+   */
   nativeSessionId: string;
+  /** Codex has not named its thread yet: there is nothing to read. */
+  waiting?: boolean;
 }
 
 /** A held chat as the importer reads it: where its transcript is kept. */
 export interface HeldTerminalChat extends TerminalChatRecord {
   sessionId: string;
-  /** `<config dir>/projects`: the CLI keeps its transcripts under it. */
+  /**
+   * Where the CLI keeps its transcripts: Claude Code's `<config dir>/projects`
+   * or Codex's `<CODEX_HOME>/sessions`.
+   */
   root: string;
 }
 
-/** How the agent's Claude Code runs. */
+/** How the agent's CLI runs. */
 export interface TerminalChatAgent {
+  harness: TerminalChatHarness;
   executablePath: string;
   /** Sign-in and PATH the CLI needs over the terminal's own. */
   environment: Record<string, string>;
-  /** Where this sign-in keeps its settings and transcripts. */
+  /**
+   * Where this sign-in keeps its settings and transcripts: Claude Code's
+   * config dir, or Codex's `CODEX_HOME`.
+   */
   configDir: string;
   model?: string;
   /** The agent's Claude Code permission mode, as Work's own turns use it. */
   permissionMode?: ClaudeCodePermissionMode;
+  /** The agent's Codex sandbox and approvals, as Work's own turns use them. */
+  sandbox?: CodexSandboxMode;
+  approvals?: CodexApprovalPolicy;
   /**
    * What Work appends to the CLI's system prompt in its own chats: the
    * agent's instructions and Work's playbook.
@@ -173,12 +198,13 @@ export function terminalChatTools(input: {
 export interface TerminalChatsDeps {
   /** `<userData>/terminal-chats.json`; launch files go beside it. */
   stateFile: string;
-  /** The agent's Claude Code: refuses an agent that does not run it. */
+  /** The agent's CLI: refuses an agent whose tool has no interface here. */
   agent(agentId: string): Promise<TerminalChatAgent>;
   /** Creates the chat as an import bound to `nativeSessionId` (ADR 0233). */
   createSession(input: {
     projectId: string;
     agentId: string;
+    harness: TerminalChatHarness;
     nativeSessionId: string;
     cwd: string;
     /** Where the CLI will write it. */
@@ -198,6 +224,17 @@ export interface TerminalChatsDeps {
     | undefined
   >;
   projectRoot(projectId: string): string | undefined;
+  /**
+   * Binds a chat's import to the session its CLI named after it started
+   * (Codex's thread); refused once anything was read into it.
+   */
+  bindSession(input: {
+    projectId: string;
+    sessionId: string;
+    harness: TerminalChatHarness;
+    nativeSessionId: string;
+    sourcePath: string;
+  }): Promise<"bound" | "unchanged" | "refused">;
   /** The chat's checkout (ADR 0280), when it has one. */
   workingDirectory(input: {
     projectId: string;
@@ -307,26 +344,17 @@ export function terminalChatMcpConfig(input: { url: string; token: string }) {
   };
 }
 
-/**
- * What runs in the chat's terminal: the CLI inside `tmux new-session -A`
- * (attach when it runs, start it otherwise) when tmux is installed, or the
- * CLI itself. A session whose transcript exists resumes it.
- */
-export function terminalChatCommand(input: {
-  sessionId: string;
+/** Claude Code's arguments: its session, Work's tools, hooks and words. */
+export function terminalChatClaudeArgs(input: {
   nativeSessionId: string;
   resume: boolean;
-  cwd: string;
   agent: TerminalChatAgent;
   mcpConfigFile: string;
   settingsFile: string;
   /** What to append to the CLI's system prompt. */
   instructionsFile?: string;
-  tmux?: string;
-  /** Where the script tmux starts goes. */
-  scriptFile: string;
-}): TerminalChatLaunch {
-  const claude = [
+}): string[] {
+  return [
     ...(input.resume
       ? ["--resume", input.nativeSessionId]
       : ["--session-id", input.nativeSessionId]),
@@ -343,17 +371,115 @@ export function terminalChatCommand(input: {
       ? ["--permission-mode", input.agent.permissionMode]
       : []),
   ];
+}
+
+/** Where a Codex terminal chat's hooks find Work: set in the CLI's environment. */
+export const TERMINAL_CHAT_TOKEN_ENV = "WORK_TERMINAL_CHAT_TOKEN";
+export const TERMINAL_CHAT_HOOK_URL_ENV = "WORK_TERMINAL_CHAT_HOOK_URL";
+
+/**
+ * The hook command Codex runs. Codex runs a hook only once the person
+ * trusts it, and trusts it by its text: the text is the same for every
+ * chat (the URL and token come from the environment), so trusting it once
+ * holds for each chat after.
+ */
+export const TERMINAL_CHAT_CODEX_HOOK = [
+  "curl -fsS -m 2 --connect-timeout 1 -X POST",
+  `-H "Authorization: Bearer $${TERMINAL_CHAT_TOKEN_ENV}"`,
+  "-H 'Content-Type: application/json'",
+  "--data-binary @-",
+  `"$${TERMINAL_CHAT_HOOK_URL_ENV}"`,
+  ">/dev/null 2>&1 || true",
+].join(" ");
+
+/**
+ * A TOML basic string (what `codex -c` parses): JSON's escapes are TOML's,
+ * less a lone surrogate and DEL, which TOML wants written another way.
+ */
+export function tomlString(value: string): string {
+  return JSON.stringify(
+    value.replace(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+      "\uFFFD",
+    ),
+  ).replaceAll("\u007f", "\\u007f");
+}
+
+/**
+ * Codex's arguments: its thread (resumed once it wrote one), Work's tools
+ * as the `work` MCP server, Work's words as developer instructions, and
+ * the hooks. `-c` overrides keep the person's own config.toml as it is;
+ * they run Codex in its own process, which `--no-daemon` asks for outright.
+ */
+export function terminalChatCodexArgs(input: {
+  /** The thread to go on with, when Codex wrote it. */
+  resume?: string;
+  agent: TerminalChatAgent;
+  mcpUrl: string;
+  instructions?: string;
+}): string[] {
+  const hook = `[{hooks=[{type="command",command=${tomlString(TERMINAL_CHAT_CODEX_HOOK)}}]}]`;
+  const config = [
+    `mcp_servers.${TERMINAL_CHAT_MCP_SERVER}.url=${tomlString(input.mcpUrl)}`,
+    `mcp_servers.${TERMINAL_CHAT_MCP_SERVER}.bearer_token_env_var=${tomlString(TERMINAL_CHAT_TOKEN_ENV)}`,
+    // Work's own tools are allowed in its own chats too.
+    `mcp_servers.${TERMINAL_CHAT_MCP_SERVER}.default_tools_approval_mode="approve"`,
+    ...(input.instructions
+      ? [`developer_instructions=${tomlString(input.instructions)}`]
+      : []),
+    `hooks.SessionStart=${hook}`,
+    `hooks.UserPromptSubmit=${hook}`,
+    `hooks.Stop=${hook}`,
+  ];
+  return [
+    ...(input.resume ? ["resume", input.resume] : []),
+    "--no-daemon",
+    ...config.flatMap((value) => ["-c", value]),
+    ...(input.agent.model ? ["--model", input.agent.model] : []),
+    ...(input.agent.sandbox ? ["--sandbox", input.agent.sandbox] : []),
+    ...(input.agent.approvals
+      ? ["--ask-for-approval", input.agent.approvals]
+      : []),
+  ];
+}
+
+/** Where the agent's CLI keeps its sessions' transcripts. */
+export function terminalChatTranscripts(agent: TerminalChatAgent): string {
+  return path.join(
+    agent.configDir,
+    agent.harness === "codex" ? "sessions" : "projects",
+  );
+}
+
+/**
+ * What runs in the chat's terminal: the CLI inside `tmux new-session -A`
+ * (attach when it runs, start it otherwise) when tmux is installed, or the
+ * CLI itself.
+ */
+export function terminalChatCommand(input: {
+  sessionId: string;
+  cwd: string;
+  agent: TerminalChatAgent;
+  /** The CLI's arguments. */
+  args: string[];
+  /** Set for the CLI besides the agent's own environment. */
+  env?: Record<string, string>;
+  tmux?: string;
+  /** Where the script tmux starts goes. */
+  scriptFile: string;
+}): TerminalChatLaunch {
+  const environment = { ...input.agent.environment, ...input.env };
   if (!input.tmux)
     return {
       file: input.agent.executablePath,
-      args: claude,
+      args: input.args,
       cwd: input.cwd,
-      env: input.agent.environment,
+      env: environment,
     };
   // The person's own tmux server may have started long before Work, with
   // another environment: the sign-in goes with the CLI's own script, not
   // its arguments, which every process list shows.
-  const exports = Object.entries(input.agent.environment).map(
+  const exports = Object.entries(environment).map(
     ([name, value]) => `export ${name}=${shellQuote(value)}`,
   );
   const tmuxSession = terminalChatTmuxName(input.sessionId);
@@ -380,7 +506,7 @@ export function terminalChatCommand(input: {
         "#!/bin/sh",
         // Written by Work for one terminal chat (ADR 0391).
         ...exports,
-        `exec ${[input.agent.executablePath, ...claude].map(shellQuote).join(" ")}`,
+        `exec ${[input.agent.executablePath, ...input.args].map(shellQuote).join(" ")}`,
         "",
       ].join("\n"),
     },
@@ -397,15 +523,22 @@ const HOOK_BODY_LIMIT = 256 * 1024;
 
 /**
  * Appended after the agent's own instructions: where the CLI is, and that
- * Work's browser comes before any other, whatever the person's own Claude
- * Code skills and memory say (they load here as in any Claude Code).
+ * Work's browser comes before any other, whatever the person's own skills
+ * and memory say (they load here as in the CLI anywhere).
  */
-export const TERMINAL_CHAT_PROMPT = `# This terminal chat
+export function terminalChatPrompt(harness: TerminalChatHarness): string {
+  const cli = harness === "codex" ? "Codex" : "Claude Code";
+  const named =
+    harness === "codex"
+      ? `${TERMINAL_CHAT_MCP_SERVER}.open_browser`
+      : `mcp__${TERMINAL_CHAT_MCP_SERVER}__open_browser`;
+  return `# This terminal chat
 
-This Claude Code runs inside Work as a terminal chat: the person sees this interface where a Work chat would be. Work's workspace tools are the MCP server \`${TERMINAL_CHAT_MCP_SERVER}\`, so a Work tool named above as open_browser is mcp__${TERMINAL_CHAT_MCP_SERVER}__open_browser here. For web pages, use Work's browser through those tools (open_browser, browser_snapshot, browser_act) before any other browser tool, command line or skill, even one your own instructions prefer: the person sees those tabs beside this chat, signed in as they are, and other browsers are not the one they are looking at. Tools only a Work turn has (subsessions, background commands, todo lists) are not here; use your own.`;
+This ${cli} runs inside Work as a terminal chat: the person sees this interface where a Work chat would be. Work's workspace tools are the MCP server \`${TERMINAL_CHAT_MCP_SERVER}\`, so a Work tool named above as open_browser is ${named} here. For web pages, use Work's browser through those tools (open_browser, browser_snapshot, browser_act) before any other browser tool, command line or skill, even one your own instructions prefer: the person sees those tabs beside this chat, signed in as they are, and other browsers are not the one they are looking at. Tools only a Work turn has (subsessions, background commands, todo lists) are not here; use your own.`;
+}
 
 const INSTRUCTIONS =
-  "This Claude Code runs inside Work, in a terminal that stands in for a Work chat. " +
+  "This agent runs inside Work, in a terminal that stands in for a Work chat. " +
   "These tools act in the person's Work window: open and drive browser tabs, read " +
   "what is open, show surfaces, and keep things on the chat (its chips and " +
   "metadata). Tabs you open appear beside this chat.";
@@ -428,43 +561,57 @@ export class TerminalChats {
     const agent = await this.deps.agent(input.agentId);
     const cwd = this.deps.projectRoot(input.projectId);
     if (!cwd) throw new Error("This project has no folder to run in.");
+    // Claude Code takes this id; Codex's thread names itself later, and
+    // this one only stands in until it does.
     const nativeSessionId = randomUUID();
+    const codex = agent.harness === "codex";
     const { sessionId } = await this.deps.createSession({
       projectId: input.projectId,
       agentId: input.agentId,
+      harness: agent.harness,
       nativeSessionId,
       cwd,
-      sourcePath: path.join(
-        agent.configDir,
-        "projects",
-        claudeProjectFolder(cwd),
-        `${nativeSessionId}.jsonl`,
-      ),
+      sourcePath: codex
+        ? terminalChatTranscripts(agent)
+        : path.join(
+            terminalChatTranscripts(agent),
+            claudeProjectFolder(cwd),
+            `${nativeSessionId}.jsonl`,
+          ),
     });
     this.hold(sessionId, {
       projectId: input.projectId,
       agentId: input.agentId,
+      harness: agent.harness,
       nativeSessionId,
+      ...(codex ? { waiting: true } : {}),
     });
     return { sessionId };
   }
 
-  /** An imported Claude Code chat Work never ran a turn in, back in its terminal. */
+  /** An imported chat Work never ran a turn in, back in its tool's terminal. */
   async adopt(input: { projectId: string; sessionId: string }): Promise<void> {
     if (this.state.chats[input.sessionId]) return;
     const imported = await this.deps.importedSession(input);
-    if (imported?.harness !== "claude-code")
-      throw new Error("Only a chat from Claude Code opens in the terminal.");
+    const harness = imported?.harness;
+    if (!imported || (harness !== "claude-code" && harness !== "codex"))
+      throw new Error(
+        "Only a chat from Claude Code or Codex opens in the terminal.",
+      );
+    const cli = harness === "codex" ? "Codex" : "Claude Code";
     if (imported.continuedInWork)
       throw new Error(
-        "This chat continued in Work, so Claude Code's own session is behind it.",
+        `This chat continued in Work, so ${cli}'s own session is behind it.`,
       );
     if (!imported.agentId)
-      throw new Error("This chat has no Claude Code agent to run on.");
-    await this.deps.agent(imported.agentId);
+      throw new Error(`This chat has no ${cli} agent to run on.`);
+    const agent = await this.deps.agent(imported.agentId);
+    if (agent.harness !== harness)
+      throw new Error(`This chat's agent does not run ${cli}.`);
     this.hold(input.sessionId, {
       projectId: input.projectId,
       agentId: imported.agentId,
+      harness,
       nativeSessionId: imported.nativeSessionId,
     });
   }
@@ -487,17 +634,86 @@ export class TerminalChats {
     const base = `http://127.0.0.1:${this.port}/terminal-chats/${encodeURIComponent(input.sessionId)}`;
     const token = this.token(input.sessionId);
     const folder = this.folder(input.sessionId);
+    const scriptFile = path.join(folder, "launch.sh");
+    const instructions = [agent.instructions, terminalChatPrompt(agent.harness)]
+      .filter(Boolean)
+      .join("\n\n");
+    let launch: TerminalChatLaunch;
+    if (agent.harness === "codex") {
+      await fsp.mkdir(folder, { recursive: true, mode: 0o700 });
+      // Codex resumes a thread only once it wrote it.
+      const resume =
+        !record.waiting &&
+        (await codexThreadWritten(
+          terminalChatTranscripts(agent),
+          record.nativeSessionId,
+        ))
+          ? record.nativeSessionId
+          : undefined;
+      launch = terminalChatCommand({
+        sessionId: input.sessionId,
+        cwd,
+        agent,
+        args: terminalChatCodexArgs({
+          ...(resume ? { resume } : {}),
+          agent,
+          mcpUrl: `${base}/mcp`,
+          instructions,
+        }),
+        env: {
+          [TERMINAL_CHAT_TOKEN_ENV]: token,
+          [TERMINAL_CHAT_HOOK_URL_ENV]: `${base}/hook`,
+        },
+        scriptFile,
+        ...(tmux ? { tmux } : {}),
+      });
+    } else
+      launch = await this.claudeLaunch({
+        ...input,
+        record,
+        agent,
+        cwd,
+        base,
+        token,
+        folder,
+        scriptFile,
+        instructions,
+        ...(tmux ? { tmux } : {}),
+      });
+    if (launch.script) {
+      await fsp.writeFile(launch.script.file, launch.script.content, {
+        mode: 0o700,
+      });
+      await fsp.chmod(launch.script.file, 0o700);
+    }
+    // The main process spawns it: the script stays here.
+    const { script: _script, ...spawn } = launch;
+    return spawn;
+  }
+
+  /** Claude Code's launch: its config files beside the script. */
+  private async claudeLaunch(input: {
+    sessionId: string;
+    record: TerminalChatRecord;
+    agent: TerminalChatAgent;
+    cwd: string;
+    base: string;
+    token: string;
+    folder: string;
+    scriptFile: string;
+    instructions: string;
+    tmux?: string;
+  }): Promise<TerminalChatLaunch> {
+    const { record, agent, cwd, base, token, folder } = input;
     const mcpConfigFile = path.join(folder, "mcp.json");
     const settingsFile = path.join(folder, "settings.json");
     const instructionsFile = path.join(folder, "instructions.md");
     await fsp.mkdir(folder, { recursive: true, mode: 0o700 });
     await Promise.all([
       fsp
-        .writeFile(
-          instructionsFile,
-          `${[agent.instructions, TERMINAL_CHAT_PROMPT].filter(Boolean).join("\n\n")}\n`,
-          { mode: 0o600 },
-        )
+        .writeFile(instructionsFile, `${input.instructions}\n`, {
+          mode: 0o600,
+        })
         .then(() => fsp.chmod(instructionsFile, 0o600)),
       writePrivate(
         mcpConfigFile,
@@ -508,30 +724,24 @@ export class TerminalChats {
         terminalChatSettings({ hookUrl: `${base}/hook`, token }),
       ),
     ]);
-    const launch = terminalChatCommand({
+    return terminalChatCommand({
       sessionId: input.sessionId,
-      nativeSessionId: record.nativeSessionId,
-      resume: await transcriptExists(
-        path.join(agent.configDir, "projects"),
-        record.nativeSessionId,
-      ),
       cwd,
       agent,
-      mcpConfigFile,
-      settingsFile,
-      instructionsFile,
-      scriptFile: path.join(folder, "launch.sh"),
-      ...(tmux ? { tmux } : {}),
+      args: terminalChatClaudeArgs({
+        nativeSessionId: record.nativeSessionId,
+        resume: await transcriptExists(
+          terminalChatTranscripts(agent),
+          record.nativeSessionId,
+        ),
+        agent,
+        mcpConfigFile,
+        settingsFile,
+        instructionsFile,
+      }),
+      scriptFile: input.scriptFile,
+      ...(input.tmux ? { tmux: input.tmux } : {}),
     });
-    if (launch.script) {
-      await fsp.writeFile(launch.script.file, launch.script.content, {
-        mode: 0o700,
-      });
-      await fsp.chmod(launch.script.file, 0o700);
-    }
-    // The main process spawns it: the script stays here.
-    const { script: _script, ...spawn } = launch;
-    return spawn;
   }
 
   /**
@@ -679,10 +889,14 @@ export class TerminalChats {
     return Boolean(this.state.chats[sessionId]);
   }
 
-  /** Every chat a terminal holds, where its transcript is kept. */
+  /**
+   * Every chat a terminal holds, where its transcript is kept; a Codex chat
+   * once its thread is named.
+   */
   async held(): Promise<HeldTerminalChat[]> {
     const chats: HeldTerminalChat[] = [];
     for (const [sessionId, record] of Object.entries(this.state.chats)) {
+      if (record.waiting) continue;
       const agent = await this.deps
         .agent(record.agentId)
         .catch(() => undefined);
@@ -690,7 +904,7 @@ export class TerminalChats {
       chats.push({
         sessionId,
         ...record,
-        root: path.join(agent.configDir, "projects"),
+        root: terminalChatTranscripts(agent),
       });
     }
     return chats;
@@ -824,16 +1038,60 @@ export class TerminalChats {
     record: TerminalChatRecord,
     request: IncomingMessage,
   ): Promise<void> {
-    const event = hookEventName(await readBody(request, HOOK_BODY_LIMIT));
+    const hook = hookBody(await readBody(request, HOOK_BODY_LIMIT));
+    const event = hook?.event;
     // The CLI started (a new tmux session, or after tmux's own restart):
     // its window joins its group.
     if (event === "SessionStart")
       void this.placeInGroup(sessionId).catch((error: unknown) =>
         this.deps.log?.("A terminal chat could not join its group", error),
       );
-    this.deps.hint(record.nativeSessionId);
+    // Codex names its thread as its first turn starts: the chat is bound
+    // to it, and reads it from then on.
+    const named = hook?.sessionId;
+    if (
+      event === "SessionStart" &&
+      record.harness === "codex" &&
+      named &&
+      named !== record.nativeSessionId
+    )
+      await this.bindThread(sessionId, record, {
+        nativeSessionId: named,
+        sourcePath: hook.transcriptPath ?? "",
+      });
+    this.deps.hint(this.state.chats[sessionId]?.nativeSessionId ?? named ?? "");
     if (event === "Stop" || event === "SessionEnd")
       this.deps.settled({ projectId: record.projectId, sessionId });
+  }
+
+  private async bindThread(
+    sessionId: string,
+    record: TerminalChatRecord,
+    thread: { nativeSessionId: string; sourcePath: string },
+  ): Promise<void> {
+    const outcome = await this.deps
+      .bindSession({
+        projectId: record.projectId,
+        sessionId,
+        harness: record.harness,
+        ...thread,
+      })
+      .catch((error: unknown) => {
+        this.deps.log?.("A terminal chat could not take its thread", error);
+        return "refused" as const;
+      });
+    // A chat with turns in it stays with its thread (a `/new` in the CLI
+    // starts one Work does not follow).
+    if (outcome === "refused") return;
+    if (this.state.chats[sessionId] !== record) return;
+    this.state.chats[sessionId] = {
+      projectId: record.projectId,
+      agentId: record.agentId,
+      harness: record.harness,
+      nativeSessionId: thread.nativeSessionId,
+    };
+    this.write();
+    this.deps.heldChanged();
   }
 
   private async serveTools(
@@ -953,29 +1211,49 @@ export class TerminalChats {
 
 function chatRecord(value: unknown): TerminalChatRecord | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { projectId, agentId, nativeSessionId } = value as Record<
-    string,
-    unknown
-  >;
-  return typeof projectId === "string" &&
-    typeof agentId === "string" &&
-    typeof nativeSessionId === "string"
-    ? { projectId, agentId, nativeSessionId }
-    : undefined;
+  const { projectId, agentId, nativeSessionId, harness, waiting } =
+    value as Record<string, unknown>;
+  if (
+    typeof projectId !== "string" ||
+    typeof agentId !== "string" ||
+    typeof nativeSessionId !== "string"
+  )
+    return undefined;
+  return {
+    projectId,
+    agentId,
+    harness: harness === "codex" ? "codex" : "claude-code",
+    nativeSessionId,
+    ...(waiting === true ? { waiting: true } : {}),
+  };
 }
 
-function hookEventName(body: string): string | undefined {
+/** What a hook says: its event, and the session and file it names. */
+function hookBody(
+  body: string,
+): { event?: string; sessionId?: string; transcriptPath?: string } | undefined {
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(body);
-    return value &&
-      typeof value === "object" &&
-      "hook_event_name" in value &&
-      typeof value.hook_event_name === "string"
-      ? value.hook_event_name
-      : undefined;
+    value = JSON.parse(body);
   } catch {
     return undefined;
   }
+  if (!value || typeof value !== "object") return undefined;
+  const text = (key: string) => {
+    const field = (value as Record<string, unknown>)[key];
+    return typeof field === "string" && field ? field : undefined;
+  };
+  const sessionId = text("session_id");
+  const transcriptPath = text("transcript_path");
+  const event = text("hook_event_name");
+  return {
+    ...(event ? { event } : {}),
+    // An id as the CLIs write them, nothing that could leave its folder.
+    ...(sessionId && /^[0-9A-Za-z-]{8,64}$/.test(sessionId)
+      ? { sessionId }
+      : {}),
+    ...(transcriptPath ? { transcriptPath } : {}),
+  };
 }
 
 function readBody(request: IncomingMessage, limit: number): Promise<string> {
@@ -1022,6 +1300,30 @@ async function transcriptExists(
     if (exists) return true;
   }
   return false;
+}
+
+/** Whether Codex wrote this thread: a rollout named for it, in any day. */
+async function codexThreadWritten(
+  root: string,
+  thread: string,
+): Promise<boolean> {
+  const walk = async (folder: string, depth: number): Promise<boolean> => {
+    const entries = await fsp
+      .readdir(folder, { withFileTypes: true })
+      .catch(() => []);
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (depth < 3 && (await walk(path.join(folder, entry.name), depth + 1)))
+          return true;
+      } else if (
+        entry.name.startsWith("rollout-") &&
+        entry.name.endsWith(`-${thread}.jsonl`)
+      )
+        return true;
+    }
+    return false;
+  };
+  return walk(root, 0);
 }
 
 /** One tmux command on Work's own server; a failure is `ok: false`. */

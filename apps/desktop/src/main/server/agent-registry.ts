@@ -395,19 +395,28 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
   }
 
   /**
-   * How a terminal chat runs this agent's Claude Code (ADR 0391): the same
-   * install its turns use, on its sign-in (an account's own home, its key,
-   * or the machine's login), and the home its transcripts land in.
+   * How a terminal chat runs this agent's Claude Code or Codex (ADR 0391):
+   * the same install its turns use, on its sign-in (an account's own home,
+   * its key, or the machine's login), and the home its transcripts land in.
    */
   async terminalChatAgent(agentId: string): Promise<TerminalChatAgent> {
     const found = this.findConfig(agentId);
-    if (found?.config.harness !== "claude-code")
-      throw new Error("Only a Claude Code agent runs in the terminal.");
+    const harness = found?.config.harness;
+    if (!found || (harness !== "claude-code" && harness !== "codex"))
+      throw new Error(
+        "Only a Claude Code or Codex agent runs in the terminal.",
+      );
     const { config } = found;
+    // Codex's interface takes a key only as a provider of its own: an
+    // agent on a key runs its chats in the chat view.
+    if (harness === "codex" && config.auth === "api-key")
+      throw new Error(
+        "A Codex agent that signs in with an API key runs its chats in the chat view. Sign it in with ChatGPT to run them in the terminal.",
+      );
     const { component, environment } =
-      await this.ensureNativeComponents("claude-code");
-    const { permissionMode } = effectiveHarnessPermissions({
-      harness: "claude-code",
+      await this.ensureNativeComponents(harness);
+    const permissions = effectiveHarnessPermissions({
+      harness,
       permissions: config.harnessPermissions,
     });
     // What Work appends in its own chats: the agent's instructions, then
@@ -421,22 +430,40 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
     ]
       .filter(Boolean)
       .join("\n\n");
+    const homes = externalSessionHomes();
     const configDir =
       config.auth === "account"
         ? this.agentHome(config.id)
-        : externalSessionHomes().claude;
+        : harness === "codex"
+          ? homes.codex
+          : homes.claude;
     return {
+      harness,
       executablePath: component.executablePath,
       environment: {
         ...environment,
-        ...(config.auth === "account" ? { CLAUDE_CONFIG_DIR: configDir } : {}),
-        ...(config.auth === "api-key" && config.apiKey
+        ...(config.auth === "account"
+          ? harness === "codex"
+            ? { CODEX_HOME: configDir }
+            : { CLAUDE_CONFIG_DIR: configDir }
+          : {}),
+        ...(harness === "claude-code" &&
+        config.auth === "api-key" &&
+        config.apiKey
           ? { ANTHROPIC_API_KEY: config.apiKey }
           : {}),
       },
       configDir,
       ...(config.model ? { model: config.model } : {}),
-      ...(permissionMode ? { permissionMode } : {}),
+      ...(permissions.permissionMode
+        ? { permissionMode: permissions.permissionMode }
+        : {}),
+      ...(harness === "codex" && permissions.sandbox
+        ? { sandbox: permissions.sandbox }
+        : {}),
+      ...(harness === "codex" && permissions.approvals
+        ? { approvals: permissions.approvals }
+        : {}),
       ...(instructions ? { instructions } : {}),
     };
   }

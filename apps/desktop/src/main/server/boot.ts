@@ -1624,8 +1624,9 @@ export async function startEmbeddedServer(
       for (const listener of sessionsListeners) listener();
     },
   });
-  // Chats a terminal holds (ADR 0391): Claude Code's own interface in the
-  // chat's place, reaching Work through the chat's tools and its hooks.
+  // Chats a terminal holds (ADR 0391): Claude Code's or Codex's own
+  // interface in the chat's place, reaching Work through the chat's tools
+  // and its hooks.
   const terminalChatIdentity = {
     tenantId: DESKTOP_TENANT_ID,
     externalUserId: DESKTOP_USER_ID,
@@ -1636,6 +1637,7 @@ export async function startEmbeddedServer(
     createSession: async ({
       projectId,
       agentId,
+      harness,
       nativeSessionId,
       cwd,
       sourcePath,
@@ -1644,13 +1646,14 @@ export async function startEmbeddedServer(
       if (!sessions) throw new Error("agent sessions unavailable");
       const now = new Date().toISOString();
       // An import with nothing in it yet: the chat is listed at once and
-      // bound to the session id the CLI is started with (ADR 0233).
+      // bound to the session id the CLI is started with (ADR 0233), or to
+      // Codex's thread once it names it.
       const created = await sessions.importTranscript(
         terminalChatIdentity,
         projectId,
         {
           transcript: {
-            harness: "claude-code",
+            harness,
             nativeSessionId,
             cwd,
             title: null,
@@ -1668,6 +1671,16 @@ export async function startEmbeddedServer(
       if (!created.sessionId) throw new Error("Work could not make this chat.");
       sessionHints.hint();
       return { sessionId: created.sessionId };
+    },
+    bindSession: async ({ projectId, ...input }) => {
+      const sessions = catamorphic.core.agentSessions;
+      if (!sessions) throw new Error("agent sessions unavailable");
+      const { outcome } = await sessions.bindImportedSession(
+        terminalChatIdentity,
+        projectId,
+        input,
+      );
+      return outcome;
     },
     importedSession: async ({ projectId, sessionId }) => {
       const sessions = catamorphic.core.agentSessions;

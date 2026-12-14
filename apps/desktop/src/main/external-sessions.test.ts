@@ -471,6 +471,7 @@ describe("ExternalSessionImporter", () => {
     const root = path.join(dir, "agent-home", "projects");
     const held = [
       {
+        harness: "claude-code" as const,
         nativeSessionId: OLD,
         projectId: "project-1",
         agentId: "terminal-agent",
@@ -505,5 +506,63 @@ describe("ExternalSessionImporter", () => {
     importer.hint(OLD);
     await importer.idle();
     expect(imports).toHaveLength(1);
+  });
+
+  it("reads a Codex thread a terminal holds from its own home, into its chat (ADR 0391)", async () => {
+    // Sync is off; an account's own CODEX_HOME, not the machine's.
+    const root = path.join(dir, "codex-account", "sessions");
+    const thread = "01a274b9-663c-78b2-b85d-857f1ed31381";
+    const held = [
+      {
+        harness: "codex" as const,
+        nativeSessionId: thread,
+        projectId: "project-1",
+        agentId: "codex-terminal-agent",
+        root,
+      },
+    ];
+    importer = build({ held: async () => held });
+    importer.refresh();
+    await importer.idle();
+    expect(imports).toEqual([]);
+
+    const folder = path.join(root, "2026", "10", "15");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(
+      path.join(folder, `rollout-2026-10-15T12-00-01-${thread}.jsonl`),
+      `${[
+        {
+          type: "session_meta",
+          payload: { id: thread, cwd: projectRoot, timestamp: after(1) },
+        },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "t1" } },
+        {
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "t1",
+            item: {
+              type: "UserMessage",
+              id: "u-1",
+              content: [{ type: "text", text: "From Codex's terminal" }],
+            },
+          },
+        },
+        {
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "t1" },
+        },
+      ]
+        .map((record) => JSON.stringify({ timestamp: after(2), ...record }))
+        .join("\n")}\n`,
+    );
+    importer.hint(thread);
+    await importer.idle();
+    expect(imports).toHaveLength(1);
+    expect(imports[0]).toMatchObject({
+      projectId: "project-1",
+      agentId: "codex-terminal-agent",
+      transcript: { harness: "codex", nativeSessionId: thread },
+    });
   });
 });

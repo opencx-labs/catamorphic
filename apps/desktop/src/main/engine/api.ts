@@ -120,7 +120,13 @@ export type EngineApi = {
   /** Chats a terminal holds (ADR 0391): the main process runs their CLI. */
   terminalChats: Asks<
     TerminalChats,
-    "start" | "adopt" | "launch" | "release" | "holds" | "setGroup"
+    | "start"
+    | "adopt"
+    | "launch"
+    | "release"
+    | "holds"
+    | "setGroup"
+    | "placeInGroup"
   >;
   agentRegistry: Asks<
     DesktopAgentRegistry,

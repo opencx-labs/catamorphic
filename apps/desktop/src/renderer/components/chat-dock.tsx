@@ -61,7 +61,12 @@ import {
 } from "react";
 import { normalizePrefs } from "../../shared/app-prefs.js";
 import { chatBookmarkUrl } from "../../shared/bookmark-target.js";
-import type { ChatDockProps, McpAppRef } from "../../shared/chat.js";
+import {
+  agentRunsInTerminal,
+  type ChatDockProps,
+  type McpAppRef,
+  terminalChatCli,
+} from "../../shared/chat.js";
 import {
   modifiersForMode,
   type OpenMode,
@@ -940,7 +945,7 @@ function ChatDockContent({
   };
 
   const isTab = entry.mode === "tab";
-  // Claude Code's own interface stands in for the transcript and composer
+  // The CLI's own interface stands in for the transcript and composer
   // (ADR 0391).
   const terminalView = entry.terminal === true;
   const floatingSize = useFloatingChatSize();
@@ -2048,7 +2053,12 @@ function ChatDockContent({
     draftRef.current.trimStart().startsWith(`/${menuQuery}`);
   // The chat's own commands, offered when the inspector offers them.
   const turnBusy = Boolean(chat.isSending || chat.session?.running);
-  const editAgent = turnBusy || otherAgents === 0 ? undefined : onEditAgent;
+  // A chat in its terminal runs that CLI: it changes agent in the chat
+  // view (ADR 0391).
+  const editAgent =
+    turnBusy || otherAgents === 0 || entry.terminal === true
+      ? undefined
+      : onEditAgent;
   // The turn that stopped on a deleted agent runs again once the person
   // has chosen another for the chat, while it is still the latest: the
   // latest turn, past notes after it (the agent switch adds one).
@@ -2099,16 +2109,21 @@ function ChatDockContent({
   // Status opens this chat's inspector, as the palette's Status does.
   const [ownInspectRequests, setOwnInspectRequests] = useState(0);
   const hasSession = Boolean(chat.session);
-  // A Claude Code chat on this computer may go on in Claude Code's own
-  // interface (ADR 0391): a fresh one, or one imported from Claude Code
-  // that Work has not continued (its terminal says so when it has).
+  // A Claude Code or Codex chat on this computer may go on in its CLI's own
+  // interface (ADR 0391): a fresh one, or one imported from that CLI that
+  // Work has not continued (its terminal says so when it has).
+  // The CLI a terminal chat runs: the tool it came from, or its agent's.
+  const terminalCli = terminalChatCli(
+    chat.session?.imported?.harness ?? activeAgent?.harness,
+  );
   const terminalAgentId =
     !authority &&
     !isIncognito &&
     !entry.worktree &&
-    activeAgent?.harness === "claude-code" &&
+    activeAgent &&
+    agentRunsInTerminal(activeAgent) &&
     (!chat.sessionId ||
-      (chat.session?.imported?.harness === "claude-code" &&
+      (chat.session?.imported?.harness === activeAgent.harness &&
         // Once Work has run a turn, the chat stays Work's.
         !Object.values(chat.state?.turns ?? {}).some(
           (turn) => turn.providerThreadId !== null,
@@ -2120,10 +2135,11 @@ function ChatDockContent({
   // in Work.
   const heldCheck = useRef({ entry, onEntryChange });
   heldCheck.current = { entry, onEntryChange };
-  const importedFromClaudeCode =
-    chat.session?.imported?.harness === "claude-code";
+  const importedFromCli =
+    chat.session?.imported?.harness === "claude-code" ||
+    chat.session?.imported?.harness === "codex";
   useEffect(() => {
-    if (terminalView || authority || !chat.sessionId || !importedFromClaudeCode)
+    if (terminalView || authority || !chat.sessionId || !importedFromCli)
       return;
     let current = true;
     desktopApi
@@ -2137,13 +2153,7 @@ function ChatDockContent({
     return () => {
       current = false;
     };
-  }, [
-    terminalView,
-    authority,
-    chat.sessionId,
-    importedFromClaudeCode,
-    projectId,
-  ]);
+  }, [terminalView, authority, chat.sessionId, importedFromCli, projectId]);
   const openInTerminal = terminalAgentId
     ? () =>
         onEntryChange({
@@ -2237,9 +2247,9 @@ function ChatDockContent({
       commands.push({
         id: "open-in-terminal",
         label: "Open in terminal",
-        detail: "Go on in Claude Code's own interface, kept in tmux",
+        detail: `Go on in ${terminalCli}'s own interface, kept in tmux`,
         icon: SquareTerminal,
-        keywords: ["terminal", "tmux", "claude code", "cli", "tui"],
+        keywords: ["terminal", "tmux", "claude code", "codex", "cli", "tui"],
         run: () => runs.current.openInTerminal?.(),
       });
     if (offered.fork)
@@ -2270,6 +2280,7 @@ function ChatDockContent({
     offered.fork,
     offered.archive,
     offered.terminal,
+    terminalCli,
   ]);
   const slashRows = useSlashRows({
     active: menuKind === "/",
@@ -3142,6 +3153,7 @@ function ChatDockContent({
               <ChatViewToggle
                 projectId={projectId}
                 entry={entry}
+                cli={terminalCli}
                 tmuxSession={terminalTmux}
                 onOpenInTerminal={openInTerminal}
                 onEntryChange={onEntryChange}
@@ -3503,12 +3515,13 @@ function ChatDockContent({
               {watcherQuery.stop.error.message}
             </p>
           )}
-          {/* A terminal chat (ADR 0391): Claude Code's own interface where
-            the transcript would be; its chips stay below. */}
+          {/* A terminal chat (ADR 0391): its CLI's own interface where the
+            transcript would be; its chips sit in the header's menu. */}
           {terminalView ? (
             <TerminalChatPane
               projectId={projectId}
               entry={entry}
+              cli={terminalCli}
               visible={expanded && frontSurface && !lurking}
               tab={isTab}
               className={lurking ? "hidden" : "min-h-0 flex-1"}

@@ -800,8 +800,17 @@ export function registerTerminalSupport(
       ownerProfileId: input.profileId,
     });
     chatTerminals.set(input.sessionId, terminalId);
-    if (launch.tmuxSession) chatTmux.set(input.sessionId, launch.tmuxSession);
-    else chatTmux.delete(input.sessionId);
+    if (launch.tmuxSession) {
+      chatTmux.set(input.sessionId, launch.tmuxSession);
+      // Its window joins its sidebar group once tmux made it, whatever the
+      // CLI's hooks do (Codex says nothing before its first turn).
+      const { engine, sessionId } = input;
+      setTimeout(() => {
+        void Promise.resolve(
+          engine.terminalChats.placeInGroup(sessionId),
+        ).catch(() => {});
+      }, 1_000).unref?.();
+    } else chatTmux.delete(input.sessionId);
     return {
       terminalId,
       ...(launch.tmuxSession ? { tmuxSession: launch.tmuxSession } : {}),

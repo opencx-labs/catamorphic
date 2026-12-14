@@ -31,7 +31,7 @@ type Terminal =
   | { state: "failed"; message: string };
 
 /**
- * A terminal chat's view (ADR 0391): Claude Code's own interface where the
+ * A terminal chat's view (ADR 0391): its CLI's own interface where the
  * transcript and composer would be, framed inside the chat. The chat's one
  * terminal (tmux around the CLI when it is installed) runs in the main
  * process; this view attaches while it is shown and lets go when it is
@@ -41,6 +41,7 @@ type Terminal =
 export function TerminalChatPane({
   projectId,
   entry,
+  cli,
   visible,
   tab,
   className,
@@ -49,6 +50,8 @@ export function TerminalChatPane({
 }: {
   projectId: string;
   entry: ChatDockEntry;
+  /** The CLI it runs, by name ("Claude Code", "Codex"). */
+  cli: string;
   /** Shown now: only a shown chat attaches a view. */
   visible: boolean;
   /**
@@ -75,7 +78,7 @@ export function TerminalChatPane({
       setTerminal((current) =>
         current.state === "open" ? current : { state: "opening" },
       );
-      // A chat imported from Claude Code comes into its terminal first;
+      // A chat imported from its CLI comes into its terminal first;
       // one already held there is left as it is.
       desktopApi
         .terminalChatAdopt({ projectId, sessionId: session })
@@ -135,7 +138,7 @@ export function TerminalChatPane({
                   role={failure ? "alert" : undefined}
                   className="max-w-sm text-pretty"
                 >
-                  {failure ?? "Claude Code ended. Start it again to go on."}
+                  {failure ?? `${cli} ended. Start it again to go on.`}
                 </p>
                 <button
                   type="button"
@@ -160,7 +163,7 @@ export function TerminalChatPane({
                   className="size-4 motion-safe:animate-spin"
                   aria-hidden
                 />
-                Starting Claude Code…
+                Starting {cli}…
               </span>
             )}
           </div>
@@ -175,18 +178,21 @@ const HEADER_BUTTON =
 
 /**
  * The chat header's way between its two views (ADR 0391), always in the
- * same place: in the chat view, on into Claude Code's own interface; in
+ * same place: in the chat view, on into its CLI's own interface; in
  * the terminal, copy its `tmux attach` and back to the chat view.
  */
 export function ChatViewToggle({
   projectId,
   entry,
+  cli,
   tmuxSession,
   onOpenInTerminal,
   onEntryChange,
 }: {
   projectId: string;
   entry: ChatDockEntry;
+  /** The CLI it runs, by name ("Claude Code", "Codex"). */
+  cli: string;
   tmuxSession: string | undefined;
   /** Offered only where the chat can run in a terminal. */
   onOpenInTerminal: (() => void) | undefined;
@@ -202,7 +208,7 @@ export function ChatViewToggle({
 
   if (entry.terminal !== true)
     return onOpenInTerminal ? (
-      <ShortcutHint label="Continue in terminal (Claude Code in tmux)">
+      <ShortcutHint label={`Continue in terminal (${cli} in tmux)`}>
         <button
           type="button"
           aria-label="Continue in terminal"
@@ -259,7 +265,7 @@ export function ChatViewToggle({
           </button>
         </ShortcutHint>
       )}
-      <ShortcutHint label="Continue in chat view (ends Claude Code here)">
+      <ShortcutHint label={`Continue in chat view (ends ${cli} here)`}>
         <button
           type="button"
           aria-label="Continue in chat view"

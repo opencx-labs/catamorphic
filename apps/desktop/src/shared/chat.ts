@@ -17,6 +17,26 @@ import type { SidebarSourceItem } from "./sidebar-source.js";
 export const TERMINAL_CHAT_TMUX_SOCKET = "work";
 
 /**
+ * Whether an agent's chats can run in its CLI's own interface (ADR 0391):
+ * Claude Code's, and Codex's unless it signs in with a key, which Codex's
+ * interface takes only as a provider of its own.
+ */
+export function agentRunsInTerminal(agent: {
+  harness: string;
+  auth?: string;
+}): boolean {
+  return (
+    agent.harness === "claude-code" ||
+    (agent.harness === "codex" && agent.auth !== "api-key")
+  );
+}
+
+/** The CLI whose interface a terminal chat runs: for its words. */
+export function terminalChatCli(harness: string | undefined): string {
+  return harness === "codex" ? "Codex" : "Claude Code";
+}
+
+/**
  * The `work:chats` action a sidebar module sends when it puts a chat in a
  * group (`values.group`, "" for none): a terminal chat's tmux window joins
  * a session named for the group (ADR 0391).
@@ -122,7 +142,7 @@ export interface ChatDockEntry {
    */
   surfacesCollapsed?: boolean;
   /**
-   * The chat runs in Claude Code's own interface, in a terminal in its
+   * The chat runs in its CLI's own interface (Claude Code's or Codex's), in a terminal in its
    * place (ADR 0391). Set before its session exists, Work makes the
    * session for it with `agentId`.
    */

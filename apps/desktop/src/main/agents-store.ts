@@ -694,9 +694,9 @@ export class AgentsStore {
   }
 }
 
-/** Only Claude Code's interface runs in a chat's terminal (ADR 0391). */
+/** Claude Code's and Codex's own interfaces run in a chat's terminal (ADR 0391). */
 function opensInTerminal(harness: AgentHarness): boolean {
-  return harness === "claude-code";
+  return harness === "claude-code" || harness === "codex";
 }
 
 /** Only Claude Code and Codex keep sessions Work can import (ADR 0233). */

@@ -836,24 +836,33 @@ export const BUILTIN_ACTIONS = [
       "ghost",
     ],
   },
-  // Terminal chats (ADR 0391): Claude Code's own interface in a chat's place.
+  // Terminal chats (ADR 0391): Claude Code's or Codex's own interface in a
+  // chat's place.
   {
     id: "new-terminal-chat",
     label: "New terminal chat",
     icon: "SquareTerminal",
     description:
-      "open a chat that runs in Claude Code's own interface, in a terminal where the chat would be, kept in tmux when it is installed",
+      "open a chat that runs in Claude Code's or Codex's own interface, in a terminal where the chat would be, kept in tmux when it is installed",
     defaultBinding: null,
-    keywords: ["terminal", "tmux", "claude code", "cli", "tui", "chat"],
+    keywords: [
+      "terminal",
+      "tmux",
+      "claude code",
+      "codex",
+      "cli",
+      "tui",
+      "chat",
+    ],
   },
   {
     id: "chat-in-terminal",
     label: "Open chat in terminal",
     icon: "SquareTerminal",
     description:
-      "show this chat as Claude Code's own interface in a terminal (a new chat, or one from Claude Code that Work has not continued)",
+      "show this chat as its agent's own interface in a terminal, Claude Code's or Codex's (a new chat, or one from that CLI that Work has not continued)",
     defaultBinding: null,
-    keywords: ["terminal", "tmux", "claude code", "cli", "tui"],
+    keywords: ["terminal", "tmux", "claude code", "codex", "cli", "tui"],
   },
   {
     id: "chat-in-chat-view",

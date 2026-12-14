@@ -372,7 +372,9 @@ function ProfileAgentBody({
         ...(harness === "claude-code" || harness === "codex"
           ? { syncSessions }
           : {}),
-        ...(harness === "claude-code" ? { opensInTerminal } : {}),
+        ...(harness === "claude-code" || harness === "codex"
+          ? { opensInTerminal }
+          : {}),
         instructions,
         auth: effectiveAuth,
         connections,
@@ -629,14 +631,17 @@ function ProfileAgentBody({
                   />
                 </label>
               )}
-              {harness === "claude-code" && (
+              {(harness === "claude-code" ||
+                // Codex's interface takes a key only as a provider of its own.
+                (harness === "codex" && effectiveAuth !== "api-key")) && (
                 <label className="flex cursor-pointer items-start justify-between gap-3 text-xs text-fg-muted">
                   <span>
                     <span className="block text-[12px] text-fg">
                       Open new chats in the terminal
                     </span>
                     <span className="block text-[11px] text-fg-faint">
-                      New chats with this agent run in Claude Code's own
+                      New chats with this agent run in{" "}
+                      {harness === "codex" ? "Codex's" : "Claude Code's"} own
                       interface, in a terminal where the chat would be, kept in
                       tmux when it is installed. Work's browser, tabs and chips
                       still work, and any chat can continue in the chat view.

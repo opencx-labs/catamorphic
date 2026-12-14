@@ -53,7 +53,11 @@ import {
   chatBookmarkUrl,
   parseChatBookmarkUrl,
 } from "../shared/bookmark-target.js";
-import type { ChatLiveSignals, PendingChatMessage } from "../shared/chat.js";
+import {
+  agentRunsInTerminal,
+  type ChatLiveSignals,
+  type PendingChatMessage,
+} from "../shared/chat.js";
 import type { WorkspaceNavigation } from "../shared/desktop-workspace.js";
 import { type DownloadRecord, fileUrlFor } from "../shared/downloads.js";
 import type { HistoryEntry } from "../shared/history.js";
@@ -3511,9 +3515,9 @@ export function App({
   };
 
   /**
-   * The Claude Code agent a new chat runs in the terminal with (ADR 0391):
-   * the chosen agent when it opens its chats there, or when asked for a
-   * terminal chat (the first Claude Code agent if the chosen one is not).
+   * The agent a new chat runs in the terminal with (ADR 0391): the chosen
+   * agent when it opens its chats there, or when asked for a terminal chat
+   * (the first Claude Code or Codex agent if the chosen one has no CLI).
    * Undefined for a chat view: an incognito, worktree or connected project's
    * chat always is one.
    */
@@ -3535,12 +3539,16 @@ export function App({
       (agent) => agent.id === (opts?.agentId ?? effectiveDefaultAgentId),
     );
     if (
-      chosen?.harness === "claude-code" &&
+      chosen &&
+      agentRunsInTerminal(chosen) &&
       (opts?.terminal || chosen.opensInTerminal)
     )
       return chosen.id;
     return opts?.terminal
-      ? agents.find((agent) => agent.harness === "claude-code")?.id
+      ? (
+          agents.find((agent) => agent.harness === "claude-code") ??
+          agents.find(agentRunsInTerminal)
+        )?.id
       : undefined;
   };
 
@@ -3899,19 +3907,20 @@ export function App({
   }, [projectId, workspace.chats, onSessionCreated, updateWorkspace]);
 
   /**
-   * Whether a chat can go on in Claude Code's own interface (ADR 0391): a
-   * fresh plain chat, or one imported from Claude Code. Its view says so
-   * when Work has continued the import since.
+   * Whether a chat can go on in its CLI's own interface (ADR 0391): a fresh
+   * plain chat, or one imported from Claude Code or Codex. Its view says so
+   * when Work has continued the import since, or its agent runs another
+   * tool.
    */
   const canRunInTerminal = (chat: ChatDockEntry) => {
     if (chat.terminal || chat.incognito || chat.worktree) return false;
     if (!terminalChatAgent({ agentId: chat.agentId, terminal: true }))
       return false;
     if (!chat.sessionId) return true;
-    return (
-      sessionsQuery.data?.items.find((session) => session.id === chat.sessionId)
-        ?.imported?.harness === "claude-code"
-    );
+    const harness = sessionsQuery.data?.items.find(
+      (session) => session.id === chat.sessionId,
+    )?.imported?.harness;
+    return harness === "claude-code" || harness === "codex";
   };
 
   /** Show a chat in its terminal, or in the chat view again (ADR 0391). */
@@ -7612,8 +7621,12 @@ export function App({
     "configure-agent":
       (agentsData?.agents.length ?? 0) > 0 ||
       Object.keys(projectAgentNames).length > 0,
+    // A chat in its terminal runs that CLI: it changes agent in the chat
+    // view (ADR 0391).
     "switch-agent":
-      focusedChat !== undefined && paletteSwitchableAgentIds.size > 0,
+      focusedChat !== undefined &&
+      focusedChat.terminal !== true &&
+      paletteSwitchableAgentIds.size > 0,
     "session-status": focusedChat !== undefined,
     "open-chat-terminal": paletteTargetChat?.sessionId !== undefined,
     "open-chat-preview": remoteChatSession(paletteTargetChat?.sessionId),
