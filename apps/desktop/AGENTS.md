@@ -110,7 +110,10 @@ Electron locally. File filters and `--shard=1/8` pass through to Vitest.
 
 CI uses `bun scripts/desktop-test.ts --native` on Linux (creates its own Xvfb)
 or a dedicated GitHub-hosted macOS runner. Do not set isolation flags manually
-on a developer desktop. Native macOS coverage runs in CI. Model evals and
+on a developer desktop. Native macOS coverage runs in CI: pull requests run
+only the macOS-native specs, the full suite runs before a release or by hand
+(ADR 0375). A spec that branches on the platform must be classified in
+`scripts/ci-shards.ts`. Model evals and
 performance scripts that launch Electron also require an isolated test host.
 
 Keep tests within each file ordered and one suite at a time per display.

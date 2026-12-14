@@ -141,7 +141,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0126](0126-installable-component-packs.md) | Installable component packs | Accepted (recipes and `registry.read` by 0262) |
 | [0127](0127-dock-placement-and-chat-runtime-choices.md) | Dock placement and chat runtime choices | Accepted |
 | [0128](0128-durable-manual-development-data.md) | Durable manual development data | Accepted |
-| [0129](0129-isolated-desktop-tests-and-ci-sharding.md) | Isolated desktop tests and CI sharding | Accepted; test-cache policy superseded by 0131; Linux runner family superseded by 0310 |
+| [0129](0129-isolated-desktop-tests-and-ci-sharding.md) | Isolated desktop tests and CI sharding | Accepted; test-cache policy superseded by 0131; Linux runner family superseded by 0310; macOS cadence amended by 0375 |
 | [0130](0130-macos-browser-password-import.md) | Prebuilt macOS browser password import helper | Accepted |
 | [0131](0131-content-addressed-test-reuse.md) | Content-addressed test reuse | Accepted |
 | [0132](0132-shared-contextual-sidebar-contributions.md) | Shared contextual sidebar contributions | Accepted (amended by 0234) |
@@ -378,3 +378,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0371](0371-an-attached-repository-is-taken-one-commit-at-a-time.md) | An attached repository is taken one commit at a time | Proposed (amends 0012, 0044, 0170, 0178, 0344, 0353, 0356) |
 | [0372](0372-a-cache-copy-is-made-while-the-machine-is-prepared-for-the-work-that-needs-it.md) | A cache copy is made while the machine is prepared for the work that needs it | Proposed (amends 0322, 0324, 0334, 0354, 0360, 0366) |
 | [0373](0373-an-uncertain-create-is-resolved-by-asking-the-machine.md) | An uncertain sandbox create is resolved by asking the machine, which fences the label it answered for | Proposed (amends 0192, 0207, 0348, 0361) |
+| [0375](0375-macos-ci-runs-the-native-subset-on-pull-requests.md) | macOS CI runs the native subset on pull requests and the full suite before a release | Accepted (amends 0129) |
