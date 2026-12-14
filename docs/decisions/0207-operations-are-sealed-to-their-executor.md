@@ -1,6 +1,6 @@
 # 0207 — Operations are sealed to their executor; worker credentials rotate
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [0375](0375-bulk-bytes-never-travel-the-operations-queue.md): files move on one-time transfer URLs bound to their operation, never sealed into it)
 - **Date:** 2026-10-06
 - **Refines:** 0164, 0184, 0187, 0192, 0193
 

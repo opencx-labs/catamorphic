@@ -239,9 +239,7 @@ const DockChat = memo(function DockChat({
           }
           onOpenParent={chat.fork ? handlers.onOpenParent : undefined}
           onFocusRequest={isTab ? handlers.onFocusRequest : undefined}
-          onUnsplit={
-            isTab && chat.slot !== "full" ? handlers.onUnsplit : undefined
-          }
+          onUnsplit={isTab && chat.paneRect ? handlers.onUnsplit : undefined}
         />
       </div>
     </ThemeScope>

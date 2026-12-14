@@ -227,6 +227,35 @@ export class FsBackend implements StorageBackend {
     await fs.rm(copy, { recursive: true, force: true });
   }
 
+  /**
+   * Remove every chat's copy an earlier version of Work kept in the
+   * internal layout (`<tenant>/<project>/dev/session-<id>`): nothing reads
+   * one since a chat is a ref (ADR 0374). A person's own folder is never
+   * looked into. Returns how many were removed.
+   */
+  async removeSessionCopies(): Promise<number> {
+    const list = (folder: string) =>
+      fs.readdir(folder).catch((): string[] => []);
+    let removed = 0;
+    for (const tenant of await list(this.basePath)) {
+      if (!UUID_RE.test(tenant)) continue;
+      for (const project of await list(path.join(this.basePath, tenant))) {
+        if (!UUID_RE.test(project)) continue;
+        const dev = path.join(this.basePath, tenant, project, "dev");
+        for (const name of await list(dev)) {
+          if (!name.startsWith("session-")) continue;
+          const copy = path.join(dev, name);
+          closeObjectReaders(copy);
+          await fs.rm(copy, { recursive: true, force: true });
+          removed++;
+        }
+        // Left empty, the folder goes too; one a member's copy is in stays.
+        await fs.rmdir(dev).catch(() => {});
+      }
+    }
+    return removed;
+  }
+
   async exists(
     tenantId: string,
     projectId: string,

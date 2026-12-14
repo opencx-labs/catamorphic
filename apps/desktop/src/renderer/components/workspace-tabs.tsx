@@ -69,6 +69,8 @@ import {
 } from "./open-resource-button.js";
 import { ShortcutHint } from "./shortcut-hint";
 
+const NO_KEYS: readonly string[] = [];
+
 /**
  * The card's status line, as the icon's corners say it: what needs the
  * person, then what the tab is doing.
@@ -310,7 +312,7 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar(
   // sight also wears the waiting question's badge. A tab on screen shows
   // the dialog itself.
   const waiting = usePageDialogsWaiting();
-  const { activeKey, secondaryKey } = props;
+  const { activeKey, secondaryKeys = NO_KEYS } = props;
   const tabs = useMemo(
     () =>
       waiting.size === 0
@@ -318,14 +320,14 @@ export const WorkspaceTabBar = memo(function WorkspaceTabBar(
         : props.tabs.map((tab) => {
             const key = tabKey(tab);
             if (tab.kind !== "browser" || !waiting.has(key)) return tab;
-            const onScreen = key === activeKey || key === secondaryKey;
+            const onScreen = key === activeKey || secondaryKeys.includes(key);
             return {
               ...tab,
               pageDialog: true,
               ...(onScreen ? {} : { awaitingInput: true }),
             };
           }),
-    [props.tabs, waiting, activeKey, secondaryKey],
+    [props.tabs, waiting, activeKey, secondaryKeys],
   );
   // A waiting tab is rebuilt whenever the list is: the rows compare it.
   const stable = useStableEntries(tabs, tabKey);
@@ -396,7 +398,7 @@ function TabStrip({
   overflow = "scroll",
   tabs,
   activeKey,
-  secondaryKey,
+  secondaryKeys = NO_KEYS,
   highlightKey,
   groups = [],
   onSelect,
@@ -414,8 +416,8 @@ function TabStrip({
   overflow?: "scroll" | "shrink";
   tabs: WorkspaceTab[];
   activeKey?: string;
-  /** The unfocused pane of a split view — styled active but muted. */
-  secondaryKey?: string;
+  /** The unfocused panes of a split view — styled active but muted. */
+  secondaryKeys?: readonly string[];
   /**
    * Tab a highlighted palette command would act on — rendered with an
    * accent border so "Close tab" (etc.) points at its target before Enter.
@@ -755,7 +757,7 @@ function TabStrip({
     rendered.flatMap(({ tab, exiting }) =>
       !exiting &&
       tab.groupId &&
-      (tabKey(tab) === activeKey || tabKey(tab) === secondaryKey)
+      (tabKey(tab) === activeKey || secondaryKeys.includes(tabKey(tab)))
         ? [tab.groupId]
         : [],
     ),
@@ -807,15 +809,15 @@ function TabStrip({
         // corners square off, inner borders drop, and the gap closes.
         const inPair =
           !exiting &&
-          Boolean(secondaryKey) &&
-          (key === activeKey || key === secondaryKey);
+          secondaryKeys.length > 0 &&
+          (key === activeKey || secondaryKeys.includes(key));
         const neighborInPair = (neighbor?: RenderedTab) =>
           Boolean(
             neighbor &&
               !neighbor.exiting &&
               tabKey(neighbor.tab) !== key &&
               (tabKey(neighbor.tab) === activeKey ||
-                tabKey(neighbor.tab) === secondaryKey),
+                secondaryKeys.includes(tabKey(neighbor.tab))),
           );
         // A group wears one eyebrow across all its tabs: each tab draws its
         // stretch of the line, bridging the gap to the next member (and the
@@ -854,7 +856,7 @@ function TabStrip({
                     ).length
                 : 0
             }
-            secondary={!exiting && key === secondaryKey}
+            secondary={!exiting && secondaryKeys.includes(key)}
             highlighted={!exiting && key === highlightKey}
             mergeRight={inPair && neighborInPair(rendered[index + 1])}
             mergeLeft={inPair && neighborInPair(rendered[index - 1])}

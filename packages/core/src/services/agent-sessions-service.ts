@@ -59,11 +59,11 @@ import {
   storedJson,
 } from "@catamorphic/db";
 import {
-  currentSessionWork,
+  CheckpointMovedError,
+  checkpointWork,
   moveCheckoutBase,
   nativeGit,
   type ProjectManager,
-  readSessionWork,
 } from "@catamorphic/git";
 import { getTracer, markSpanError, withSpan } from "@catamorphic/otel";
 import type { PluginResolver } from "@catamorphic/plugins";
@@ -395,6 +395,7 @@ import {
 } from "./sessions/session-results.js";
 import {
   attemptFromRow,
+  endingFromColumn,
   importedSessionFromRow,
   itemFromRow,
   providerThreadFromRow,
@@ -498,7 +499,7 @@ export type { SessionMessageAuthor } from "@catamorphic/agent-protocol";
 export interface SetupHooks {
   events: Pick<
     WaitedEventsService,
-    "bound" | "listeners" | "record" | "settle" | "cancel"
+    "bound" | "listeners" | "record" | "settle" | "end"
   > &
     Partial<Pick<WaitedEventsService, "hurry">>;
   /**
@@ -704,7 +705,25 @@ interface SessionPresentation {
 interface PreparedSessionCreate {
   visibility: Exclude<SessionVisibility, "archived">;
   insert(transaction: Transaction<DB>): Promise<SessionRow>;
+  /**
+   * Called once the transaction `insert` ran in ended, or creation stopped
+   * before it ran (ADR 0376). Until then the pins the start made in this
+   * replica's mirror are held for it. A start whose chat was certainly not
+   * recorded gives back what it pinned and the ref its base published: its
+   * own, so it races with no other chat.
+   */
+  settle(input: { outcome: CommitOutcome }): Promise<void>;
 }
+
+/**
+ * How the transaction that would record a prepared chat ended. `unknown`:
+ * its COMMIT failed, which a dropped connection reports even when the
+ * server committed. `not committed`: it never began, or its work threw.
+ */
+type CommitOutcome = "committed" | "not committed" | "unknown";
+
+/** What a creation that pins nothing settles. */
+const NOTHING_TO_SETTLE = async () => {};
 
 export interface AgentSession {
   /** Authorized immediate children, populated by paged navigation queries. */
@@ -3035,7 +3054,7 @@ export class AgentSessionsService {
 
   /**
    * Open or update the pull request for a server chat's branch (ADR 0345):
-   * save its sandbox now, so the session's copy holds the agent's latest
+   * save its sandbox now, so the session's ref holds the agent's latest
    * commits; push its HEAD as the chat's own `work/` branch; open the pull
    * request, or return the one already open; and record it on the chat.
    * What is not committed stays in the workspace and is named in the
@@ -3088,14 +3107,20 @@ export class AgentSessionsService {
           });
         }
       }
-      const copy = await this.projectManager.openSession({
+      const copy = await this.projectManager.openSessionRepository({
         tenantId: identity.tenantId,
         projectId,
         sessionId: copyId,
       });
       try {
-        const work = await currentSessionWork({
+        // A chat that never saved has no commit of its own.
+        if (!copy.checkpoint)
+          throw new NothingToProposeError(
+            "This chat's branch has no commit of its own yet, so there is nothing to open a pull request for.",
+          );
+        const work = await checkpointWork({
           repoPath: copy.repoPath,
+          checkpoint: copy.checkpoint,
           sessionId: copyId,
           base: base.commit,
         });
@@ -3485,6 +3510,8 @@ export class AgentSessionsService {
    * stack up. A `message_only` input waits, `in_progress`, for the next turn
    * to take it in, unless it is only for people to read (`forAgent: false`).
    * A subagent's message joins its working parent without stopping it (ADR 0278).
+   * A closed chat runs nothing more (ADR 0378): what still reaches it is
+   * kept for people to read, with no turn, steer or attention.
    * Idempotent by `idempotencyKey`. The session row must be locked by the
    * caller.
    */
@@ -3510,6 +3537,9 @@ export class AgentSessionsService {
     },
   ): Promise<SessionDeliveryReceipt> {
     const { input, session } = delivery;
+    const open = session.status === "active";
+    const forAgent = open && delivery.forAgent !== false;
+    const given: DispatchMode = open ? delivery.dispatch : "message_only";
     if (
       input.kind === "task_notification"
         ? !input.summary.trim()
@@ -3563,7 +3593,7 @@ export class AgentSessionsService {
     // deliver it during that work, never hold it for another turn or stop
     // the current one. Context-only messages still wake nothing when idle.
     const fromChild =
-      delivery.forAgent !== false &&
+      forAgent &&
       input.kind === "inbound_message" &&
       input.from.kind === "agent" &&
       (await trx
@@ -3575,9 +3605,9 @@ export class AgentSessionsService {
     const requested: DispatchMode =
       fromChild &&
       ((active !== undefined && active.status !== "finalizing") ||
-        delivery.dispatch === "queue")
+        given === "queue")
         ? "steer"
-        : delivery.dispatch;
+        : given;
     // A person's message while the turn waits on a question joins that
     // turn (ADR 0195), as does their own assistant's asking for them: the
     // question stays open as a non-blocking one and its answer arrives
@@ -3689,7 +3719,7 @@ export class AgentSessionsService {
         });
       }
     }
-    const attention = delivery.attention === "required";
+    const attention = open && delivery.attention === "required";
     const item: InputItem = {
       id: itemId,
       sessionId,
@@ -3700,7 +3730,7 @@ export class AgentSessionsService {
       // Unread until the agent takes it in: delivered without a turn, until
       // the next turn does; steered, until the turn's next step.
       status:
-        (dispatch === "message_only" && delivery.forAgent !== false) ||
+        (dispatch === "message_only" && forAgent) ||
         (dispatch === "steer" && active)
           ? "in_progress"
           : "completed",
@@ -3933,7 +3963,11 @@ export class AgentSessionsService {
     const deliveredBy = identity.externalUserId;
     const session = await this.requireSession(identity, projectId, sessionId);
     delivery.signal?.throwIfAborted();
-    if (session.status !== "active")
+    // A closed chat takes no more work (ADR 0378): a message to it is
+    // refused, so its sender knows; what Work reports about a task it
+    // started (a subsession's result) is kept there to read, and runs nothing.
+    const kept = delivery.input.kind === "task_notification";
+    if (session.status !== "active" && !kept)
       throw new AgentSessionClosedError(sessionId);
     if (
       session.authority_host_id !== "unassigned" &&
@@ -3974,7 +4008,7 @@ export class AgentSessionsService {
         .where("id", "=", sessionId)
         .forUpdate()
         .executeTakeFirstOrThrow();
-      if (locked.status !== "active")
+      if (locked.status !== "active" && !kept)
         throw new AgentSessionClosedError(sessionId);
       delivery.signal?.throwIfAborted();
       const result = await this.deliverIn(trx, {
@@ -4009,7 +4043,11 @@ export class AgentSessionsService {
       projectId,
       item.sessionId,
     );
-    if (session.status !== "active")
+    // What Work reports to a closed chat is kept, as here (ADR 0378).
+    if (
+      session.status !== "active" &&
+      !(item.kind === "input" && item.input.kind === "task_notification")
+    )
       throw new AgentSessionClosedError(item.sessionId);
     if (
       session.authority_host_id !== this.hostId ||
@@ -4394,7 +4432,9 @@ export class AgentSessionsService {
         session,
         requestId: command.requestId,
       });
-    if (command.type === "send") this.assertAcceptsInput(session);
+    // Sending or retrying runs a turn, which a closed chat refuses.
+    if (command.type === "send" || command.type === "retry")
+      this.assertAcceptsInput(session);
     else if (
       session.authority_host_id !== "unassigned" &&
       session.authority_host_id !== this.hostId
@@ -4494,6 +4534,8 @@ export class AgentSessionsService {
                 commandId,
               });
             case "retry":
+              // Rechecked under the lock: a close may have committed since.
+              this.assertAcceptsInput(locked);
               return this.retryIn(trx, {
                 session: locked,
                 turnId: command.turnId,
@@ -5859,6 +5901,9 @@ export class AgentSessionsService {
         404,
       );
     const target = turnFromRow(targetRow);
+    // The base the chat stood on when the turn began (ADR 0374), which a
+    // rollback to it puts back with its checkpoint.
+    const targetBase = parseWorkspaceBase(targetRow.workspace_before);
     if (target.status === "rolled_back")
       throw new SessionCommandRejectedError(
         "already_rolled_back",
@@ -5872,7 +5917,7 @@ export class AgentSessionsService {
       .where("status", "!=", "rolled_back")
       .orderBy("ordinal")
       .execute();
-    return { target, later };
+    return { target, targetBase, later };
   }
 
   /**
@@ -5884,7 +5929,10 @@ export class AgentSessionsService {
     session: SessionRow;
     turnId: string;
   }): Promise<{ undo: string[] }> {
-    const { target, later } = await this.rollbackPlan(this.db, input);
+    const { target, targetBase, later } = await this.rollbackPlan(
+      this.db,
+      input,
+    );
     const last = later.at(-1);
     const restore = target.checkpoint.before;
     if (restore) {
@@ -5892,6 +5940,7 @@ export class AgentSessionsService {
         identity: input.identity,
         session: input.session,
         commit: restore,
+        base: targetBase,
         // A last turn that changed nothing recorded no checkpoint: the
         // workspace is still where that turn started.
         expectedHead:
@@ -6066,6 +6115,11 @@ export class AgentSessionsService {
     identity: Identity;
     session: SessionRow;
     commit: string;
+    /**
+     * The base the chat stood on at `commit`, when its turn recorded one
+     * (ADR 0374): a base moved since goes back with the checkpoint.
+     */
+    base?: SessionWorkspaceBase | null;
     expectedHead: string | null;
   }): Promise<"restored" | string> {
     // Files several sessions work on are no one's to rewind (ADR 0322).
@@ -6116,6 +6170,18 @@ export class AgentSessionsService {
       sessionId: input.session.id,
       commit: input.commit,
     });
+    // The checkpoint and the base it stands on go back together: the base
+    // a later move gave the chat is not one its ref reaches now.
+    const current = parseWorkspaceBase(input.session.workspace);
+    if (
+      input.base &&
+      (current?.commit !== input.base.commit || current.ref !== input.base.ref)
+    )
+      await this.db
+        .updateTable("agent_sessions")
+        .set({ workspace: workspaceJson(input.base) })
+        .where("id", "=", input.session.id)
+        .execute();
     if (input.session.allocation_id) {
       await this.executionAllocations.release({
         identity: input.identity,
@@ -6660,25 +6726,16 @@ export class AgentSessionsService {
     // a move (ADR 0322).
     const base = await this.workspaceBaseOf(row).catch(() => null);
     if (!base || checkpoint === base.commit) return undefined;
-    try {
-      const copy = await this.projectManager.openSession({
+    // What the checkpoint records, read from the chat's origin (ADR 0374).
+    const work = await this.projectManager
+      .readCheckpoint({
         tenantId: row.tenant_id,
         projectId: row.project_id,
         sessionId: workspaceCopyId(row),
-      });
-      try {
-        const work = await readSessionWork({
-          repoPath: copy.repoPath,
-          commit: checkpoint,
-        });
-        return work ? { checkpoint, head: work.head } : undefined;
-      } finally {
-        await copy.dispose();
-      }
-    } catch {
-      // A checkout Work keeps no copy of (a folder on a person's computer).
-      return undefined;
-    }
+        commit: checkpoint,
+      })
+      .catch(() => null);
+    return work ? { checkpoint, head: work.head } : undefined;
   }
 
   /**
@@ -8069,6 +8126,20 @@ export class AgentSessionsService {
       agent,
       workspace,
     }).catch(() => null);
+    // The base the chat stands on as the turn begins, kept with the
+    // checkpoint it begins on (ADR 0374): a rollback to this turn puts
+    // both back. Recorded once, as the checkpoint is.
+    const standsOn =
+      agent.topology !== "native" && !session.workspace_session_id
+        ? parseWorkspaceBase(session.workspace)
+        : null;
+    if (checkpointBefore && standsOn && input.turn.checkpoint.before === null)
+      await this.db
+        .updateTable("agent_turns")
+        .set({ workspace_before: workspaceJson(standsOn) })
+        .where("id", "=", input.turn.id)
+        .where("workspace_before", "is", null)
+        .execute();
     // The runner's own and its harness's state: beside it, so in the
     // sandbox's session folder for a sandboxed runner and in host storage
     // for one in this process, never in the checkout it works in. (A
@@ -8223,8 +8294,8 @@ export class AgentSessionsService {
   /**
    * The workspace's current commit: what a rollback of this turn restores,
    * and what its results are about (ADR 0323). A shared subsession reads
-   * its workspace session's copy (ADR 0322): it keeps none of its own, and
-   * one opened under its own id would be a new clone of the project's main.
+   * its workspace session's ref (ADRs 0322, 0374): it keeps none of its
+   * own.
    */
   private async workspaceHead(input: {
     identity: Identity;
@@ -8238,16 +8309,11 @@ export class AgentSessionsService {
           workingDirectory: input.workspace.workingDirectory,
         })) ?? null
       );
-    const copy = await this.projectManager.openSession({
+    return this.projectManager.sessionCheckpoint({
       tenantId: input.identity.tenantId,
       projectId: input.session.project_id,
       sessionId: workspaceCopyId(input.session),
     });
-    try {
-      return await copy.resolveRef("HEAD");
-    } finally {
-      await copy.dispose();
-    }
   }
 
   /**
@@ -8628,13 +8694,19 @@ export class AgentSessionsService {
       allowFurtherDelegation?: boolean;
       /** Run in the harness's read-only mode (a subsession, ADR 0271). */
       readOnly?: boolean;
-      transaction?: Transaction<DB>;
-      prepared?: PreparedSessionCreate;
+      /**
+       * Record a chat the caller prepared, in the caller's transaction: the
+       * caller settles it once that transaction ends.
+       */
+      within?: {
+        transaction: Transaction<DB>;
+        prepared: PreparedSessionCreate;
+      };
       workspace?: SessionWorkspaceRequest;
     },
   ): Promise<AgentSession> {
     assertTokenScope(identity, "sessions:run");
-    if (input.sourceActionId && !input.transaction) {
+    if (input.sourceActionId && !input.within) {
       const existing = await this.db
         .selectFrom("agent_sessions")
         .select("id")
@@ -8644,7 +8716,7 @@ export class AgentSessionsService {
       if (existing) return this.get(identity, projectId, existing.id);
     }
     const prepared =
-      input.prepared ??
+      input.within?.prepared ??
       (await this.prepareSessionCreate(identity, projectId, input));
     const insert = async (transaction: Transaction<DB>) => {
       if (input.origin)
@@ -8654,15 +8726,99 @@ export class AgentSessionsService {
       input.signal?.throwIfAborted();
       return prepared.insert(transaction);
     };
-    const row = input.transaction
-      ? await insert(input.transaction)
-      : await this.db.transaction().execute(insert);
+    const row = input.within
+      ? await insert(input.within.transaction)
+      : await this.settled(prepared, insert);
     this.chatsChanged();
 
     return mapSession(row, false, this.hostId, this.authorityLeaseMs, {
       visibility: prepared.visibility,
       archivedAt: null,
     });
+  }
+
+  /**
+   * Run `work` in the transaction that records a prepared chat, and settle
+   * the chat's start by how it ended. Only a transaction whose work
+   * finished can have committed: an error after that is its COMMIT's, and
+   * leaves the outcome unknown.
+   */
+  private async settled<T>(
+    prepared: PreparedSessionCreate | undefined,
+    work: (transaction: Transaction<DB>) => Promise<T>,
+  ): Promise<T> {
+    const ran = { finished: false };
+    const result = await this.db
+      .transaction()
+      .execute(async (transaction) => {
+        const value = await work(transaction);
+        ran.finished = true;
+        return value;
+      })
+      .catch(async (error: unknown) => {
+        await prepared?.settle({
+          outcome: ran.finished ? "unknown" : "not committed",
+        });
+        throw error;
+      });
+    await prepared?.settle({ outcome: "committed" });
+    return result;
+  }
+
+  /**
+   * The start of a chat this replica creates (ADR 0376): the pins it makes
+   * in the project mirror are held for it from now until it settles. One
+   * certainly not recorded gives back its pins and the ref its base
+   * published. One whose commit's outcome is unknown keeps them: recorded,
+   * its record keeps them; if not, the mirror forgets its pins at the next
+   * fetch, and what stays in the origin is only kept too long.
+   */
+  private sessionStart(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+  }): {
+    published(): void;
+    inserted(): void;
+    settle(input: { outcome: CommitOutcome }): Promise<void>;
+  } {
+    const { sessionId } = input;
+    const workspaces = this.workspaces;
+    workspaces?.beginStart({ sessionId });
+    const state = { published: false, inserted: false, settled: false };
+    const where = {
+      tenantId: input.identity.tenantId,
+      projectId: input.projectId,
+      sessionId,
+    };
+    const warn = (what: string) => (error: unknown) =>
+      console.warn(
+        `[catamorphic] A chat that was not created (${sessionId}) could not give back ${what}`,
+        error,
+      );
+    return {
+      published: () => {
+        state.published = true;
+      },
+      inserted: () => {
+        state.inserted = true;
+      },
+      settle: async ({ outcome }) => {
+        if (state.settled) return;
+        state.settled = true;
+        try {
+          if (outcome === "unknown") return;
+          if (outcome === "committed" && state.inserted) return;
+          await workspaces?.release(where).catch(warn("its pins"));
+          if (state.published)
+            await this.projectManager
+              .deleteSession(where)
+              .catch(warn("its ref"));
+        } finally {
+          workspaces?.endStart({ sessionId });
+        }
+      },
+    };
   }
 
   private async prepareSessionCreate(
@@ -8783,6 +8939,7 @@ export class AgentSessionsService {
               workspace_session_id: shared.id,
             },
           }),
+        settle: NOTHING_TO_SETTLE,
       };
     }
     // With no machine free, a chat in an Environment that lets work wait
@@ -8829,59 +8986,73 @@ export class AgentSessionsService {
     // of the project's repository; else the project's own main. It is
     // published as the session's ref before the first turn seeds its
     // sandbox from it. A chat in a person's folder stands where they do.
+    // Its start holds what it pins until it is recorded (ADR 0376).
+    const start = this.sessionStart({ identity, projectId, sessionId });
     let workspaceNote: string | undefined;
-    const workspace: SessionWorkspaceBase | null = input.workspace
-      ? await this.requireWorkspaces().fetch({
-          identity,
-          projectId,
-          sessionId,
-          ref: input.workspace.ref,
-          pin: basePin(sessionId),
-          bindings: connections,
-        })
-      : input.startAt
-        ? input.startAt.source === "origin"
-          ? // The project's own commit: nothing to pin in the mirror.
-            input.startAt
-          : {
-              // The commit is in the mirror already: pinned, never fetched.
-              ...(await this.requireWorkspaces().fetch({
+    const standOnBase = async (): Promise<SessionWorkspaceBase | null> => {
+      const workspace: SessionWorkspaceBase | null = input.workspace
+        ? await this.requireWorkspaces().fetch({
+            identity,
+            projectId,
+            sessionId,
+            ref: input.workspace.ref,
+            pin: basePin(sessionId),
+            bindings: connections,
+            ...(input.signal ? { signal: input.signal } : {}),
+          })
+        : input.startAt
+          ? input.startAt.source === "origin"
+            ? // The project's own commit: nothing to pin in the mirror.
+              input.startAt
+            : {
+                // The commit is in the mirror already: pinned, never fetched.
+                ...(await this.requireWorkspaces().fetch({
+                  identity,
+                  projectId,
+                  sessionId,
+                  ref: input.startAt.commit,
+                  pin: basePin(sessionId),
+                  bindings: connections,
+                  ...(input.signal ? { signal: input.signal } : {}),
+                })),
+                ref: input.startAt.ref,
+              }
+          : agent.topology !== "native"
+            ? await this.defaultWorkspaceBase({
                 identity,
                 projectId,
                 sessionId,
-                ref: input.startAt.commit,
-                pin: basePin(sessionId),
                 bindings: connections,
-              })),
-              ref: input.startAt.ref,
-            }
-        : agent.topology !== "native"
-          ? await this.defaultWorkspaceBase({
-              identity,
-              projectId,
-              sessionId,
-              bindings: connections,
-            }).then(({ base, notice }) => {
-              workspaceNote = notice;
-              return base;
-            })
-          : null;
-    input.signal?.throwIfAborted();
-    if (workspace && agent.topology !== "native")
-      await this.projectManager.setSessionBase({
-        tenantId: identity.tenantId,
-        projectId,
-        sessionId,
-        ...(workspace.source === "origin" ? {} : { pin: basePin(sessionId) }),
-        commit: workspace.commit,
-        history: await baseHistoryOf({
-          db: this.db,
-          projectManager: this.projectManager,
+                ...(input.signal ? { signal: input.signal } : {}),
+              }).then(({ base, notice }) => {
+                workspaceNote = notice;
+                return base;
+              })
+            : null;
+      input.signal?.throwIfAborted();
+      if (workspace && agent.topology !== "native") {
+        start.published();
+        await this.projectManager.setSessionBase({
           tenantId: identity.tenantId,
           projectId,
-        }),
-      });
-
+          sessionId,
+          ...(workspace.source === "origin" ? {} : { pin: basePin(sessionId) }),
+          commit: workspace.commit,
+          history: await baseHistoryOf({
+            db: this.db,
+            projectManager: this.projectManager,
+            tenantId: identity.tenantId,
+            projectId,
+          }),
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+      }
+      return workspace;
+    };
+    const workspace = await standOnBase().catch(async (error: unknown) => {
+      await start.settle({ outcome: "not committed" });
+      throw error;
+    });
     const visibility = input.visibility ?? "promoted";
     return {
       visibility,
@@ -8927,7 +9098,7 @@ export class AgentSessionsService {
             transaction,
           });
         input.signal?.throwIfAborted();
-        return this.insertSession(transaction, {
+        const row = await this.insertSession(transaction, {
           identity,
           projectId,
           sessionId,
@@ -8950,7 +9121,10 @@ export class AgentSessionsService {
             workspace_session_id: null,
           },
         });
+        start.inserted();
+        return row;
       },
+      settle: start.settle,
     };
   }
 
@@ -9151,6 +9325,7 @@ export class AgentSessionsService {
     projectId: string;
     sessionId: string;
     bindings?: readonly ResolvedConnectionBinding[];
+    signal?: AbortSignal;
   }): Promise<{ base: SessionWorkspaceBase; notice?: string }> {
     if (this.workspaces) return this.workspaces.defaultBase(input);
     return {
@@ -9287,10 +9462,11 @@ export class AgentSessionsService {
   }
 
   /**
-   * Move the workspace to the base a delivery asked for (ADR 0178), in the
-   * session's copy (sandbox agents) or in the checkout the agent works in
-   * (native agents). Only a checkout the session owns moves: a person's own
-   * folder is never reset or rebased. Returns what the agent is told.
+   * Move the workspace to the base a delivery asked for (ADR 0178), on the
+   * session's ref (sandbox agents, ADR 0374) or in the checkout the agent
+   * works in (native agents). Only a checkout the session owns moves: a
+   * person's own folder is never reset or rebased. Returns what the agent
+   * is told.
    */
   private async applyWorkspaceMove(input: {
     identity: Identity;
@@ -9303,9 +9479,10 @@ export class AgentSessionsService {
     const { identity, projectId, session, move } = input;
     const workspaces = this.requireWorkspaces();
     // Settle only the move this call applies: a delivery that asked for
-    // another base meanwhile keeps its move for the next turn.
-    const settleMove = (workspace?: SessionWorkspaceBase): Promise<unknown> =>
-      this.db
+    // another base meanwhile keeps its move for the next turn. With none
+    // pending, the move's pin goes (ADR 0384): nothing reads it again.
+    const settleMove = async (workspace?: SessionWorkspaceBase) => {
+      const settled = await this.db
         .updateTable("agent_sessions")
         .set({
           ...(workspace ? { workspace: workspaceJson(workspace) } : {}),
@@ -9314,7 +9491,23 @@ export class AgentSessionsService {
           )}::jsonb then null else workspace_move end`,
         })
         .where("id", "=", session.id)
-        .execute();
+        .returning("workspace_move")
+        .executeTakeFirst();
+      if (settled && settled.workspace_move === null)
+        await workspaces
+          .forgetMove({
+            tenantId: identity.tenantId,
+            projectId,
+            sessionId: session.id,
+            commit: move.commit,
+          })
+          .catch((error: unknown) =>
+            console.warn(
+              `[catamorphic] The pin of a settled move of session ${session.id} stays until the chat closes`,
+              error,
+            ),
+          );
+    };
     if (input.native && !input.native.checkout?.owned) {
       await settleMove();
       return workspaceMoveRefusedNote({ to: move });
@@ -9365,7 +9558,7 @@ export class AgentSessionsService {
           update,
           history,
         })
-      : await this.projectManager.moveSessionBase({
+      : await this.moveSessionBase({
           tenantId: identity.tenantId,
           projectId,
           sessionId: session.id,
@@ -9411,6 +9604,20 @@ export class AgentSessionsService {
             })
             .catch((): "unknown" => "unknown")
         : null,
+    });
+  }
+
+  /**
+   * Move a chat's base on its ref (ADR 0374), once more when a save of the
+   * chat from elsewhere moved the ref while the move was built: the second
+   * builds on that save, and a second loss is the turn's to report.
+   */
+  private async moveSessionBase(
+    args: Parameters<ProjectManager["moveSessionBase"]>[0],
+  ): ReturnType<ProjectManager["moveSessionBase"]> {
+    return this.projectManager.moveSessionBase(args).catch((error: unknown) => {
+      if (!(error instanceof CheckpointMovedError)) throw error;
+      return this.projectManager.moveSessionBase(args);
     });
   }
 
@@ -9481,16 +9688,23 @@ export class AgentSessionsService {
       sessionId: copyId,
       checkout: input.checkout,
     });
-    const copy = await this.projectManager.openSession({
+    // The session's ref, read in a bare repository that borrows its
+    // objects (ADR 0374): no working tree of it is kept on this machine.
+    const copy = await this.projectManager.openSessionRepository({
       tenantId: input.identity.tenantId,
       projectId: input.projectId,
       sessionId: copyId,
     });
     try {
+      if (!copy.checkpoint)
+        throw new Error(
+          "This chat's workspace has no checkpoint yet: it gets one when its workspace is given a base.",
+        );
       // The agent's branch, its commits and its uncommitted changes, as
       // the session's checkpoint keeps them (ADR 0344).
-      const work = await currentSessionWork({
+      const work = await checkpointWork({
         repoPath: copy.repoPath,
+        checkpoint: copy.checkpoint,
         sessionId: copyId,
         base: base.commit,
       });
@@ -9498,7 +9712,7 @@ export class AgentSessionsService {
         provider: input.provider,
         sandboxId: input.sandboxProviderId,
         projectDir: this.projectDir(input.provider),
-        sessionCopyPath: copy.repoPath,
+        repoPath: copy.repoPath,
         checkpoint: work.checkpoint,
         head: work.head,
         base: base.commit,
@@ -10505,15 +10719,62 @@ export class AgentSessionsService {
       ownerAuthored: input.ownerAuthored,
       deadline: new Date(clock.deadline).toISOString(),
     });
-    await this.db
-      .updateTable("agent_sessions")
-      .set({
-        setup_run: setupRunJson(
-          record({ network: input.network, kept: input.replace !== undefined }),
-        ),
-      })
-      .where("id", "=", session.id)
-      .execute();
+    // The chat sets up with this event now. A setup it replaces (one whose
+    // turn's process stopped before it ended it) ends here: its runs never
+    // outlive it (ADR 0381).
+    const replaced = await this.db.transaction().execute(async (trx) => {
+      const before = await trx
+        .selectFrom("agent_sessions")
+        .select("setup_run")
+        .where("id", "=", session.id)
+        .forUpdate()
+        .executeTakeFirst();
+      await trx
+        .updateTable("agent_sessions")
+        .set({
+          setup_run: setupRunJson(
+            record({
+              network: input.network,
+              kept: input.replace !== undefined,
+            }),
+          ),
+        })
+        .where("id", "=", session.id)
+        .execute();
+      return parseSetupRun(before?.setup_run ?? null)?.event;
+    });
+    // Its runs stop, and what they started in the workspace stops too: a
+    // command still going, and a widening it may hold, is ended before
+    // anything of this setup starts.
+    if (replaced && replaced !== event.id) {
+      try {
+        try {
+          await hooks.events.end({
+            tenantId: input.identity.tenantId,
+            event: { id: replaced, projectId: input.projectId },
+            reason: "A newer setup of this workspace replaced it",
+          });
+        } finally {
+          await hooks.end({
+            tenantId: input.identity.tenantId,
+            projectId: input.projectId,
+            sessionId: session.id,
+            event: replaced,
+            network: true,
+          });
+        }
+      } catch (error) {
+        // This setup never began: the chat names no setup rather than one
+        // whose event was never recorded.
+        await this.db
+          .updateTable("agent_sessions")
+          .set({ setup_run: null })
+          .where("id", "=", session.id)
+          .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
+          .execute();
+        throw error;
+      }
+    }
     // The wait for the event's runs is two phases of the attempt (ADRs
     // 0354, 0358): `setup.dispatch` until every run has started, then
     // `setup.workflow` while they run. A sandbox made meanwhile is timed as
@@ -10524,12 +10785,8 @@ export class AgentSessionsService {
       started: false,
     };
     const made: { sandboxId?: string; underWay?: boolean } = {};
-    const cancel = (reason: string) =>
-      hooks.events.cancel({
-        tenantId: input.identity.tenantId,
-        event,
-        reason,
-      });
+    // Why the setup ended, said to whatever of its runs still goes on.
+    const ending = { reason: "The setup ended" };
     try {
       await hooks.events.record({ event });
       const outcome = await hooks.events.settle({
@@ -10580,11 +10837,11 @@ export class AgentSessionsService {
         },
       });
       if (outcome.status === "aborted") {
-        await cancel("The turn it set up for stopped");
+        ending.reason = "The turn it set up for stopped";
         return { status: "aborted" };
       }
       if (outcome.status === "timed-out") {
-        await cancel("Setup timed out");
+        ending.reason = "Setup timed out";
         return {
           status: "failed",
           timedOut: true,
@@ -10592,14 +10849,18 @@ export class AgentSessionsService {
         };
       }
       const failed = setupHookFailures(outcome);
-      if (failed.length > 0)
+      if (failed.length > 0) {
+        ending.reason = "Setup failed";
         return { status: "failed", timedOut: false, error: failed.join("\n") };
+      }
       return {
         status: "succeeded",
         ...(made.sandboxId ? { sandboxId: made.sandboxId } : {}),
       };
     } catch (error) {
-      await cancel("Setup failed");
+      ending.reason = input.signal.aborted
+        ? "The turn it set up for stopped"
+        : "Setup failed";
       // A sandbox that may still be wide fails the preparation (ADR 0257),
       // and so does one that could not be made again: the old one is gone.
       if (
@@ -10616,22 +10877,35 @@ export class AgentSessionsService {
       };
     } finally {
       await waiting.end();
-      // The event is no longer the chat's setup; then nothing its runs
-      // started goes on, and a sandbox they widened is narrow again, before
-      // the chat's credentials arrive. A failure here fails the preparation.
-      await this.db
-        .updateTable("agent_sessions")
-        .set({ setup_run: null })
-        .where("id", "=", session.id)
-        .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
-        .execute();
-      await hooks.end({
-        tenantId: input.identity.tenantId,
-        projectId: input.projectId,
-        sessionId: session.id,
-        event: event.id,
-        network: input.network || made.sandboxId !== undefined,
-      });
+      // However it ended, nobody waits for the event's runs any more: what
+      // still runs is cancelled, and a delivery that comes late starts
+      // none (ADR 0381). Then the event is no longer the chat's setup;
+      // nothing its runs started goes on, and a sandbox they widened is
+      // narrow again, before the chat's credentials arrive. A failure here
+      // fails the preparation.
+      // The chat lets go of the event and its commands stop even when the
+      // ending above fails: a run never counts as the chat's setup after it.
+      try {
+        await hooks.events.end({
+          tenantId: input.identity.tenantId,
+          event,
+          reason: ending.reason,
+        });
+      } finally {
+        await this.db
+          .updateTable("agent_sessions")
+          .set({ setup_run: null })
+          .where("id", "=", session.id)
+          .where(sql<boolean>`setup_run->>'event' = ${event.id}`)
+          .execute();
+        await hooks.end({
+          tenantId: input.identity.tenantId,
+          projectId: input.projectId,
+          sessionId: session.id,
+          event: event.id,
+          network: input.network || made.sandboxId !== undefined,
+        });
+      }
     }
   }
 
@@ -10690,8 +10964,8 @@ export class AgentSessionsService {
     signal: AbortSignal;
   }): Promise<{ note?: string; settled: boolean }> {
     const { identity, projectId, session, provider } = input;
-    // The workspace session's copy holds the base (ADR 0322): a shared
-    // subsession whose turn makes the workspace has none of its own.
+    // The workspace session's ref holds the base (ADRs 0322, 0374): a
+    // shared subsession whose turn makes the workspace has none of its own.
     const copyId = workspaceCopyId(session);
     // Fetched while the sandbox still reaches only the gateway, with a
     // token that ends before its network widens (ADR 0353); uploaded where
@@ -10713,10 +10987,11 @@ export class AgentSessionsService {
         projectDir: this.projectDir(provider),
         ...(input.runtime.checkout ? { checkout: input.runtime.checkout } : {}),
         holding: () =>
-          this.projectManager.openSession({
+          this.projectManager.openSessionRepository({
             tenantId: identity.tenantId,
             projectId,
             sessionId: copyId,
+            signal: input.signal,
           }),
       }),
     );
@@ -12461,7 +12736,7 @@ export class AgentSessionsService {
               ...(title ? { title } : {}),
               visibility: "promoted",
             });
-        return this.db.transaction().execute(async (trx) => {
+        return this.settled(prepared, async (trx) => {
           // A native session Work's own chat holds is that chat's: a thread
           // that reported it, or a new Claude Code thread, whose native id
           // Work chose (its own id) before the harness said a word. Only
@@ -12522,12 +12797,18 @@ export class AgentSessionsService {
               .limit(1)
               .executeTakeFirst();
             if (continued)
-              return { outcome: "taken_over" as const, sessionId: existing.id };
+              return {
+                outcome: "taken_over" as const,
+                sessionId: existing.id,
+              };
             if (
               importedSessionFromRow(existing.imported)?.contentSha256 ===
               input.contentSha256
             )
-              return { outcome: "unchanged" as const, sessionId: existing.id };
+              return {
+                outcome: "unchanged" as const,
+                sessionId: existing.id,
+              };
           }
           if (!existing && !prepared)
             return { outcome: "unchanged" as const, sessionId: null };
@@ -12663,6 +12944,113 @@ export class AgentSessionsService {
   }
 
   /**
+   * Bind an import made before its tool named its session (ADR 0391):
+   * Codex picks a thread's id itself and reports it when its first turn
+   * starts, so a terminal chat starts as an empty import and is bound to
+   * the thread here. Only an import with no turns moves, and never onto a
+   * session another import or one of Work's own threads holds.
+   */
+  async bindImportedSession(
+    identity: Identity,
+    projectId: string,
+    input: {
+      sessionId: string;
+      harness: string;
+      nativeSessionId: string;
+      sourcePath: string;
+    },
+  ): Promise<{ outcome: "bound" | "unchanged" | "refused" }> {
+    return withSpan(
+      {
+        tracer,
+        name: "agent.session.import.bind",
+        attributes: {
+          "catamorphic.tenant.id": identity.tenantId,
+          "user.id": identity.externalUserId,
+          "catamorphic.project.id": projectId,
+          "catamorphic.session.id": input.sessionId,
+          "catamorphic.agent.harness": input.harness,
+        },
+      },
+      async () => {
+        await this.requireProject(identity, projectId);
+        return this.db.transaction().execute(async (trx) => {
+          const row = await trx
+            .selectFrom("agent_sessions")
+            .selectAll()
+            .where("id", "=", input.sessionId)
+            .where("project_id", "=", projectId)
+            .where("external_user_id", "=", identity.externalUserId)
+            .forUpdate()
+            .executeTakeFirst();
+          const current = row ? importedSessionFromRow(row.imported) : null;
+          if (!row || current?.harness !== input.harness)
+            return { outcome: "refused" as const };
+          if (current.nativeSessionId === input.nativeSessionId)
+            return { outcome: "unchanged" as const };
+          const turn = await trx
+            .selectFrom("agent_turns")
+            .select("id")
+            .where("session_id", "=", row.id)
+            .limit(1)
+            .executeTakeFirst();
+          const other = await trx
+            .selectFrom("agent_sessions")
+            .select("id")
+            .where("project_id", "=", projectId)
+            .where("external_user_id", "=", identity.externalUserId)
+            .where(sql<string>`imported ->> 'harness'`, "=", input.harness)
+            .where(
+              sql<string>`imported ->> 'nativeSessionId'`,
+              "=",
+              input.nativeSessionId,
+            )
+            .limit(1)
+            .executeTakeFirst();
+          const own = await trx
+            .selectFrom("agent_provider_threads as thread")
+            .innerJoin(
+              "agent_sessions as session",
+              "session.id",
+              "thread.session_id",
+            )
+            .innerJoin(
+              "projects as project",
+              "project.id",
+              "session.project_id",
+            )
+            .select("thread.id")
+            .where("project.tenant_id", "=", identity.tenantId)
+            .where("thread.harness", "=", input.harness)
+            .where(
+              sql<string>`thread.native_ref ->> 'id'`,
+              "=",
+              input.nativeSessionId,
+            )
+            .limit(1)
+            .executeTakeFirst();
+          if (turn || other || own) return { outcome: "refused" as const };
+          const imported = {
+            harness: input.harness,
+            nativeSessionId: input.nativeSessionId,
+            sourcePath: input.sourcePath,
+            // Nothing read yet: the first read of the thread writes.
+            contentSha256: createHash("sha256").digest("hex"),
+            sourceModifiedAt: new Date().toISOString(),
+            nativeEntries: 0,
+          } satisfies ImportedSession & { nativeEntries: number };
+          await trx
+            .updateTable("agent_sessions")
+            .set({ imported: sql<Json>`${jsonbText(imported)}::jsonb` })
+            .where("id", "=", row.id)
+            .execute();
+          return { outcome: "bound" as const };
+        });
+      },
+    );
+  }
+
+  /**
    * The imported session's native thread (ADR 0233): the tool's own
    * session, its transcript stored with Work as any thread's is (ADR 0198),
    * marked as having seen every imported turn, so the first turn here
@@ -12763,6 +13151,8 @@ export class AgentSessionsService {
             .executeTakeFirst();
           if (existing) return this.get(identity, projectId, existing.id);
         }
+        // A closed chat is never forked (its base is kept only a week,
+        // ADR 0376): creating the fork refuses a closed parent.
         const history = await readFullSnapshot({ db: this.db, sessionId });
         if (
           input.messageId &&
@@ -12811,11 +13201,10 @@ export class AgentSessionsService {
           projectId,
           forkInput,
         );
-        const row = await this.db.transaction().execute(async (trx) => {
+        const row = await this.settled(prepared, async (trx) => {
           const created = await this.createInner(identity, projectId, {
             ...forkInput,
-            prepared,
-            transaction: trx,
+            within: { transaction: trx, prepared },
           });
           const forkId = created.id;
           const copy = copySettledHistory({
@@ -13182,11 +13571,6 @@ export class AgentSessionsService {
       ...(sharedWorkspace ? { sharedWorkspace } : {}),
       ...(startAt ? { startAt } : {}),
     };
-    const preparedChild = await this.prepareSessionCreate(
-      identity,
-      projectId,
-      childInput,
-    );
     const origin = input.origin ?? {
       author: {
         kind: "agent" as const,
@@ -13205,7 +13589,13 @@ export class AgentSessionsService {
       contextMode === "inherit"
         ? await readFullSnapshot({ db: this.db, sessionId: sourceSessionId })
         : null;
-    const created = await this.db.transaction().execute(async (transaction) => {
+    // Prepared last: what it pins is held for it until it commits.
+    const preparedChild = await this.prepareSessionCreate(
+      identity,
+      projectId,
+      childInput,
+    );
+    const created = await this.settled(preparedChild, async (transaction) => {
       await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...origin.author, causation: origin.causation ?? [] })}, true)`.execute(
         transaction,
       );
@@ -13239,8 +13629,7 @@ export class AgentSessionsService {
       input.signal?.throwIfAborted();
       const child = await this.createInner(identity, projectId, {
         ...childInput,
-        prepared: preparedChild,
-        transaction,
+        within: { transaction, prepared: preparedChild },
       });
       if (inherited) {
         const copy = copySettledHistory({
@@ -15616,7 +16005,7 @@ export class AgentSessionsService {
    * Save a chat's workspace to its session branch under this host's
    * maintenance claim (ADR 0192): before idle release gives it back, and
    * before its machine stops it (ADR 0361). Saved where the chat's turns
-   * save: its session's copy, with its agent's branch and commits,
+   * save: its session's ref, with its agent's branch and commits,
    * checkpointed as a turn checkpoints it. A save that fails keeps the
    * workspace.
    */
@@ -15899,7 +16288,10 @@ export class AgentSessionsService {
    * workspace Allocation is released (its node destroys the sandbox), the
    * session branch and its repository copy are deleted, connection grants
    * are revoked, and the chat's key is free for a new chat. The transcript
-   * stays readable.
+   * stays readable. The chat is closed from the moment its turns are asked
+   * to stop (ADR 0378): no turn starts or queues in it after that, and what
+   * Work reports to it meanwhile, a subsession's result among them, is
+   * kept as a record.
    */
   async close(
     identity: Identity,
@@ -15924,21 +16316,36 @@ export class AgentSessionsService {
           projectId,
           sessionId,
         );
-        const cancelOpenTurns = (trx: Transaction<DB>) =>
-          this.stopSessionTurns(trx, {
-            sessionIds,
-            reason: "Chat closed",
-            by: identity.externalUserId,
-          });
         input.signal?.throwIfAborted();
-        await this.db.transaction().execute((trx) =>
-          this.stopSessionTurns(trx, {
+        // Closing begins closed: under the chats' locks, their queued work
+        // is cancelled, running work asked to stop, and they are closed in
+        // the same commit. From then on nothing reaches them as work: a
+        // delivery is refused or kept as a record, and their log queues no
+        // turn (see SessionLog), whatever settles while their turns stop.
+        await this.db.transaction().execute(async (trx) => {
+          await this.stopSessionTurns(trx, {
             sessionIds,
             reason: "Chat closed",
             by: identity.externalUserId,
             signal: input.signal,
-          }),
-        );
+          });
+          if (input.origin)
+            await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...input.origin.author, causation: input.origin.causation ?? [] })}, true)`.execute(
+              trx,
+            );
+          for (const id of sessionIds)
+            await this.log.append(trx, {
+              sessionId: id,
+              events: [
+                {
+                  type: "session.changed",
+                  session: { status: "closed", activity: null },
+                },
+              ],
+            });
+        });
+        // Admission rechecks status under the session's row lock: a watcher
+        // that committed before closure is swept here, and none after.
         await this.archiveResources?.stop({
           identity,
           projectId,
@@ -15956,36 +16363,7 @@ export class AgentSessionsService {
           { timeoutMs: 30_000 },
         );
 
-        const busy = await this.db.transaction().execute(async (trx) => {
-          if (input.origin)
-            await sql`select set_config('catamorphic.session_actor', ${jsonbText({ ...input.origin.author, causation: input.origin.causation ?? [] })}, true)`.execute(
-              trx,
-            );
-          for (const id of sessionIds)
-            await this.log.append(trx, {
-              sessionId: id,
-              events: [
-                {
-                  type: "session.changed",
-                  session: { status: "closed", activity: null },
-                },
-              ],
-            });
-          // Work delivered while the running turns stopped would wait on a
-          // closed chat forever: cancel it with the closing, under the lock.
-          await cancelOpenTurns(trx);
-          return this.sessionsWithRunningTurns({
-            sessionIds,
-            executor: trx,
-          });
-        });
-        // Admission rechecks status under this session's row lock. Sweep any
-        // watcher that committed before closure, after further admission is barred.
-        await this.archiveResources?.stop({
-          identity,
-          projectId,
-          sessionIds,
-        });
+        const busy = await this.sessionsWithRunningTurns({ sessionIds });
         // What a chat holds outside its row is given back once no turn runs
         // in it: now, or by the process running its last turn, when that
         // turn ends. Its sandbox is never taken from under a running turn,
@@ -16108,6 +16486,65 @@ export class AgentSessionsService {
     }
   }
 
+  /**
+   * Settle a closed chat's turns whose process died while they ran (their
+   * lease lapsed): nothing runs a closed chat's turns again, so each ends
+   * interrupted here, with the stop asked of it (ADR 0357), or else as Work
+   * stopping it. Run under the chat's `close:<id>` claim.
+   */
+  private async settleAbandonedTurns(sessionId: string): Promise<void> {
+    await this.db.transaction().execute(async (trx) => {
+      // Under the chat's lock, then the turns', as a claim takes them: a
+      // holder settling its turn meanwhile is read settled, never
+      // overwritten with what was read before it.
+      const { closed } = await this.log.lock(trx, sessionId);
+      if (!closed) return;
+      const abandoned = await trx
+        .selectFrom("agent_turns")
+        .selectAll()
+        .where("session_id", "=", sessionId)
+        .where("status", "in", [...ACTIVE_TURN_STATUSES])
+        .where((eb) =>
+          eb.or([
+            eb("lease_expires_at", "is", null),
+            eb("lease_expires_at", "<=", sql<Date>`now()`),
+          ]),
+        )
+        .forUpdate()
+        .execute();
+      const now = new Date().toISOString();
+      if (abandoned.length === 0) return;
+      await this.log.append(trx, {
+        sessionId,
+        events: abandoned.map((turnRow): SessionEvent => {
+          // A stop asked of it stands as why it ended (ADR 0357), the
+          // close's among them; else nobody stopped it: Work did.
+          const asked = turnRow.cancellation_requested_at
+            ? endingFromColumn(turnRow.ending)
+            : null;
+          return {
+            type: "turn.changed",
+            turn: {
+              ...turnFromRow(turnRow),
+              status: "interrupted",
+              activity: null,
+              activityAt: null,
+              cancellationRequested: false,
+              ending: asked ?? { cause: "host_stopped" },
+              error: asked
+                ? null
+                : { message: cutShortMessage({ cause: "host_stopped" }) },
+              completedAt: now,
+              updatedAt: now,
+            },
+          };
+        }),
+      });
+      for (const turnRow of abandoned)
+        await this.queue.release(trx, { turnId: turnRow.id });
+    });
+  }
+
   private async finishClosingClaimed(input: {
     identity: Identity;
     projectId: string;
@@ -16115,6 +16552,8 @@ export class AgentSessionsService {
     signal: AbortSignal;
   }): Promise<void> {
     const { identity, projectId, sessionId, signal } = input;
+    // Its turn's process died: the turn settles as interrupted first.
+    await this.settleAbandonedTurns(sessionId);
     // A workspace stays while any session working in it runs a turn: its
     // shared subsessions too (ADR 0322).
     const inWorkspace = [
@@ -16191,7 +16630,8 @@ export class AgentSessionsService {
    * Finish closing chats whose last turn ran in a process that died before
    * it could (ADR 0193): closed, still holding an active Allocation, and no
    * live turn. A sweep claim per chat checks each once a minute; the
-   * finishing itself runs under the chat's `close:<id>` claim.
+   * finishing itself runs under the chat's `close:<id>` claim, and settles
+   * the turns that process left first.
    */
   private async finishAbandonedClosings(input: { limit?: number } = {}) {
     const rows = await this.db
@@ -16235,41 +16675,6 @@ export class AgentSessionsService {
         scope: [],
       };
       try {
-        // Its turn's process died: the turn settles as interrupted first.
-        await this.db.transaction().execute(async (trx) => {
-          const abandoned = await trx
-            .selectFrom("agent_turns")
-            .selectAll()
-            .where("session_id", "=", row.id)
-            .where("status", "in", [...ACTIVE_TURN_STATUSES])
-            .where("lease_expires_at", "<=", sql<Date>`now()`)
-            .execute();
-          const now = new Date().toISOString();
-          if (abandoned.length === 0) return;
-          await this.log.append(trx, {
-            sessionId: row.id,
-            events: abandoned.map(
-              (turnRow): SessionEvent => ({
-                type: "turn.changed",
-                turn: {
-                  ...turnFromRow(turnRow),
-                  status: "interrupted",
-                  activity: null,
-                  activityAt: null,
-                  // Nobody stopped it: Work did, while it ran (ADR 0357).
-                  ending: { cause: "host_stopped" },
-                  error: {
-                    message: cutShortMessage({ cause: "host_stopped" }),
-                  },
-                  completedAt: now,
-                  updatedAt: now,
-                },
-              }),
-            ),
-          });
-          for (const turnRow of abandoned)
-            await this.queue.release(trx, { turnId: turnRow.id });
-        });
         // A chat another process is finishing is left to it: the sweep
         // never waits.
         await this.finishClosing({
@@ -16315,8 +16720,7 @@ export class AgentSessionsService {
   /**
    * What a closed chat still holds outside its row: its connection grants,
    * its native checkout (ADR 0215), and on hosts that keep session
-   * workspaces, the `sessions/<id>` branch and `session-<id>` copy. Safe
-   * to repeat.
+   * workspaces, the `sessions/<id>` branch (ADR 0374). Safe to repeat.
    */
   private async releaseClosedResources(input: {
     identity: Identity;
@@ -16346,7 +16750,7 @@ export class AgentSessionsService {
       projectId: input.projectId,
       sessionId: session.id,
     });
-    // A chat's copy and its ref go with it; what it pushed stays (ADR 0191).
+    // A chat's ref goes with it; what it pushed stays (ADR 0191).
     if (
       (this.workerNode || parseWorkspaceBase(session.workspace)) &&
       !session.workspace_session_id
@@ -18167,7 +18571,7 @@ export class AgentSessionsService {
 
   /**
    * Ensure the session's sandbox exists. It holds no project file yet: its
-   * checkout is seeded from the session's copy before the turn
+   * checkout is seeded from the session's ref before the turn
    * (prepareSandboxGit), with real history back to the workspace's base
    * (ADR 0344).
    */
@@ -18665,6 +19069,63 @@ export class AgentSessionsService {
     );
   }
 
+  /**
+   * A subsession closed before it reported (ADR 0378): its delegation ends,
+   * so its parent waits on it no more, and the parent hears that no result
+   * will come, unless it was closed with it.
+   */
+  private async endClosedDelegation(input: {
+    identity: Identity;
+    projectId: string;
+    sessionId: string;
+  }): Promise<void> {
+    const delegation = await this.db
+      .selectFrom("agent_delegations")
+      .innerJoin(
+        "agent_sessions as parent",
+        "parent.id",
+        "agent_delegations.source_session_id",
+      )
+      .select([
+        "agent_delegations.id",
+        "agent_delegations.source_session_id",
+        "parent.status as parent_status",
+      ])
+      .where("agent_delegations.target_session_id", "=", input.sessionId)
+      .where("agent_delegations.status", "=", "running")
+      .executeTakeFirst();
+    if (!delegation) return;
+    // Told before the delegation ends: a failed telling is tried again on
+    // the next sweep, and its key keeps it to once.
+    if (delegation.parent_status === "active") {
+      const title = await this.subsessionTitle(input.sessionId);
+      await this.notify(
+        input.identity,
+        input.projectId,
+        delegation.source_session_id,
+        {
+          task: {
+            type: "subsession",
+            id: input.sessionId,
+            title,
+            status: "stopped",
+          },
+          summary: `${title} was closed`,
+          detail:
+            "Its chat was closed before it finished, so it will not report a result. Read its chat to see where it stopped.",
+          source: { kind: "session", sessionId: input.sessionId },
+          idempotencyKey: `delegation:${delegation.id}:closed`,
+        },
+      );
+    }
+    await this.db
+      .updateTable("agent_delegations")
+      .set({ status: "interrupted", completed_at: new Date() })
+      .where("id", "=", delegation.id)
+      .where("status", "=", "running")
+      .execute();
+  }
+
   private async reconcileDelegations(
     resolveIdentity: (args: {
       tenantId: string;
@@ -18684,38 +19145,61 @@ export class AgentSessionsService {
         "agent_delegations.project_id",
         "agent_sessions.id",
         "agent_sessions.external_user_id",
+        "agent_sessions.status",
       ])
       .where("agent_delegations.status", "=", "running")
       .where("agent_sessions.authority_host_id", "=", this.hostId)
       .execute();
     for (const child of children) {
       try {
-        // A child's latest turn says where its work stands: still working,
-        // waiting on its person, or settled with a result.
+        // A child's latest turn that took its input says where its work
+        // stands: still working, waiting on its person, or settled with a
+        // result. A turn cancelled before it ran, or rolled back, says
+        // nothing of it.
         const latest = await this.db
           .selectFrom("agent_turns")
           .selectAll()
           .where("session_id", "=", child.id)
+          .where("status", "not in", ["cancelled", "rolled_back"])
           .orderBy("ordinal", "desc")
           .limit(1)
           .executeTakeFirst();
-        if (!latest) continue;
-        const turn = turnFromRow(latest);
+        const turn = latest ? turnFromRow(latest) : undefined;
         const status: AgentTurnSettledEvent["status"] | null =
-          turn.status === "waiting"
+          turn?.status === "waiting"
             ? "awaiting_input"
-            : turn.status === "completed"
+            : turn?.status === "completed"
               ? "completed"
-              : turn.status === "failed"
+              : turn?.status === "failed"
                 ? "failed"
                 : null;
-        if (!status) continue;
+        // A closed child that left no result reports none (ADR 0378):
+        // once no turn of it runs, its delegation ends. One still running
+        // may yet settle with a result.
+        const closedWithout =
+          !status &&
+          child.status === "closed" &&
+          (await this.db
+            .selectFrom("agent_turns")
+            .select("id")
+            .where("session_id", "=", child.id)
+            .where("status", "in", [...ACTIVE_TURN_STATUSES])
+            .executeTakeFirst()) === undefined;
+        if (!status && !closedWithout) continue;
         const identity = await resolveIdentity({
           tenantId: child.tenant_id,
           projectId: child.project_id,
           externalUserId: child.external_user_id,
         });
         if (!identity) continue;
+        if (!status || !turn) {
+          await this.endClosedDelegation({
+            identity,
+            projectId: child.project_id,
+            sessionId: child.id,
+          });
+          continue;
+        }
         const reply = await readReply({ db: this.db, turn });
         await this.settleDelegation({
           identity,

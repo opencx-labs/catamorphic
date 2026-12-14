@@ -21,8 +21,7 @@ export type DockData = Pick<
   | "tabActive"
   | "refreshWhileIdle"
   | "attentionRevision"
-  | "slot"
-  | "splitRatio"
+  | "paneRect"
   | "splitResizing"
   | "bubbleClearance"
   | "backdropTab"
@@ -44,6 +43,11 @@ export type DockData = Pick<
   fork: boolean;
   unread: boolean;
   attention: boolean;
+  /**
+   * A turn runs in this chat: the window that holds it stays (out of sight)
+   * rather than close while it does (prefs `closeWindowClosesTabs`).
+   */
+  working: boolean;
   menu: ChatSessionMenuEntry[];
   visible: boolean;
 };

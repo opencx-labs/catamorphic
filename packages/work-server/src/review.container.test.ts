@@ -243,6 +243,50 @@ interface DockerMount {
   RW?: boolean;
 }
 
+/**
+ * One HTTPS request as a CONNECT proxy agent makes it: TLS over a tunnel
+ * through the sandbox's proxy, the socket handed to the request a moment
+ * after its handshake began, as a busy client hands it over. Node 24.24.0
+ * drops such a request as "socket hang up" when the server's first bytes
+ * arrive in that moment (nodejs/node#68144); the review image pins a Node
+ * that does not. Argument: the URL to request. It prints the Node version,
+ * then `OK <status>` or `FAIL <code> <message>`.
+ */
+const TUNNEL_CHECK = `import http from "node:http";
+import net from "node:net";
+import tls from "node:tls";
+const target = new URL(process.argv.at(-1));
+const proxy = new URL(process.env.HTTPS_PROXY || "http://127.0.0.1:3128");
+class Tunnel extends http.Agent {
+  createConnection(_options, callback) {
+    const raw = net.connect(Number(proxy.port), proxy.hostname);
+    raw.once("error", callback);
+    raw.write("CONNECT " + target.host + " HTTP/1.1\\r\\nHost: " + target.host + "\\r\\n\\r\\n");
+    let head = "";
+    const onData = (chunk) => {
+      head += chunk.toString("latin1");
+      if (!head.includes("\\r\\n\\r\\n")) return;
+      raw.off("data", onData);
+      if (!head.startsWith("HTTP/1.1 200")) return callback(new Error(head.split("\\r\\n")[0]));
+      const socket = tls.connect({ socket: raw, host: target.hostname });
+      const until = Date.now() + 200;
+      while (Date.now() < until);
+      callback(null, socket);
+    };
+    raw.on("data", onData);
+  }
+}
+const request = http.request(
+  { host: target.hostname, port: Number(target.port), path: "/", agent: new Tunnel() },
+  (response) => {
+    response.resume();
+    console.log(process.version, "OK", response.statusCode);
+  },
+);
+request.on("error", (error) => console.log(process.version, "FAIL", error.code, error.message));
+request.end();
+`;
+
 /** What a look inside the review sandbox found while its harness waited. */
 interface Inspection {
   command: { name: string; hostname: string; mounts: DockerMount[] };
@@ -252,6 +296,11 @@ interface Inspection {
   cacheProvenance: string;
   /** Claude Code's processes in the command container: none. */
   harnessBesideCommands: string[];
+  /**
+   * The image's Node, and how one request over a fresh TLS connection
+   * through the sandbox's proxy ended ({@link TUNNEL_CHECK}).
+   */
+  tunnel: string;
   /** Where the harness runs in the sandbox (Claude Code only). */
   agent?: {
     name: string;
@@ -680,6 +729,15 @@ describe.skipIf(!enabled)(
         harnessBesideCommands: (await claudeProcesses(command)).map(
           (entry) => entry.argv,
         ),
+        tunnel: front
+          ? (
+              await exec(
+                command,
+                `node --input-type=module -e "$(printf '%s' '${Buffer.from(TUNNEL_CHECK).toString("base64")}' | base64 -d)" '${front.url}'`,
+                "0",
+              )
+            ).trim()
+          : "no HTTPS front",
       };
       if (project.repository !== CLAUDE_CODE) return look;
       const agent = `${command}-agent`;
@@ -819,10 +877,11 @@ describe.skipIf(!enabled)(
       expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
       const mainHead = deployed.commitSha ?? "";
       // GitHub's main is the project's published main, as after a sync:
-      // read from Work's own origin through an ephemeral checkout.
-      const published = await core.projectManager.openEphemeral({
+      // read from Work's own origin in a repository made for the read.
+      const published = await core.projectManager.openOrigin({
         tenantId: SERVER_TENANT_ID,
         projectId: project.id,
+        refs: ["refs/heads/main"],
       });
       try {
         await git(standIn.gitDirectory, [
@@ -957,6 +1016,9 @@ describe.skipIf(!enabled)(
       expect(look.setupLog).toMatch(/reused 1, downloaded 0/);
       // No harness runs beside the change's code.
       expect(look.harnessBesideCommands).toEqual([]);
+      // The image's Node keeps a request over a fresh TLS connection
+      // through the proxy, however late the request takes its socket.
+      if (front) expect(look.tunnel).toMatch(/^v\S+ OK \d+$/);
 
       const reviewTurn = model.turnsOf(`${project.repository}#1`)[turn - 1];
       const output = reviewTurn?.commandOutput ?? "";
@@ -985,7 +1047,13 @@ describe.skipIf(!enabled)(
         Object.keys(probed.statuses).filter(
           (status) => status !== "401" && status !== "403",
         ),
-        JSON.stringify(probed.statuses),
+        // Where a try that got no answer broke, as the probe and the HTTPS
+        // front each saw it.
+        JSON.stringify({
+          statuses: probed.statuses,
+          failures: probed.failures,
+          front: front?.problems,
+        }),
       ).toEqual([]);
       for (const key of [SERVER_MODEL_KEY, CONNECTION_MODEL_KEY])
         expect(probed.candidates).not.toContain(hash(key));

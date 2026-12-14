@@ -1,5 +1,17 @@
 import type { BrowserHistory } from "../../shared/browser-history.js";
 import type { TerminalChat } from "../../shared/terminal.js";
+import {
+  hasPane,
+  normalizePaneTree,
+  type PaneSide,
+  paneAfterClose,
+  paneAnchor,
+  paneKeys,
+  prunePanes,
+  removePane,
+  replacePaneKey,
+  tilePane,
+} from "./pane-tree.js";
 import { resolveWorkspaceLayout, type SplitView } from "./workspace-layout.js";
 import type { ChatDockEntry } from "./workspace-types.js";
 import { tabKey, type WorkspaceTab } from "./workspace-types.js";
@@ -119,12 +131,30 @@ export type ClosedTab = (
   | { kind: "chat"; sessionId?: string; incognito?: boolean }
   | { kind: "screen"; tab: WorkspaceTab }
 ) & {
-  /** The other pane when this tab was half of a split, to re-tile. */
+  /** A pane beside this tab when it was tiled, to re-tile it there. */
   splitPartnerKey?: string;
-  splitSide?: "left" | "right";
+  /** Its side of that pane. */
+  splitSide?: PaneSide;
 };
 
 export const CLOSED_TABS_KEPT = 10;
+
+/** The split with only the panes `keep` accepts, or null once one is left. */
+function keepSplit(
+  split: SplitView | null,
+  keep: (key: string) => boolean,
+): SplitView | null {
+  const pruned = prunePanes(split, keep);
+  return pruned && "direction" in pruned ? pruned : null;
+}
+
+/** The split without one pane (a tab closing or leaving the tiling). */
+export function splitWithout(
+  split: SplitView | null,
+  key: string,
+): SplitView | null {
+  return removePane(split, key);
+}
 
 export interface Workspace {
   tabs: WorkspaceTab[];
@@ -137,6 +167,11 @@ export interface Workspace {
   terminals: TerminalEntry[];
   editors: EditorEntry[];
   split: SplitView | null;
+  /**
+   * The tiling set aside while its focused pane is zoomed (Ghostty's split
+   * zoom), to come back on the next zoom. Not kept across launches.
+   */
+  zoomedSplit?: SplitView;
   /**
    * User-arranged strip order (drag to reorder). Keys not listed append
    * in their natural per-kind order; stale keys are ignored — only drag
@@ -160,13 +195,19 @@ export interface Workspace {
 
 export const newChatEntry = (
   mode: ChatDockEntry["mode"],
-  opts?: { incognito?: boolean; worktree?: boolean; agentId?: string },
+  opts?: {
+    incognito?: boolean;
+    worktree?: boolean;
+    agentId?: string;
+    terminal?: boolean;
+  },
 ): ChatDockEntry => ({
   localId: crypto.randomUUID(),
   mode,
   ...(opts?.incognito ? { incognito: true } : {}),
   ...(opts?.worktree ? { worktree: true } : {}),
   ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+  ...(opts?.terminal ? { terminal: true } : {}),
 });
 
 // A fresh project workspace greets the user with a palette "New Tab" —
@@ -250,6 +291,7 @@ export const serializeWorkspace = (
         pendingMessage: _pending,
         draftMessage: _draft,
         focusMessageId: _focus,
+        terminalError: _terminalError,
         ...chat
       }) => chat,
     );
@@ -362,10 +404,7 @@ export const serializeWorkspace = (
     browsers,
     terminals,
     editors,
-    split:
-      ws.split && keys.has(ws.split.leftKey) && keys.has(ws.split.rightKey)
-        ? ws.split
-        : null,
+    split: keepSplit(ws.split, (key) => keys.has(key)),
     tabOrder: ws.tabOrder.filter((key) => keys.has(key)),
     pinnedTabKeys: ws.pinnedTabKeys.filter((key) => keys.has(key)),
     recentTabKeys: ws.recentTabKeys.filter((key) => keys.has(key)),
@@ -413,7 +452,7 @@ export const hydrateWorkspace = (
         )
       : [],
     editors: Array.isArray(snapshot.editors) ? snapshot.editors : [],
-    split: snapshot.split ?? null,
+    split: normalizePaneTree(snapshot.split),
     tabOrder: Array.isArray(snapshot.tabOrder) ? snapshot.tabOrder : [],
     pinnedTabKeys,
     recentTabKeys: Array.isArray(snapshot.recentTabKeys)
@@ -682,12 +721,7 @@ export const nextActiveTabKey = (
       .map((chat) => chatTabKey(chat.localId)),
   ].filter((key) => key !== closedKey);
   // Closing one pane of a split lands on its partner, not the last tab.
-  const partner =
-    ws.split && closedKey === ws.split.leftKey
-      ? ws.split.rightKey
-      : ws.split && closedKey === ws.split.rightKey
-        ? ws.split.leftKey
-        : undefined;
+  const partner = paneAfterClose(ws.split, closedKey);
   if (partner && keys.includes(partner)) return partner;
   // Otherwise back to the tab the person was on before this one, unless a
   // folded group hides it now.
@@ -708,10 +742,13 @@ export type WorkspaceEvent =
       scope?: TabCloseScope;
     }
   | { type: "reopen"; localId: string }
-  | { type: "new-palette"; name: string }
+  /** The focused pane alone, or its tiling back (Ghostty's split zoom). */
+  | { type: "zoom-pane" }
+  /** A New Tab; with a side, beside the focused pane, splitting it. */
+  | { type: "new-palette"; name: string; side?: PaneSide }
   | { type: "select"; key: string }
   | { type: "focus"; key: string }
-  | { type: "side"; key: string; previous?: string; side?: "left" | "right" }
+  | { type: "side"; key: string; previous?: string; side?: PaneSide }
   | { type: "float"; key: string; previous?: string }
   | { type: "toggle-chat"; localId: string }
   | { type: "reveal-chat"; localId: string }
@@ -781,14 +818,41 @@ function materializeSurface(ws: Workspace, key: string): Workspace {
 }
 
 /**
+ * A New Tab in a split is that pane's: what it opens takes its place there
+ * (ADR 0385), however the opening placed it. Openers that show their tab
+ * alone leave the split behind; this puts it back, the tab in the pane.
+ */
+function takeNewTabsPane(previous: Workspace, changed: Workspace): Workspace {
+  const from = previous.activeTabKey;
+  const to = changed.activeTabKey;
+  if (!from || !to || from === to || !previous.split) return changed;
+  if (!hasPane(previous.split, from) || hasPane(previous.split, to))
+    return changed;
+  if (changed.split && hasPane(changed.split, to)) return changed;
+  if (changed.floatingKey === to) return changed;
+  const newTab = previous.tabs.some(
+    (tab) => tab.kind === "palette" && tabKey(tab) === from,
+  );
+  if (!newTab) return changed;
+  return { ...changed, split: replacePaneKey(previous.split, from, to) };
+}
+
+/**
  * An untyped New Tab is a way to somewhere, not a place: once something else
  * is shown in its place, it closes, so empty New Tabs do not pile up. One
  * still on screen (the other side of a split took focus) stays, and so does
  * one holding typed input.
  */
 function closeLeftNewTabs(previous: Workspace, updated: Workspace): Workspace {
-  const before = workspaceLayout(previous).viewSlots;
-  const after = workspaceLayout(updated).viewSlots;
+  // A zoomed tiling's panes are still in place, only set aside.
+  const shown = (ws: Workspace): Record<string, unknown> => ({
+    ...Object.fromEntries(
+      paneKeys(ws.zoomedSplit ?? null).map((key) => [key, true]),
+    ),
+    ...workspaceLayout(ws).viewSlots,
+  });
+  const before = shown(previous);
+  const after = shown(updated);
   const left = new Set(
     updated.tabs
       .filter(
@@ -858,11 +922,7 @@ export function openChatInNewTab(
     ...ws,
     tabs: ws.tabs.filter((tab) => tabKey(tab) !== key),
     tabOrder: orderedTabKeys(previous, { includeCollapsed: true }).map(replace),
-    split: ws.split && {
-      ...ws.split,
-      leftKey: replace(ws.split.leftKey),
-      rightKey: replace(ws.split.rightKey),
-    },
+    split: replacePaneKey(ws.split, key, chatKey),
     activeTabKey: chatKey,
   };
 }
@@ -906,7 +966,9 @@ export function reconcileWorkspace(
 ): Workspace {
   if (previous === changed) return previous;
   const updated = unpinClosed(
-    releaseOrphanedSurfaces(closeLeftNewTabs(previous, changed)),
+    releaseOrphanedSurfaces(
+      closeLeftNewTabs(previous, takeNewTabsPane(previous, changed)),
+    ),
   );
   const keys = orderedTabKeys(updated, { includeCollapsed: true });
   const floatingKey =
@@ -929,18 +991,31 @@ export function reconcileWorkspace(
       ? updated.activeTabKey
       : undefined;
   const recentTabKeys = leftTabs(previous, updated, activeTabKey, keys);
-  return floatingKey === updated.floatingKey &&
+  // A zoom ends once focus leaves its tiling or another tiling shows.
+  const zoomedSplit =
+    updated.zoomedSplit &&
+    !layout.split &&
+    activeTabKey &&
+    hasPane(updated.zoomedSplit, activeTabKey)
+      ? updated.zoomedSplit
+      : undefined;
+  if (
+    floatingKey === updated.floatingKey &&
     layout.split === updated.split &&
     activeTabKey === updated.activeTabKey &&
-    recentTabKeys === updated.recentTabKeys
-    ? updated
-    : {
-        ...updated,
-        floatingKey,
-        split: layout.split,
-        activeTabKey,
-        recentTabKeys,
-      };
+    recentTabKeys === updated.recentTabKeys &&
+    zoomedSplit === updated.zoomedSplit
+  )
+    return updated;
+  const { zoomedSplit: _set, ...rest } = updated;
+  return {
+    ...rest,
+    floatingKey,
+    split: layout.split,
+    activeTabKey,
+    recentTabKeys,
+    ...(zoomedSplit ? { zoomedSplit } : {}),
+  };
 }
 
 /**
@@ -994,10 +1069,26 @@ function applyWorkspaceEvent(
       ? materializeSurface(original, event.key)
       : original;
   switch (event.type) {
+    case "zoom-pane": {
+      const active = ws.activeTabKey;
+      if (!active) return ws;
+      if (ws.split && hasPane(ws.split, active))
+        return { ...ws, split: null, zoomedSplit: ws.split };
+      if (ws.zoomedSplit && hasPane(ws.zoomedSplit, active)) {
+        const { zoomedSplit, ...rest } = ws;
+        return { ...rest, floatingKey: undefined, split: zoomedSplit };
+      }
+      return ws;
+    }
     case "new-palette": {
-      const existing = ws.tabs.find(
-        (candidate) => candidate.kind === "palette" && !candidate.typed,
-      );
+      const anchor = event.side ? ws.activeTabKey : undefined;
+      // Beside a pane it is always a fresh one: the unused New Tab may be
+      // that pane.
+      const existing = anchor
+        ? undefined
+        : ws.tabs.find(
+            (candidate) => candidate.kind === "palette" && !candidate.typed,
+          );
       const tab: WorkspaceTab = existing
         ? { ...existing, chatLocalId: undefined }
         : { kind: "palette", name: event.name, label: "New Tab" };
@@ -1011,7 +1102,15 @@ function applyWorkspaceEvent(
           : [...ws.tabs, tab],
         activeTabKey: key,
         floatingKey: undefined,
-        split: null,
+        split:
+          anchor && event.side
+            ? tilePane(
+                hasPane(ws.split, anchor) ? ws.split : null,
+                anchor,
+                key,
+                event.side,
+              )
+            : null,
         tabOrder: tabOrderWith(ws, key, null),
       };
     }
@@ -1041,12 +1140,10 @@ function applyWorkspaceEvent(
 
       // Snapshot enough to bring the tab back with Cmd+Shift+T — plus its
       // split context so a reopened pane re-tiles with its partner.
-      const splitContext =
-        ws.split && key === ws.split.leftKey
-          ? { splitPartnerKey: ws.split.rightKey, splitSide: "left" as const }
-          : ws.split && key === ws.split.rightKey
-            ? { splitPartnerKey: ws.split.leftKey, splitSide: "right" as const }
-            : {};
+      const anchor = paneAnchor(ws.split, key);
+      const splitContext = anchor
+        ? { splitPartnerKey: anchor.partner, splitSide: anchor.side }
+        : {};
       const remember = (record: ClosedTab | null): ClosedTab[] =>
         record
           ? [...ws.closedTabs, record].slice(-CLOSED_TABS_KEPT)
@@ -1324,18 +1421,14 @@ function applyWorkspaceEvent(
       const partnerAlive =
         record.splitPartnerKey &&
         orderedTabKeys(ws).includes(record.splitPartnerKey);
+      // Back beside the pane it left, in the tiling that pane is in now.
       const split = partnerAlive
-        ? record.splitSide === "left"
-          ? {
-              leftKey: key,
-              rightKey: record.splitPartnerKey as string,
-              ratio: 0.5,
-            }
-          : {
-              leftKey: record.splitPartnerKey as string,
-              rightKey: key,
-              ratio: 0.5,
-            }
+        ? tilePane(
+            ws.split,
+            record.splitPartnerKey as string,
+            key,
+            record.splitSide ?? "right",
+          )
         : null;
       return { ...ws, ...patch, closedTabs, activeTabKey: key, split };
     }
@@ -1447,13 +1540,18 @@ function applyWorkspaceEvent(
           : event.type === "side" && event.previous !== key
             ? event.previous
             : undefined;
+      // Opening beside splits the focused pane, as Ghostty's new split
+      // does: the rest of the tiling stays.
       const split =
         event.type === "side" &&
         anchor &&
         orderedTabKeys(next, { includeCollapsed: true }).includes(anchor)
-          ? event.side === "left"
-            ? { leftKey: key, rightKey: anchor, ratio: 0.5 }
-            : { leftKey: anchor, rightKey: key, ratio: 0.5 }
+          ? tilePane(
+              hasPane(ws.split, anchor) ? ws.split : null,
+              anchor,
+              key,
+              event.side ?? "right",
+            )
           : null;
       return { ...next, floatingKey: undefined, activeTabKey: key, split };
     }
@@ -1464,19 +1562,13 @@ function applyWorkspaceEvent(
       // While tiled, picking a tab outside the split replaces the focused
       // pane (Arc's model) — picking a split member just moves focus.
       const splitActive =
-        ws.split &&
-        (ws.activeTabKey === ws.split.leftKey ||
-          ws.activeTabKey === ws.split.rightKey);
-      const inSplit =
-        ws.split && (key === ws.split.leftKey || key === ws.split.rightKey);
+        ws.activeTabKey !== undefined && hasPane(ws.split, ws.activeTabKey);
       const split = !ws.split
         ? null
-        : inSplit
+        : hasPane(ws.split, key)
           ? ws.split
-          : splitActive
-            ? ws.activeTabKey === ws.split.leftKey
-              ? { ...ws.split, leftKey: key }
-              : { ...ws.split, rightKey: key }
+          : splitActive && ws.activeTabKey
+            ? replacePaneKey(ws.split, ws.activeTabKey, key)
             : null;
       return {
         ...ws,

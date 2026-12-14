@@ -257,7 +257,11 @@ export class RunCoordinator {
     workflowStepAttemptId: string;
     error: string;
     job?: ExecutionJob;
-    allowBoundaryRetry?: boolean;
+    /**
+     * Why a boundary's retry is refused even if its policy allows one, for
+     * example `delivery attempts exhausted`. Absent: the policy decides.
+     */
+    retryRefused?: string;
   }): Promise<void> {
     await this.db.transaction().execute(async (trx) => {
       const context = await this.lockActiveAttempt({
@@ -294,7 +298,7 @@ export class RunCoordinator {
       const policy = jsonRecord(context.attempt.policy);
       const maxAttempts = finiteInteger(policy.maxAttempts) ?? 1;
       if (
-        args.allowBoundaryRetry !== false &&
+        args.retryRefused === undefined &&
         context.attempt.executor === "boundary" &&
         context.attempt.attempt < maxAttempts
       ) {
@@ -320,7 +324,15 @@ export class RunCoordinator {
       await this.failRun({
         trx,
         runId: context.attempt.run_id,
-        error: args.error,
+        error:
+          context.attempt.executor === "boundary"
+            ? boundaryFailure({
+                attempt: context.attempt.attempt,
+                maxAttempts,
+                error: args.error,
+                retryRefused: args.retryRefused,
+              })
+            : args.error,
         now,
         excludeJobId: args.job?.id,
       });
@@ -1311,7 +1323,9 @@ export class RunCoordinator {
       await this.failStep({
         workflowStepAttemptId: args.job.workflowStepAttemptId,
         error: args.error,
-        allowBoundaryRetry: args.job.kind !== "durable_boundary",
+        ...(args.job.kind === "durable_boundary"
+          ? { retryRefused: "delivery attempts exhausted" }
+          : {}),
       });
       return;
     }
@@ -1599,7 +1613,14 @@ export class RunCoordinator {
       await this.failRun({
         trx: args.trx,
         runId: child.parent_run_id,
-        error: args.error,
+        error:
+          context.attempt.executor === "boundary"
+            ? boundaryFailure({
+                attempt: context.attempt.attempt,
+                maxAttempts,
+                error: args.error,
+              })
+            : args.error,
         now,
       });
       return;
@@ -2044,6 +2065,28 @@ function executionSteps(value: Json): WorkflowExecutionUnitDescriptor[] {
     }
     return descriptor as unknown as WorkflowExecutionUnitDescriptor;
   });
+}
+
+/**
+ * A boundary's final failure (ADR 0382). A boundary whose policy declared
+ * retries says how many attempts it made, or why its retry was refused, so
+ * retries that never ran cannot be mistaken for retries that ran out. One
+ * that declared none passes its error through unchanged.
+ */
+export function boundaryFailure(args: {
+  /** The attempt that failed last, from 1. */
+  attempt: number;
+  maxAttempts: number;
+  error: string;
+  retryRefused?: string;
+}): string {
+  if (args.retryRefused !== undefined && args.attempt < args.maxAttempts) {
+    return `Not retried (${args.retryRefused}): ${args.error}`;
+  }
+  if (args.maxAttempts > 1) {
+    return `Failed after ${args.attempt} attempts: ${args.error}`;
+  }
+  return args.error;
 }
 
 function boundaryPolicy(unit: unknown): Json {

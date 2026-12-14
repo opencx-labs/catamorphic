@@ -567,6 +567,34 @@ it("syncs a tool's chats on one agent of that tool at a time (ADR 0233)", () => 
   expect(synced).not.toContain(first.id);
 });
 
+it("opens a Claude Code or Codex agent's new chats in the terminal only when asked (ADR 0391)", () => {
+  const store = new AgentsStore(storeFile());
+  const claude = store.create({ harness: "claude-code" });
+  expect(claude.opensInTerminal).toBeUndefined();
+  expect(toPublicAgent(claude).opensInTerminal).toBe(false);
+  expect(
+    store.update(claude.id, { opensInTerminal: true })?.opensInTerminal,
+  ).toBe(true);
+  expect(
+    store.list().find((agent) => agent.id === claude.id)?.opensInTerminal,
+  ).toBe(true);
+  expect(
+    store.update(claude.id, { opensInTerminal: false })?.opensInTerminal,
+  ).toBeUndefined();
+  // Only Claude Code's and Codex's own interfaces run in a chat's terminal.
+  for (const harness of ["ai-sdk"] as const) {
+    const other = store.create({ harness, opensInTerminal: true });
+    expect(other.opensInTerminal).toBeUndefined();
+    expect(
+      store.update(other.id, { opensInTerminal: true })?.opensInTerminal,
+    ).toBeUndefined();
+  }
+  for (const harness of ["claude-code", "codex"] as const)
+    expect(
+      store.create({ harness, opensInTerminal: true }).opensInTerminal,
+    ).toBe(true);
+});
+
 it("keeps an ACP agent's command, refuses one without, and gives it nothing of the CLIs' (ADR 0241)", () => {
   const file = storeFile();
   const store = new AgentsStore(file);

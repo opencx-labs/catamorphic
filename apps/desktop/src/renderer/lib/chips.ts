@@ -139,7 +139,10 @@ function checksBadge(checks: NonNullable<PullRequestStatus["checks"]>) {
     ? { label: "Checks", icon: "CircleX", tone: "danger" as const }
     : checks.state === "pending"
       ? { label: "Checks", icon: "CircleDashed", tone: "warning" as const }
-      : { label: "Checks", icon: "CircleCheck", tone: "success" as const };
+      : checks.state === "unknown"
+        ? // Only some checks could be read: not known to pass.
+          { label: "Checks", icon: "CircleHelp", tone: "warning" as const }
+        : { label: "Checks", icon: "CircleCheck", tone: "success" as const };
 }
 
 function checksSummary(checks: NonNullable<PullRequestStatus["checks"]>) {
@@ -147,6 +150,9 @@ function checksSummary(checks: NonNullable<PullRequestStatus["checks"]>) {
     checks.failed ? `${count(checks.failed)} failing` : "",
     checks.pending ? `${count(checks.pending)} running` : "",
     checks.passed ? `${count(checks.passed)} passed` : "",
+    checks.unread?.length
+      ? `${checks.unread.join(" and ")} could not be read`
+      : "",
   ]
     .filter(Boolean)
     .join(", ");

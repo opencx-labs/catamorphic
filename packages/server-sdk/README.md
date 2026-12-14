@@ -221,6 +221,13 @@ coverage and configuration. Injected sandbox providers are wrapped automatically
 - `catamorphic.redriveExecutionJob({ tenantId, jobId, availableAt? })` - explicitly redrive a failed run job.
 - `catamorphic.close()` - stop workers started through this SDK instance and release resources catamorphic created (the pool, when booted from a connection string). Host-owned pools/Kysely instances are never touched.
 
+## Upgrading
+
+Before moving to a new version, read its release notes
+(`desktop-v<version>` on [GitHub Releases](https://github.com/opencx-labs/catamorphic/releases)). A release
+that requires a host change says so under **Breaking changes**, with what to
+do.
+
 ## Relationship to other packages
 
 - `@catamorphic/core` — pure, non-HTTP service layer. This SDK is the ergonomic facade over `CatamorphicCore` (available as `catamorphic.core`).

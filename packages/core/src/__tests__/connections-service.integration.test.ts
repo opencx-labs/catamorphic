@@ -14,6 +14,7 @@ import {
   ConnectionAuthorizationExpiredError,
   type ConnectionProvider,
   ConnectionProviderRegistry,
+  ConnectionUpstreamError,
 } from "../services/connection-providers.js";
 import type { EnvironmentConnectionBinding } from "../services/connection-types.js";
 import {
@@ -107,6 +108,23 @@ const provider: ConnectionProvider = {
       if (input.refuseAuthorization)
         throw new ConnectionAuthorizationExpiredError();
       if (input.unreachable) throw new ConnectionUnavailableError("upstream");
+      // The upstream system said why, in a reason safe to show (ADR 0377).
+      if (input.upstreamFailure)
+        throw new ConnectionUpstreamError({
+          reason: "Upstream answered 403: Resource not accessible",
+          status: 403,
+        });
+      // A provider whose reason breaks its promise: the broker checks.
+      if (input.upstreamEchoesCredential)
+        throw new ConnectionUpstreamError({
+          reason: `Upstream answered 401: key ${new TextDecoder().decode(material).slice(2)} is wrong`,
+          status: 401,
+        });
+      if (input.upstreamControlCharacters)
+        throw new ConnectionUpstreamError({
+          reason: "Upstream\u0000 answered\u001b[31m 500:\n\n  busy",
+          status: 500,
+        });
     }
     decodedMaterials.push(new TextDecoder().decode(material));
     invokedRevisions.push(`${connection.id}@${connection.revision}`);
@@ -1582,5 +1600,64 @@ describe("credential connections", () => {
     expect(
       JSON.stringify(await local.listAudit({ identity: admin, projectId })),
     ).not.toContain("must-not-enter-errors");
+
+    // An upstream failure's safe reason reaches the caller and the audit.
+    const failure = await localBroker
+      .invoke({
+        identity: admin,
+        allocationId: allocation.id,
+        alias: "safe",
+        action: "users.list",
+        input: { upstreamFailure: true },
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ConnectionUpstreamError);
+    expect(failure).toMatchObject({
+      message: "Upstream answered 403: Resource not accessible",
+      status: 403,
+    });
+    const audit = await local.listAudit({ identity: admin, projectId });
+    expect(audit).toContainEqual(
+      expect.objectContaining({
+        eventType: "connection.invoked",
+        outcome: "error",
+        metadata: expect.objectContaining({
+          upstream: {
+            reason: "Upstream answered 403: Resource not accessible",
+            status: 403,
+          },
+        }),
+      }),
+    );
+    expect(JSON.stringify(audit)).not.toContain("must-not-enter-errors");
+
+    // A reason repeating part of the credential stays opaque, and in the
+    // audit too; control characters never reach a caller.
+    await expect(
+      localBroker.invoke({
+        identity: admin,
+        allocationId: allocation.id,
+        alias: "safe",
+        action: "users.list",
+        input: { upstreamEchoesCredential: true },
+      }),
+    ).rejects.toThrow(/^Connection action failed$/);
+    await expect(
+      localBroker.invoke({
+        identity: admin,
+        allocationId: allocation.id,
+        alias: "safe",
+        action: "users.list",
+        input: { upstreamControlCharacters: true },
+      }),
+    ).rejects.toMatchObject({
+      message: "Upstream answered [31m 500: busy",
+      status: 500,
+    });
+    const audited = JSON.stringify(
+      await local.listAudit({ identity: admin, projectId }),
+    );
+    expect(audited).not.toContain("st-not-enter-errors");
+    expect(audited).not.toContain("\\u0000");
   });
 });

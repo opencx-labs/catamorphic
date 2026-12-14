@@ -44,6 +44,7 @@ function hostFor(input: {
       if (!input.answer) return new Promise<RuntimeRequestResponse>(() => {});
       return input.answer(request);
     },
+    replaceThread: async () => null,
     nativeState: {
       append: async ({ entries }: { entries: JsonValue[] }) => {
         appended.push(...entries);

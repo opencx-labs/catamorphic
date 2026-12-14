@@ -1,4 +1,4 @@
-# 0376 — Three npm packages stay public, and the rest are restricted to the catamorphic organization
+# 0394 — Three npm packages stay public, and the rest are restricted to the catamorphic organization
 
 - **Status:** Accepted
 - **Date:** 2026-12-06

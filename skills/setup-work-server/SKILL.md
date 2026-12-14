@@ -22,7 +22,7 @@ Look at the repository and running deployment for:
 - whether this uses `@catamorphic/work-server` or embeds the lower-level SDK;
 - whether the person has `catamorphic` npm organization access: every
   `@catamorphic/*` package a server or host installs is restricted to it,
-  except workflow, app and parser (ADR 0376). They need a read-only granular
+  except workflow, app and parser (ADR 0394). They need a read-only granular
   token in `~/.npmrc` and as a build secret for images;
 - how trusted the executed code is, and which clients people will use.
 

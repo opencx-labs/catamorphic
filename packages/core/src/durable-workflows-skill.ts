@@ -278,6 +278,62 @@ identifies a live journey, not permanent business deduplication.
 
 Set \`retry: { maxAttempts: 3, backoff: { initial: "1s", maximum: "30s", multiplier: 2 } }\`
 on a boundary when retries fit the operation. Bound IO timeouts separately.
+A policy shared by several boundaries can live in a \`const\`, in the same file
+or imported from another project file:
+
+\`\`\`typescript
+import { type BoundaryContext, defineWorkflow } from "@catamorphic/workflow";
+
+type Order = { orderId: string };
+
+const PATIENT_RETRY = {
+  maxAttempts: 4,
+  backoff: { initial: "10s", maximum: "2m", multiplier: 3 },
+} as const;
+
+/** @displayname Sync an order to the ledger */
+export const syncOrderToLedger = defineWorkflow(({ defineBoundary }) => ({
+  steps: [
+    /** @displayname Write the order */
+    defineBoundary({
+      retry: PATIENT_RETRY,
+      run: async ({ input }: BoundaryContext<Order>) => {
+        await putLedger({ path: "/orders/" + input.orderId });
+        return input;
+      },
+    }),
+    /** @displayname Close the order */
+    defineBoundary({
+      retry: PATIENT_RETRY,
+      run: async ({ input }: BoundaryContext<Order>) => {
+        await putLedger({ path: "/orders/" + input.orderId + "/closed" });
+        return { orderId: input.orderId, status: "closed" };
+      },
+    }),
+  ],
+}));
+
+/**
+ * @displayname Put to the ledger
+ * @param path - @displayname Ledger path | @description Resource to write; repeating the write is safe
+ */
+async function putLedger({ path }: { path: string }) {
+  "use step";
+  const response = await fetch("https://ledger.example.com" + path, { method: "PUT" });
+  if (!response.ok) throw new Error("Ledger answered " + response.status);
+}
+\`\`\`
+
+The host reads the policy from source, never by running it, so each value must
+be a literal or a \`const\` bound to one. Reading \`POLICIES.fast\` reads all of
+\`POLICIES\`, so keep shared policy constants small and free of functions. \`retry: makeRetry()\`,
+\`maxAttempts: base * 2\`, a \`let\`, or a spread of something computed fails the
+project check with the step and property named. A boundary that declared
+retries and used them all fails its run with "Failed after N attempts: ...";
+one whose retry was refused says why, as "Not retried (reason): ...". A
+boundary without retries passes its error through unchanged, so a failure
+with neither prefix on a boundary you meant to retry means its policy did
+not apply.
 Transient failures can justify retry; business rejection usually belongs in an
 explicit result branch. Preserve a mutation's key across attempts.
 

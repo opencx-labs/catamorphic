@@ -9,7 +9,7 @@ secret or a password.
 ## 1. Build your Work server
 
 Create a small Bun project with an exact `@catamorphic/work-server` release.
-It is restricted to the `catamorphic` npm organization (ADR 0376): the
+It is restricted to the `catamorphic` npm organization (ADR 0394): the
 person needs an npm account there and a read-only granular access token, set
 with `npm config set //registry.npmjs.org/:_authToken <token>`. Ask for it if
 the install answers 404 or 401; never print, commit or bake the token into the

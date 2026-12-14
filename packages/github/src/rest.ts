@@ -34,6 +34,11 @@ export interface GithubRestResponse {
   /** Parsed JSON when the whole body was returned; text otherwise. */
   body: GithubJson;
   location?: string;
+  /**
+   * GitHub's `x-accepted-github-permissions`: the App permissions the
+   * endpoint accepts, which explain a 403 an installation token met.
+   */
+  acceptedPermissions?: string;
   /** Set when the body did not fit: read on from `nextOffset`. */
   truncated?: true;
   nextOffset?: number;
@@ -86,11 +91,15 @@ export async function githubRestRequest(
   const text = new TextDecoder().decode(bytes.slice(offset, end));
   const contentType = response.headers.get("content-type") ?? "";
   const location = response.headers.get("location");
+  const accepted = response.headers
+    .get("x-accepted-github-permissions")
+    ?.trim();
   return {
     status: response.status,
     contentType,
     body: whole && contentType.includes("json") ? parseJson(text) : text,
     ...(location ? { location } : {}),
+    ...(accepted && !response.ok ? { acceptedPermissions: accepted } : {}),
     ...(end < bytes.byteLength
       ? { truncated: true as const, nextOffset: end }
       : {}),

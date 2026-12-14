@@ -11,6 +11,10 @@ import {
   type SessionEvent,
   type SessionStreamMessage,
   sessionStateFromSnapshot,
+  type Turn,
+  type TurnEnding,
+  type TurnError,
+  type TurnStatus,
 } from "@catamorphic/agent-protocol";
 import type {
   HarnessAdapter,
@@ -48,6 +52,16 @@ import {
 } from "../services/sessions/turn-engine.js";
 import { type WorkTopic, WorkWakeups } from "../services/work-wakeups.js";
 import { testEnvironmentProvider } from "./test-environment.js";
+
+// The real builder, watched: a new thread's handoff is built only when one
+// is asked for (ADR 0379).
+const newThreadHandoff = vi.hoisted(() => vi.fn());
+vi.mock("../services/sessions/context-handoff.js", async (original) => {
+  const actual =
+    await original<typeof import("../services/sessions/context-handoff.js")>();
+  newThreadHandoff.mockImplementation(actual.newThreadHandoff);
+  return { ...actual, newThreadHandoff };
+});
 
 /*
  * The session log end to end (ADRs 0197, 0198): a real AgentSessionsService
@@ -142,6 +156,7 @@ describe("session log", () => {
           request: (key, request, options) =>
             host.request(key, request, options),
           nativeState: host.nativeState,
+          replaceThread: () => host.replaceThread(),
           signal: host.signal,
           now: () => host.now(),
         });
@@ -156,55 +171,6 @@ describe("session log", () => {
       ...echo,
       id: "forgetful",
       harness: { placement: "host", adapter: forgetfulAdapter },
-    };
-    // Its threads are gone whenever it is asked to resume one, as an agent
-    // whose sessions were deleted (ADR 0245); with `[[always-lost]]`, on a
-    // fresh thread too; with `[[lost-midway]]`, it says so and goes on in a
-    // replacement of its own instead of failing.
-    const amnesiacAdapter: HarnessAdapter = {
-      id: "echo",
-      capabilities: () => inner.capabilities(),
-      start: (attempt, host) => {
-        const resuming =
-          attempt.thread.mode === "resume" || attempt.thread.mode === "restore";
-        if (
-          resuming &&
-          (attempt.input?.text ?? "").includes("[[lost-midway]]")
-        ) {
-          host.emit({ type: "thread.lost", reason: "Its session was pruned." });
-          return inner.start(
-            {
-              ...attempt,
-              thread: {
-                mode: "fresh",
-                providerThreadId: attempt.thread.providerThreadId,
-              },
-            },
-            host,
-          );
-        }
-        if (
-          !resuming &&
-          !(attempt.input?.text ?? "").includes("[[always-lost]]")
-        )
-          return inner.start(attempt, host);
-        host.emit({ type: "thread.lost", reason: "Its session was deleted." });
-        host.emit({
-          type: "turn.completed",
-          status: "failed",
-          error: { message: "The agent couldn't reopen its session." },
-        });
-        return {
-          steer: async () => false,
-          interrupt: () => {},
-          finished: Promise.resolve(),
-        };
-      },
-    };
-    const amnesiac: RegisteredCodingAgent = {
-      ...echo,
-      id: "amnesiac",
-      harness: { placement: "host", adapter: amnesiacAdapter },
     };
     // Rate-limited on its first attempt: the turn waits to retry itself.
     let flakyStarts = 0;
@@ -511,7 +477,6 @@ describe("session log", () => {
               guarded,
               stubborn,
               forgetful,
-              amnesiac,
               flaky,
               signedIn,
               forger,
@@ -1501,130 +1466,231 @@ describe("session log", () => {
     expect(replies.join("\n")).toContain("and the footer");
   }, 40_000);
 
-  it("runs a turn whose thread is gone again on a new thread, handed the conversation (ADR 0245)", async () => {
-    const project = await projects.create(identity, { name: "Amnesiac" });
+  /** The chat's provider threads, oldest first. */
+  const threadsOf = (sessionId: string) =>
+    db
+      .selectFrom("agent_provider_threads")
+      .select(["id", "status", "native_ref", "last_turn_ordinal"])
+      .where("session_id", "=", sessionId)
+      .orderBy("created_at")
+      .execute();
+  const attemptsOfTurn = (turnId: string) =>
+    db
+      .selectFrom("agent_turn_attempts")
+      .select(["reason", "status", "provider_thread_id", "error"])
+      .where("turn_id", "=", turnId)
+      .orderBy("ordinal")
+      .execute();
+
+  it("goes on in a new thread in the same attempt when the agent's session is gone, handed the conversation (ADR 0379)", async () => {
+    const project = await projects.create(identity, { name: "Forgot" });
     const session = await sessions.create(identity, project.id, {
-      agentId: "amnesiac",
+      agentId: "echo",
     });
     const projectId = project.id;
     const sessionId = session.id;
     await sessions.sendMessage(identity, projectId, sessionId, "first words");
+    // A thread that reopens builds no handoff of the conversation.
+    newThreadHandoff.mockClear();
+    await sessions.sendMessage(identity, projectId, sessionId, "more words");
+    expect(newThreadHandoff).not.toHaveBeenCalled();
     const { reply } = await sessions.sendMessage(
       identity,
       projectId,
       sessionId,
-      "second words",
+      "[[forgot]] third words",
     );
+    // Built once, when asked for, and kept to record it: never otherwise.
+    expect(newThreadHandoff).toHaveBeenCalledTimes(1);
     // A new thread, handed what came before, then asked.
     const said = reply?.kind === "assistant_message" ? reply.text : "";
     expect(said).toContain("This conversation started before you joined it");
     expect(said).toContain("Person: first words");
-    expect(said).toMatch(/---\s*second words$/);
+    expect(said).toContain("Person: more words");
+    expect(said).toMatch(/---\s*third words$/);
     const state = await folded(projectId, sessionId);
+    const [, , third] = orderedTurns(state);
     expect(orderedTurns(state).map((turn) => turn.status)).toEqual([
       "completed",
       "completed",
+      "completed",
     ]);
-    const second = orderedTurns(state)[1];
-    const attempts = await db
-      .selectFrom("agent_turn_attempts")
-      .select(["reason", "status", "provider_thread_id"])
-      .where("turn_id", "=", second?.id ?? "")
-      .orderBy("ordinal")
-      .execute();
+    // One attempt: no failure, no retry.
+    const attempts = await attemptsOfTurn(third?.id ?? "");
     expect(attempts.map(({ reason, status }) => ({ reason, status }))).toEqual([
-      { reason: "initial", status: "failed" },
-      { reason: "retry", status: "completed" },
+      { reason: "initial", status: "completed" },
     ]);
-    const threads = await db
-      .selectFrom("agent_provider_threads")
-      .select(["id", "status"])
-      .where("session_id", "=", sessionId)
-      .orderBy("created_at")
-      .execute();
+    const threads = await threadsOf(sessionId);
     expect(threads.map((thread) => thread.status)).toEqual([
       "unavailable",
       "active",
     ]);
-    expect(attempts[0]?.provider_thread_id).toBe(threads[0]?.id);
-    expect(attempts[1]?.provider_thread_id).toBe(threads[1]?.id);
-    const items = state.items.filter((item) => item.turnId === second?.id);
+    // The new thread holds the turn: its agent's session, and the turn.
+    expect(attempts[0]?.provider_thread_id).toBe(threads[1]?.id);
+    expect(third?.providerThreadId).toBe(threads[1]?.id);
+    expect(threads[1]?.native_ref).not.toBeNull();
+    expect(threads[1]?.last_turn_ordinal).toBe(3);
+    const items = state.items.filter((item) => item.turnId === third?.id);
     expect(items).toContainEqual(
       expect.objectContaining({
         kind: "notice",
         code: "thread_lost",
         data: {
           providerThreadId: threads[0]?.id,
-          reason: "Its session was deleted.",
+          reason: "Its earlier session is gone.",
         },
       }),
     );
     expect(items).toContainEqual(
       expect.objectContaining({
         kind: "context_handoff",
+        strategy: "full",
         toProviderThreadId: threads[1]?.id,
-        coveredTurnOrdinals: { from: 1, to: 1 },
+        coveredTurnOrdinals: { from: 1, to: 2 },
       }),
     );
+    // What is recorded is what the agent was told.
+    const recorded = items.find((item) => item.kind === "context_handoff");
+    const flat = (text: string) =>
+      text
+        .replace(/\[\[[^\]]+\]\]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    expect(flat(said)).toContain(
+      flat(recorded?.kind === "context_handoff" ? recorded.text : "missing"),
+    );
+    // The next turn resumes the new thread, which has seen everything.
+    const fourth = await sessions.sendMessage(
+      identity,
+      projectId,
+      sessionId,
+      "fourth words",
+    );
+    expect(
+      fourth.reply?.kind === "assistant_message" && fourth.reply.text,
+    ).toBe("Echo: fourth words (turn 2)");
+    const after = await folded(projectId, sessionId);
+    expect(orderedTurns(after)[3]?.providerThreadId).toBe(threads[1]?.id);
+    expect(
+      after.items.some(
+        (item) =>
+          item.turnId === orderedTurns(after)[3]?.id &&
+          item.kind === "context_handoff",
+      ),
+    ).toBe(false);
   });
 
-  it("never resumes a replacement the harness opened for a lost thread: the next turn is handed everything", async () => {
-    const project = await projects.create(identity, { name: "Midway" });
+  it("tells a new thread a message steered in after the attempt started once", async () => {
+    const project = await projects.create(identity, { name: "Steered" });
     const session = await sessions.create(identity, project.id, {
-      agentId: "amnesiac",
+      agentId: "echo",
     });
     const projectId = project.id;
     const sessionId = session.id;
     await sessions.sendMessage(identity, projectId, sessionId, "first words");
-    // Lost, then carried on in a replacement: the turn ends as it does.
-    const { reply } = await sessions.sendMessage(
-      identity,
-      projectId,
-      sessionId,
-      "[[lost-midway]] second words",
+    // It takes a while to begin, and takes steered input in at its next
+    // step: a message steered in meanwhile is the attempt's, not its start's.
+    await sessions.command(identity, projectId, sessionId, {
+      type: "send",
+      commandId: randomUUID(),
+      text: "[[slow-start 1500]] [[defer-steers]] [[forgot]] second words",
+    });
+    await vi.waitFor(
+      async () =>
+        expect(
+          orderedTurns(await folded(projectId, sessionId))[1]?.status,
+        ).toBe("running"),
+      { timeout: 10_000 },
     );
-    expect(reply?.kind === "assistant_message" && reply.text).toContain(
-      "second words",
+    await sessions.command(identity, projectId, sessionId, {
+      type: "send",
+      commandId: randomUUID(),
+      text: "and also this",
+      dispatch: "steer",
+    });
+    await vi.waitFor(
+      async () =>
+        expect(
+          orderedTurns(await folded(projectId, sessionId)).map(
+            (turn) => turn.status,
+          ),
+        ).toEqual(["completed", "completed"]),
+      { timeout: 20_000 },
     );
-    await sessions.sendMessage(identity, projectId, sessionId, "third words");
     const state = await folded(projectId, sessionId);
-    const [, , third] = orderedTurns(state);
-    // The third turn resumed nothing: a new thread, handed both before it.
-    const attempts = await db
-      .selectFrom("agent_turn_attempts")
-      .select(["reason", "status"])
-      .where("turn_id", "=", third?.id ?? "")
-      .execute();
-    expect(attempts).toEqual([{ reason: "initial", status: "completed" }]);
-    const threads = await db
-      .selectFrom("agent_provider_threads")
-      .select("status")
-      .where("session_id", "=", sessionId)
-      .orderBy("created_at")
-      .execute();
-    expect(threads.map((thread) => thread.status)).toEqual([
-      "unavailable",
-      "active",
-    ]);
-    expect(state.items).toContainEqual(
-      expect.objectContaining({
-        turnId: third?.id,
-        kind: "context_handoff",
-        coveredTurnOrdinals: { from: 1, to: 2 },
-      }),
-    );
+    const second = orderedTurns(state)[1];
+    const said = state.items
+      .flatMap((item) =>
+        item.turnId === second?.id && item.kind === "assistant_message"
+          ? [item.text]
+          : [],
+      )
+      .join("\n");
+    // Replaced in that attempt, and the steered words reached it once.
+    expect(said).toContain("This conversation started before you joined it");
+    expect(said.split("and also this")).toHaveLength(2);
+    expect(
+      (await attemptsOfTurn(second?.id ?? "")).map(({ status }) => status),
+    ).toEqual(["completed"]);
   });
 
-  it("runs a turn again on a new thread once, never in a loop", async () => {
-    const project = await projects.create(identity, { name: "Doomed" });
+  it("never replaces a lost thread on a chat being closed (ADR 0378)", async () => {
+    const project = await projects.create(identity, { name: "Closing" });
     const session = await sessions.create(identity, project.id, {
-      agentId: "amnesiac",
+      agentId: "echo",
+    });
+    const projectId = project.id;
+    const sessionId = session.id;
+    await sessions.sendMessage(identity, projectId, sessionId, "first words");
+    newThreadHandoff.mockClear();
+    // It says its thread is gone, and asks for a new one only a while later.
+    await sessions.command(identity, projectId, sessionId, {
+      type: "send",
+      commandId: randomUUID(),
+      text: "[[forgot after 5000]] again",
+    });
+    await vi.waitFor(
+      async () =>
+        expect(
+          (await threadsOf(sessionId)).map((thread) => thread.status),
+        ).toEqual(["unavailable"]),
+      { timeout: 10_000 },
+    );
+    // Closed meanwhile: the stop it asks wakes the agent, which asks.
+    await sessions.close(identity, projectId, sessionId);
+    const state = await folded(projectId, sessionId);
+    const second = orderedTurns(state)[1];
+    expect(["interrupted", "failed"]).toContain(second?.status);
+    const attempts = await attemptsOfTurn(second?.id ?? "");
+    expect(attempts.map(({ error }) => error)).toEqual([
+      expect.objectContaining({
+        message: "The echo agent couldn't reopen its earlier session.",
+      }),
+    ]);
+    // No new thread on a closed chat, nor a handoff built for one.
+    expect(newThreadHandoff).not.toHaveBeenCalled();
+    expect((await threadsOf(sessionId)).map((thread) => thread.status)).toEqual(
+      ["unavailable"],
+    );
+    expect(
+      state.items.some(
+        (item) =>
+          item.turnId === second?.id &&
+          (item.kind === "notice" || item.kind === "context_handoff"),
+      ),
+    ).toBe(false);
+  });
+
+  it("records no new thread when the harness cannot open one: the turn fails in one attempt, and the next is handed everything", async () => {
+    const project = await projects.create(identity, { name: "Unopened" });
+    const session = await sessions.create(identity, project.id, {
+      agentId: "echo",
     });
     const projectId = project.id;
     const sessionId = session.id;
     await sessions.sendMessage(identity, projectId, sessionId, "first words");
     await sessions
-      .sendMessage(identity, projectId, sessionId, "[[always-lost]] again")
+      .sendMessage(identity, projectId, sessionId, "[[forgot unopened]] again")
       .catch(() => undefined);
     await vi.waitFor(
       async () =>
@@ -1635,17 +1701,83 @@ describe("session log", () => {
         ).toEqual(["completed", "failed"]),
       { timeout: 15_000 },
     );
-    const second = orderedTurns(await folded(projectId, sessionId))[1];
-    const attempts = await db
-      .selectFrom("agent_turn_attempts")
-      .select(["reason", "status"])
-      .where("turn_id", "=", second?.id ?? "")
-      .orderBy("ordinal")
-      .execute();
-    expect(attempts).toEqual([
+    const state = await folded(projectId, sessionId);
+    const second = orderedTurns(state)[1];
+    const attempts = await attemptsOfTurn(second?.id ?? "");
+    expect(attempts.map(({ reason, status }) => ({ reason, status }))).toEqual([
       { reason: "initial", status: "failed" },
-      { reason: "retry", status: "failed" },
     ]);
+    // Told the input, it never opened the thread: nothing says it did.
+    expect(attempts[0]?.error).toMatchObject({
+      message: "The echo agent couldn't open a new session.",
+    });
+    expect((await threadsOf(sessionId)).map((thread) => thread.status)).toEqual(
+      ["unavailable"],
+    );
+    expect(
+      state.items.filter(
+        (item) =>
+          item.turnId === second?.id &&
+          (item.kind === "notice" || item.kind === "context_handoff"),
+      ),
+    ).toEqual([]);
+    // The next turn binds a thread of its own, handed everything.
+    await sessions.sendMessage(identity, projectId, sessionId, "once more");
+    const after = await folded(projectId, sessionId);
+    const [, , third] = orderedTurns(after);
+    expect(third?.status).toBe("completed");
+    expect(after.items).toContainEqual(
+      expect.objectContaining({
+        turnId: third?.id,
+        kind: "context_handoff",
+        coveredTurnOrdinals: { from: 1, to: 2 },
+      }),
+    );
+  });
+
+  it("never replaces a thread found gone after the turn began", async () => {
+    const project = await projects.create(identity, { name: "Late" });
+    const session = await sessions.create(identity, project.id, {
+      agentId: "echo",
+    });
+    const projectId = project.id;
+    const sessionId = session.id;
+    await sessions.sendMessage(identity, projectId, sessionId, "first words");
+    newThreadHandoff.mockClear();
+    await sessions
+      .sendMessage(identity, projectId, sessionId, "[[forgot late]] again")
+      .catch(() => undefined);
+    await vi.waitFor(
+      async () =>
+        expect(
+          orderedTurns(await folded(projectId, sessionId)).map(
+            (turn) => turn.status,
+          ),
+        ).toEqual(["completed", "failed"]),
+      { timeout: 15_000 },
+    );
+    const state = await folded(projectId, sessionId);
+    const second = orderedTurns(state)[1];
+    const attempts = await attemptsOfTurn(second?.id ?? "");
+    // Work refused it a new thread's input: the agent said so.
+    expect(attempts.map(({ status, error }) => ({ status, error }))).toEqual([
+      {
+        status: "failed",
+        error: expect.objectContaining({
+          message: "The echo agent lost its session mid-turn.",
+        }),
+      },
+    ]);
+    expect(newThreadHandoff).not.toHaveBeenCalled();
+    // Still never resumed again, as before (ADR 0245).
+    expect((await threadsOf(sessionId)).map((thread) => thread.status)).toEqual(
+      ["unavailable"],
+    );
+    expect(
+      state.items.some(
+        (item) => item.turnId === second?.id && item.kind === "notice",
+      ),
+    ).toBe(false);
   });
 
   it("settles a turn with what its harness stored on the way out", async () => {
@@ -3480,5 +3612,172 @@ describe("session log", () => {
     expect(folded.attempts).toEqual(projected.attempts);
     expect(folded.requests).toEqual(projected.requests);
     expect(folded.providerThreads).toEqual(projected.providerThreads);
+  });
+
+  // -------------------------------------------------------------------------
+  // A closed chat runs nothing more (ADR 0378)
+
+  /** A turn of `sessionId` as a writer would put it in the log. */
+  function turnOf(input: {
+    sessionId: string;
+    ordinal: number;
+    status: TurnStatus;
+    error?: TurnError | null;
+    cancellationRequested?: boolean;
+    ending?: TurnEnding | null;
+  }): Turn {
+    const now = new Date().toISOString();
+    return {
+      id: randomUUID(),
+      sessionId: input.sessionId,
+      ordinal: input.ordinal,
+      status: input.status,
+      inputItemId: null,
+      dispatch: "queue",
+      priority: 0,
+      activity: null,
+      activityAt: null,
+      providerRetry: null,
+      attemptCount: 0,
+      activeAttemptId: null,
+      providerThreadId: null,
+      retryAt: null,
+      cancellationRequested: input.cancellationRequested ?? false,
+      error: input.error ?? null,
+      ending: input.ending ?? null,
+      outcome: null,
+      checkpoint: { before: null, after: null },
+      continuationOf: null,
+      createdAt: now,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: now,
+    };
+  }
+  const closing: SessionEvent = {
+    type: "session.changed",
+    session: { status: "closed" },
+  };
+  const write = (sessionId: string, events: SessionEvent[]) =>
+    db
+      .transaction()
+      .execute((trx) => new SessionLog(db).append(trx, { sessionId, events }));
+  const turnRows = (sessionId: string) =>
+    db
+      .selectFrom("agent_turns")
+      .select(["id", "status", "error", "ending"])
+      .where("session_id", "=", sessionId)
+      .orderBy("ordinal")
+      .execute();
+
+  it("writes a turn that would wait to run in a closed chat as cancelled, closed in the same batch too", async () => {
+    const { sessionId } = await chat("Closed log");
+    // Closed by the batch that queues it: the turn after the closing never waits.
+    const queued = turnOf({ sessionId, ordinal: 1, status: "queued" });
+    await write(sessionId, [closing, { type: "turn.changed", turn: queued }]);
+    // Closed before: a held turn neither.
+    const held = turnOf({ sessionId, ordinal: 2, status: "held" });
+    await write(sessionId, [{ type: "turn.changed", turn: held }]);
+    const chatClosed = {
+      status: "cancelled",
+      error: { message: "Chat closed" },
+    };
+    expect(await turnRows(sessionId)).toMatchObject([
+      { id: queued.id, ...chatClosed },
+      { id: held.id, ...chatClosed },
+    ]);
+    // The log holds what the projection holds.
+    expect(
+      await db
+        .selectFrom("agent_session_events")
+        .select("payload")
+        .where("session_id", "=", sessionId)
+        .where("type", "=", "turn.changed")
+        .orderBy("sequence")
+        .execute(),
+    ).toMatchObject([
+      { payload: { turn: chatClosed } },
+      { payload: { turn: chatClosed } },
+    ]);
+  });
+
+  it("keeps a closed chat's settled turn as it ended, and settles a started one with its stop", async () => {
+    const { sessionId } = await chat("Closed turns");
+    const failed = turnOf({
+      sessionId,
+      ordinal: 1,
+      status: "failed",
+      error: { message: "Credentials revoked" },
+    });
+    const stop = {
+      cause: "stopped",
+      by: "builder",
+      through: "closing",
+    } as const;
+    const started = turnOf({
+      sessionId,
+      ordinal: 2,
+      status: "preparing",
+      cancellationRequested: true,
+      ending: stop,
+    });
+    await write(sessionId, [
+      { type: "turn.changed", turn: failed },
+      { type: "turn.changed", turn: started },
+      closing,
+    ]);
+    // A retry that raced the close, and a stopping process handing its
+    // turn back to wait: neither waits in a closed chat.
+    await write(sessionId, [
+      {
+        type: "turn.changed",
+        turn: { ...failed, status: "queued", error: null },
+      },
+      {
+        type: "turn.changed",
+        turn: {
+          ...started,
+          status: "queued",
+          cancellationRequested: false,
+          ending: null,
+        },
+      },
+    ]);
+    expect(await turnRows(sessionId)).toMatchObject([
+      {
+        id: failed.id,
+        status: "failed",
+        error: { message: "Credentials revoked" },
+      },
+      { id: started.id, status: "interrupted", ending: stop },
+    ]);
+  });
+
+  it("takes a mirror's waiting turn into a closed copy as cancelled", async () => {
+    const { sessionId } = await chat("Closed mirror");
+    await write(sessionId, [closing]);
+    const queued = turnOf({ sessionId, ordinal: 1, status: "queued" });
+    await db.transaction().execute(async (trx) => {
+      const { event_sequence } = await trx
+        .selectFrom("agent_sessions")
+        .select("event_sequence")
+        .where("id", "=", sessionId)
+        .executeTakeFirstOrThrow();
+      await new SessionLog(db).replicate(trx, {
+        sessionId,
+        events: [
+          {
+            sessionId,
+            sequence: Number(event_sequence) + 1,
+            at: new Date().toISOString(),
+            commandId: null,
+            event: { type: "turn.changed", turn: queued },
+          },
+        ],
+      });
+    });
+    expect(await turnRows(sessionId)).toMatchObject([
+      { id: queued.id, status: "cancelled", error: { message: "Chat closed" } },
+    ]);
   });
 });

@@ -125,6 +125,13 @@ export function takes(
   });
 }
 
+/**
+ * Minutes a machine has been stopped before a waiting chat may take its
+ * place: one stopped moments ago is the likeliest to have a chat that is
+ * about to work again, and giving it up at once would churn machines.
+ */
+const GIVE_UP_STOPPED_AFTER_MINUTES = 10;
+
 function minutesSince(now: string, since: string | null): number {
   return since === null ? 0 : (Date.parse(now) - Date.parse(since)) / 60_000;
 }
@@ -373,6 +380,15 @@ export function onDemand(
  * destroys it. Neither touches a spare, or a machine waiting work wants.
  * Each machine names the project (ADR 0364).
  *
+ * At `max`, a waiting chat whose key has no machine takes the place of the
+ * machine that has been stopped longest: that one is dropped from the plan,
+ * and Work destroys it, so stopped machines never keep new chats waiting.
+ * One is given up per waiting chat, and only one that has been stopped for
+ * 10 minutes, holds no live workspace and no waiting work wants. A stopped workspace on it goes
+ * with it, as with `destroyStoppedAfterDays`: its chat continues from the
+ * save made when it stopped. A running machine is never given up, and a
+ * spare never takes a stopped machine's place.
+ *
  * `spares` keeps that many machines ready with no key, named
  * `<prefix>-spare-<n>`, so a new chat does not wait for a machine to be
  * made, its image built and its caches filled. Each is planned as a spare
@@ -392,7 +408,11 @@ export function onePerChatKey(
     serves?: (work: WaitingWork) => boolean;
     /** Whether a key that has a machine keeps it (a pull request still open). */
     keep?: (key: string) => boolean | Promise<boolean>;
-    /** At most this many machines, spares included; further keys wait (default 50). */
+    /**
+     * At most this many machines, spares included (default 50). At the cap, a
+     * new key takes the place of the longest stopped machine (stopped 10
+     * minutes or more); with none, it waits.
+     */
     max?: number;
     /** Stop a machine once nothing on it has been in use this long. */
     stopWhenQuietMinutes?: number;
@@ -456,6 +476,12 @@ export function onePerChatKey(
       options,
       reason: `For ${key}`,
     });
+    /**
+     * Stopped machines a waiting chat may take the place of at `max`: each
+     * stopped for a while, none holding a live workspace or wanted now.
+     * Longest stopped first.
+     */
+    const displaceable: MachineFacts[] = [];
     const spare = (
       name: string,
       options: Readonly<Record<string, unknown>>,
@@ -500,7 +526,20 @@ export function onePerChatKey(
           : entry,
       );
       keys.add(key);
+      if (
+        !wantedNow &&
+        machine.state === "stopped" &&
+        minutesSince(facts.now, machine.since) >=
+          GIVE_UP_STOPPED_AFTER_MINUTES &&
+        machine.holding.workspaces === 0
+      )
+        displaceable.push(machine);
     }
+    displaceable.sort(
+      (left, right) =>
+        Date.parse(left.since) - Date.parse(right.since) ||
+        left.name.localeCompare(right.name),
+    );
     // The spares there are, prepared ones first; more than `spares` go.
     const ready = facts.machines
       .filter((machine) => isSpare(machine) && standing(machine))
@@ -536,11 +575,17 @@ export function onePerChatKey(
         keys.add(work.key);
         continue;
       }
-      if (planned.size >= max) continue;
+      if (planned.size >= max) {
+        // At the cap: the longest stopped machine gives up its place.
+        const given = displaceable.shift();
+        if (given === undefined) continue;
+        planned.delete(given.name);
+      }
       planned.set(name, candidate);
       keys.add(work.key);
     }
-    // Spares about to be taken are replaced now rather than a pass later.
+    // Spares about to be taken are replaced now rather than a pass later,
+    // in free room only: a spare never takes a stopped machine's place.
     const taken = ready.length - free;
     for (
       let slot = 1, missing = spares + taken - ready.length;

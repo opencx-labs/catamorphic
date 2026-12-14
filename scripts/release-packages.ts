@@ -13,13 +13,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { desktopReleaseKind, verifyDesktopRelease } from "./desktop-release.js";
+import {
+  desktopReleaseKind,
+  moveNextReleaseNotes,
+  verifyDesktopRelease,
+  verifyReleaseNotes,
+} from "./desktop-release.js";
 import { toolRuntime } from "./tool-runtime.js";
 
 export const NPM_REGISTRY = "https://registry.npmjs.org";
 /**
  * The only packages anyone may install without catamorphic npm organization
- * access (ADR 0376): every Work project installs them. Every other
+ * access (ADR 0394): every Work project installs them. Every other
  * publishable package is restricted.
  */
 export const PUBLIC_PACKAGES: ReadonlySet<string> = new Set([
@@ -103,7 +108,7 @@ export function packageAccess(manifest: Manifest): PackageAccess {
     : "restricted";
   if (declared !== expected)
     throw new Error(
-      `${manifest.name}: publishConfig.access must be "${expected}" (ADR 0376), found ${declared === undefined ? "none" : `"${declared}"`}`,
+      `${manifest.name}: publishConfig.access must be "${expected}" (ADR 0394), found ${declared === undefined ? "none" : `"${declared}"`}`,
     );
   return expected;
 }
@@ -112,12 +117,16 @@ export function npmReleaseTag(version: string): "alpha" | "latest" {
   return desktopReleaseKind(version) === "preview" ? "alpha" : "latest";
 }
 
-/** One version, including private apps; no commits or tags are created. */
+/**
+ * One version, including private apps, and the collected release notes
+ * named for it; no commits or tags are created.
+ */
 export function setReleaseVersion(input: {
   rootPath: string;
   version: string;
 }) {
   desktopReleaseKind(input.version);
+  moveNextReleaseNotes(input);
   for (const workspace of workspacePackages(input.rootPath)) {
     const filename = path.join(workspace.directory, "package.json");
     writeFileSync(
@@ -239,7 +248,7 @@ export function verifyPackedPackage(input: {
       `Archive identity differs from ${expected.name}@${expected.version}`,
     );
   if (manifest.private) throw new Error(`${manifest.name}: archive is private`);
-  // Public packages ship compiled JavaScript and declarations only (ADR 0376).
+  // Public packages ship compiled JavaScript and declarations only (ADR 0394).
   const publicPackage = packageAccess(manifest) === "public";
   for (const file of files) {
     if (
@@ -745,7 +754,7 @@ export function publicationAccess(input: {
     throw new Error(`${input.name} is not allowed to publish publicly`);
   if (input.access === "restricted" && input.anonymouslyReadable)
     throw new Error(
-      `${input.name} is restricted but npm still serves it publicly; an npm owner runs \`npm access set status=private ${input.name}\` before this release (ADR 0376)`,
+      `${input.name} is restricted but npm still serves it publicly; an npm owner runs \`npm access set status=private ${input.name}\` before this release (ADR 0394)`,
     );
   return input.access;
 }
@@ -1224,6 +1233,9 @@ if (import.meta.main) {
         ? { version: requiredOption("--version") }
         : {}),
     });
+    // Not part of verifyReleasePackages: the merge gate runs that while
+    // next.md legitimately collects notes between releases.
+    verifyReleaseNotes({ rootPath });
     console.log(
       `${release.packages.length} libraries and all apps share ${release.version}`,
     );

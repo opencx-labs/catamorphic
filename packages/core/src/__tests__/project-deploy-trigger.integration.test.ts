@@ -314,11 +314,12 @@ describeIf("a revision's deploy through core (ADRs 0331, 0355)", () => {
     // The dispatcher has nothing to deliver for an event its emitter
     // delivers at the revision.
     expect(
-      await new ProjectEventDispatcher(
+      await new ProjectEventDispatcher({
         db,
-        core.triggers,
-        core.workflowEnablements,
-      ).dispatch(),
+        triggers: core.triggers,
+        enablements: core.workflowEnablements,
+        cancelRun: async () => {},
+      }).dispatch(),
     ).toBe(0);
     expect(
       await db

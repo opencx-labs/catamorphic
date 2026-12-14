@@ -172,4 +172,90 @@ describe("worker protocol versions", () => {
       expect(Date.now() - stoppedAt).toBeLessThan(5_000);
     }
   }, 60_000);
+
+  it("a worker newer than its control plane asks again soon: the control plane is the side being updated (ADR 0375)", async () => {
+    const enrollment = await server.operatorApp.inject({
+      method: "POST",
+      url: "/_work/operator/workers",
+      headers: {
+        authorization: `Bearer ${fs
+          .readFileSync(
+            path.join(root, "control-plane", "operator-secret"),
+            "utf8",
+          )
+          .trim()}`,
+        "content-type": "application/json",
+      },
+      payload: JSON.stringify({ name: "new-box", trusted: true }),
+    });
+    expect(enrollment.statusCode).toBe(201);
+    // Enrolled by the control plane's release; this process speaks a newer protocol.
+    const enrolled = await server.app.inject({
+      method: "POST",
+      url: "/api/workers/enroll",
+      headers: {
+        "content-type": "application/json",
+        [WORKER_PROTOCOL_HEADER]: String(WORKER_PROTOCOL.server),
+      },
+      payload: JSON.stringify({
+        code: enrollment.json().code,
+        publicKey: generateExecutorKeyPair().publicKey,
+      }),
+    });
+    expect(enrolled.statusCode).toBe(200);
+    const dataDir = path.join(root, "new-box");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, "worker-credential"),
+      `${enrolled.json().credential}\n`,
+      { mode: 0o600 },
+    );
+    const calls: string[] = [];
+    const log: string[] = [];
+    const worker = await startWorkWorker({
+      controlPlaneUrl: "http://127.0.0.1:1",
+      dataDir,
+      execution: executionSettingsFromEnv({
+        WORK_SANDBOX: "local-process",
+        PATH: process.env.PATH,
+      }),
+      protocol: WORKER_PROTOCOL.server + 1,
+      olderControlPlaneRetryMs: 300,
+      log: (line) => log.push(line),
+      fetch: async (input, init) => {
+        const url = new URL(input);
+        calls.push(url.pathname);
+        const headers = new Headers(init?.headers);
+        const answer = await server.app.inject({
+          method: "POST",
+          url: url.pathname,
+          headers: Object.fromEntries(headers.entries()),
+          payload: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return new Response(answer.body, {
+          status: answer.statusCode,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      await expect
+        .poll(
+          () => log.some((line) => line.includes("update the control plane")),
+          {
+            timeout: 10_000,
+          },
+        )
+        .toBe(true);
+      // It asks again within seconds, not minutes.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(
+        calls.filter((call) => call.endsWith("/connect")).length,
+      ).toBeGreaterThan(1);
+    } finally {
+      const stoppedAt = Date.now();
+      await worker.stop();
+      expect(Date.now() - stoppedAt).toBeLessThan(5_000);
+    }
+  }, 60_000);
 });

@@ -90,9 +90,11 @@ export function matchesShortcut({
   if (!parsed) return false;
   const { key, modifiers } = parsed;
   const command = modifiers.has("Cmd");
-  if (event.metaKey !== (command && mac)) return false;
-  if (event.ctrlKey !== (modifiers.has("Ctrl") || (command && !mac)))
-    return false;
+  const control = modifiers.has("Ctrl");
+  // Off a Mac, Cmd is Ctrl; a binding naming Ctrl as well means the Super
+  // key there (Ghostty's ctrl+super), so it never collapses into Ctrl alone.
+  if (event.metaKey !== (command && (mac || control))) return false;
+  if (event.ctrlKey !== (control || (command && !mac))) return false;
   if (event.altKey !== modifiers.has("Alt")) return false;
   if (event.shiftKey !== modifiers.has("Shift")) return false;
   const expected = key === "Space" ? " " : key === "Plus" ? "+" : key;

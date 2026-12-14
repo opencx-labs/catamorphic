@@ -161,7 +161,9 @@ describe("floating surfaces", () => {
     await run(
       "$('[data-floating-surface] [data-terminal-appearance]').firstElementChild.style.width = ''",
     );
-    expect(await run("return $('aside input').value")).toContain("/anchor");
+    expect(
+      await run("return $('aside [data-address-field]').dataset.pageUrl"),
+    ).toContain("/anchor");
     await click("Open as full tab");
     await app.waitFor(`!${floating}`);
     await key("g", { ctrlKey: true, altKey: true });
@@ -222,7 +224,9 @@ describe("floating surfaces", () => {
       "(()=>{try{return document.querySelector('[data-floating-surface] webview').getTitle()==='Preview page'}catch{return false}})()",
     );
     const id = await paneGuest();
-    expect(await run("return $('aside input').value")).toContain("/anchor");
+    expect(
+      await run("return $('aside [data-address-field]').dataset.pageUrl"),
+    ).toContain("/anchor");
     expect(
       await run("return $('[data-floating-surface] input').value"),
     ).toContain("/preview");

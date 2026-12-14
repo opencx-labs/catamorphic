@@ -19,6 +19,21 @@ import {
   type SidebarSurface,
 } from "./sidebar.js";
 
+/** The longest page address a sidebar request carries as its context. */
+export const SURFACE_URL_MAX = 8192;
+
+/**
+ * The page address a sidebar request names as its context, or none: an
+ * address past the limit (an OAuth redirect's) is left out, not sent to be
+ * refused with the whole request.
+ */
+export function sidebarSurfaceUrl(
+  page: { url?: string; initialUrl?: string } | undefined,
+): string | undefined {
+  const url = page?.url || page?.initialUrl || undefined;
+  return url && url.length <= SURFACE_URL_MAX ? url : undefined;
+}
+
 /** Read an action's result as an effect; anything else is no effect. */
 export function sidebarSourceEffect(
   value: unknown,

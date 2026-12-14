@@ -66,6 +66,38 @@ export function isConnectionAuthorizationExpiredError(
   );
 }
 
+/**
+ * Provider-neutral signal that the system a connection reaches answered a
+ * call with a failure (ADR 0377). Its message is the reason, which the
+ * provider makes safe to show: the upstream status and the system's own
+ * message, never credentials, request bodies, or headers beyond what
+ * explains the failure. The broker passes it to the caller and records it
+ * in the connection audit. Providers in lower-level packages may throw any
+ * error with this stable code and an optional numeric `status`.
+ */
+export class ConnectionUpstreamError extends Error {
+  readonly code = "connection_upstream_failed";
+  /** The upstream status, such as an HTTP status, when there is one. */
+  readonly status: number | undefined;
+
+  constructor(args: { reason: string; status?: number }) {
+    super(args.reason);
+    this.name = "ConnectionUpstreamError";
+    this.status = args.status;
+  }
+}
+
+/** Whether a value is a {@link ConnectionUpstreamError}, by its code. */
+export function isConnectionUpstreamError(
+  value: unknown,
+): value is Error & { code: "connection_upstream_failed"; status?: unknown } {
+  return (
+    value instanceof Error &&
+    "code" in value &&
+    value.code === "connection_upstream_failed"
+  );
+}
+
 /** HTTP Basic credentials for one Git remote, used once by the gateway. */
 export interface GitRemoteCredentials {
   username: string;

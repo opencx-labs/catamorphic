@@ -21,6 +21,7 @@ import {
   registerExecutorKey,
 } from "./remote-operations.js";
 import { toJson } from "./run-coordinator.js";
+import type { TransfersService } from "./transfers.js";
 
 const resourceLimitsSchema = z.array(
   z.enum(["cpuMillis", "memoryMb", "storageMb", "gpu"]),
@@ -59,8 +60,12 @@ export class ClientRunnersService {
   constructor(
     private readonly db: Kysely<DB>,
     private readonly environments: ProjectEnvironmentsService,
+    /** How files reach members' machines (ADR 0375). */
+    transfers?: TransfersService,
   ) {
-    this.queue = new RemoteOperationQueue(db);
+    this.queue = new RemoteOperationQueue(db, {
+      ...(transfers ? { transfers } : {}),
+    });
   }
 
   async register(args: {

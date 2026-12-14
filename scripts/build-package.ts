@@ -15,7 +15,7 @@ import path from "node:path";
  * apart, as when only one entry carries a `banner`. Dependencies, peer and
  * optional dependencies (and `external`) stay imports; anything else the
  * sources import is inlined. `"sourcemap": false` emits no maps, for a
- * package that publishes compiled code only (ADR 0376).
+ * package that publishes compiled code only (ADR 0394).
  *
  *   bun ../../scripts/build-package.ts          build, after emptying dist/
  *   bun ../../scripts/build-package.ts --watch  build, then again on changes

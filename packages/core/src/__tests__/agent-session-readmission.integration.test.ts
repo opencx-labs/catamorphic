@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { Turn } from "@catamorphic/agent-protocol";
 import type { DB } from "@catamorphic/db";
 import { migrateToLatest } from "@catamorphic/db";
 import { FsBackend, ProjectManager } from "@catamorphic/git";
@@ -16,12 +17,16 @@ import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { Kysely, PGliteDialect, WithSchemaPlugin } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { EVERY_ARTIFACT, type Identity } from "../identity.js";
-import { AgentSessionsService } from "../services/agent-sessions-service.js";
+import {
+  AgentSessionClosedError,
+  AgentSessionsService,
+} from "../services/agent-sessions-service.js";
 import { ExecutionAllocationsService } from "../services/execution-allocations-service.js";
 import { ExecutionEnvironmentsService } from "../services/execution-environments-service.js";
 import { ProjectEnvironmentsService } from "../services/project-environments-service.js";
 import { ProjectsService } from "../services/projects-service.js";
 import { SessionOperationsService } from "../services/session-operations.js";
+import { SessionLog } from "../services/sessions/session-log.js";
 import { RecordingAdapter } from "./recording-adapter.js";
 
 /** What the operations need beside the sessions: no watchers, own chats. */
@@ -264,7 +269,7 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
     }
   }, 30_000);
 
-  it("closing cancels work delivered while its running turn stopped", async () => {
+  it("closing refuses work delivered while its running turn stops", async () => {
     const sessions = service();
     const chat = await sessions.create(alice, projectId);
     let unblock = () => {};
@@ -278,19 +283,24 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
     });
     await vi.waitFor(() => expect(provider.running).toBe(true));
     const closing = sessions.close(alice, projectId, chat.id);
-    // While close waits for the running turn, more work arrives and is held.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const late = await sessions.deliver(alice, projectId, chat.id, {
-      content: "Late",
-      author: { kind: "user", externalUserId: "alice" },
-      mode: "queue",
-    });
-    await sessions.command(alice, projectId, chat.id, {
-      type: "edit_queued",
-      commandId: randomUUID(),
-      turnId: late.turnId ?? "",
-      held: true,
-    });
+    // While close waits for the running turn, the chat is closed already
+    // (ADR 0378): more work is refused, never queued or held.
+    await vi.waitFor(
+      async () =>
+        expect((await sessions.get(alice, projectId, chat.id)).status).toBe(
+          "closed",
+        ),
+      { timeout: 10_000 },
+    );
+    // Its turn still runs: close is still waiting for it.
+    expect(provider.running).toBe(true);
+    await expect(
+      sessions.deliver(alice, projectId, chat.id, {
+        content: "Late",
+        author: { kind: "user", externalUserId: "alice" },
+        mode: "queue",
+      }),
+    ).rejects.toBeInstanceOf(AgentSessionClosedError);
     unblock();
     await closing;
     const open = await db
@@ -301,6 +311,102 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
       .execute();
     expect(open).toEqual([]);
   }, 30_000);
+
+  it.each([
+    {
+      lease: "lapsed",
+      owner: "worker.gone",
+      expires: () => new Date(Date.now() - 60_000),
+    },
+    // A turn no process holds counts as lapsed, as a claim reads it.
+    { lease: "none", owner: null, expires: () => null },
+  ])(
+    "ends a closed chat's turn whose process died (lease: $lease) with the stop asked of it, and gives back its machine",
+    async ({ owner, expires }) => {
+      const sessions = service();
+      const chat = await sessions.create(alice, projectId);
+      await db
+        .updateTable("agent_sessions")
+        .set({ authority_host_id: HOST })
+        .where("id", "=", chat.id)
+        .execute();
+      const now = new Date().toISOString();
+      const stop = {
+        cause: "stopped",
+        by: "alice",
+        through: "closing",
+      } as const;
+      const turn: Turn = {
+        id: randomUUID(),
+        sessionId: chat.id,
+        ordinal: 1,
+        status: "running",
+        inputItemId: null,
+        dispatch: "queue",
+        priority: 0,
+        activity: null,
+        activityAt: null,
+        providerRetry: null,
+        attemptCount: 1,
+        activeAttemptId: null,
+        providerThreadId: null,
+        retryAt: null,
+        cancellationRequested: true,
+        error: null,
+        ending: stop,
+        outcome: null,
+        checkpoint: { before: null, after: null },
+        continuationOf: null,
+        createdAt: now,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      };
+      // The close asked the turn to stop and closed the chat; the process
+      // running the turn died before it ended it.
+      await db.transaction().execute((trx) =>
+        new SessionLog(db).append(trx, {
+          sessionId: chat.id,
+          events: [
+            { type: "turn.changed", turn },
+            { type: "session.changed", session: { status: "closed" } },
+          ],
+        }),
+      );
+      await db
+        .updateTable("agent_turns")
+        .set({ lease_owner: owner, lease_expires_at: expires() })
+        .where("id", "=", turn.id)
+        .execute();
+      const worker = sessions.startWorker({
+        resolveIdentity,
+        pollIntervalMs: 50,
+      });
+      try {
+        await vi.waitFor(
+          async () => {
+            expect(
+              await db
+                .selectFrom("agent_turns")
+                .select(["status", "ending", "error"])
+                .where("id", "=", turn.id)
+                .executeTakeFirstOrThrow(),
+            ).toEqual({ status: "interrupted", ending: stop, error: null });
+            expect(
+              await db
+                .selectFrom("execution_allocations")
+                .select("status")
+                .where("id", "=", chat.allocationId ?? "")
+                .executeTakeFirstOrThrow(),
+            ).not.toEqual({ status: "active" });
+          },
+          { timeout: 10_000 },
+        );
+      } finally {
+        await worker.stop();
+      }
+    },
+  );
 
   it("names a keyed chat only to those who may see it", async () => {
     const sessions = service();
@@ -373,7 +479,8 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
       impact: async () => ({ activeProcessCount: 0 }),
       stop: async () => {
         sweeps += 1;
-        if (sweeps === 2) throw new Error("host crashed");
+        // Its one sweep comes after the chat is closed (ADR 0378).
+        if (sweeps === 1) throw new Error("host crashed");
       },
     });
     const merged = { key: "pr-12", idempotencyKey: "merged-12" };
@@ -386,7 +493,7 @@ describe("chats admitted again after their workspace was released (ADR 0173)", (
       sessionId: chat.sessionId,
       closed: true,
     });
-    expect(sweeps).toBeGreaterThan(2);
+    expect(sweeps).toBeGreaterThan(1);
   });
 
   it("admits a released chat again although the machine it left is gone", async () => {
