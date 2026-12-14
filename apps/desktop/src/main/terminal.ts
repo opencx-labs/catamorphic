@@ -838,6 +838,19 @@ export function registerTerminalSupport(
     openingChats.set(input.sessionId, pending);
     return pending;
   });
+  // Whether a terminal holds a chat: one opened again from history or
+  // search goes back to its terminal.
+  ipcMain.handle(
+    "catamorphic:terminal-chat-holds",
+    async (event, raw: unknown) => {
+      const input = chatInput.parse(raw);
+      return Boolean(
+        await engineFor(input.projectId, event.sender).terminalChats.holds(
+          input.sessionId,
+        ),
+      );
+    },
+  );
   ipcMain.handle(
     "catamorphic:terminal-chat-release",
     async (event, raw: unknown) => {

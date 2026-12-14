@@ -1704,6 +1704,11 @@ export interface CatamorphicDesktopApi {
     projectId: string;
     sessionId: string;
   }) => Promise<void>;
+  /** Whether a terminal holds the chat (its view opens there). */
+  terminalChatHolds: (input: {
+    projectId: string;
+    sessionId: string;
+  }) => Promise<boolean>;
   resourcesRead: () => Promise<ResourceSnapshot>;
   resourcesEnd: (pid: number) => Promise<void>;
   terminalBuffer: (

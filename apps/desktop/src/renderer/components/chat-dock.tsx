@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import {
   type ClipboardEvent,
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
   useCallback,
@@ -119,6 +120,7 @@ import {
 } from "../lib/desktop-api";
 import { focusMovedByPerson, pointerLeft } from "../lib/dock-attention.js";
 import { readEditorSelection } from "../lib/editor-selection";
+import { useFloatingChatSize } from "../lib/floating-chat-size.js";
 import {
   formatBinding,
   matchesBinding,
@@ -175,6 +177,7 @@ import { ChipRail, type ChipRailHandle } from "./chip-rail.js";
 import { ClosingCollapsible } from "./closing-collapsible.js";
 import { ContextPill, PILL_SURFACE } from "./context-pill";
 import { FilePreviewProjectContext } from "./file-preview";
+import { FloatingChatResize } from "./floating-chat-resize.js";
 import { HarnessIcon } from "./harness-icon.js";
 import { renderResponseLink } from "./response-link";
 
@@ -940,6 +943,7 @@ function ChatDockContent({
   // Claude Code's own interface stands in for the transcript and composer
   // (ADR 0390).
   const terminalView = entry.terminal === true;
+  const floatingSize = useFloatingChatSize();
   /** The tmux session keeping a terminal chat's CLI, once its view knows. */
   const [terminalTmux, setTerminalTmux] = useState<string>();
   /** Outside a tab, the column the messages and the composer share. */
@@ -2111,6 +2115,35 @@ function ChatDockContent({
         )))
       ? activeAgent.id
       : undefined;
+  // A chat a terminal holds shows its terminal wherever it is opened from
+  // (history, search, a link): the flag lives on the open chat, the hold
+  // in Work.
+  const heldCheck = useRef({ entry, onEntryChange });
+  heldCheck.current = { entry, onEntryChange };
+  const importedFromClaudeCode =
+    chat.session?.imported?.harness === "claude-code";
+  useEffect(() => {
+    if (terminalView || authority || !chat.sessionId || !importedFromClaudeCode)
+      return;
+    let current = true;
+    desktopApi
+      .terminalChatHolds({ projectId, sessionId: chat.sessionId })
+      .then((held) => {
+        if (!current || !held) return;
+        const { entry: latest, onEntryChange: change } = heldCheck.current;
+        if (!latest.terminal) change({ ...latest, terminal: true });
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [
+    terminalView,
+    authority,
+    chat.sessionId,
+    importedFromClaudeCode,
+    projectId,
+  ]);
   const openInTerminal = terminalAgentId
     ? () =>
         onEntryChange({
@@ -2949,6 +2982,15 @@ function ChatDockContent({
         }}
         data-palette-target={(paletteTargeted && !isTab) || undefined}
         data-floating-chat={entry.mode === "partial" || undefined}
+        // The size its person dragged (styles.css reads the width).
+        style={
+          floatingSize
+            ? ({
+                "--floating-chat-width": `${floatingSize.width}px`,
+                "--floating-chat-height": `${floatingSize.height}px`,
+              } as CSSProperties)
+            : undefined
+        }
         data-chat-tab={(presentsAsTab && tabActive) || undefined}
         // Which half of a split it fills: its side by the divider stays
         // square when it takes the frame's corners (styles.css).
@@ -2975,7 +3017,9 @@ function ChatDockContent({
           presentsAsTab
             ? "h-full max-w-full rounded-none border border-bg bg-bg"
             : `${
-                lurking ? "h-44" : "h-[min(560px,100%)]"
+                lurking
+                  ? "h-44"
+                  : "h-[min(var(--floating-chat-height,560px),100%)]"
               } max-w-3xl rounded-2xl border bg-bg-raised shadow-2xl ${
                 paletteTargeted && !isTab ? "border-accent" : "border-border"
               }`
@@ -3006,6 +3050,9 @@ function ChatDockContent({
         aria-hidden={!expanded}
         inert={!expanded ? true : undefined}
       >
+        {entry.mode === "partial" && expanded && !lurking && (
+          <FloatingChatResize />
+        )}
         <span className="sr-only" aria-live="polite">
           {activity ?? lastReplyText(chat.timeline)}
         </span>

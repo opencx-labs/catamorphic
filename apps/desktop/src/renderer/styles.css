@@ -3195,7 +3195,16 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   left: anchor(left, 0px);
 }
 [data-dock-host] [data-floating-chat] {
-  max-width: min(100%, 52rem);
+  max-width: min(100%, var(--floating-chat-width, 52rem));
+}
+/* Dragging its size, it follows the pointer, not its own easing. */
+[data-floating-chat][data-resizing] {
+  transition: none;
+}
+/* Docked to a side, that side stays put: only the far one resizes. */
+[data-dock-placement="left"] [data-resize-edge$="left"],
+[data-dock-placement="right"] [data-resize-edge$="right"] {
+  display: none;
 }
 /* A chat in a tab lies over the content from outside its frame, which
    clips nothing of it: it takes the frame's corners where they meet

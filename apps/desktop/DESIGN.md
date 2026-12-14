@@ -890,6 +890,14 @@ the historical log explains how it arrived here.
 
 ## Design log
 
+### 2026-12-14: The floating chat takes the size it is dragged to
+
+The floating chat's top edge, sides and top corners drag its size; it
+stays on its anchor (centred, a side grows both ways; docked to a side,
+only the far side drags). Every floating chat shares the size, in every
+window and across restarts; a double-click on an edge goes back to the
+default (52rem by up to 560px). A terminal inside refits as it goes.
+
 ### 2026-12-14: A chat can run in Claude Code's own interface
 
 A terminal chat (ADR 0390) is a Work chat shown as Claude Code's own

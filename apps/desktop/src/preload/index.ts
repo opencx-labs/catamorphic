@@ -1382,6 +1382,10 @@ const api = {
     projectId: string;
     sessionId: string;
   }): Promise<void> => invoke("catamorphic:terminal-chat-release", input),
+  terminalChatHolds: (input: {
+    projectId: string;
+    sessionId: string;
+  }): Promise<boolean> => invoke("catamorphic:terminal-chat-holds", input),
   /** What Work runs, by who it runs for (ADR 0266). */
   resourcesRead: (): Promise<ResourceSnapshot> =>
     invoke("catamorphic:resources-read"),
