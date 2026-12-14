@@ -394,3 +394,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0387](0387-reuse-main-during-an-origin-refill.md) | Reuse main during an origin refill | Accepted (refines 0383, 0384) |
 | [0388](0388-reuse-recorded-main-trees-in-the-origin-cache.md) | Reuse recorded main trees in the origin cache | Accepted (refines 0376, 0387) |
 | [0389](0389-reuse-the-recorded-main-tree.md) | Reuse the recorded main tree across a moving remote | Accepted (refines 0387, 0388) |
+| [0390](0390-shallow-pins-preserve-history-boundaries.md) | Shallow pins preserve history boundaries | Accepted (refines 0371, 0389) |
