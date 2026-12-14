@@ -1,6 +1,6 @@
 # 0085: Desktop Stable and Preview release channels
 
-- **Status:** Accepted; application identity and cask naming superseded by [0146](0146-work-application-identity.md)
+- **Status:** Accepted; application identity and cask naming superseded by [0146](0146-work-application-identity.md); GitHub latest and prerelease states superseded by [0393](0393-desktop-downloads-are-served-from-our-own-bucket.md), which keeps the channels, feeds and casks
 - **Date:** 2026-09-02
 
 ## Context

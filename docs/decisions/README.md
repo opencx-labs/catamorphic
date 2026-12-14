@@ -94,10 +94,10 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0079](0079-desktop-browser-credential-broker.md) | Desktop browser credential broker | Accepted |
 | [0080](0080-installed-pairing-bootstrap.md) | Installed pairing uses a one-time start URL bootstrap | Accepted |
 | [0081](0081-recursive-agent-configurable-sidebar-trees.md) | Recursive, agent-configurable sidebar trees | Accepted |
-| [0082](0082-desktop-prerelease-distribution.md) | Desktop prerelease distribution | Accepted; update policy superseded by 0083, harness bundling superseded by 0091 |
-| [0083](0083-desktop-updates-and-migration-backups.md) | Desktop updates and migration backups | Accepted; channel policy updated by 0085 |
+| [0082](0082-desktop-prerelease-distribution.md) | Desktop prerelease distribution | Accepted; update policy superseded by 0083, harness bundling superseded by 0091, binary host superseded by 0393 |
+| [0083](0083-desktop-updates-and-migration-backups.md) | Desktop updates and migration backups | Accepted; channel policy updated by 0085, binary host superseded by 0393 |
 | [0084](0084-first-release-database-baseline.md) | First-release database schema baseline | Accepted |
-| [0085](0085-desktop-stable-and-preview-channels.md) | Desktop Stable and Preview release channels | Accepted |
+| [0085](0085-desktop-stable-and-preview-channels.md) | Desktop Stable and Preview release channels | Accepted; GitHub release states superseded by 0393 |
 | [0086](0086-provider-neutral-workflow-enablement-connections.md) | Provider-neutral workflow enablement connections | Accepted |
 | [0087](0087-workflow-woken-session-attention.md) | Workflow-woken sessions are the notification record | Superseded by 0156 (who a workflow's chat reaches) |
 | [0088](0088-desktop-web-links-stay-in-workspace.md) | Desktop web links stay in the workspace | Accepted |
@@ -397,3 +397,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0390](0390-shallow-pins-preserve-history-boundaries.md) | Shallow pins preserve history boundaries | Accepted (refines 0371, 0389) |
 | [0391](0391-a-chat-can-run-in-a-terminal.md) | A chat can run in a terminal | Accepted |
 | [0392](0392-macos-ci-runs-the-native-subset-on-pull-requests.md) | macOS CI runs the native subset on pull requests and the full suite before a release | Accepted (amends 0129) |
+| [0393](0393-desktop-downloads-are-served-from-our-own-bucket.md) | Desktop downloads are served from our own bucket | Accepted (supersedes the binary host in 0082, 0083, 0085) |
