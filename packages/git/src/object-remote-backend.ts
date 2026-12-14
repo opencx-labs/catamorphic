@@ -846,12 +846,8 @@ export class ObjectOriginRepo implements OriginRepo {
     const bases = [moving, main].filter((sha): sha is string => sha !== null);
     for (const sha of [...bases])
       if (!(await held(sha))) bases.splice(bases.indexOf(sha), 1);
-    if (
-      input.cold &&
-      main &&
-      bases.includes(main) &&
-      input.ref?.startsWith("refs/work/pins/")
-    ) {
+    const pin = input.ref?.startsWith("refs/work/pins/") ?? false;
+    if (input.cold && main && bases.includes(main) && pin) {
       const ends = await readBoundary(
         boundaryFileBeside(await objectsDirectory(input.repoPath)),
       );
@@ -864,6 +860,7 @@ export class ObjectOriginRepo implements OriginRepo {
     // A commit first stored here as a snapshot that arrives now with
     // its parents stops being one, before anything above it is stored.
     const { cured, lone } = await this.cureBoundaries({
+      pin,
       repoPath: input.repoPath,
       commit: input.commit,
       bases,
@@ -1062,6 +1059,7 @@ export class ObjectOriginRepo implements OriginRepo {
    * per arriving commit and per base.
    */
   private async cureBoundaries(input: {
+    pin: boolean;
     repoPath: string;
     commit: string;
     bases: readonly string[];
@@ -1072,6 +1070,9 @@ export class ObjectOriginRepo implements OriginRepo {
       boundaryFileBeside(await objectsDirectory(input.repoPath)),
     );
     if (ends.size === 0) return none;
+    // A mirror may hold both parents of a merge from separate depth-one
+    // fetches. A snapshot pin supplies no history to restore (ADR 0390).
+    if (input.pin && ends.has(input.commit)) return none;
     const arriving: string[] = [];
     for await (const line of nativeGitLines({
       cwd: input.repoPath,

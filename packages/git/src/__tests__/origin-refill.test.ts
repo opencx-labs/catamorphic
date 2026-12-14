@@ -498,6 +498,79 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     60000,
   );
 
+  it("keeps a delayed review without uploading both parents of the merge again", async () => {
+    const host = await codeHost();
+    const gated = gatedStore();
+    const { backend, manager, mirror } = coldReplica(gated.store);
+    const mainRef = "refs/work/origin/main";
+    // The mirror saw main before the merge. The origin followed the merge
+    // before the queued review could fetch the other parent.
+    await fs.writeFile(path.join(host.work, "only-on-main"), "upstream");
+    git(host.work, ["add", "."]);
+    git(host.work, ["commit", "-qm", "Advance main"]);
+    git(host.work, ["push", "-q", host.url, "main"]);
+    const { commit: first } = await fetchIntoMirror({
+      mirrorPath: mirror,
+      url: host.url,
+      ref: "main",
+      pin: mainRef,
+      history: "none",
+    });
+    git(host.work, ["merge", "--no-ff", "-qm", "Merge PR", "pr"]);
+    git(host.work, ["push", "-q", host.url, "main"]);
+    const main = git(host.work, ["rev-parse", "HEAD"]);
+    expect(git(host.work, ["show", "-s", "--format=%P", main])).toBe(
+      `${first} ${host.head}`,
+    );
+    const snapshot = path.join(temp, "snapshot");
+    git(temp, ["clone", "-q", "--depth=1", host.url, snapshot]);
+    await originOf({ host: { work: snapshot, main }, inner: gated.inner });
+    const packs = () => gated.inner.list(`${TENANT}/${PROJECT}/packs/`);
+    const original = await packs();
+    expect(original).toHaveLength(1);
+    const ref = "refs/work/pins/review/base";
+    try {
+      const coldMain = await manager.lendToMirror(args);
+      expect(coldMain).toBe(main);
+      const { commit } = await pinInMirror({
+        mirrorPath: mirror,
+        coldMain,
+        url: host.url,
+        ref: "pr",
+        pin: "refs/work/base/review",
+        history: "none",
+        keep: (arrived) =>
+          manager.keepInOrigin({ ...args, from: mirror, commit: arrived, ref }),
+      });
+      expect(commit).toBe(host.head);
+      expect(git(mirror, ["show", `${commit}:change.md`])).toBe(
+        "a pull request",
+      );
+      expect(git(mirror, ["show", `${main}:only-on-main`])).toBe("upstream");
+      expect(
+        git(mirror, ["ls-tree", "--name-only", commit, "only-on-main"]),
+      ).toBe("");
+      expect(await packs()).toEqual(original);
+    } finally {
+      gated.open();
+      await backend.warmed(TENANT, PROJECT);
+    }
+    const fresh = newOrigin({
+      store: gated.inner,
+      cachePath: path.join(temp, "fresh"),
+    });
+    await fresh.warmed(TENANT, PROJECT);
+    await fresh.withOrigin(TENANT, PROJECT, async (origin) => {
+      expect(await origin.resolveRef(ref)).toBe(host.head);
+      expect(await origin.resolveRef("refs/heads/main")).toBe(main);
+      expect(await origin.isBoundary(main)).toBe(true);
+      const blob = git(host.work, ["rev-parse", `${host.head}:change.md`]);
+      expect(
+        new TextDecoder().decode((await origin.readObject(blob)).data),
+      ).toBe("a pull request\n");
+    });
+  }, 30000);
+
   it("fetches the requested PR even when the recorded main is no longer served", async () => {
     const host = await codeHost();
     const mirrorPath = path.join(temp, "orphaned.git");
