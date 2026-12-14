@@ -1361,7 +1361,7 @@ const api = {
     invoke("catamorphic:terminal-resize", sessionId, cols, rows),
   terminalKill: (sessionId: string): Promise<void> =>
     invoke("catamorphic:terminal-kill", sessionId),
-  // --- terminal chats (ADR 0390): a chat's CLI in one shared terminal ---
+  // --- terminal chats (ADR 0391): a chat's CLI in one shared terminal ---
   terminalChatStart: (input: {
     projectId: string;
     agentId: string;

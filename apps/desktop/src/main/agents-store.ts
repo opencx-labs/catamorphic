@@ -134,7 +134,7 @@ export interface AgentConfig {
   syncSessions?: boolean;
   /**
    * New local chats with this agent run in Claude Code's own interface, in
-   * a terminal in the chat's place (ADR 0390). Absent means off: the chat
+   * a terminal in the chat's place (ADR 0391). Absent means off: the chat
    * view. Claude Code agents only.
    */
   opensInTerminal?: boolean;
@@ -694,7 +694,7 @@ export class AgentsStore {
   }
 }
 
-/** Only Claude Code's interface runs in a chat's terminal (ADR 0390). */
+/** Only Claude Code's interface runs in a chat's terminal (ADR 0391). */
 function opensInTerminal(harness: AgentHarness): boolean {
   return harness === "claude-code";
 }

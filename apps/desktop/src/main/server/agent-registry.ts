@@ -395,7 +395,7 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
   }
 
   /**
-   * How a terminal chat runs this agent's Claude Code (ADR 0390): the same
+   * How a terminal chat runs this agent's Claude Code (ADR 0391): the same
    * install its turns use, on its sign-in (an account's own home, its key,
    * or the machine's login), and the home its transcripts land in.
    */

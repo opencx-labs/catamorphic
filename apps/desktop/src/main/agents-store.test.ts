@@ -567,7 +567,7 @@ it("syncs a tool's chats on one agent of that tool at a time (ADR 0233)", () => 
   expect(synced).not.toContain(first.id);
 });
 
-it("opens a Claude Code agent's new chats in the terminal only when asked (ADR 0390)", () => {
+it("opens a Claude Code agent's new chats in the terminal only when asked (ADR 0391)", () => {
   const store = new AgentsStore(storeFile());
   const claude = store.create({ harness: "claude-code" });
   expect(claude.opensInTerminal).toBeUndefined();

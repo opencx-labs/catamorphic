@@ -3511,7 +3511,7 @@ export function App({
   };
 
   /**
-   * The Claude Code agent a new chat runs in the terminal with (ADR 0390):
+   * The Claude Code agent a new chat runs in the terminal with (ADR 0391):
    * the chosen agent when it opens its chats there, or when asked for a
    * terminal chat (the first Claude Code agent if the chosen one is not).
    * Undefined for a chat view: an incognito, worktree or connected project's
@@ -3554,7 +3554,7 @@ export function App({
       worktree?: boolean;
       agentId?: string;
       inNewTab?: boolean;
-      /** A terminal chat, whatever the agent's own choice (ADR 0390). */
+      /** A terminal chat, whatever the agent's own choice (ADR 0391). */
       terminal?: boolean;
     },
   ) => {
@@ -3585,7 +3585,7 @@ export function App({
         Boolean(active.incognito) === Boolean(opts?.incognito) &&
         // Nor does a fresh worktree chat a plain one; the reverse takes one.
         (!active.worktree || opts?.worktree) &&
-        // A terminal chat and a chat view are not each other (ADR 0390).
+        // A terminal chat and a chat view are not each other (ADR 0391).
         Boolean(active.terminal) === Boolean(terminalAgentId)
       ) {
         // Floating over a New Tab, the fresh chat moves into that tab.
@@ -3865,7 +3865,7 @@ export function App({
     [updateWorkspace],
   );
 
-  // A terminal chat's session is made as it opens (ADR 0390): it has no
+  // A terminal chat's session is made as it opens (ADR 0391): it has no
   // first message to make it, and its CLI starts bound to it.
   const startingTerminalChats = useRef(new Set<string>());
   useEffect(() => {
@@ -3899,7 +3899,7 @@ export function App({
   }, [projectId, workspace.chats, onSessionCreated, updateWorkspace]);
 
   /**
-   * Whether a chat can go on in Claude Code's own interface (ADR 0390): a
+   * Whether a chat can go on in Claude Code's own interface (ADR 0391): a
    * fresh plain chat, or one imported from Claude Code. Its view says so
    * when Work has continued the import since.
    */
@@ -3914,7 +3914,7 @@ export function App({
     );
   };
 
-  /** Show a chat in its terminal, or in the chat view again (ADR 0390). */
+  /** Show a chat in its terminal, or in the chat view again (ADR 0391). */
   const setChatInTerminal = async (localId: string, inTerminal: boolean) => {
     const chat = workspaceRef.current.chats.find(
       (entry) => entry.localId === localId,
@@ -7554,7 +7554,7 @@ export function App({
     // A Git project on this computer (ADR 0215); connected projects' chats
     // run on their server.
     "new-worktree-chat": worktreesAvailable && remoteSurfaceStatus === null,
-    // Claude Code's own interface for a local project's chat (ADR 0390).
+    // Claude Code's own interface for a local project's chat (ADR 0391).
     "new-terminal-chat": terminalChatAgent({ terminal: true }) !== undefined,
     "chat-in-terminal":
       paletteTargetChat !== undefined && canRunInTerminal(paletteTargetChat),

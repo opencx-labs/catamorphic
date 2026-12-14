@@ -52,7 +52,7 @@ export interface TerminalScreenProps {
   /**
    * After attaching, change the size once and back: a full-screen program
    * (tmux, Claude Code) redraws itself, where a replayed buffer may have
-   * shed the start of its screen (ADR 0390).
+   * shed the start of its screen (ADR 0391).
    */
   redrawOnAttach?: boolean;
   /**

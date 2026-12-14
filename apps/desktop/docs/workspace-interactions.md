@@ -253,7 +253,7 @@ chat to floating shows Escape. A normal link from a floating
 chat preserves that chat over the page; a floating resource preview minimizes it.
 Its bubble restores the same conversation and draft.
 
-A terminal chat (ADR 0390) presents as any chat (floating, minimized, a tab,
+A terminal chat (ADR 0391) presents as any chat (floating, minimized, a tab,
 a split pane) with Claude Code's own interface where its transcript and
 composer would be, flush under its header, and its chips below. Only a shown
 terminal chat attaches a view to its one terminal; hiding it detaches without

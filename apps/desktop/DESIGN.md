@@ -900,7 +900,7 @@ default (52rem by up to 560px). A terminal inside refits as it goes.
 
 ### 2026-12-14: A chat can run in Claude Code's own interface
 
-A terminal chat (ADR 0390) is a Work chat shown as Claude Code's own
+A terminal chat (ADR 0391) is a Work chat shown as Claude Code's own
 interface: the terminal takes the transcript's and the composer's place,
 flush under the header with no frame or second bar, and the chat's chips
 stay below it, running its width. The header's controls group starts with

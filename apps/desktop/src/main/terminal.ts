@@ -73,7 +73,7 @@ interface TerminalSession {
   /** Set for agent-owned sessions. */
   agent?: { projectId: string; sessionId: string };
   /**
-   * The terminal chat whose CLI this runs (ADR 0390): one per chat, which
+   * The terminal chat whose CLI this runs (ADR 0391): one per chat, which
    * every window's view of the chat shares. Never busy: the CLI is the
    * chat, not a command in it.
    */
@@ -731,7 +731,7 @@ export function registerTerminalSupport(
   });
 
   /**
-   * Terminal chats (ADR 0390): the engine says how to launch a chat's CLI
+   * Terminal chats (ADR 0391): the engine says how to launch a chat's CLI
    * (tmux around Claude Code, or Claude Code itself), and main runs it in
    * one terminal per chat that every view attaches to, as an agent
    * terminal's views do. Closing a view leaves it running; tmux keeps the

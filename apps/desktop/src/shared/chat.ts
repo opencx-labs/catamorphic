@@ -9,7 +9,7 @@ import type { SidebarSourceItem } from "./sidebar-source.js";
  * never as prose in the visible message.
  */
 /**
- * Work's own tmux server (ADR 0390): terminal chats live apart from the
+ * Work's own tmux server (ADR 0391): terminal chats live apart from the
  * person's sessions, so tmux's session picker inside a chat lists only
  * Work's chats, and their own `tmux ls` stays theirs. It still reads their
  * tmux configuration.
@@ -116,7 +116,7 @@ export interface ChatDockEntry {
   surfacesCollapsed?: boolean;
   /**
    * The chat runs in Claude Code's own interface, in a terminal in its
-   * place (ADR 0390). Set before its session exists, Work makes the
+   * place (ADR 0391). Set before its session exists, Work makes the
    * session for it with `agentId`.
    */
   terminal?: boolean;

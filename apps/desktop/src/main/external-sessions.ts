@@ -55,7 +55,7 @@ export interface ImportingProfile {
 }
 
 /**
- * A chat a terminal holds (ADR 0390): its Claude Code session is read
+ * A chat a terminal holds (ADR 0391): its Claude Code session is read
  * wherever its sign-in keeps it, into the chat Work made for it, whatever
  * the agents' "Sync chats from" switches say.
  */
@@ -91,7 +91,7 @@ export interface ExternalSessionImporterDeps {
   }): Promise<{
     outcome: "created" | "updated" | "unchanged" | "own" | "taken_over";
   }>;
-  /** Chats terminals hold (ADR 0390). */
+  /** Chats terminals hold (ADR 0391). */
   held?(): Promise<HeldSession[]>;
   /** The main checkout a worktree belongs to, when it is one. */
   mainCheckout?(cwd: string): Promise<string | undefined>;
@@ -460,7 +460,7 @@ export class ExternalSessionImporter {
     return undefined;
   }
 
-  /** The terminal that holds this session, if one does (ADR 0390). */
+  /** The terminal that holds this session, if one does (ADR 0391). */
   private heldFor(id: {
     harness: ImportedHarness;
     nativeSessionId: string;

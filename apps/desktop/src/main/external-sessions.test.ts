@@ -466,7 +466,7 @@ describe("ExternalSessionImporter", () => {
     expect(imports[1]?.transcript.turns[0]?.completedAt).not.toBeNull();
   });
 
-  it("reads a chat a terminal holds into its own chat, whatever the profile's sync (ADR 0390)", async () => {
+  it("reads a chat a terminal holds into its own chat, whatever the profile's sync (ADR 0391)", async () => {
     // Sync is off, the session is old, and its sign-in writes elsewhere.
     const root = path.join(dir, "agent-home", "projects");
     const held = [

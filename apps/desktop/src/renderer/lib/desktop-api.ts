@@ -261,7 +261,7 @@ export interface AgentInfo {
   memory: boolean;
   /** Imports this tool's chats from outside Work (ADR 0233). */
   syncSessions: boolean;
-  /** New chats run in Claude Code's own interface, in a terminal (ADR 0390). */
+  /** New chats run in Claude Code's own interface, in a terminal (ADR 0391). */
   opensInTerminal: boolean;
   connections: AgentConnectionsSetting;
   skills: AgentSkillsSetting;
@@ -1680,7 +1680,7 @@ export interface CatamorphicDesktopApi {
   ) => Promise<void>;
   terminalKill: (sessionId: string) => Promise<void>;
   /**
-   * A new chat whose turns run in Claude Code's own interface (ADR 0390),
+   * A new chat whose turns run in Claude Code's own interface (ADR 0391),
    * created at once and held by a terminal.
    */
   terminalChatStart: (input: {

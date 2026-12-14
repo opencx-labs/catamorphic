@@ -1,4 +1,4 @@
-# 0390 — A chat can run in a terminal
+# 0391 — A chat can run in a terminal
 
 - **Status:** Accepted
 - **Date:** 2026-12-14

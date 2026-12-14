@@ -941,7 +941,7 @@ function ChatDockContent({
 
   const isTab = entry.mode === "tab";
   // Claude Code's own interface stands in for the transcript and composer
-  // (ADR 0390).
+  // (ADR 0391).
   const terminalView = entry.terminal === true;
   const floatingSize = useFloatingChatSize();
   /** The tmux session keeping a terminal chat's CLI, once its view knows. */
@@ -2100,7 +2100,7 @@ function ChatDockContent({
   const [ownInspectRequests, setOwnInspectRequests] = useState(0);
   const hasSession = Boolean(chat.session);
   // A Claude Code chat on this computer may go on in Claude Code's own
-  // interface (ADR 0390): a fresh one, or one imported from Claude Code
+  // interface (ADR 0391): a fresh one, or one imported from Claude Code
   // that Work has not continued (its terminal says so when it has).
   const terminalAgentId =
     !authority &&
@@ -3503,7 +3503,7 @@ function ChatDockContent({
               {watcherQuery.stop.error.message}
             </p>
           )}
-          {/* A terminal chat (ADR 0390): Claude Code's own interface where
+          {/* A terminal chat (ADR 0391): Claude Code's own interface where
             the transcript would be; its chips stay below. */}
           {terminalView ? (
             <TerminalChatPane

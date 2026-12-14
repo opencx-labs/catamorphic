@@ -19,7 +19,7 @@ import {
 } from "./terminal-chats.js";
 
 /*
- * Terminal chats (ADR 0390): which chats a terminal holds, how their CLI
+ * Terminal chats (ADR 0391): which chats a terminal holds, how their CLI
  * launches, and what it reaches Work through (tools over MCP, hooks).
  */
 

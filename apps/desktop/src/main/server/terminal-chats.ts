@@ -31,7 +31,7 @@ import { TERMINAL_CHAT_TMUX_SOCKET } from "../../shared/chat.js";
 import { readConfigObject, writeConfigFile } from "../config-file.js";
 
 /**
- * Terminal chats (ADR 0390): Work chats whose turns run in Claude Code's own
+ * Terminal chats (ADR 0391): Work chats whose turns run in Claude Code's own
  * interface, in a terminal in the chat's place. The engine keeps which chats
  * a terminal holds, says how to launch each one, and serves what the CLI
  * reaches Work through: the chat's workspace tools as an MCP server, and its
@@ -352,7 +352,7 @@ export function terminalChatCommand(input: {
       file: input.scriptFile,
       content: [
         "#!/bin/sh",
-        // Written by Work for one terminal chat (ADR 0390).
+        // Written by Work for one terminal chat (ADR 0391).
         ...exports,
         `exec ${[input.agent.executablePath, ...claude].map(shellQuote).join(" ")}`,
         "",

@@ -220,7 +220,7 @@ export interface EmbeddedServer {
   }) => Promise<string>;
   /** An agent's "Sync chats from" switch may have changed (ADR 0233). */
   refreshExternalSessions: () => void;
-  /** Chats a terminal holds (ADR 0390). */
+  /** Chats a terminal holds (ADR 0391). */
   terminalChats: TerminalChats;
   shutdown: () => Promise<void>;
 }
@@ -1624,7 +1624,7 @@ export async function startEmbeddedServer(
       for (const listener of sessionsListeners) listener();
     },
   });
-  // Chats a terminal holds (ADR 0390): Claude Code's own interface in the
+  // Chats a terminal holds (ADR 0391): Claude Code's own interface in the
   // chat's place, reaching Work through the chat's tools and its hooks.
   const terminalChatIdentity = {
     tenantId: DESKTOP_TENANT_ID,

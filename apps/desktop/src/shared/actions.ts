@@ -836,7 +836,7 @@ export const BUILTIN_ACTIONS = [
       "ghost",
     ],
   },
-  // Terminal chats (ADR 0390): Claude Code's own interface in a chat's place.
+  // Terminal chats (ADR 0391): Claude Code's own interface in a chat's place.
   {
     id: "new-terminal-chat",
     label: "New terminal chat",

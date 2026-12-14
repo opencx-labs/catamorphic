@@ -117,7 +117,7 @@ export type EngineApi = {
     | "discard"
   >;
   workspaceStates: Asks<WorkspaceStateStore, "get" | "set" | "delete">;
-  /** Chats a terminal holds (ADR 0390): the main process runs their CLI. */
+  /** Chats a terminal holds (ADR 0391): the main process runs their CLI. */
   terminalChats: Asks<
     TerminalChats,
     "start" | "adopt" | "launch" | "release" | "holds"

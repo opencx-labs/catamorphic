@@ -31,7 +31,7 @@ type Terminal =
   | { state: "failed"; message: string };
 
 /**
- * A terminal chat's view (ADR 0390): Claude Code's own interface where the
+ * A terminal chat's view (ADR 0391): Claude Code's own interface where the
  * transcript and composer would be, framed inside the chat. The chat's one
  * terminal (tmux around the CLI when it is installed) runs in the main
  * process; this view attaches while it is shown and lets go when it is
@@ -174,7 +174,7 @@ const HEADER_BUTTON =
   "grid size-7 cursor-pointer place-items-center rounded-md text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg disabled:cursor-default disabled:opacity-60";
 
 /**
- * The chat header's way between its two views (ADR 0390), always in the
+ * The chat header's way between its two views (ADR 0391), always in the
  * same place: in the chat view, on into Claude Code's own interface; in
  * the terminal, copy its `tmux attach` and back to the chat view.
  */
