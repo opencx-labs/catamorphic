@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Catamorphic is an open-source, local-first framework for **agentic work
+Catamorphic is a local-first framework for **agentic work
 environments**, plus the Work desktop app (`apps/desktop`) that is both the
 framework's reference implementation and a polished daily-use product. A
 *project* is a folder, optionally already a Git repository, that can hold any kind of work: docs, notes, data,
