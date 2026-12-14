@@ -855,8 +855,11 @@ export class ObjectOriginRepo implements OriginRepo {
       const ends = await readBoundary(
         boundaryFileBeside(await objectsDirectory(input.repoPath)),
       );
-      if (ends.has(main) && (await this.isBoundary(main)))
-        await this.cache.seedSnapshot(input.repoPath, main);
+      if (ends.has(main)) {
+        const snapshot = await this.isBoundary(main);
+        if (snapshot || (await this.wasMain(main)))
+          await this.cache.seedSnapshot(input.repoPath, main, snapshot);
+      }
     }
     // A commit first stored here as a snapshot that arrives now with
     // its parents stops being one, before anything above it is stored.
@@ -1084,7 +1087,12 @@ export class ObjectOriginRepo implements OriginRepo {
     const parents = await heldParents({
       repoPath: input.repoPath,
       commits: marked,
-      bases: input.bases.filter((sha) => !marked.includes(sha)),
+      // A cold checkout can see main through its mirror without holding
+      // main's parents. Require the sending copy to prove it has them
+      // before removing a boundary that lets the next reader start.
+      bases: input.cold
+        ? []
+        : input.bases.filter((sha) => !marked.includes(sha)),
     });
     if (parents.size === 0) return none;
     await forgetBoundary({
