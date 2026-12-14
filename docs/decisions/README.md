@@ -141,7 +141,7 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0126](0126-installable-component-packs.md) | Installable component packs | Accepted (recipes and `registry.read` by 0262) |
 | [0127](0127-dock-placement-and-chat-runtime-choices.md) | Dock placement and chat runtime choices | Accepted |
 | [0128](0128-durable-manual-development-data.md) | Durable manual development data | Accepted |
-| [0129](0129-isolated-desktop-tests-and-ci-sharding.md) | Isolated desktop tests and CI sharding | Accepted; test-cache policy superseded by 0131; Linux runner family superseded by 0310 |
+| [0129](0129-isolated-desktop-tests-and-ci-sharding.md) | Isolated desktop tests and CI sharding | Accepted; test-cache policy superseded by 0131; Linux runner family superseded by 0310; macOS cadence amended by 0392 |
 | [0130](0130-macos-browser-password-import.md) | Prebuilt macOS browser password import helper | Accepted |
 | [0131](0131-content-addressed-test-reuse.md) | Content-addressed test reuse | Accepted |
 | [0132](0132-shared-contextual-sidebar-contributions.md) | Shared contextual sidebar contributions | Accepted (amended by 0234) |
@@ -396,4 +396,5 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0389](0389-reuse-the-recorded-main-tree.md) | Reuse the recorded main tree across a moving remote | Accepted (refines 0387, 0388) |
 | [0390](0390-shallow-pins-preserve-history-boundaries.md) | Shallow pins preserve history boundaries | Accepted (refines 0371, 0389) |
 | [0391](0391-a-chat-can-run-in-a-terminal.md) | A chat can run in a terminal | Accepted |
+| [0392](0392-macos-ci-runs-the-native-subset-on-pull-requests.md) | macOS CI runs the native subset on pull requests and the full suite before a release | Accepted (amends 0129) |
 | [0393](0393-desktop-downloads-are-served-from-our-own-bucket.md) | Desktop downloads are served from our own bucket | Accepted (supersedes the binary host in 0082, 0083, 0085) |

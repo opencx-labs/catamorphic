@@ -869,7 +869,7 @@ than once. These synthetic measurements do not establish whole-app latency,
 internet/TLS performance or a CPU/memory quota. A loaded module is reused;
 unsubscribed workers retire after the existing idle timeout.
 
-The dedicated `module-confinement-macos` and `module-confinement-linux` CI jobs
+The dedicated macOS (`macos.yml`, ADR 0392) and Linux module-confinement CI jobs
 retain raw JSON artifacts. The resource comparison for this change is in
 [PR #332](https://github.com/opencx-labs/catamorphic/pull/332). To reproduce on a
 supported host, after installing the worktree dependencies:

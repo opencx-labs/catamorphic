@@ -1,0 +1,165 @@
+name: macOS
+
+# Native macOS coverage, called by the workflows that decide how much of it
+# runs (ADR 0392): pull requests run the macOS-native desktop subset and run
+# the confinement probes when something they depend on changed; every desktop
+# release runs the full suite on its exact commit. Run it by hand to check a
+# branch on the full suite before a release does.
+on:
+  workflow_call:
+    inputs:
+      suite:
+        description: "native: the specs that behave differently on macOS; full: every desktop spec"
+        required: true
+        type: string
+      confinement:
+        description: "changed: only when the probes' inputs changed in this pull request; always"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "native: the specs that behave differently on macOS; full: every desktop spec"
+        required: true
+        type: choice
+        options: [full, native]
+        default: full
+      confinement:
+        description: "Run the confinement probes"
+        required: true
+        type: choice
+        options: [always]
+        default: always
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan macOS shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.plan.outputs.desktop_macos }}
+      files: ${{ steps.plan.outputs.desktop_macos_files }}
+      confinement: ${{ steps.plan.outputs.confinement }}
+      confinement_tests: ${{ steps.plan.outputs.confinement_tests }}
+    steps:
+      # A pull request's merge commit and its base, for what the PR changed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/test-setup
+        with:
+          cache-suffix: macos-plan
+      - id: plan
+        env:
+          SUITE: ${{ inputs.suite }}
+          CONFINEMENT: ${{ inputs.confinement }}
+        run: bun scripts/ci-shards.ts --macos="$SUITE" --confinement="$CONFINEMENT" "$GITHUB_OUTPUT"
+
+  desktop:
+    name: Desktop
+    needs: plan
+    # Keep native Cocoa/menu/Command-key coverage on a dedicated Apple desktop.
+    runs-on: macos-15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.desktop) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/test-setup
+        id: setup
+        with:
+          cache-suffix: desktop-macos-${{ inputs.suite }}-${{ matrix.shard }}
+          electron: "true"
+      - name: Test native macOS desktop
+        env:
+          # The runner inherits Bash; desktop terminals on macOS use Zsh,
+          # including the real OSC 133 and in-app URL shell integration.
+          SHELL: /bin/zsh
+          CATAMORPHIC_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.total }}
+          # Vitest file filters for the native subset; empty runs every spec.
+          SPEC_FILES: ${{ needs.plan.outputs.files }}
+        # Hosted images disable motion/transparency globally; use the ordinary
+        # desktop settings so animation assertions exercise the actual app.
+        # https://github.com/actions/runner-images/blob/main/images/macos/scripts/build/configure-system.sh
+        run: |
+          defaults write com.apple.universalaccess reduceMotion -bool false
+          defaults write com.apple.universalaccess reduceTransparency -bool false
+          # A hosted-compute LAN prompt can cover otherwise focusable test
+          # windows. Decline only that runner prompt on this disposable Mac.
+          mkdir -p test-results
+          permission_log="${PWD}/test-results/macos-native-permissions.log"
+          python3 scripts/macos-ci-permissions.py --self-test
+          python3 scripts/macos-ci-permissions.py --watch > "${permission_log}" 2>&1 &
+          permission_pid=$!
+          trap 'kill "${permission_pid}" 2>/dev/null || true; wait "${permission_pid}" || true; cat "${permission_log}"' EXIT
+          for _ in $(seq 1 50); do
+            kill -0 "${permission_pid}" 2>/dev/null || { cat "${permission_log}"; exit 1; }
+            grep -q '^Watching only for' "${permission_log}" && break
+            sleep 0.1
+          done
+          grep -q '^Watching only for' "${permission_log}"
+          # shellcheck disable=SC2086 # One filter per spec file.
+          bun scripts/tool-runtime.ts turbo run test:e2e:ci --filter=catamorphic-desktop --concurrency=2 --force=${{ github.event_name != 'pull_request' }} --output-logs=new-only --summarize ${SPEC_FILES:+-- $SPEC_FILES}
+          kill -0 "${permission_pid}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Diagnostics only: an artifact service outage never fails verification.
+        continue-on-error: true
+        if: always()
+        with:
+          name: desktop-macos-${{ inputs.suite }}-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: ./.github/actions/test-cache-save
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        with:
+          key: ${{ steps.setup.outputs.task-cache-key }}
+      - name: Upload task execution summary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Diagnostics only: an artifact service outage never fails verification.
+        continue-on-error: true
+        if: ${{ !cancelled() }}
+        with:
+          name: turbo-desktop-macos-${{ inputs.suite }}-${{ matrix.shard }}
+          path: .turbo/runs/*.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  module-confinement:
+    name: Module confinement
+    needs: plan
+    if: needs.plan.outputs.confinement == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/test-setup
+        with:
+          cache-suffix: module-confinement-macos
+      - name: Build confinement dependencies
+        run: bun scripts/tool-runtime.ts turbo run build --filter=@catamorphic/work-customization... --filter=@catamorphic/sandbox...
+      - name: Probe native macOS confinement
+        env:
+          CONFINEMENT_TESTS: ${{ needs.plan.outputs.confinement_tests }}
+        run: |
+          # shellcheck disable=SC2086 # One argument per test file.
+          bun run --cwd apps/desktop test $CONFINEMENT_TESTS
+      - name: Measure macOS sandbox overhead
+        run: |
+          mkdir -p test-results
+          bun build apps/desktop/scripts/module-sandbox-bench.ts --target=node --external @anthropic-ai/sandbox-runtime --outfile apps/desktop/out/module-bench.mjs
+          module_bench_node=$(bun -e 'import {repositoryNodePath} from "./scripts/tool-runtime.ts"; console.log(repositoryNodePath({rootPath:process.cwd()}))')
+          "$module_bench_node" --expose-gc apps/desktop/out/module-bench.mjs > test-results/module-bench-macos.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: module-confinement-macos
+          path: test-results/
+          retention-days: 7

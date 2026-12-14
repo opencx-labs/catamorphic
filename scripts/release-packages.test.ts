@@ -597,6 +597,8 @@ it("keeps default dispatch read-only, isolates bootstrap repair and publishes on
         if?: string;
         environment?: string;
         permissions?: Record<string, string>;
+        uses?: string;
+        with?: Record<string, string>;
         steps: Array<{
           uses?: string;
           run?: string;
@@ -621,7 +623,15 @@ it("keeps default dispatch read-only, isolates bootstrap repair and publishes on
   expect(workflow.concurrency.group).not.toContain("github.ref");
   expect(workflow.concurrency["cancel-in-progress"]).toBe(false);
   expect(workflow.concurrency.queue).toBe("max");
-  expect(desktop?.needs).toBe("prepare-npm");
+  // Nothing is signed unless the full macOS suite passed on this commit (ADR 0392).
+  expect(desktop?.needs).toEqual(["prepare-npm", "macos-suite"]);
+  expect(workflow.jobs["macos-suite"]?.uses).toBe(
+    "./.github/workflows/macos.yml",
+  );
+  expect(workflow.jobs["macos-suite"]?.with).toEqual({
+    suite: "full",
+    confinement: "always",
+  });
   expect(publish?.needs).toContain("build-macos");
   expect(publish?.if).toContain("github.event_name == 'push'");
   expect(publish?.if).toContain("github.ref_type == 'tag'");
