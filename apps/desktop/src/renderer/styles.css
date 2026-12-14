@@ -2512,11 +2512,6 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   }
 }
 
-/* The category heading row comes first; the block right after it sits
-   flush under the heading instead of carrying its own section gap. */
-.settings-category > :nth-child(2) {
-  margin-top: 0;
-}
 /* One card shape for every block on a page surface such as Settings:
    panel padding, a heading row with its status at the far edge, one
    description sentence, then a control row. Deep links outline one card. */
@@ -2525,6 +2520,85 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   background: color-mix(in srgb, var(--color-bg-raised) 30%, transparent);
+}
+
+.settings-rail .settings-search {
+  border: 1px solid var(--color-border);
+  background-color: var(--color-bg-raised);
+  height: 36px;
+}
+.settings-rail .settings-search:hover {
+  border-color: var(--color-border-strong);
+}
+.settings-link[aria-current] {
+  color: var(--color-fg);
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  font-weight: 500;
+}
+.settings-link[aria-current] svg {
+  color: var(--color-accent);
+}
+.settings-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-overlay);
+  color: var(--color-fg);
+}
+.settings-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--color-fg-muted);
+}
+.settings-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-fg-faint);
+}
+.settings-status[data-connected="true"]::before {
+  background: var(--color-success);
+}
+.settings-theme-sample {
+  display: flex;
+  overflow: hidden;
+  flex: none;
+  width: 96px;
+  height: 60px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg);
+}
+
+/* Settings is one continuous list. Leave room for the inset search
+   highlight around each block without moving its text off the heading axis. */
+.settings-category .settings-card {
+  margin: 0 -8px;
+  padding: 8px;
+  background: transparent;
+  border: 0;
+}
+.settings-category .settings-card + .settings-card {
+  margin-top: 12px;
+  padding-top: 20px;
+  border-top: 1px solid var(--color-border);
+  border-radius: 0;
+}
+.settings-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 24px;
+}
+.settings-action > :first-child {
+  flex: 1 1 16rem;
 }
 
 /* A search destination may fill a clipped list or already have a border.

@@ -1,4 +1,12 @@
 import {
+  Bell,
+  Blocks,
+  Bot,
+  Download,
+  Keyboard,
+  LayoutPanelLeft,
+  Mic,
+  Palette,
   Pencil,
   Plug,
   Plus,
@@ -40,6 +48,8 @@ import { Collapsible } from "../components/collapsible.js";
 import { CopyButton } from "../components/copy-button.js";
 import { DefaultBrowserButton } from "../components/default-browser.js";
 import { DockIconSetting } from "../components/dock-icon-setting.js";
+import { GithubIcon } from "../components/github-icon.js";
+import { HarnessIcon } from "../components/harness-icon.js";
 import { Modal } from "../components/modal.js";
 import { PendingButton } from "../components/pending-button.js";
 import { SyncedNote } from "../components/profile-settings-sync.js";
@@ -197,7 +207,7 @@ export function SettingsScreen({
     {
       id: "agents",
       label: "Agents",
-      keywords: "models authentication accounts sign in",
+      icon: Bot,
       action: (
         <button
           type="button"
@@ -221,27 +231,42 @@ export function SettingsScreen({
     {
       id: "connections",
       label: "Connections",
-      keywords: "connectors plugins mcp tools github cli account",
+      icon: Plug,
       content: <ConnectorsSection onManage={onManageConnectors} />,
     },
     {
       id: "appearance",
       label: "Appearance",
-      keywords:
-        "theme colors dark light nord catppuccin rose pine font ghostty terminal",
+      icon: Palette,
       content: (
         <>
           <section
-            className="settings-card mt-4"
+            className="settings-card settings-action"
             data-setting-id="theme.selection"
           >
-            <h2 className="text-sm font-semibold">Theme</h2>
-            <p className="mt-1 text-xs text-fg-muted">
-              Choose a theme or make it your own.
-            </p>
+            <div className="flex items-center gap-4">
+              <div aria-hidden="true" className="settings-theme-sample">
+                <div className="flex h-full w-1/3 flex-col gap-1 border-r border-border bg-bg-raised px-1.5 py-2">
+                  <span className="h-1 w-3 rounded-sm bg-accent" />
+                  <span className="h-1 rounded-sm bg-fg/20" />
+                  <span className="h-1 rounded-sm bg-fg/20" />
+                </div>
+                <div className="flex flex-1 flex-col gap-1 p-2">
+                  <span className="text-base font-semibold leading-5">Aa</span>
+                  <span className="h-1 rounded-sm bg-fg/30" />
+                  <span className="h-1 w-2/3 rounded-sm bg-fg/20" />
+                </div>
+              </div>
+              <div>
+                <h3 className="text-sm font-medium">Theme</h3>
+                <p className="mt-1 text-xs leading-5 text-fg-muted">
+                  Colors, fonts and backgrounds
+                </p>
+              </div>
+            </div>
             <button
               type="button"
-              className="button-secondary mt-3"
+              className="button-secondary"
               onClick={onChooseTheme}
               data-setting-control
             >
@@ -256,16 +281,17 @@ export function SettingsScreen({
     {
       id: "workspace",
       label: "Workspace",
-      keywords:
-        "layout sidebar tabs header address bookmarks links preview floating border frame window buttons traffic lights close window tabs default browser http https sleep memory chat responses steps reasoning notes collapse fold queue steer interrupt messages",
+      icon: LayoutPanelLeft,
       content: (
         <>
-          <section className="settings-card mt-4">
-            <h2 className="text-sm font-semibold text-fg">Default browser</h2>
-            <p className="mt-1 text-xs leading-5 text-fg-muted">
-              Open links from other apps in Work.
-            </p>
-            <DefaultBrowserButton className="mt-3 max-w-xs" />
+          <section className="settings-card settings-action">
+            <div>
+              <h3 className="text-sm font-medium">Default browser</h3>
+              <p className="mt-1 text-xs leading-5 text-fg-muted">
+                Open links from other apps in Work.
+              </p>
+            </div>
+            <DefaultBrowserButton className="max-w-xs" />
           </section>
           <LayoutSection
             heading="Browser"
@@ -308,32 +334,31 @@ export function SettingsScreen({
     {
       id: "macros",
       label: "Macros",
-      keywords: "terminal shell command custom launcher shortcut",
+      icon: TerminalSquare,
       content: <MacrosSection />,
     },
     {
       id: "shortcuts",
       label: "Keyboard shortcuts",
-      keywords: "keys bindings hotkeys",
+      icon: Keyboard,
       content: <ShortcutsSection />,
     },
     {
       id: "notifications",
       label: "Notifications",
-      keywords: "sound chime desktop alerts",
+      icon: Bell,
       content: <NotificationsSection />,
     },
     {
       id: "voice",
       label: "Voice",
-      keywords:
-        "assistant microphone speech talk listen push to talk dock composer voices",
+      icon: Mic,
       content: <VoiceSection onCreateAssistant={onCreateAssistant} />,
     },
     {
       id: "import",
       label: "Import",
-      keywords: "browser aside chrome arc bookmarks passwords history",
+      icon: Download,
       content: <ImportSection />,
     },
   ];
@@ -380,41 +405,41 @@ export function SettingsScreen({
     });
   };
   const findKeys = useKeybindings();
+  const search = (
+    <ShortcutHint
+      className="@2xl/settings:w-full"
+      label="Search settings"
+      shortcut={formatBinding(findKeys.find)}
+    >
+      <button
+        type="button"
+        aria-label="Search settings"
+        onClick={onSearch}
+        className="settings-search flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-xs text-fg-muted transition-colors hover:bg-bg-overlay hover:text-fg"
+      >
+        <Search className="size-4" />
+        <span className="hidden @2xl/settings:inline">Search settings</span>
+        <kbd className="ml-auto hidden rounded border border-border px-1.5 py-0.5 font-sans text-[11px] text-fg-muted @2xl/settings:inline">
+          {formatBinding(findKeys.find)}
+        </kbd>
+      </button>
+    </ShortcutHint>
+  );
   return (
     <div
       className="@container/settings flex min-h-0 min-w-0 flex-1 flex-col"
       data-settings
       data-testid="settings-screen"
     >
-      <header className="mx-auto flex w-full max-w-5xl shrink-0 flex-wrap items-center gap-3 px-6 pt-5 pb-4">
-        <div className="min-w-0 flex-1">
-          <h1 className="text-base font-semibold">Settings</h1>
-          <p className="mt-1 text-xs text-fg-muted">
-            Make this workspace your own.
-          </p>
-        </div>
-        <ShortcutHint
-          label="Search settings"
-          shortcut={formatBinding(findKeys.find)}
-        >
-          <button
-            type="button"
-            aria-label="Search settings"
-            onClick={onSearch}
-            className="grid size-8 cursor-pointer place-items-center rounded-md text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg"
-          >
-            <Search className="size-4" />
-          </button>
-        </ShortcutHint>
-      </header>
-      <ConfigurationErrors projectId={projectId} />
-      <label className="mx-auto flex w-full max-w-5xl shrink-0 items-center gap-3 px-6 pb-4 text-sm text-fg-muted @2xl/settings:hidden">
-        Category
+      <header className="mx-auto flex w-full max-w-[60rem] shrink-0 items-center justify-between gap-3 px-4 py-3 @2xl/settings:hidden">
+        <h1 className="hidden text-lg font-semibold tracking-tight @sm/settings:block">
+          Settings
+        </h1>
         <select
           aria-label="Settings category"
           value={selected}
           onChange={(event) => navigateTo(event.target.value)}
-          className="field h-8 min-w-0 flex-1 rounded-lg px-2 text-fg"
+          className="field h-8 min-w-0 flex-1 rounded-lg px-2 text-sm text-fg"
         >
           {sections.map((section) => (
             <option key={section.id} value={section.id}>
@@ -422,7 +447,9 @@ export function SettingsScreen({
             </option>
           ))}
         </select>
-      </label>
+        {search}
+      </header>
+      <ConfigurationErrors projectId={projectId} />
       <div
         ref={scrollRef}
         data-settings-scroll
@@ -454,40 +481,49 @@ export function SettingsScreen({
             const element = root.querySelector(`#settings-${section.id}`);
             return element && element.getBoundingClientRect().top <= top + 24;
           });
-          if (current) setSelected(current.id);
+          setSelected(current?.id ?? "agents");
         }}
-        className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]"
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [container-type:size] [scrollbar-gutter:stable]"
       >
-        <div className="mx-auto flex w-full max-w-5xl items-start">
-          <nav
-            aria-label="Settings categories"
-            className="sticky top-0 hidden w-48 shrink-0 flex-col gap-1 px-6 pr-3 pb-3 @2xl/settings:flex"
-          >
-            {sections.map((section) => (
-              <button
-                key={section.id}
-                type="button"
-                aria-current={selected === section.id ? "location" : undefined}
-                onClick={() => navigateTo(section.id)}
-                className={`shrink-0 cursor-pointer whitespace-nowrap rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 ${selected === section.id ? "bg-bg-overlay font-medium text-fg" : "text-fg-muted hover:bg-bg-overlay/60 hover:text-fg"}`}
-              >
-                {section.label}
-              </button>
-            ))}
-          </nav>
+        <div className="mx-auto flex w-full max-w-[60rem] items-start">
+          <aside className="settings-rail sticky top-0 hidden max-h-[100cqh] w-56 shrink-0 flex-col gap-4 overflow-y-auto pl-6 pr-2 pb-4 pt-8 @2xl/settings:flex">
+            <h1 className="px-2.5 text-xl font-semibold tracking-tight leading-8">
+              Settings
+            </h1>
+            {search}
+            <nav
+              aria-label="Settings categories"
+              className="flex flex-col gap-1"
+            >
+              {sections.map((section) => (
+                <button
+                  key={section.id}
+                  type="button"
+                  aria-current={
+                    selected === section.id ? "location" : undefined
+                  }
+                  onClick={() => navigateTo(section.id)}
+                  className="settings-link flex shrink-0 cursor-pointer items-center gap-3 whitespace-nowrap rounded-lg px-3 py-2 text-left text-[13px] text-fg-muted transition-colors duration-150 hover:bg-bg-overlay/60 hover:text-fg"
+                >
+                  <section.icon aria-hidden="true" className="size-4" />
+                  {section.label}
+                </button>
+              ))}
+            </nav>
+          </aside>
           <div
             ref={contentRef}
             data-settings-content
-            className="min-w-0 flex-1 px-6 pb-10"
+            className="min-w-0 flex-1 px-4 pt-2 pb-10 @2xl/settings:pr-6 @2xl/settings:pl-12 @2xl/settings:pt-8"
           >
             {sections.map((section) => (
               <div
                 key={section.id}
                 id={`settings-${section.id}`}
-                className="settings-category mb-10 max-w-2xl scroll-mt-2"
+                className="settings-category mb-10 scroll-mt-2 @2xl/settings:first:scroll-mt-8"
               >
-                <div className="mb-3 flex h-7 items-center justify-between gap-3">
-                  <h2 className="text-base font-semibold text-fg">
+                <div className="mb-3 flex min-h-8 items-center justify-between gap-3">
+                  <h2 className="text-xl font-semibold tracking-tight text-fg">
                     {section.label}
                   </h2>
                   {"action" in section ? section.action : null}
@@ -632,56 +668,51 @@ function AgentsSection({
 
   return (
     <section className="settings-card" data-setting-id="agents">
-      <p className="mb-3 text-xs leading-5 text-fg-muted">
-        Agents belong to the current profile. Choose the default for new chats,
-        or choose another agent for an individual chat in the palette.
-      </p>
-      {projectId && (
-        <div className="mb-3 flex flex-wrap items-center gap-3">
-          <label
-            className="text-xs text-fg-muted"
-            htmlFor="agent-default-scope"
-          >
-            Default for
-          </label>
-          <select
-            id="agent-default-scope"
-            aria-label="Default agent scope"
-            value={scope}
-            className="field h-8 min-w-0 max-w-full rounded-md px-2 text-xs"
-            onChange={(event) =>
-              setScope(
-                event.target.value === "profile" ? "profile" : "personal",
-              )
-            }
-          >
-            <option value="profile">Profile</option>
-            <option value="personal">This project, just for me</option>
-          </select>
-          {scope === "personal" && projectOverride && (
-            <button
-              type="button"
-              data-testid="agent-default-reset"
-              className="button-secondary button-sm"
-              disabled={saving}
-              onClick={() =>
-                void mutate(() =>
-                  desktopApi.agentsSetProjectDefault(projectId, null),
+      <div className="settings-action mb-2 border-b border-border pb-5">
+        <div>
+          <h3 className="text-sm font-medium">Default agent</h3>
+          <p className="mt-1 text-xs leading-5 text-fg-muted">
+            {!projectId || scope === "profile"
+              ? "Star an agent to use it by default across projects."
+              : projectOverride
+                ? "Your choice applies to new chats in this project."
+                : "Star an agent to use it for new chats in this project."}
+          </p>
+        </div>
+        {projectId && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <select
+              id="agent-default-scope"
+              aria-label="Default agent scope"
+              value={scope}
+              className="field h-8 min-w-0 max-w-full rounded-md px-2 text-xs"
+              onChange={(event) =>
+                setScope(
+                  event.target.value === "profile" ? "profile" : "personal",
                 )
               }
             >
-              Reset to inherited default
-            </button>
-          )}
-          <p className="basis-full text-[11px] text-fg-faint">
-            {scope === "profile"
-              ? "Profile defaults apply where a project has no override."
-              : projectOverride
-                ? "Your default for new chats in this project."
-                : "Inheriting the project or profile default."}
-          </p>
-        </div>
-      )}
+              <option value="profile">Profile</option>
+              <option value="personal">This project, just for me</option>
+            </select>
+            {scope === "personal" && projectOverride && (
+              <button
+                type="button"
+                data-testid="agent-default-reset"
+                className="button-secondary button-sm"
+                disabled={saving}
+                onClick={() =>
+                  void mutate(() =>
+                    desktopApi.agentsSetProjectDefault(projectId, null),
+                  )
+                }
+              >
+                Reset to inherited default
+              </button>
+            )}
+          </div>
+        )}
+      </div>
       <Collapsible open={Boolean(mutationError)}>
         <p role="alert" className="mb-3 text-xs text-danger">
           {mutationError}
@@ -717,10 +748,17 @@ function AgentsSection({
                 <div className="pb-1.5">
                   <div
                     data-agent-id={agent.id}
-                    className="group rounded-md px-2 py-2 transition-colors duration-150 hover:bg-bg-overlay/60"
+                    className="group relative rounded-lg py-2.5 pr-1 pl-12 transition-colors duration-150 hover:bg-bg-overlay/60"
                   >
+                    <span className="settings-icon absolute left-0 top-3.5">
+                      <HarnessIcon
+                        harness={agent.harness}
+                        provider={agent.provider}
+                        className="size-5"
+                      />
+                    </span>
                     <div className="flex items-center gap-1">
-                      <span className="min-w-0 flex-1 truncate text-[13px]">
+                      <span className="min-w-0 truncate text-sm font-medium">
                         {agent.name}
                       </span>
                       <button
@@ -736,9 +774,7 @@ function AgentsSection({
                               : desktopApi.agentsSetDefault(agent.id),
                           )
                         }
-                        className={`grid size-6 shrink-0 cursor-pointer place-items-center rounded text-fg-faint transition-colors duration-150 hover:text-fg ${
-                          isDefault ? "" : "row-reveal"
-                        }`}
+                        className={`ml-1 flex h-6 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md transition-colors duration-150 ${isDefault ? "bg-accent/10 px-1.5 text-accent" : "row-reveal w-6 text-fg-muted hover:text-accent"}`}
                         aria-label={
                           isDefault
                             ? `${agent.name} is the default agent`
@@ -747,9 +783,15 @@ function AgentsSection({
                         title={isDefault ? "Default agent" : "Make default"}
                       >
                         <Star
-                          className={`size-3 ${isDefault ? "fill-current text-fg-muted" : ""}`}
+                          className={`size-3 ${isDefault ? "fill-current" : ""}`}
                         />
+                        {isDefault && (
+                          <span className="hidden text-[11px] font-medium @sm/settings:inline">
+                            Default
+                          </span>
+                        )}
                       </button>
+                      <span className="flex-1" />
                       <button
                         type="button"
                         onClick={() => onConfigureAgent(agent.id)}
@@ -772,7 +814,7 @@ function AgentsSection({
                         <Trash2 className="size-3" />
                       </button>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-fg-faint">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-fg-muted [overflow-wrap:anywhere]">
                       <span>{HARNESS_LABELS[agent.harness]}</span>
                       <span>·</span>
                       {agent.harness === "acp" ? (
@@ -914,34 +956,42 @@ function ConnectorsSection({ onManage }: { onManage: () => void }) {
   return (
     <>
       <section
-        className="settings-card mt-8"
+        className="settings-card settings-action"
         data-setting-id="github-cli"
         data-testid="github-cli-connection"
       >
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-fg">GitHub CLI</h2>
-            <p className="mt-1 text-xs leading-5 text-fg-muted">
-              Pull requests and reviews through the account you already use with
-              GitHub CLI.
-            </p>
-          </div>
-          <span className="shrink-0 pt-0.5 text-xs text-fg-muted">
-            {githubStatusText}
+        <div className="relative min-w-0 pl-12">
+          <span className="settings-icon absolute left-0 top-1">
+            <GithubIcon className="size-5" />
           </span>
-        </div>
-        {(githubStatus?.error || preferenceError) && (
-          <p role="alert" className="mt-2 text-xs text-danger">
-            {githubStatus?.error || preferenceError}
+          <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm font-medium">
+            GitHub CLI
+            <span
+              className="settings-status"
+              data-connected={prefs.githubCliEnabled}
+            >
+              {githubStatusText}
+            </span>
+          </h3>
+          <p className="mt-1 text-xs leading-5 text-fg-muted">
+            Manage pull requests and reviews.
           </p>
-        )}
-        <div className="mt-3 flex items-center gap-2">
+          {(githubStatus?.error || preferenceError) && (
+            <p
+              role="alert"
+              className="mt-2 text-xs text-danger [overflow-wrap:anywhere]"
+            >
+              {githubStatus?.error || preferenceError}
+            </p>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={checkingGithub}
             data-setting-control
             onClick={() => void checkGithub(!prefs.githubCliEnabled)}
-            className="flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-[13px] text-fg transition-colors duration-150 hover:bg-bg-overlay disabled:cursor-not-allowed disabled:opacity-50"
+            className="button-secondary"
           >
             {checkingGithub
               ? "Checking…"
@@ -954,38 +1004,43 @@ function ConnectorsSection({ onManage }: { onManage: () => void }) {
               type="button"
               disabled={checkingGithub}
               onClick={() => void update({ githubCliEnabled: false })}
-              className="flex h-8 cursor-pointer items-center rounded-md px-3 text-[13px] text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
+              className="button-ghost"
             >
               Disconnect
             </button>
           )}
         </div>
       </section>
-      <section className="settings-card mt-4" data-setting-id="connectors">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-fg">Connectors</h2>
-            <p className="mt-1 text-xs leading-5 text-fg-muted">
-              MCP servers and Claude Code plugins every agent can use. Assign
-              them per agent when editing it.
-            </p>
-          </div>
-          <span className="shrink-0 pt-0.5 text-xs text-fg-muted">
-            {connectorsStatusText}
+      <section
+        className="settings-card settings-action"
+        data-setting-id="connectors"
+      >
+        <div className="relative min-w-0 pl-12">
+          <span className="settings-icon absolute left-0 top-1">
+            <Blocks className="size-5" />
           </span>
+          <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm font-medium">
+            Connectors
+            <span
+              className="settings-status"
+              data-connected={connections.length > 0}
+            >
+              {connectorsStatusText}
+            </span>
+          </h3>
+          <p className="mt-1 text-xs leading-5 text-fg-muted">
+            Give agents access to MCP servers and Claude Code plugins.
+          </p>
         </div>
-        <div className="mt-3 flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onManage}
-            data-setting-control
-            className="flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border px-3 text-[13px] text-fg transition-colors duration-150 hover:bg-bg-overlay"
-            data-testid="manage-connectors"
-          >
-            <Plug className="size-3.5" />
-            Manage connectors
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onManage}
+          data-setting-control
+          className="button-secondary"
+          data-testid="manage-connectors"
+        >
+          Manage connectors
+        </button>
       </section>
     </>
   );
@@ -1289,9 +1344,7 @@ function TerminalSection() {
         </>
       )}
       <p className="text-xs text-fg-muted">
-        Appearance changes apply to new terminals. Terminals use your login
-        shell and its startup files. Your prompt, aliases and shell tools keep
-        their existing configuration.
+        New terminals use these settings and keep your shell configuration.
       </p>
     </LayoutSection>
   );
@@ -1398,7 +1451,7 @@ function LayoutSection({
   };
   return (
     <section
-      className="settings-card mt-4 flex flex-col gap-3"
+      className="settings-card flex flex-col gap-3"
       data-settings-layout={heading === "Workspace layout" ? "" : undefined}
       aria-busy={saving || undefined}
     >
@@ -1422,13 +1475,15 @@ function LayoutSection({
           </select>
         )}
       </div>
-      <p className="text-xs text-fg-muted">
-        {scope === "profile"
-          ? "Defaults for projects in this profile."
-          : scope === "project"
-            ? "Shared with everyone using this project."
-            : "Your overrides for this project."}
-      </p>
+      {projectId && (
+        <p className="text-xs text-fg-muted">
+          {scope === "profile"
+            ? "Defaults for projects in this profile."
+            : scope === "project"
+              ? "Shared with everyone using this project."
+              : "Your overrides for this project."}
+        </p>
+      )}
       {error && (
         <p role="alert" className="text-xs text-danger">
           {error}{" "}
@@ -1555,6 +1610,8 @@ function LayoutSection({
                     id={id}
                     name={key}
                     type="checkbox"
+                    role="switch"
+                    aria-checked={value === true}
                     checked={value === true}
                     onChange={(event) =>
                       void save({ [key]: event.target.checked })
@@ -1641,7 +1698,7 @@ function MacrosSection() {
   return (
     <section
       data-setting-id="terminalMacros"
-      className="settings-card mt-4 flex flex-col gap-3"
+      className="settings-card flex flex-col gap-3"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -1895,7 +1952,7 @@ function WorkspaceSection() {
   }, []);
 
   return (
-    <section data-setting-id="workspace" className="settings-card mt-4">
+    <section data-setting-id="workspace" className="settings-card">
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-sm font-semibold">Sidebars and palette</h2>
         <button
@@ -1908,10 +1965,8 @@ function WorkspaceSection() {
         </button>
       </div>
       <p className="mt-1 text-xs leading-5 text-fg-muted">
-        Both sidebars and your own palette modes are defined in one JavaScript
-        file. Edit it directly, or ask the assistant to change it for you
-        (&ldquo;hide the workflows section&rdquo;, &ldquo;add a palette mode for
-        my open tickets&rdquo;). Changes apply live.
+        Edit this file or ask your assistant to customize the sidebars and
+        palette. Changes apply immediately.
       </p>
       <p className="mt-2 text-xs text-fg-faint">
         <span className="break-all font-mono">{file}</span>
@@ -1994,7 +2049,7 @@ function ShortcutsSection() {
   );
 
   return (
-    <section className="settings-card mt-4">
+    <section className="settings-card">
       <div className="mb-3 flex items-center justify-between">
         <h2 className="text-sm font-semibold">Bindings</h2>
         {!isDefault && (
@@ -2015,14 +2070,14 @@ function ShortcutsSection() {
       <div
         ref={listRef}
         data-shortcut-results
-        className="relative flex flex-col gap-1.5 overflow-clip"
+        className="relative -mx-2 flex flex-col overflow-clip"
       >
         {actions.map((action) => (
           <div
             key={action}
             data-item-id={action}
             data-setting-id={`shortcut.${action}`}
-            className="flex min-h-9 flex-wrap items-center justify-between gap-2 rounded-lg bg-bg-raised/40 px-3 py-1.5"
+            className="flex min-h-9 flex-wrap items-center justify-between gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-bg-overlay/60"
           >
             <span className="text-[13px]">{ACTION_LABELS[action]}</span>
             <div className="flex shrink-0 items-center gap-1">
@@ -2108,7 +2163,7 @@ function ConfigurationErrors({ projectId }: { projectId?: string }) {
   return (
     <div
       role="alert"
-      className="mx-auto mb-3 max-h-32 w-full max-w-5xl shrink-0 overflow-y-auto px-6 text-xs text-danger"
+      className="mx-auto mb-3 max-h-32 w-full max-w-[60rem] shrink-0 overflow-y-auto px-6 text-xs text-danger"
       data-config-errors
     >
       {errors.map((error) => (

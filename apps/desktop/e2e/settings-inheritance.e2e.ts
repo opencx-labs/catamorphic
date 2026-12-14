@@ -169,7 +169,7 @@ it("keeps inherited controls usable in the compact light settings view", async (
   expect(app.getRendererErrors()).toEqual([]);
 });
 
-it("keeps checkbox rows and neighboring controls stable while changing and resetting overrides", async () => {
+it("keeps switch rows and neighboring controls stable while changing and resetting overrides", async () => {
   await chooseScope("profile");
   await app.eval(
     `[...document.querySelectorAll('[data-workspace-visible=true] [aria-label="Collapse right sidebar"]')].find(button => !button.closest('[inert]'))?.click()`,
@@ -214,6 +214,14 @@ it("keeps checkbox rows and neighboring controls stable while changing and reset
       before = next;
     }
     const rowsBefore = await rows();
+    const switchState = () =>
+      app.eval<boolean>(
+        `(() => {
+          const input = document.querySelector('[data-workspace-visible=true] [name="contentFrame"]');
+          return input.role === 'switch' && input.getAttribute('aria-checked') === String(input.checked);
+        })()`,
+      );
+    expect(await switchState()).toBe(true);
     await app.screenshot(`/tmp/settings-checkbox-before-${width}.png`);
     await app.eval(
       `document.querySelector('[data-workspace-visible=true] [aria-label="Reset Framed content to inherited"]:not([inert])').click()`,
@@ -221,6 +229,7 @@ it("keeps checkbox rows and neighboring controls stable while changing and reset
     await app.waitFor(
       `!document.querySelector('[data-workspace-visible=true] [aria-label="Reset Framed content to inherited"]:not([inert])') && !document.querySelector('[data-workspace-visible=true] [name="contentFrame"]').disabled`,
     );
+    expect(await switchState()).toBe(true);
     await app.screenshot(`/tmp/settings-checkbox-reset-${width}.png`);
     expect(
       await geometry(),
