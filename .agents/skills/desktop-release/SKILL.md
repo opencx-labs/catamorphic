@@ -1,6 +1,6 @@
 ---
 name: desktop-release
-description: "Use when preparing, dry-running, publishing, repairing, or verifying a synchronized Work Stable or Preview release: the macOS desktop, Homebrew casks and update feeds, public Catamorphic npm libraries. Not for ordinary desktop development."
+description: "Use when preparing, dry-running, publishing, repairing, or verifying a synchronized Work Stable or Preview release: the macOS desktop, Homebrew casks and update feeds, public and restricted Catamorphic npm libraries. Not for ordinary desktop development."
 ---
 
 # Desktop release
@@ -66,6 +66,8 @@ confirmation. "Release" alone does not mean Stable.
   (`bun run release:verify` refuses it);
 - the tap, the downloads bucket or their credentials are not ready (the dry run
   checks tap write access and bucket read access).
+- the repository secret `NPM_READ_TOKEN` is missing or internal builds lack
+  read access to restricted packages (ADR 0394);
 - npm scope ownership and each library's trusted publisher are not ready.
   First publication needs one-time authenticated bootstrap; see RELEASING.md.
 
@@ -164,7 +166,9 @@ requests to `https://downloads.opencx.work`:
 - the tap files for the channel (above) all advanced in one commit made after the
   tag run published the downloads, each cask names the version and DMG checksum,
   and each feed points only at `https://downloads.opencx.work/desktop/<version>/`;
-- every public library has the same npm version and its published integrity
+- only `@catamorphic/workflow`, `@catamorphic/app` and `@catamorphic/parser`
+  install anonymously. Verify the remaining libraries with organization access;
+- every library has the same npm version and its published integrity
   matches the retained tarball; Preview advances `alpha` without changing
   `latest`, and Stable advances `latest`;
 - the workflow run URL and the version's download URLs are recorded for the user.
