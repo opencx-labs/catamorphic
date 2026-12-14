@@ -217,8 +217,11 @@ export interface TerminalChatsDeps {
   hint(nativeSessionId: string): void;
   /** A turn in the CLI ended: the tabs it held are the person's again. */
   settled(input: { projectId: string; sessionId: string }): void;
-  /** Ends a chat's tmux session; resolves whether or not it ran. */
-  killTmuxSession?(tmux: string, name: string): Promise<void>;
+  /**
+   * Runs one tmux command on Work's own server (`-L work`); a failure is
+   * an answer (`ok: false`), never a throw.
+   */
+  runTmux?(tmux: string, args: string[]): Promise<TmuxResult>;
   log?(message: string, error?: unknown): void;
 }
 
@@ -226,6 +229,28 @@ interface State {
   port?: number;
   key: string;
   chats: Record<string, TerminalChatRecord>;
+  /**
+   * The group a sidebar puts each chat in (`terminal-group`), kept for any
+   * chat, so one that comes into a terminal later lands in its group.
+   */
+  groups: Record<string, string>;
+}
+
+export interface TmuxResult {
+  ok: boolean;
+  stdout: string;
+}
+
+/** Where tmux keeps a chat no sidebar put in a group. */
+export const TERMINAL_CHAT_DEFAULT_GROUP = "Chats";
+
+/**
+ * The tmux session a sidebar group's chats are linked into: its name as
+ * the sidebar shows it, less what tmux reads as a separator.
+ */
+export function terminalChatGroupSession(group: string | undefined): string {
+  const name = (group ?? "").replace(/[.:]/g, "_").trim();
+  return name && !name.startsWith("work-") ? name : TERMINAL_CHAT_DEFAULT_GROUP;
 }
 
 /**
@@ -260,6 +285,7 @@ export function terminalChatSettings(input: {
   const hook = [{ hooks: [{ type: "command", command }] }];
   return {
     hooks: {
+      SessionStart: hook,
       UserPromptSubmit: hook,
       Stop: hook,
       Notification: hook,
@@ -527,11 +553,125 @@ export class TerminalChats {
       .rm(this.folder(input.sessionId), { recursive: true, force: true })
       .catch(() => undefined);
     const tmux = await this.deps.tmux();
-    if (tmux)
-      await (this.deps.killTmuxSession ?? killTmuxSession)(
-        tmux,
-        terminalChatTmuxName(input.sessionId),
-      );
+    if (!tmux) return;
+    const name = terminalChatTmuxName(input.sessionId);
+    // Its window is linked into its group's session too: killing only its
+    // own session would leave the CLI running there.
+    const window = await this.tmuxWindow(tmux, name);
+    if (window) await this.runTmux(tmux, ["kill-window", "-t", window]);
+    await this.runTmux(tmux, ["kill-session", "-t", `=${name}`]);
+  }
+
+  /**
+   * The sidebar put a chat in a group (empty: in none). Its tmux window
+   * goes to that group's session now if a terminal holds it, or when one
+   * does.
+   */
+  async setGroup(input: {
+    projectId: string;
+    sessionId: string;
+    group: string;
+  }): Promise<void> {
+    const group = input.group.trim();
+    if ((this.state.groups[input.sessionId] ?? "") === group) return;
+    if (group) this.state.groups[input.sessionId] = group;
+    else delete this.state.groups[input.sessionId];
+    this.write();
+    const record = this.state.chats[input.sessionId];
+    if (record?.projectId === input.projectId)
+      await this.placeInGroup(input.sessionId);
+  }
+
+  /**
+   * Links a held chat's tmux window into its group's session (and out of
+   * any other group's), named for what the CLI titles it. Its own session
+   * keeps it, so the view Work attaches is the same.
+   */
+  async placeInGroup(sessionId: string): Promise<void> {
+    const tmux = await this.deps.tmux();
+    if (!tmux || !this.state.chats[sessionId]) return;
+    const own = terminalChatTmuxName(sessionId);
+    const window = await this.tmuxWindow(tmux, own);
+    if (!window) return;
+    const target = terminalChatGroupSession(this.state.groups[sessionId]);
+    await this.runTmux(tmux, [
+      "set-option",
+      "-w",
+      "-t",
+      window,
+      "automatic-rename-format",
+      "#{pane_title}",
+    ]);
+    const links = await this.runTmux(tmux, [
+      "list-windows",
+      "-a",
+      "-F",
+      "#{session_name}\t#{window_id}",
+    ]);
+    const linkedIn = links.stdout
+      .split("\n")
+      .map((line) => line.split("\t"))
+      .filter(([session, id]) => id === window && session && session !== own)
+      .map(([session]) => session as string);
+    for (const session of linkedIn)
+      if (session !== target)
+        await this.runTmux(tmux, [
+          "unlink-window",
+          "-t",
+          `=${session}:${window}`,
+        ]);
+    if (linkedIn.includes(target)) return;
+    if ((await this.runTmux(tmux, ["has-session", "-t", `=${target}`])).ok) {
+      await this.runTmux(tmux, [
+        "link-window",
+        "-s",
+        window,
+        "-t",
+        `=${target}:`,
+      ]);
+      return;
+    }
+    // A session needs a window to exist: a placeholder holds it until the
+    // chat's is linked in.
+    const placeholder = await this.runTmux(tmux, [
+      "new-session",
+      "-d",
+      "-s",
+      target,
+      "-P",
+      "-F",
+      "#{window_id}",
+      "exec sleep 30",
+    ]);
+    if (!placeholder.ok) return;
+    await this.runTmux(tmux, [
+      "link-window",
+      "-s",
+      window,
+      "-t",
+      `=${target}:`,
+    ]);
+    await this.runTmux(tmux, ["kill-window", "-t", placeholder.stdout.trim()]);
+  }
+
+  /** The window of a chat's own tmux session, if it is running. */
+  private async tmuxWindow(
+    tmux: string,
+    session: string,
+  ): Promise<string | undefined> {
+    const result = await this.runTmux(tmux, [
+      "display-message",
+      "-p",
+      "-t",
+      `=${session}:`,
+      "#{window_id}",
+    ]);
+    const id = result.stdout.trim();
+    return result.ok && /^@\d+$/.test(id) ? id : undefined;
+  }
+
+  private runTmux(tmux: string, args: string[]): Promise<TmuxResult> {
+    return (this.deps.runTmux ?? runTmux)(tmux, args);
   }
 
   /** Whether a terminal holds this chat. */
@@ -685,6 +825,12 @@ export class TerminalChats {
     request: IncomingMessage,
   ): Promise<void> {
     const event = hookEventName(await readBody(request, HOOK_BODY_LIMIT));
+    // The CLI started (a new tmux session, or after tmux's own restart):
+    // its window joins its group.
+    if (event === "SessionStart")
+      void this.placeInGroup(sessionId).catch((error: unknown) =>
+        this.deps.log?.("A terminal chat could not join its group", error),
+      );
     this.deps.hint(record.nativeSessionId);
     if (event === "Stop" || event === "SessionEnd")
       this.deps.settled({ projectId: record.projectId, sessionId });
@@ -772,9 +918,19 @@ export class TerminalChats {
       typeof raw.key === "string" && /^[0-9a-f]{64}$/.test(raw.key)
         ? raw.key
         : randomBytes(32).toString("hex");
+    const groups: Record<string, string> = {};
+    if (
+      raw.groups &&
+      typeof raw.groups === "object" &&
+      !Array.isArray(raw.groups)
+    )
+      for (const [sessionId, group] of Object.entries(raw.groups))
+        if (typeof group === "string" && group.trim())
+          groups[sessionId] = group;
     const state: State = {
       key,
       chats,
+      groups,
       ...(typeof raw.port === "number" && Number.isInteger(raw.port)
         ? { port: raw.port }
         : {}),
@@ -868,14 +1024,15 @@ async function transcriptExists(
   return false;
 }
 
-/** `tmux kill-session`; a session that is gone already is no failure. */
-async function killTmuxSession(tmux: string, name: string): Promise<void> {
+/** One tmux command on Work's own server; a failure is `ok: false`. */
+async function runTmux(tmux: string, args: string[]): Promise<TmuxResult> {
   const { execFile } = await import("node:child_process");
-  await new Promise<void>((resolve) => {
+  return new Promise<TmuxResult>((resolve) => {
     execFile(
       tmux,
-      ["-L", TERMINAL_CHAT_TMUX_SOCKET, "kill-session", "-t", `=${name}`],
-      () => resolve(),
+      ["-L", TERMINAL_CHAT_TMUX_SOCKET, ...args],
+      { timeout: 5000 },
+      (error, stdout) => resolve({ ok: !error, stdout: String(stdout) }),
     );
   });
 }

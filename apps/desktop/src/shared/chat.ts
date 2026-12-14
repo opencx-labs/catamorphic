@@ -16,6 +16,13 @@ import type { SidebarSourceItem } from "./sidebar-source.js";
  */
 export const TERMINAL_CHAT_TMUX_SOCKET = "work";
 
+/**
+ * The `work:chats` action a sidebar module sends when it puts a chat in a
+ * group (`values.group`, "" for none): a terminal chat's tmux window joins
+ * a session named for the group (ADR 0391).
+ */
+export const TERMINAL_GROUP_ACTION = "terminal-group";
+
 /** The command that attaches any terminal to a terminal chat's session. */
 export function terminalChatTmuxAttach(session: string): string {
   return `tmux -L ${TERMINAL_CHAT_TMUX_SOCKET} attach -t ${session}`;

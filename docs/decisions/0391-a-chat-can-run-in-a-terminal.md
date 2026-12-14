@@ -40,6 +40,14 @@ lists only Work's chats and the person's own `tmux ls` stays theirs, with
 their tmux configuration all the same. Closing the view or quitting Work
 detaches; the next view (or `tmux -L work attach` in any terminal)
 reattaches.
+A sidebar module that sorts chats into groups can tell Work each chat's
+group through the chats list's `terminal-group` action (`values.group`,
+empty for none). Work keeps it in the same file and links the chat's tmux
+window into a session named for the group (`Chats` for none), titled as the
+CLI titles itself, so `tmux -L work attach -t Finance` shows that group's
+chats as windows. Moving a chat moves its window; the chat's own session
+keeps it too, so the view Work attaches never changes. Claude Code's
+`SessionStart` hook places a window again whenever its CLI starts.
 tmux starts a launch script in the chat's private folder that sets the
 sign-in and runs the CLI, so a key never shows in a process list.
 Without tmux the CLI runs in the terminal directly and resumes its session
@@ -80,5 +88,5 @@ message sent to a terminal chat from elsewhere (a workflow, another chat)
 runs as a Work turn and ends the terminal's hold, as continuing any
 import does; typing it into the CLI instead is follow-up work, as is Codex,
 whose interface takes the same shape. A remote or connected project's chats
-do not open in the terminal. The held chats, the port and the key live in
+do not open in the terminal. The held chats, the port, the key and the groups modules gave live in
 `<userData>/terminal-chats.json`; launch files per chat sit beside it.

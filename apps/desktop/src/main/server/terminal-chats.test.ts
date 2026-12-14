@@ -13,6 +13,7 @@ import {
   TerminalChats,
   type TerminalChatsDeps,
   terminalChatCommand,
+  terminalChatGroupSession,
   terminalChatSettings,
   terminalChatTmuxName,
   terminalChatTools,
@@ -128,6 +129,7 @@ describe("terminalChatCommand", () => {
     expect(Object.keys(settings.hooks).sort()).toEqual([
       "Notification",
       "SessionEnd",
+      "SessionStart",
       "Stop",
       "UserPromptSubmit",
     ]);
@@ -183,11 +185,71 @@ describe("TerminalChats", () => {
   let created: Parameters<TerminalChatsDeps["createSession"]>[0][];
   let hints: string[];
   let settled: { projectId: string; sessionId: string }[];
-  let killed: string[];
+  /** tmux commands Work ran, and the windows a fake tmux keeps. */
+  let tmuxCalls: string[][];
+  let tmuxSessions: Map<string, string[]>;
   let changes: number;
   let imported: Awaited<ReturnType<TerminalChatsDeps["importedSession"]>>;
   let chats: TerminalChats[];
   let tmux: string | undefined;
+
+  /** Just enough of tmux: sessions holding linked window ids. */
+  const fakeTmux = (args: string[]) => {
+    tmuxCalls.push(args);
+    const session = (target = "") =>
+      target.replace(/^=/, "").split(":")[0] ?? "";
+    const [command, ...rest] = args;
+    const flag = (name: string) => rest[rest.indexOf(name) + 1];
+    const ok = (stdout = "") => ({ ok: true, stdout });
+    const no = { ok: false, stdout: "" };
+    switch (command) {
+      case "display-message": {
+        const windows = tmuxSessions.get(session(flag("-t")));
+        return windows?.[0] ? ok(`${windows[0]}\n`) : no;
+      }
+      case "list-windows":
+        return ok(
+          [...tmuxSessions]
+            .flatMap(([name, windows]) => windows.map((id) => `${name}\t${id}`))
+            .join("\n"),
+        );
+      case "has-session":
+        return tmuxSessions.has(session(flag("-t"))) ? ok() : no;
+      case "new-session": {
+        const id = `@${100 + tmuxCalls.length}`;
+        tmuxSessions.set(flag("-s") ?? "", [id]);
+        return ok(`${id}\n`);
+      }
+      case "link-window": {
+        const windows = tmuxSessions.get(session(flag("-t")));
+        if (!windows) return no;
+        windows.push(flag("-s") ?? "");
+        return ok();
+      }
+      case "unlink-window": {
+        const [name, id] = (flag("-t") ?? "").replace(/^=/, "").split(":");
+        const windows = tmuxSessions.get(name ?? "") ?? [];
+        tmuxSessions.set(
+          name ?? "",
+          windows.filter((window) => window !== id),
+        );
+        return ok();
+      }
+      case "kill-window": {
+        const id = flag("-t");
+        for (const [name, windows] of tmuxSessions) {
+          const left = windows.filter((window) => window !== id);
+          if (left.length) tmuxSessions.set(name, left);
+          else tmuxSessions.delete(name);
+        }
+        return ok();
+      }
+      case "kill-session":
+        return tmuxSessions.delete(session(flag("-t"))) ? ok() : no;
+      default:
+        return ok();
+    }
+  };
 
   const build = () => {
     const built = new TerminalChats({
@@ -221,9 +283,7 @@ describe("TerminalChats", () => {
       },
       hint: (id) => hints.push(id),
       settled: (input) => settled.push(input),
-      killTmuxSession: async (_tmux, name) => {
-        killed.push(name);
-      },
+      runTmux: async (_tmux, args) => fakeTmux(args),
     });
     chats.push(built);
     return built;
@@ -237,7 +297,8 @@ describe("TerminalChats", () => {
     created = [];
     hints = [];
     settled = [];
-    killed = [];
+    tmuxCalls = [];
+    tmuxSessions = new Map();
     changes = 0;
     imported = undefined;
     chats = [];
@@ -340,8 +401,89 @@ describe("TerminalChats", () => {
     await terminal.release({ projectId: "project-1", sessionId });
     expect(terminal.holds(sessionId)).toBe(false);
     expect(settled).toEqual([{ projectId: "project-1", sessionId }]);
-    expect(killed).toEqual([terminalChatTmuxName(sessionId)]);
+    // Its own session ended (it held no window in this fake).
+    expect(tmuxCalls).toContainEqual([
+      "kill-session",
+      "-t",
+      `=${terminalChatTmuxName(sessionId)}`,
+    ]);
     await expect(fs.access(folder)).rejects.toThrow();
+  });
+
+  it("links a held chat's tmux window into its sidebar group's session, and moves it with the group", async () => {
+    tmux = "/opt/homebrew/bin/tmux";
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    const own = terminalChatTmuxName(sessionId);
+    // The CLI's own session, as tmux starts it.
+    tmuxSessions.set(own, ["@7"]);
+
+    // No group yet: tmux keeps it under "Chats".
+    await terminal.placeInGroup(sessionId);
+    expect(tmuxSessions.get("Chats")).toEqual(["@7"]);
+    expect(tmuxCalls).toContainEqual([
+      "set-option",
+      "-w",
+      "-t",
+      "@7",
+      "automatic-rename-format",
+      "#{pane_title}",
+    ]);
+
+    // The sidebar puts it in Finance: it leaves Chats (which ends, empty).
+    await terminal.setGroup({
+      projectId: "project-1",
+      sessionId,
+      group: "Finance",
+    });
+    expect(tmuxSessions.get("Finance")).toEqual(["@7"]);
+    expect(tmuxSessions.get("Chats") ?? []).toEqual([]);
+    expect(tmuxSessions.get(own)).toEqual(["@7"]);
+
+    // Kept across a restart, and a name tmux would split is made safe.
+    expect(terminalChatGroupSession("Q4.plans: draft")).toBe("Q4_plans_ draft");
+    expect(terminalChatGroupSession("")).toBe("Chats");
+    const again = build();
+    tmuxCalls = [];
+    await again.placeInGroup(sessionId);
+    expect(tmuxCalls.some(([command]) => command === "link-window")).toBe(
+      false,
+    );
+
+    // Let go: its window ends everywhere, not only in its own session.
+    await again.release({ projectId: "project-1", sessionId });
+    expect(tmuxSessions.has("Finance")).toBe(false);
+    expect(tmuxSessions.has(own)).toBe(false);
+  });
+
+  it("keeps a group for a chat no terminal holds yet, and ignores another project's", async () => {
+    tmux = "/opt/homebrew/bin/tmux";
+    const terminal = build();
+    await terminal.setGroup({
+      projectId: "project-1",
+      sessionId: "not-held",
+      group: "Security",
+    });
+    expect(tmuxCalls).toEqual([]);
+    const state = JSON.parse(
+      await fs.readFile(path.join(dir, "terminal-chats.json"), "utf8"),
+    );
+    expect(state.groups).toEqual({ "not-held": "Security" });
+
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    tmuxSessions.set(terminalChatTmuxName(sessionId), ["@9"]);
+    await terminal.setGroup({
+      projectId: "project-2",
+      sessionId,
+      group: "Ops",
+    });
+    expect(tmuxSessions.has("Ops")).toBe(false);
   });
 
   it("resumes a session Claude Code already wrote", async () => {

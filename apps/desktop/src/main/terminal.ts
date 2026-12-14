@@ -851,6 +851,16 @@ export function registerTerminalSupport(
       );
     },
   );
+  // A sidebar put a chat in a group: tmux follows (ADR 0391).
+  ipcMain.handle(
+    "catamorphic:terminal-chat-group",
+    async (event, raw: unknown) => {
+      const input = chatInput.extend({ group: z.string().max(200) }).parse(raw);
+      await engineFor(input.projectId, event.sender).terminalChats.setGroup(
+        input,
+      );
+    },
+  );
   ipcMain.handle(
     "catamorphic:terminal-chat-release",
     async (event, raw: unknown) => {

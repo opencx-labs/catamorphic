@@ -3,6 +3,7 @@ import {
   chatBookmarkUrl,
   parseChatBookmarkUrl,
 } from "../../shared/bookmark-target.js";
+import { TERMINAL_GROUP_ACTION } from "../../shared/chat.js";
 import { openModeForAction } from "../../shared/open-mode.js";
 import type { SidebarBadge, SidebarMenuEntry } from "../../shared/sidebar.js";
 import type { SidebarSourceItem } from "../../shared/sidebar-source.js";
@@ -239,7 +240,18 @@ export function chatsSource(
         stopSessions();
       };
     },
-    action: async ({ itemId, action, mode }) => {
+    action: async ({ itemId, action, mode, values }) => {
+      // A sidebar's grouping of a chat (ADR 0391): a terminal chat's tmux
+      // window joins a session named for the group.
+      if (action === TERMINAL_GROUP_ACTION) {
+        const group = values?.group;
+        await desktopApi.terminalChatGroup({
+          projectId: deps.projectId,
+          sessionId: itemId,
+          group: typeof group === "string" ? group : "",
+        });
+        return undefined;
+      }
       // A chat opens through its address; these are its own verbs.
       if (openModeForAction(action) || action === "open")
         return {

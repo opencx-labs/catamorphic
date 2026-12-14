@@ -1709,6 +1709,12 @@ export interface CatamorphicDesktopApi {
     projectId: string;
     sessionId: string;
   }) => Promise<boolean>;
+  /** A sidebar put the chat in a group ("" for none): its tmux window follows. */
+  terminalChatGroup: (input: {
+    projectId: string;
+    sessionId: string;
+    group: string;
+  }) => Promise<void>;
   resourcesRead: () => Promise<ResourceSnapshot>;
   resourcesEnd: (pid: number) => Promise<void>;
   terminalBuffer: (

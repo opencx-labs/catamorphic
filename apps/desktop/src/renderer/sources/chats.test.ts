@@ -4,6 +4,7 @@ import { type Collection, createCollection } from "@catamorphic/app";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { chatBookmarkUrl } from "../../shared/bookmark-target.js";
+import { TERMINAL_GROUP_ACTION } from "../../shared/chat.js";
 import type { SidebarSourceItem } from "../../shared/sidebar-source.js";
 import { remoteQueryClients } from "../lib/remote-query-clients.js";
 import { SIDEBAR_SESSION_PAGE } from "../lib/sidebar-sessions.js";
@@ -14,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   hints: new Set<() => void>(),
   actions: vi.fn(),
+  terminalGroups: vi.fn(async () => undefined),
 }));
 const apiClient = createApiClient({
   baseUrl: "http://sidebar.test",
@@ -25,6 +27,7 @@ vi.mock("../lib/desktop-api.js", () => ({
       mocks.hints.add(listener);
       return () => mocks.hints.delete(listener);
     },
+    terminalChatGroup: mocks.terminalGroups,
     sessionCheckouts: async () => [
       { sessionId: "c1", kind: "managed", branch: "fix-login" },
       { sessionId: "c0", kind: "external", branch: "external-work" },
@@ -220,6 +223,26 @@ it("asks the window to rename a chat, in the one rename dialog", async () => {
     signal: new AbortController().signal,
   });
   expect(mocks.actions).toHaveBeenCalledWith("c0", "rename");
+  client.clear();
+});
+
+it("hands a sidebar's group for a chat to its terminal's tmux, not to the window (ADR 0391)", async () => {
+  chatList(1);
+  const { source, client } = view();
+  for (const values of [{ group: "Finance" }, undefined])
+    expect(
+      await source.action?.({
+        itemId: "c0",
+        action: TERMINAL_GROUP_ACTION,
+        ...(values ? { values } : {}),
+        signal: new AbortController().signal,
+      }),
+    ).toBeUndefined();
+  expect(mocks.terminalGroups.mock.calls).toEqual([
+    [{ projectId: "paged", sessionId: "c0", group: "Finance" }],
+    [{ projectId: "paged", sessionId: "c0", group: "" }],
+  ]);
+  expect(mocks.actions).not.toHaveBeenCalled();
   client.clear();
 });
 
