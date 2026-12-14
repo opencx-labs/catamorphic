@@ -98,25 +98,43 @@ The same tests run across independent jobs:
 | Workspace tests | Auto: 1 per 100 files, up to 16 GitHub-hosted Ubuntu, 4 vCPU | Vitest file shards, one disposable Postgres per job |
 | PWA | 1 GitHub-hosted Ubuntu, 4 vCPU | Headless Chromium |
 | Desktop Linux | Auto: 1 per 5 files, up to 32 GitHub-hosted Ubuntu, 4 vCPU | One private Xvfb + Openbox display per shard |
-| Desktop macOS | Auto: 1 per 10 files, up to 16 GitHub-hosted macOS runners | One native desktop per shard |
+| Desktop macOS | PRs: the macOS-native subset on 2 runners. Releases and hand runs: every file, 1 per 10, up to 16 GitHub-hosted macOS runners | One native desktop per shard |
 
 A short planning job runs Vitest file discovery against each workspace's config
 (or the shared root config) and the desktop E2E config. It does not import or
 execute tests. The generated matrices grow and shrink automatically, with at
-least one shard per lane. Current counts produce 4 workspace, 8 Linux desktop,
-and 4 macOS desktop shards. New workspaces with a `test` script are included.
+least one shard per lane. New workspaces with a `test` script are included.
 
 Validation and PWA start independently; sharded lanes wait only for discovery.
 GitHub/account quotas may queue jobs. Runner caps bound cost; once a lane reaches
 its cap, additional files increase work per shard. No extra matrix concurrency
 cap is imposed. Each desktop
 shard runs suites serially so apps do not compete for native focus. Vitest
-shards whole files and preserves ordered tests sharing one app. Every file is
-included on both operating systems. PR CI reuses successful Turbo test tasks
+shards whole files and preserves ordered tests sharing one app.
+
+Linux runs every file on every CI run. macOS minutes cost ten times as much, so
+macOS runs (ADR 0392, `.github/workflows/macos.yml`):
+
+- on pull requests and manual CI runs, only `MACOS_NATIVE_SPECS` in
+  `scripts/ci-shards.ts`: the specs that behave differently on macOS, and the
+  confinement probes when something they depend on changed;
+- nothing on a push to main;
+- every file and the probes on a release's exact commit before it is signed
+  (`desktop-prerelease.yml`), and on any branch when `macos.yml` is run by
+  hand.
+
+A spec with its own platform code (a `process.platform` or `navigator.platform`
+branch, or a `native-pointer` import) must be in `MACOS_NATIVE_SPECS` or, when
+macOS adds nothing Linux lacks, in `MACOS_ALIKE_SPECS` with the reason;
+`scripts/ci-shards.test.ts` fails otherwise. Choosing Cmd or Ctrl for a shortcut
+does not count. A macOS-only failure in any other spec surfaces at the next
+release, which it blocks; run `macos.yml` by hand to find it sooner.
+
+PR CI reuses successful Turbo test tasks
 when their inputs and dependency hashes match; see [test caching](test-caching.md).
 Local commands, main, and manual CI runs execute tests fresh.
 
-The stable `checks` job requires every lane and shard to succeed. Optional
+The stable `checks` job requires every lane and shard to succeed (macOS may skip only on a push to main). Optional
 credentialed model evals remain separate and are excluded from PR checks.
 The live Google sign-in check (`e2e/google-sign-in.e2e.ts`) is skipped in
 these lanes; `.github/workflows/google-sign-in.yml` runs it daily on macOS
