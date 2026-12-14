@@ -207,7 +207,10 @@ import {
   SurfaceError,
   SurfaceErrorBoundary,
 } from "./surface-error-boundary.js";
-import { TerminalChatPane } from "./terminal-chat-pane.js";
+import {
+  TerminalChatControls,
+  TerminalChatPane,
+} from "./terminal-chat-pane.js";
 import { VoiceButton } from "./voice-button.js";
 
 /** Images in replies wait for the person to show them (ADR 0277). */
@@ -936,6 +939,8 @@ function ChatDockContent({
   // Claude Code's own interface stands in for the transcript and composer
   // (ADR 0390).
   const terminalView = entry.terminal === true;
+  /** The tmux session keeping a terminal chat's CLI, once its view knows. */
+  const [terminalTmux, setTerminalTmux] = useState<string>();
   /** Outside a tab, the column the messages and the composer share. */
   const floatingColumn = isTab ? "" : "mx-auto w-full max-w-3xl";
   const frontSurface = entry.mode === "partial" || (isTab && tabActive);
@@ -3060,6 +3065,14 @@ function ChatDockContent({
             data-chat-controls=""
             className={`z-10 flex shrink-0 items-center gap-1 ${presentsAsTab ? "absolute right-2 top-2" : "relative"}`}
           >
+            {terminalView && (
+              <TerminalChatControls
+                projectId={projectId}
+                entry={entry}
+                tmuxSession={terminalTmux}
+                onEntryChange={onEntryChange}
+              />
+            )}
             <TodoProgress
               todos={chat.session?.todos ?? []}
               useDismiss={usePopoverDismiss}
@@ -3428,7 +3441,9 @@ function ChatDockContent({
               projectId={projectId}
               entry={entry}
               visible={expanded && frontSurface && !lurking}
+              tab={isTab}
               className={lurking ? "hidden" : "min-h-0 flex-1"}
+              onTmuxSession={setTerminalTmux}
               onEntryChange={onEntryChange}
             />
           ) : (

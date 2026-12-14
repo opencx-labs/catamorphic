@@ -3510,9 +3510,6 @@ export function App({
     closeTab(chatTabKey(localId));
   };
 
-  // Cmd+N and the palette open the floating aside, or the New Tab in
-  // front: a chat asked for from one opens in it. The dock's + keeps its
-  // chats in the dock (`inNewTab: false`).
   /**
    * The Claude Code agent a new chat runs in the terminal with (ADR 0390):
    * the chosen agent when it opens its chats there, or when asked for a
@@ -3547,6 +3544,9 @@ export function App({
       : undefined;
   };
 
+  // Cmd+N and the palette open the floating aside, or the New Tab in
+  // front: a chat asked for from one opens in it. The dock's + keeps its
+  // chats in the dock (`inNewTab: false`).
   const addChat = (
     forceMode?: "tab",
     opts?: {
@@ -3898,12 +3898,29 @@ export function App({
     }
   }, [projectId, workspace.chats, onSessionCreated, updateWorkspace]);
 
+  /**
+   * Whether a chat can go on in Claude Code's own interface (ADR 0390): a
+   * fresh plain chat, or one imported from Claude Code. Its view says so
+   * when Work has continued the import since.
+   */
+  const canRunInTerminal = (chat: ChatDockEntry) => {
+    if (chat.terminal || chat.incognito || chat.worktree) return false;
+    if (!terminalChatAgent({ agentId: chat.agentId, terminal: true }))
+      return false;
+    if (!chat.sessionId) return true;
+    return (
+      sessionsQuery.data?.items.find((session) => session.id === chat.sessionId)
+        ?.imported?.harness === "claude-code"
+    );
+  };
+
   /** Show a chat in its terminal, or in the chat view again (ADR 0390). */
   const setChatInTerminal = async (localId: string, inTerminal: boolean) => {
     const chat = workspaceRef.current.chats.find(
       (entry) => entry.localId === localId,
     );
     if (!chat || !projectId || Boolean(chat.terminal) === inTerminal) return;
+    if (inTerminal && !canRunInTerminal(chat)) return;
     const change = (patch: Partial<ChatDockEntry>) =>
       updateWorkspace((ws) => ({
         ...ws,
@@ -7540,9 +7557,7 @@ export function App({
     // Claude Code's own interface for a local project's chat (ADR 0390).
     "new-terminal-chat": terminalChatAgent({ terminal: true }) !== undefined,
     "chat-in-terminal":
-      paletteTargetChat !== undefined &&
-      !paletteTargetChat.terminal &&
-      terminalChatAgent({ terminal: true }) !== undefined,
+      paletteTargetChat !== undefined && canRunInTerminal(paletteTargetChat),
     "chat-in-chat-view": paletteTargetChat?.terminal === true,
     "remote-environment": remoteSurfaceStatus !== null,
     // The server's dialogs, for the people it gives them to (ADR 0234).

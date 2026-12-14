@@ -253,6 +253,14 @@ chat to floating shows Escape. A normal link from a floating
 chat preserves that chat over the page; a floating resource preview minimizes it.
 Its bubble restores the same conversation and draft.
 
+A terminal chat (ADR 0390) presents as any chat (floating, minimized, a tab,
+a split pane) with Claude Code's own interface where its transcript and
+composer would be, under a bar naming its tmux session, and its chips below.
+Only a shown terminal chat attaches a view to its one terminal; hiding it
+detaches without ending the CLI. Its bar's Chat view, and "Continue in chat
+view" in the palette, end the terminal and tmux session and show the same
+chat in the chat view.
+
 A fork opens as a tab tiled beside the current view. A chat floating over that
 view minimizes to its bubble so it cannot cover the new pane; a tabbed parent
 keeps its place.

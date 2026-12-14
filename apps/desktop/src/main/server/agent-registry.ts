@@ -410,6 +410,17 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
       harness: "claude-code",
       permissions: config.harnessPermissions,
     });
+    // What Work appends in its own chats: the agent's instructions, then
+    // Work's playbook (the registered agent's harness instructions).
+    const registered = this.get(agentId);
+    const instructions = [
+      registered?.systemPrompt,
+      registered?.harness.placement === "host"
+        ? registered.harness.instructions
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     const configDir =
       config.auth === "account"
         ? this.agentHome(config.id)
@@ -426,6 +437,7 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
       configDir,
       ...(config.model ? { model: config.model } : {}),
       ...(permissionMode ? { permissionMode } : {}),
+      ...(instructions ? { instructions } : {}),
     };
   }
 

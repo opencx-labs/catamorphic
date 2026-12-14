@@ -314,9 +314,15 @@ describe("TerminalChats", () => {
     const folder = path.join(dir, "terminal-chats", sessionId);
     const script = await fs.readFile(path.join(folder, "launch.sh"), "utf8");
     expect(script).toContain("'--session-id'");
+    // Work's own instructions go with it: its browser before any other.
+    expect(script).toContain("'--append-system-prompt-file'");
+    expect(
+      await fs.readFile(path.join(folder, "instructions.md"), "utf8"),
+    ).toContain("mcp__work__open_browser");
     for (const [name, mode] of [
       ["mcp.json", 0o600],
       ["settings.json", 0o600],
+      ["instructions.md", 0o600],
       ["launch.sh", 0o700],
     ] as const)
       expect((await fs.stat(path.join(folder, name))).mode & 0o777).toBe(mode);

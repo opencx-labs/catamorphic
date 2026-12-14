@@ -71,6 +71,11 @@ export interface TerminalChatAgent {
   model?: string;
   /** The agent's Claude Code permission mode, as Work's own turns use it. */
   permissionMode?: ClaudeCodePermissionMode;
+  /**
+   * What Work appends to the CLI's system prompt in its own chats: the
+   * agent's instructions and Work's playbook.
+   */
+  instructions?: string;
 }
 
 /** What the main process spawns in the chat's terminal. */
@@ -285,6 +290,8 @@ export function terminalChatCommand(input: {
   agent: TerminalChatAgent;
   mcpConfigFile: string;
   settingsFile: string;
+  /** What to append to the CLI's system prompt. */
+  instructionsFile?: string;
   tmux?: string;
   /** Where the script tmux starts goes. */
   scriptFile: string;
@@ -297,6 +304,9 @@ export function terminalChatCommand(input: {
     input.mcpConfigFile,
     "--settings",
     input.settingsFile,
+    ...(input.instructionsFile
+      ? ["--append-system-prompt-file", input.instructionsFile]
+      : []),
     ...(input.agent.model ? ["--model", input.agent.model] : []),
     // The CLI's own default needs no flag (and has another name there).
     ...(input.agent.permissionMode && input.agent.permissionMode !== "default"
@@ -352,6 +362,15 @@ export function shellQuote(value: string): string {
 
 const ROUTE = /^\/terminal-chats\/([^/]+)\/(mcp|hook)$/;
 const HOOK_BODY_LIMIT = 256 * 1024;
+
+/**
+ * Appended after the agent's own instructions: where the CLI is, and that
+ * Work's browser comes before any other, whatever the person's own Claude
+ * Code skills and memory say (they load here as in any Claude Code).
+ */
+export const TERMINAL_CHAT_PROMPT = `# This terminal chat
+
+This Claude Code runs inside Work as a terminal chat: the person sees this interface where a Work chat would be. Work's workspace tools are the MCP server \`${TERMINAL_CHAT_MCP_SERVER}\`, so a Work tool named above as open_browser is mcp__${TERMINAL_CHAT_MCP_SERVER}__open_browser here. For web pages, use Work's browser through those tools (open_browser, browser_snapshot, browser_act) before any other browser tool, command line or skill, even one your own instructions prefer: the person sees those tabs beside this chat, signed in as they are, and other browsers are not the one they are looking at. Tools only a Work turn has (subsessions, background commands, todo lists) are not here; use your own.`;
 
 const INSTRUCTIONS =
   "This Claude Code runs inside Work, in a terminal that stands in for a Work chat. " +
@@ -438,8 +457,16 @@ export class TerminalChats {
     const folder = this.folder(input.sessionId);
     const mcpConfigFile = path.join(folder, "mcp.json");
     const settingsFile = path.join(folder, "settings.json");
+    const instructionsFile = path.join(folder, "instructions.md");
     await fsp.mkdir(folder, { recursive: true, mode: 0o700 });
     await Promise.all([
+      fsp
+        .writeFile(
+          instructionsFile,
+          `${[agent.instructions, TERMINAL_CHAT_PROMPT].filter(Boolean).join("\n\n")}\n`,
+          { mode: 0o600 },
+        )
+        .then(() => fsp.chmod(instructionsFile, 0o600)),
       writePrivate(
         mcpConfigFile,
         terminalChatMcpConfig({ url: `${base}/mcp`, token }),
@@ -460,6 +487,7 @@ export class TerminalChats {
       agent,
       mcpConfigFile,
       settingsFile,
+      instructionsFile,
       scriptFile: path.join(folder, "launch.sh"),
       ...(tmux ? { tmux } : {}),
     });
