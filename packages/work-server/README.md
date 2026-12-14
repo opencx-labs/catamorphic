@@ -213,7 +213,7 @@ this enrollment or image contract.
 ## Upgrading
 
 Before moving to a new version, read its release notes
-(`desktop-v<version>` on [GitHub Releases](https://github.com/opencx-labs/catamorphic/releases)). A release
+(`docs/releases/<version>.md` in the [Catamorphic repository](https://github.com/opencx-labs/catamorphic/tree/main/docs/releases)). A release
 that changes deployment, configuration, storage or the upgrade order of the
 server and its workers says so under **Breaking changes**, with what to do.
 

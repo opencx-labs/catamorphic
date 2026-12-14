@@ -38,9 +38,7 @@ async function mount(state: DesktopUpdateState, hasActiveWork = false) {
   const root = createRoot(container);
   roots.push(root);
   await act(async () => {
-    root.render(
-      <UpdateBanner hasActiveWork={hasActiveWork} onOpenRelease={() => {}} />,
-    );
+    root.render(<UpdateBanner hasActiveWork={hasActiveWork} />);
   });
   return container;
 }
@@ -103,16 +101,41 @@ describe("UpdateBanner", () => {
       channel: "preview",
       manual: true,
       version: "0.1.0-alpha.2",
-      releaseUrl:
-        "https://github.com/opencx-labs/catamorphic/releases/tag/desktop-v0.1.0-alpha.2",
     });
 
     expect(container.textContent).toContain("Work 0.1.0-alpha.2 is available");
+    // Without notes in the feed the version alone describes the release,
+    // and nothing links to a release page.
+    expect(
+      container.querySelector('[data-testid="desktop-update-notes"]'),
+    ).toBeNull();
+    expect(container.querySelector("a")).toBeNull();
+    expect(
+      Array.from(container.querySelectorAll("button")).map(
+        (button) => button.textContent,
+      ),
+    ).toEqual(["Download update", ""]);
     const download = Array.from(container.querySelectorAll("button")).find(
       (button) => button.textContent === "Download update",
     );
     act(() => download?.click());
     expect(desktopApi.updateDownload).toHaveBeenCalledOnce();
+  });
+
+  it("shows the update feed's release notes as plain text", async () => {
+    const container = await mount({
+      phase: "available",
+      currentVersion: "0.1.0-alpha.1",
+      channel: "preview",
+      manual: true,
+      version: "0.1.0-alpha.2",
+      releaseNotes: "Faster startup.\n<b>Fewer</b> prompts.",
+    });
+    const notes = container.querySelector(
+      '[data-testid="desktop-update-notes"]',
+    );
+    expect(notes?.textContent).toBe("Faster startup.\n<b>Fewer</b> prompts.");
+    expect(notes?.querySelector("b")).toBeNull();
   });
 
   it("restarts while agents or terminals are active, saying what becomes of them", async () => {

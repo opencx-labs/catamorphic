@@ -26,7 +26,8 @@ export interface DesktopUpdateState {
   dismissed?: boolean;
   version?: string;
   releaseName?: string;
-  releaseUrl?: string;
+  /** The update feed's notes for the release, when it carries any. */
+  releaseNotes?: string;
   percent?: number;
   message?: string;
 }

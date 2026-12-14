@@ -1,32 +1,32 @@
 # Work
 
-> Work is a free, open-source desktop app for getting work done with AI agents: your projects, a real browser, terminals and editors, and agents that reshape the app and build tools for you. It runs on your Mac, uses the AI accounts you already pay for, and keeps your work on your machine unless you choose to run your own server.
+> Work is a free desktop app for getting work done with AI agents: your projects, a real browser, terminals and editors, and agents that reshape the app and build tools for you. It runs on your Mac, uses the AI accounts you already pay for, and keeps your work on your machine unless you choose to run your own server.
 
 > Canonical copy: https://work.software/llms.txt (this file mirrors it with repository-relative links; keep both in step, see docs in the website repository).
 
-Work is the product; Catamorphic is the open-source framework it is built on. Both live in one repository: https://github.com/opencx-labs/catamorphic (Apache-2.0).
+Work runs on the Catamorphic framework.
 
 ## Facts
 
 - Product: Work, "the software for work"
-- Framework underneath: Catamorphic (same repository)
+- Framework underneath: Catamorphic
 - Framework libraries: `@catamorphic/*` npm packages, released at the same version as Work; Preview installs use `@alpha`, Stable uses `latest`. `@catamorphic/workflow`, `@catamorphic/app` and `@catamorphic/parser` are public; the rest, including the server SDK and `@catamorphic/work-server`, need `catamorphic` npm organization access
 - License: Apache-2.0
 - Price: free; no account, subscription or hosted service required
 - Platform: macOS 13 or newer on Apple silicon (desktop); a mobile web companion; the Work server, a library composed into your own deployment
 - Releases: Preview only so far. Every release is a pre-release, and Stable has not been published yet.
-- Install: `brew install --cask opencx-labs/tap/work@alpha`, or the DMG on https://github.com/opencx-labs/catamorphic/releases
+- Install: `brew install --cask opencx-labs/tap/work@alpha`, or the DMG at https://downloads.opencx.work/desktop/preview/Work-arm64.dmg
 - AI: your own Claude Code or Codex account, your own Hermes Agent, or API keys (Anthropic, OpenAI, OpenRouter); providers bill you directly
 - Data: stays on your Mac by default; optionally on a server you run
 - Work server: install a pinned `@catamorphic/work-server` release, compose a small TypeScript entry point and hooks, and build your own image; Work publishes libraries rather than a stock server image. PGlite needs no external service; network Postgres supports disposable replicas. One deployment serves one trusted organization or household.
 - Connect other tools: MCP (your server is an MCP endpoint: your own agent, such as Claude Code or Codex, starts a coding agent on it, keeps working, waits for it, answers its questions and reads its result and pull requests; each project is an endpoint too, with its documents and workflows), and an HTTP API with an OpenAPI description and a generated TypeScript client
 - Website: https://work.software
-- This guide, with the linked documents inlined: https://work.software/llms-full.txt
+- Public guide with workflow examples: https://work.software/llms-full.txt
 - Source of truth for capabilities: the repository's README and decision records (links below)
 
 ## What matters most
 
-- **Open source and free, no strings attached.** Apache-2.0 license. No account, no subscription, no hosted service required. Nothing leaves your machine unless you send it.
+- **Free to use on your Mac.** Apache-2.0 license. No account, no subscription, no hosted service required. Nothing leaves your machine unless you send it.
 - **It is a browser.** Work embeds a real Chromium browser: tabs, profiles, bookmarks, history, a password manager with passkeys, and Chrome extensions from the Chrome Web Store. Agents drive it as you would, in your signed-in tabs. You can use it as a clean browser and nothing more.
 - **It uses your existing AI subscriptions.** Sign in with the Claude Code or Codex account you already have, or add API keys (Anthropic, OpenAI, OpenRouter). Providers charge you directly; Work adds nothing.
 - **Completely local, or your own server.** The desktop app runs with an embedded database and local sandboxes; no cloud. When you want your work and agents available from your phone or while the Mac sleeps, run the Work server yourself (your own deployment built on `@catamorphic/work-server`) and keep everything on hardware you control. A company brain on that server can admit only its Google Workspace accounts, revokes a departed person's access within minutes, lets agents reach company systems without handing them credentials, and shares specific documents, folders, or apps with customers behind their own sign-in.
@@ -36,7 +36,7 @@ Work is the product; Catamorphic is the open-source framework it is built on. Bo
 
 ## Why it exists
 
-We built Work because we believe one well-built piece of software can replace most productivity and collaboration tools. Software is now cheap; as humans, we just need to find the optimal form for it, make it open source, and let it build itself afterwards.
+We built Work because we believe one well-built piece of software can replace most productivity and collaboration tools. Software is now cheap; as humans, we just need to find the optimal form for it and let it build itself afterwards.
 
 ## How it works
 
@@ -244,12 +244,11 @@ We built Work because we believe one well-built piece of software can replace mo
 
 ## Install
 
-- Mac with Apple silicon, macOS 13 or newer. Preview channel: `brew install --cask opencx-labs/tap/work@alpha`, or download the signed DMG from https://github.com/opencx-labs/catamorphic/releases.
-- Downloads and release notes: https://github.com/opencx-labs/catamorphic/releases
+- Mac with Apple silicon, macOS 13 or newer. Preview channel: `brew install --cask opencx-labs/tap/work@alpha`, or download the signed DMG from https://downloads.opencx.work/desktop/preview/Work-arm64.dmg.
+- Downloads: https://work.software, or a specific version at `https://downloads.opencx.work/desktop/<version>/Work-<version>-arm64.dmg` with its `SHA256SUMS.txt` beside it. When a release has notes, installed apps show them in the update prompt.
 
 ## Where to read more (source of truth)
 
-- Repository: https://github.com/opencx-labs/catamorphic
 - Overview, install, the three ways to use it, personal and company brains: README.md
 - The desktop's design language and decision log (how the app is meant to feel, what changed and why): apps/desktop/DESIGN.md
 - Architecture decision records, one file per decision: docs/decisions
@@ -273,4 +272,4 @@ We built Work because we believe one well-built piece of software can replace mo
 ## Pages on this site
 
 - https://work.software/ (home, with a short film of the app in use)
-- https://work.software/#brain (the company brain on the Work server, and one message that sets one up with your agent)
+- https://work.software/#brain (the company brain on the Work server, and a prompt for planning a server with your agent)
