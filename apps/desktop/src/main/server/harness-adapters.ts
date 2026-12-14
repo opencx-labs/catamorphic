@@ -127,6 +127,7 @@ function friendlyHost({
     authorize: (input) => host.authorize(input),
     request: (key, request, options) => host.request(key, request, options),
     nativeState: host.nativeState,
+    replaceThread: () => host.replaceThread(),
     signal: host.signal,
     now: () => host.now(),
   };

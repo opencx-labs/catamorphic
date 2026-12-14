@@ -118,7 +118,7 @@ macro. Removing a macro does not kill its running terminal.
 ## Theme: scoped JSON
 
 Shape: {"selection":"system","overrides":{},"fonts":{}}. All keys are optional.
-selection is "system" or one of: ${THEME_PRESETS.map((preset) => JSON.stringify(preset.id)).join(", ")}.
+selection is "system", a custom theme's id, or one of: ${THEME_PRESETS.map((preset) => JSON.stringify(preset.id)).join(", ")}.
 The profile theme file is a theme object. Shared and personal project files store
 that same object under the theme key beside ordinary preferences. Use the supplied
 theme paths. Precedence is profile, shared project, then personal project. Missing
@@ -137,6 +137,15 @@ where the picture stays visible; it fades into the surface's color away from it,
 keep sidebars at bottom to leave their top readable. opacity is 0 through 1 (default
 0.35), blur 0 through 24 pixels (default 0), pixelate a block size of 1 (none) through
 32. Each surface is replaced whole by a higher scope; delete it to inherit.
+custom keeps the user's own themes in the profile theme file, listed in the theme
+picker beside the presets: {"custom":[{"id":"sunset","label":"Sunset","base":"dark",
+"colors":{"bg":"#1a1010","accent":"#ff7a45"}}],"selection":"sunset","overrides":{}}.
+id is lowercase letters, digits and dashes, not a preset's id or "system"; base is a
+preset the colors go on top of; colors takes the override tokens. selection may name
+a custom id, also from a project file. When you make a theme for the user, keep it
+this way: add it to custom (replace your own earlier entry rather than adding
+copies), select it and leave overrides empty, so choosing another theme later does
+not lose it. Use overrides only for a one-off tweak.
 Delete just the affected token or font key to restore its inherited value. Preserve
 unrelated preference keys when editing a project settings file.
 

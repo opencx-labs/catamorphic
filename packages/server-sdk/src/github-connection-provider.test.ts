@@ -1,5 +1,11 @@
 import { generateKeyPairSync } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { ConnectionUpstreamError } from "@catamorphic/core";
 import { describe, expect, it } from "vitest";
+import {
+  enforceGithubPermissions,
+  PRODUCTION_PERMISSIONS,
+} from "./__tests__/github-permissions.js";
 import {
   defineGithubConnectionProvider,
   GITHUB_CONNECTION_ACTIONS,
@@ -949,6 +955,9 @@ const REVIEW_ROUTES: Record<string, (body: unknown) => Response> = {
       },
       { status: 201 },
     ),
+  // Pull request 7's conversation, which GitHub serves as an issue.
+  "GET /repos/octo/hello/issues/7": () =>
+    Response.json({ number: 7, pull_request: { url: `${PULLS}/7` } }),
   "GET /repos/octo/hello/issues/comments/31": () =>
     Response.json({
       id: 31,
@@ -1173,8 +1182,13 @@ describe("GitHub connections: the actions a review poster needs", () => {
         Array.from({ length: 21 }, (_, index) => ({ threadId: `T_${index}` })),
       ),
     ).rejects.toThrow();
+    // Reads and replies, then the resolve mutation's own token.
     expect(mints()).toEqual([
       { repositories: ["hello"], permissions: { pull_requests: "write" } },
+      {
+        repositories: ["hello"],
+        permissions: { contents: "write", pull_requests: "write" },
+      },
     ]);
   });
 
@@ -1298,9 +1312,11 @@ describe("GitHub connections: the actions a review poster needs", () => {
       "PATCH /repos/octo/hello/issues/comments/31",
       "DELETE /repos/octo/hello/issues/comments/31",
     ]);
+    // Comment 31 is on pull request 7: read to learn that, then changed
+    // with pull_requests, which GitHub asks there (issues reaches issues).
     expect(mints()).toEqual([
       { repositories: ["hello"], permissions: { pull_requests: "write" } },
-      { repositories: ["hello"], permissions: { issues: "write" } },
+      { repositories: ["hello"], permissions: READ_PERMISSIONS },
     ]);
     // Typed actions keep to the binding's repositories like REST does.
     await expect(
@@ -1684,7 +1700,11 @@ describe("GitHub connections: the actions a review poster needs", () => {
     });
     await expect(
       call("get", { path: "/repos/octo/hello/pulls/9" }),
-    ).rejects.toMatchObject({ status: 502 });
+    ).rejects.toMatchObject({
+      status: 502,
+      message:
+        "GitHub answered 502: Server Error (reading /repos/octo/hello/pulls/9)",
+    });
     // An answer GitHub did give, a 404 included, is data.
     await expect(
       call("get", { path: "/repos/octo/hello/pulls/10" }),
@@ -1713,6 +1733,556 @@ describe("GitHub connections: the actions a review poster needs", () => {
       "list_reviews",
       "issue_comments",
     ]);
+  });
+});
+
+/**
+ * The review stand-in under GitHub's permission rules (see
+ * {@link enforceGithubPermissions}): pull requests 7 and 42, issue 8,
+ * comments 31, 32, 34 and 35 on pull request 7, and 33 and 36 on issue 8.
+ */
+function permissionedGithub(args: {
+  installation?: Readonly<Record<string, string>>;
+  routes?: Record<string, (body: unknown, url: URL) => Response>;
+}) {
+  const inner = fakeGithub({ ...REVIEW_ROUTES, ...args.routes });
+  return {
+    calls: inner.calls,
+    fetch: enforceGithubPermissions({
+      fetch: inner.fetch,
+      installation: args.installation ?? PRODUCTION_PERMISSIONS,
+      pulls: new Set([7, 42]),
+      commentOn: new Map([
+        [31, 7],
+        [32, 7],
+        [33, 8],
+        [34, 7],
+        [35, 7],
+        [36, 8],
+      ]),
+    }),
+  };
+}
+
+describe("GitHub connections: the permissions GitHub asks of each action", () => {
+  async function setup(args: Parameters<typeof permissionedGithub>[0] = {}) {
+    const github = permissionedGithub(args);
+    const provider = defineGithubConnectionProvider({
+      fetch: github.fetch,
+      now: () => NOW,
+    });
+    const material = await appMaterial(provider);
+    const call = (action: string, input: Record<string, unknown>) =>
+      provider.invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action,
+        input: JSON.parse(JSON.stringify(input)),
+        capabilities: ALL,
+        repositories: REPOS,
+      });
+    const mints = () =>
+      github.calls
+        .filter((entry) => entry.url.endsWith("/access_tokens"))
+        .map((entry) => (entry.body as { permissions?: unknown }).permissions);
+    return { github, call, mints };
+  }
+
+  it("resolves a thread with a token of its own that may write contents, and reads and replies with pull_requests", async () => {
+    const { github, call, mints } = await setup();
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_own", reply: "Fixed in abc." }],
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_own", isResolved: true, replied: true }],
+    });
+    // The fake mints ghs_1, ghs_2, ... in order.
+    const tokenOf = (permissions: Record<string, string>) =>
+      `Bearer ghs_${mints().findIndex((minted) => isDeepStrictEqual(minted, permissions)) + 1}`;
+    const isMutation = (entry: { body: unknown }) =>
+      /^mutation /.test(
+        String((entry.body as { query?: unknown } | undefined)?.query),
+      );
+    const graphql = github.calls.filter((entry) =>
+      entry.url.endsWith("/graphql"),
+    );
+    expect(
+      graphql.filter(isMutation).map((entry) => entry.authorization),
+    ).toEqual([tokenOf({ pull_requests: "write", contents: "write" })]);
+    const others = [
+      ...graphql.filter((entry) => !isMutation(entry)),
+      ...github.calls.filter((entry) => entry.url.endsWith("/replies")),
+    ];
+    expect(others).toHaveLength(2);
+    for (const entry of others)
+      expect(entry.authorization).toBe(tokenOf({ pull_requests: "write" }));
+  });
+
+  it("mints no contents write token when every thread is already resolved", async () => {
+    const { github, call, mints } = await setup();
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_done" }],
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_done", isResolved: true, replied: false }],
+    });
+    expect(mints()).toEqual([{ pull_requests: "write" }]);
+    expect(
+      github.calls.some((entry) =>
+        /^mutation /.test(
+          String((entry.body as { query?: unknown } | undefined)?.query),
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("lets a member resolve a thread they opened with their own token, minting nothing", async () => {
+    // Ada opened PRRT_human; the member connection is hers.
+    const github = permissionedGithub({
+      routes: {
+        "GET /user": () =>
+          Response.json({ login: "ada", id: 5, avatar_url: "", name: "Ada" }),
+      },
+    });
+    const provider = defineGithubConnectionProvider({
+      fetch: github.fetch,
+      now: () => NOW,
+    });
+    const { material } = await provider.authorizeUser({
+      tokens: {
+        accessToken: "ghu_ada",
+        expiresAt: null,
+        refreshToken: null,
+        refreshTokenExpiresAt: null,
+      },
+    });
+    await expect(
+      provider.invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action: "resolve_review_thread",
+        input: {
+          repository: "octo/hello",
+          number: 7,
+          threads: [{ threadId: "PRRT_human" }],
+        },
+        capabilities: ALL,
+        repositories: REPOS,
+      }),
+    ).resolves.toEqual({
+      threads: [{ id: "PRRT_human", isResolved: true, replied: false }],
+    });
+    const graphql = github.calls.filter((entry) =>
+      entry.url.endsWith("/graphql"),
+    );
+    // The thread read, then the resolve mutation, both as Ada.
+    expect(graphql.map((entry) => entry.authorization)).toEqual([
+      "Bearer ghu_ada",
+      "Bearer ghu_ada",
+    ]);
+    expect(
+      github.calls.some((entry) => entry.url.endsWith("/access_tokens")),
+    ).toBe(false);
+  });
+
+  it("refuses to resolve before replying when the installation cannot write contents", async () => {
+    const { github, call } = await setup({
+      installation: { ...PRODUCTION_PERMISSIONS, contents: "read" },
+    });
+    await expect(
+      call("resolve_review_thread", {
+        repository: "octo/hello",
+        number: 7,
+        threads: [{ threadId: "PRRT_own", reply: "Fixed in abc." }],
+      }),
+    ).rejects.toMatchObject({
+      code: "connection_upstream_failed",
+      message:
+        "GitHub answered 422: The permissions requested are not granted to this installation. (asked for contents=write; pull_requests=write)",
+    });
+    expect(github.calls.some((entry) => entry.url.endsWith("/replies"))).toBe(
+      false,
+    );
+  });
+
+  it("says GitHub's GraphQL refusal of a resolve", async () => {
+    const { call } = await setup({
+      routes: {
+        "POST /graphql": (body) =>
+          /^mutation ResolveReviewThread/.test(
+            String((body as { query?: unknown }).query),
+          )
+            ? Response.json({
+                data: null,
+                errors: [
+                  {
+                    type: "FORBIDDEN",
+                    message: "Resource not accessible by integration",
+                  },
+                ],
+              })
+            : Response.json({ data: graphqlFixture(body) }),
+      },
+    });
+    const failure = await call("resolve_review_thread", {
+      repository: "octo/hello",
+      number: 7,
+      threads: [{ threadId: "PRRT_own" }],
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ConnectionUpstreamError);
+    expect(failure).toMatchObject({
+      message: "GitHub GraphQL: Resource not accessible by integration",
+    });
+  });
+
+  it("edits and deletes the App's conversation comment on a pull request with pull_requests", async () => {
+    const { call, mints } = await setup();
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 31,
+        body: "Reviewed abc.",
+      }),
+    ).resolves.toEqual({
+      id: 31,
+      url: "https://github.com/octo/hello/pull/7#issuecomment-31",
+    });
+    await expect(
+      call("delete_issue_comment", { repository: "octo/hello", commentId: 31 }),
+    ).resolves.toEqual({ id: 31, deleted: true });
+    expect(mints().at(-1)).toEqual({ pull_requests: "write" });
+    expect(mints()).not.toContainEqual({ issues: "write" });
+    // Another's comment on the pull request is still refused.
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 32,
+        body: "x",
+      }),
+    ).rejects.toThrow(/ada's; this connection changes only its own comments/);
+  });
+
+  it("knows a pull request's comment from its address, without reading the pull request", async () => {
+    const { github, call } = await setup();
+    await call("update_issue_comment", {
+      repository: "octo/hello",
+      commentId: 31,
+      body: "Reviewed abc.",
+    });
+    const reads = github.calls
+      .filter((entry) => entry.method === "GET")
+      .map((entry) => new URL(entry.url).pathname);
+    expect(reads).toContain("/repos/octo/hello/issues/comments/31");
+    expect(reads).not.toContain("/repos/octo/hello/issues/7");
+  });
+
+  it("reads the conversation when the address does not say, and refuses when nothing does", async () => {
+    const own = (id: number, extra: Record<string, string>) => () =>
+      Response.json({ id, user: BOT, body: "x", ...extra });
+    const { github, call, mints } = await setup({
+      routes: {
+        "GET /repos/octo/hello/issues/8": () => Response.json({ number: 8 }),
+        // An address that names neither, and no issue.
+        "GET /repos/octo/hello/issues/comments/35": own(35, {
+          html_url: "https://github.com/octo/hello#comment-35",
+        }),
+        // An address that names neither, and its issue.
+        "GET /repos/octo/hello/issues/comments/36": own(36, {
+          html_url: "https://github.com/octo/hello#comment-36",
+          issue_url: "https://api.github.com/repos/octo/hello/issues/8",
+        }),
+        "PATCH /repos/octo/hello/issues/comments/36": own(36, {
+          html_url: "https://github.com/octo/hello/issues/8#issuecomment-36",
+        }),
+      },
+    });
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 35,
+        body: "x",
+      }),
+    ).rejects.toThrow(
+      "GitHub did not say which issue or pull request comment 35 is on, so it is left unchanged",
+    );
+    expect(github.calls.some((entry) => entry.method === "PATCH")).toBe(false);
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 36,
+        body: "x",
+      }),
+    ).resolves.toMatchObject({ id: 36 });
+    expect(mints().at(-1)).toEqual({ issues: "write" });
+  });
+
+  it("refuses an installation without pull_requests, then picks up the grant without a restart", async () => {
+    const installation: Record<string, string> = Object.fromEntries(
+      Object.entries(PRODUCTION_PERMISSIONS).filter(
+        ([name]) => name !== "pull_requests",
+      ),
+    );
+    const { call } = await setup({ installation });
+    const edit = () =>
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 31,
+        body: "Reviewed abc.",
+      });
+    // The comment is on a pull request, which issues cannot read.
+    await expect(edit()).rejects.toMatchObject({
+      status: 403,
+      message:
+        "GitHub answered 403: Resource not accessible by integration (accepted permissions: issues=read; pull_requests=read)",
+    });
+    // An owner grants pull_requests: the cached installation is read again.
+    installation.pull_requests = "write";
+    await expect(edit()).resolves.toEqual({
+      id: 31,
+      url: "https://github.com/octo/hello/pull/7#issuecomment-31",
+    });
+  });
+
+  it("lets a member edit and delete only their own comments with their own token", async () => {
+    const MONA = { login: "mona", id: 3, type: "User" };
+    const comment = (body = "Mine") =>
+      Response.json({
+        id: 34,
+        user: MONA,
+        body,
+        html_url: "https://github.com/octo/hello/pull/7#issuecomment-34",
+        issue_url: "https://api.github.com/repos/octo/hello/issues/7",
+      });
+    const github = permissionedGithub({
+      routes: {
+        "GET /repos/octo/hello/issues/comments/34": () => comment(),
+        "PATCH /repos/octo/hello/issues/comments/34": (body) =>
+          comment((body as { body: string }).body),
+        "DELETE /repos/octo/hello/issues/comments/34": () =>
+          new Response(null, { status: 204 }),
+      },
+    });
+    const provider = defineGithubConnectionProvider({
+      fetch: github.fetch,
+      now: () => NOW,
+    });
+    const { material } = await provider.authorizeUser({
+      tokens: {
+        accessToken: "ghu_member",
+        expiresAt: null,
+        refreshToken: null,
+        refreshTokenExpiresAt: null,
+      },
+    });
+    const call = (action: string, input: Record<string, unknown>) =>
+      provider.invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action,
+        input: JSON.parse(JSON.stringify(input)),
+        capabilities: ALL,
+        repositories: REPOS,
+      });
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 34,
+        body: "Edited",
+      }),
+    ).resolves.toEqual({
+      id: 34,
+      url: "https://github.com/octo/hello/pull/7#issuecomment-34",
+    });
+    await expect(
+      call("delete_issue_comment", { repository: "octo/hello", commentId: 34 }),
+    ).resolves.toEqual({ id: 34, deleted: true });
+    await expect(
+      call("delete_issue_comment", { repository: "octo/hello", commentId: 32 }),
+    ).rejects.toThrow(/ada's; this connection changes only its own comments/);
+    const used = github.calls.filter((entry) => entry.url.includes("/repos/"));
+    expect(
+      used.map((entry) => `${entry.method} ${new URL(entry.url).pathname}`),
+    ).toEqual([
+      "GET /repos/octo/hello/issues/comments/34",
+      "PATCH /repos/octo/hello/issues/comments/34",
+      "GET /repos/octo/hello/issues/comments/34",
+      "DELETE /repos/octo/hello/issues/comments/34",
+      "GET /repos/octo/hello/issues/comments/32",
+    ]);
+    expect(
+      used.every((entry) => entry.authorization === "Bearer ghu_member"),
+    ).toBe(true);
+    expect(
+      github.calls.some((entry) => entry.url.endsWith("/access_tokens")),
+    ).toBe(false);
+  });
+
+  it("edits the App's comment on an issue with issues alone", async () => {
+    const { call, mints } = await setup({
+      routes: {
+        "GET /repos/octo/hello/issues/8": () => Response.json({ number: 8 }),
+        "GET /repos/octo/hello/issues/comments/33": () =>
+          Response.json({
+            id: 33,
+            user: BOT,
+            body: "Triaged",
+            html_url: "https://github.com/octo/hello/issues/8#issuecomment-33",
+            issue_url: "https://api.github.com/repos/octo/hello/issues/8",
+          }),
+        "PATCH /repos/octo/hello/issues/comments/33": (body) =>
+          Response.json({
+            id: 33,
+            user: BOT,
+            body: (body as { body: string }).body,
+            html_url: "https://github.com/octo/hello/issues/8#issuecomment-33",
+            issue_url: "https://api.github.com/repos/octo/hello/issues/8",
+          }),
+      },
+    });
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 33,
+        body: "Triaged again",
+      }),
+    ).resolves.toEqual({
+      id: 33,
+      url: "https://github.com/octo/hello/issues/8#issuecomment-33",
+    });
+    expect(mints().at(-1)).toEqual({ issues: "write" });
+  });
+
+  it("completes a pull request's check runs, reading its commits with pull_requests", async () => {
+    const OTHER = "b".repeat(40);
+    const { call, mints } = await setup({
+      routes: {
+        "GET /repos/octo/hello/pulls/42/commits": () =>
+          Response.json([{ sha: OTHER }, { sha: SHA }]),
+        [`GET /repos/octo/hello/commits/${OTHER}/check-runs`]: () =>
+          Response.json({
+            total_count: 1,
+            check_runs: [
+              {
+                id: 11,
+                external_id: "pr:42:progress:e1",
+                app: { slug: "work" },
+                status: "in_progress",
+                conclusion: null,
+                html_url: "u",
+              },
+            ],
+          }),
+        "PATCH /repos/octo/hello/check-runs/11": () =>
+          Response.json({
+            id: 11,
+            status: "completed",
+            conclusion: "cancelled",
+            html_url: "u",
+          }),
+      },
+    });
+    await expect(
+      call("complete_check_runs", {
+        repository: "octo/hello",
+        pullRequest: { number: 42, except: SHA },
+        name: "Work review",
+        externalIdPrefix: "pr:42:progress:",
+        conclusion: "cancelled",
+        output: { title: "Superseded", summary: "A newer push is reviewed." },
+      }),
+    ).resolves.toEqual({ completed: [{ id: 11, commit: OTHER }] });
+    expect(mints()).toEqual([{ checks: "write", pull_requests: "read" }]);
+    // Named commits need no pull request.
+    await call("complete_check_runs", {
+      repository: "octo/hello",
+      commits: [OTHER],
+      name: "Work review",
+      externalIdPrefix: "pr:42:progress:",
+      conclusion: "cancelled",
+      output: { title: "Superseded", summary: "A newer push is reviewed." },
+    });
+    expect(mints().at(-1)).toEqual({ checks: "write" });
+  });
+
+  it("fails with GitHub's status, message and accepted permissions, and nothing secret", async () => {
+    const { call } = await setup({
+      routes: {
+        "PATCH /repos/octo/hello/pulls/7": () =>
+          Response.json(
+            { message: "Resource not accessible by integration" },
+            {
+              status: 403,
+              headers: {
+                "x-accepted-github-permissions": "pull_requests=write",
+                "x-github-request-id": "must-not-leak",
+              },
+            },
+          ),
+      },
+    });
+    const failure = await call("update_pull_request", {
+      repository: "octo/hello",
+      number: 7,
+      body: "secret description",
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ConnectionUpstreamError);
+    expect(failure).toMatchObject({
+      code: "connection_upstream_failed",
+      status: 403,
+      message:
+        "GitHub answered 403: Resource not accessible by integration (accepted permissions: pull_requests=write)",
+    });
+    const said = JSON.stringify({
+      message: String(failure),
+      ...(failure as object),
+    });
+    for (const secret of ["ghs_", "must-not-leak", "secret description"])
+      expect(said).not.toContain(secret);
+  });
+
+  it("keeps the permissions asked for when GitHub's refusal is long", async () => {
+    const { provider } = appProvider({
+      "POST /app/installations/77/access_tokens": () =>
+        Response.json({ message: "No. ".repeat(400) }, { status: 422 }),
+    });
+    const material = await appMaterial(provider);
+    const failure = await provider
+      .invoke({
+        connection: TEST_CONNECTION,
+        material,
+        action: "update_pull_request",
+        input: { repository: "octo/hello", number: 7, body: "x" },
+        capabilities: ALL,
+        repositories: REPOS,
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ConnectionUpstreamError);
+    const message = failure instanceof Error ? failure.message : "";
+    expect(message.startsWith("GitHub answered 422: No. No.")).toBe(true);
+    expect(message.endsWith(" (asked for pull_requests=write)")).toBe(true);
+  });
+
+  it("says which permission an installation that lacks it was asked for", async () => {
+    const { call } = await setup({
+      installation: { ...PRODUCTION_PERMISSIONS, pull_requests: "read" },
+    });
+    await expect(
+      call("update_issue_comment", {
+        repository: "octo/hello",
+        commentId: 31,
+        body: "Reviewed abc.",
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      message:
+        "GitHub answered 422: The permissions requested are not granted to this installation. (asked for pull_requests=write)",
+    });
   });
 });
 
@@ -2004,8 +2574,11 @@ describe("GitHub connections: members (user-to-server OAuth)", () => {
       "https://ghe.acme.test/api/graphql",
       "https://ghe.acme.test/api/graphql",
     ]);
-    expect(graphql.every((call) => call.authorization === "Bearer ghs_1")).toBe(
-      true,
-    );
+    // The thread is read with the action's token; the resolve mutation
+    // takes its own, which may write contents.
+    expect(graphql.map((call) => call.authorization)).toEqual([
+      "Bearer ghs_1",
+      "Bearer ghs_2",
+    ]);
   });
 });

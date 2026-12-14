@@ -4,6 +4,7 @@ import { transitionCallName } from "./transition-calls.js";
 import type {
   DeclaredSecret,
   DiscoveredWorkflow,
+  ParseError,
   SourceRange,
   WorkflowGraph,
   WorkflowNode,
@@ -14,6 +15,11 @@ export const EXECUTION_TRANSFORM_VERSION = "execution-transform-v4";
 export interface PreparedProjectExecution {
   files: Record<string, string>;
   workflows: DiscoveredWorkflow[];
+  /**
+   * Workflows whose source does not parse, by name, with why. They cannot
+   * run; every other workflow in the project still can.
+   */
+  invalidWorkflows: ReadonlyMap<string, string>;
   /** The secrets the project declares with `defineSecrets`. */
   secrets: DeclaredSecret[];
 }
@@ -36,6 +42,8 @@ export function prepareWorkflowExecution(opts: {
   workflowName: string;
 }): PreparedWorkflowExecution | null {
   const prepared = prepareProjectExecution({ files: opts.files });
+  const invalid = prepared.invalidWorkflows.get(opts.workflowName);
+  if (invalid !== undefined) throw new WorkflowSourceInvalidError(invalid);
   const selected = prepared.workflows.find(
     (workflow) => workflow.functionName === opts.workflowName,
   );
@@ -49,8 +57,9 @@ export function prepareWorkflowExecution(opts: {
 }
 
 /**
- * The project's workflow source does not parse. Deterministic for a given
- * set of files: the same commit fails the same way every time.
+ * A workflow's source does not parse, or the project's shared source does
+ * not. Deterministic for a given set of files: the same commit fails the
+ * same way every time.
  */
 export class WorkflowSourceInvalidError extends Error {
   constructor(message: string) {
@@ -59,17 +68,32 @@ export class WorkflowSourceInvalidError extends Error {
   }
 }
 
+/**
+ * Parses the project and rewrites its workflow source for execution. A
+ * project-level error (secrets, trigger kinds, the app contract) stops
+ * every workflow; a workflow's own error stops only that workflow, which
+ * is listed in `invalidWorkflows` (ADR 0382).
+ */
 export function prepareProjectExecution(opts: {
   files: Record<string, string>;
 }): PreparedProjectExecution {
   const parsed = parseProject(opts.files);
-  if (parsed.errors.length > 0) {
+  const projectErrors = parsed.errors.filter(
+    (error) => error.workflowName === undefined,
+  );
+  if (projectErrors.length > 0) {
     throw new WorkflowSourceInvalidError(
-      parsed.errors
-        .map((error) =>
-          error.file ? `${error.file}: ${error.message}` : error.message,
-        )
-        .join("\n"),
+      projectErrors.map((error) => parseErrorText({ error })).join("\n"),
+    );
+  }
+  const invalidWorkflows = new Map<string, string>();
+  for (const error of parsed.errors) {
+    if (error.workflowName === undefined) continue;
+    const text = parseErrorText({ error });
+    const known = invalidWorkflows.get(error.workflowName);
+    invalidWorkflows.set(
+      error.workflowName,
+      known === undefined ? text : `${known}\n${text}`,
     );
   }
 
@@ -109,8 +133,15 @@ export function prepareProjectExecution(opts: {
   return {
     files: transformed,
     workflows: parsed.workflows,
+    invalidWorkflows,
     secrets: parsed.secrets,
   };
+}
+
+function parseErrorText(args: { error: ParseError }): string {
+  return args.error.file
+    ? `${args.error.file}: ${args.error.message}`
+    : args.error.message;
 }
 
 function collectWorkflowEdits(opts: {

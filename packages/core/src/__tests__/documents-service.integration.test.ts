@@ -8,7 +8,6 @@ import {
   FsRemoteBackend,
   nativeGit,
   ProjectManager,
-  push,
 } from "@catamorphic/git";
 import { sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -174,30 +173,18 @@ describeIf("DocumentsService (ADR 0055)", () => {
     };
 
     // The program: a handbook and a workflow, pushed to origin.
-    const repo = await projectManager.openEphemeral({
+    await projectManager.publishFiles({
       tenantId: root.tenantId,
-      projectId: projectId,
+      projectId,
+      files: {
+        "docs/handbook.md": "# Handbook\n\nRefunds take 5 days.\n",
+        "docs/pricing.md": "# Pricing\n\nEnterprise refunds are custom.\n",
+        ".work/workflows/src/secret.ts":
+          "export const key = 'refunds-internal';\n",
+      },
+      message: "program",
+      author: { name: "root", email: "root@example.com" },
     });
-    try {
-      await repo.writeFile(
-        "docs/handbook.md",
-        "# Handbook\n\nRefunds take 5 days.\n",
-      );
-      await repo.writeFile(
-        "docs/pricing.md",
-        "# Pricing\n\nEnterprise refunds are custom.\n",
-      );
-      await repo.writeFile(
-        ".work/workflows/src/secret.ts",
-        "export const key = 'refunds-internal';\n",
-      );
-      await repo.commit("program", { name: "root", email: "root@example.com" });
-      const remote = projectManager.remoteBackend;
-      if (!remote) throw new Error("expected remote");
-      await push({ dev: repo, remote, tenantId: root.tenantId, projectId });
-    } finally {
-      await repo.dispose();
-    }
   }, 120_000);
 
   afterAll(async () => {

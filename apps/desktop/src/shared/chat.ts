@@ -8,6 +8,46 @@ import type { SidebarSourceItem } from "./sidebar-source.js";
  * sees; structured context for the agent travels as attachments (pills),
  * never as prose in the visible message.
  */
+/**
+ * Work's own tmux server (ADR 0391): terminal chats live apart from the
+ * person's sessions, so tmux's session picker inside a chat lists only
+ * Work's chats, and their own `tmux ls` stays theirs. It still reads their
+ * tmux configuration.
+ */
+export const TERMINAL_CHAT_TMUX_SOCKET = "work";
+
+/**
+ * Whether an agent's chats can run in its CLI's own interface (ADR 0391):
+ * Claude Code's, and Codex's unless it signs in with a key, which Codex's
+ * interface takes only as a provider of its own.
+ */
+export function agentRunsInTerminal(agent: {
+  harness: string;
+  auth?: string;
+}): boolean {
+  return (
+    agent.harness === "claude-code" ||
+    (agent.harness === "codex" && agent.auth !== "api-key")
+  );
+}
+
+/** The CLI whose interface a terminal chat runs: for its words. */
+export function terminalChatCli(harness: string | undefined): string {
+  return harness === "codex" ? "Codex" : "Claude Code";
+}
+
+/**
+ * The `work:chats` action a sidebar module sends when it puts a chat in a
+ * group (`values.group`, "" for none): a terminal chat's tmux window joins
+ * a session named for the group (ADR 0391).
+ */
+export const TERMINAL_GROUP_ACTION = "terminal-group";
+
+/** The command that attaches any terminal to a terminal chat's session. */
+export function terminalChatTmuxAttach(session: string): string {
+  return `tmux -L ${TERMINAL_CHAT_TMUX_SOCKET} attach -t ${session}`;
+}
+
 export interface PendingChatMessage {
   text: string;
   attachments?: AgentChatAttachment[];
@@ -101,6 +141,14 @@ export interface ChatDockEntry {
    * (host-managed; only meaningful while the chat is a tab).
    */
   surfacesCollapsed?: boolean;
+  /**
+   * The chat runs in its CLI's own interface (Claude Code's or Codex's), in a terminal in its
+   * place (ADR 0391). Set before its session exists, Work makes the
+   * session for it with `agentId`.
+   */
+  terminal?: boolean;
+  /** Why its terminal could not start or hold the chat (not kept). */
+  terminalError?: string;
 }
 
 export interface ChatDockProps {
@@ -117,12 +165,11 @@ export interface ChatDockProps {
   /** Latest requested attention from the host's session list, if still unseen. */
   attentionRevision?: number;
   /**
-   * Where the tab sits in the content view: the full area, or one half
-   * of a split. Floating/minimized modes ignore it.
+   * The tab's pane while the content view is tiled, as fractions of the
+   * view; absent when it has the full area. Floating/minimized modes
+   * ignore it.
    */
-  slot?: "full" | "left" | "right";
-  /** Left pane's width fraction while the view is split. */
-  splitRatio?: number;
+  paneRect?: { left: number; top: number; width: number; height: number };
   /** True while the split divider is being dragged (disables tweens). */
   splitResizing?: boolean;
   /**

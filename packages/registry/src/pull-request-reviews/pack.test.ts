@@ -2518,41 +2518,63 @@ describe("report text", () => {
     ]);
   });
 
-  it("cleans 60 KB of adversarial Markdown within a small bound", () => {
+  it("cleans adversarial Markdown in time linear in its length", () => {
     const fill = (unit: string, size: number) =>
       unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-    for (const size of [16_000, 60_000]) {
-      const inputs = [
-        fill("[", size),
-        fill("[@a ", size),
-        fill("*a ", size),
-        fill(">", size),
-        fill("> ", size),
-        fill("- 1. ", size),
+    // Each shape is one the parser reads slower than linearly, or did.
+    const shapes: Array<(size: number) => string> = [
+      (size) => fill("[", size),
+      (size) => fill("[@a ", size),
+      (size) => fill("*a ", size),
+      (size) => fill(">", size),
+      (size) => fill("> ", size),
+      (size) => fill("- 1. ", size),
+      (size) =>
         Array.from({ length: 4000 }, (_, i) => `${"- ".repeat(i % 31)}x`)
           .join("\n")
           .slice(0, size),
+      (size) =>
         Array.from({ length: 4000 }, (_, i) => `${">".repeat(i % 31)} x`)
           .join("\n")
           .slice(0, size),
-        fill("|a|b|\n|-|-|\n", size),
-        fill("\\[a]: b\n", size),
-        fill("[*_`<!-- @a &lt; ", size),
-      ];
-      for (const input of inputs) {
+      (size) => fill("|a|b|\n|-|-|\n", size),
+      (size) => fill("a|b\n-|-\n\n", size),
+      (size) => `|a|\n|-|\n${fill("a\n", size - 8)}`,
+      (size) => fill("\\[a]: b\n", size),
+      (size) => fill("]", size),
+      (size) => fill("*a", size),
+      (size) => fill("~a", size),
+      (size) => fill("- x\n", size),
+      (size) => fill("[*_`<!-- @a &lt; ", size),
+    ];
+    const stamp = "<!-- work-review:t1:review -->";
+    // The fastest of three runs, so a pause of the runner is not counted.
+    const cleaning = (input: string) => {
+      let fastest = Number.POSITIVE_INFINITY;
+      let posted = "";
+      for (let run = 0; run < 3; run += 1) {
         const started = performance.now();
-        const posted = stampedBody(input, "<!-- work-review:t1:review -->");
-        expect(performance.now() - started, input.slice(0, 20)).toBeLessThan(
-          3_000,
-        );
-        expect(posted.length).toBeLessThanOrEqual(65_536);
-        expect(posted.endsWith("\n\n<!-- work-review:t1:review -->")).toBe(
-          true,
-        );
-        // No raw "<" but the stamp's, and no "@" that mentions anyone.
-        const body = posted.replace(/\n\n<!-- work-review:t1:review -->$/, "");
-        expect(body, input.slice(0, 20)).not.toMatch(/<|@[A-Za-z0-9]/);
+        posted = stampedBody(input, stamp);
+        fastest = Math.min(fastest, performance.now() - started);
       }
+      expect(posted.length).toBeLessThanOrEqual(65_536);
+      expect(posted.endsWith(`\n\n${stamp}`)).toBe(true);
+      return { fastest, body: posted.slice(0, -`\n\n${stamp}`.length) };
+    };
+    for (const shape of shapes) {
+      const label = JSON.stringify(shape(20));
+      // Text up to 16 KB is read as Markdown; 60 KB is escaped whole.
+      const small = cleaning(shape(4_000));
+      const large = cleaning(shape(16_000));
+      const whole = cleaning(shape(60_000));
+      // No raw "<" but the stamp's, and no "@" that mentions anyone. (The
+      // smallest may keep code spans, posted as written.)
+      expect(large.body, label).not.toMatch(/<|@[A-Za-z0-9]/);
+      expect(whole.body, label).not.toMatch(/<|@[A-Za-z0-9]/);
+      // Four times the text takes about four times as long, not sixteen.
+      expect(large.fastest, label).toBeLessThan(6 * small.fastest + 25);
+      for (const { fastest } of [small, large, whole])
+        expect(fastest, label).toBeLessThan(3_000);
     }
   }, 120_000);
 

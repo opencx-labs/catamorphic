@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { commitFiles } from "../bare-commit.js";
 import { parseCommit, wrapObject } from "../git-object-codec.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
 import {
@@ -15,6 +16,19 @@ import {
 } from "../index.js";
 import { nativeGitBytes } from "../native-git.js";
 import { ObjectRemoteBackend } from "../object-remote-backend.js";
+
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -63,7 +77,7 @@ describe("git object codec", () => {
 
 describe("ObjectRemoteBackend lifecycle", () => {
   it("initRemote is idempotent and exists/deleteRemote work", async () => {
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -76,7 +90,7 @@ describe("ObjectRemoteBackend lifecycle", () => {
   });
 
   it("rejects non-uuid tenant/project ids", async () => {
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -91,7 +105,7 @@ describe("ObjectOriginRepo ref CAS", () => {
   const SHA_2 = "b".repeat(40);
 
   async function origin() {
-    const backend = new ObjectRemoteBackend({
+    const backend = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -171,7 +185,7 @@ describe("git-sync over ObjectRemoteBackend", () => {
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "catamorphic-s3-"));
-    remote = new ObjectRemoteBackend({
+    remote = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
       keyPrefix: "test/",
@@ -184,9 +198,42 @@ describe("git-sync over ObjectRemoteBackend", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await repoA.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
+
+  /** Another machine commits a file on the origin's main and publishes it. */
+  async function publishElsewhere(input: {
+    path: string;
+    content: string;
+    message: string;
+  }): Promise<string> {
+    const repoB = await manager.openOrigin({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      refs: ["refs/heads/main"],
+    });
+    try {
+      const sha = await commitFiles({
+        repoPath: repoB.repoPath,
+        parent: await repoB.resolveRef("refs/heads/main"),
+        changes: [{ path: input.path, content: input.content }],
+        message: input.message,
+        author: AUTHOR_B,
+      });
+      await push({
+        dev: repoB,
+        remote,
+        tenantId: TENANT,
+        projectId: PROJECT,
+        localSha: sha,
+      });
+      return sha;
+    } finally {
+      await repoB.dispose();
+    }
+  }
 
   it("create initializes the origin and pushes the initial commit", async () => {
     await remote.withOrigin(TENANT, PROJECT, async (origin) => {
@@ -215,17 +262,19 @@ describe("git-sync over ObjectRemoteBackend", () => {
     expect(remoteSha).toBe(sha);
   });
 
-  it("seeds an ephemeral checkout from the origin", async () => {
+  it("reads the origin's main through a bare repository", async () => {
     await repoA.writeFile("src/feature.ts", "export const feature = true;");
-    await repoA.commit("add feature", AUTHOR_A);
+    const sha = await repoA.commit("add feature", AUTHOR_A);
     await push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT });
 
-    const repoB = await manager.openEphemeral({
+    const repoB = await manager.openOrigin({
       tenantId: TENANT,
       projectId: PROJECT,
+      refs: ["refs/heads/main"],
     });
     try {
-      const files = await repoB.readAllFiles();
+      expect(await repoB.resolveRef("refs/heads/main")).toBe(sha);
+      const files = await repoB.readAllFilesAtRef("refs/heads/main");
       expect(files["src/feature.ts"]).toBe("export const feature = true;");
       expect(files[".work/project.json"]).toContain("s3-sync-test");
     } finally {
@@ -234,46 +283,34 @@ describe("git-sync over ObjectRemoteBackend", () => {
   });
 
   it("push throws when not a fast-forward", async () => {
-    const repoB = await manager.openEphemeral({
-      tenantId: TENANT,
-      projectId: PROJECT,
+    await publishElsewhere({
+      path: "src/b.ts",
+      content: "b",
+      message: "B: add b",
     });
-    try {
-      await repoB.writeFile("src/b.ts", "b");
-      await repoB.commit("B: add b", AUTHOR_B);
-      await push({ dev: repoB, remote, tenantId: TENANT, projectId: PROJECT });
 
-      await repoA.writeFile("src/a.ts", "a2");
-      await repoA.commit("A: change a", AUTHOR_A);
-      await expect(
-        push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT }),
-      ).rejects.toBeInstanceOf(PushNotFastForwardError);
-    } finally {
-      await repoB.dispose();
-    }
+    await repoA.writeFile("src/a.ts", "a2");
+    await repoA.commit("A: change a", AUTHOR_A);
+    await expect(
+      push({ dev: repoA, remote, tenantId: TENANT, projectId: PROJECT }),
+    ).rejects.toBeInstanceOf(PushNotFastForwardError);
   });
 
   it("fetchRemote updates the tracking ref", async () => {
-    const repoB = await manager.openEphemeral({
+    const bSha = await publishElsewhere({
+      path: "src/b.ts",
+      content: "b",
+      message: "B: add b",
+    });
+
+    const result = await fetchRemote({
+      dev: repoA,
+      remote,
       tenantId: TENANT,
       projectId: PROJECT,
     });
-    try {
-      await repoB.writeFile("src/b.ts", "b");
-      const bSha = await repoB.commit("B: add b", AUTHOR_B);
-      await push({ dev: repoB, remote, tenantId: TENANT, projectId: PROJECT });
-
-      const result = await fetchRemote({
-        dev: repoA,
-        remote,
-        tenantId: TENANT,
-        projectId: PROJECT,
-      });
-      expect(result.sha).toBe(bSha);
-      expect(await repoA.resolveRef("refs/work/published/main")).toBe(bSha);
-    } finally {
-      await repoB.dispose();
-    }
+    expect(result.sha).toBe(bSha);
+    expect(await repoA.resolveRef("refs/work/published/main")).toBe(bSha);
   });
 
   it("listRefs sees branches pushed to the origin", async () => {

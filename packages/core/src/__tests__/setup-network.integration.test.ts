@@ -1046,7 +1046,7 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
           detail: payload.detail,
           exec: execOf({ runId: run.id, sessionId: payload.sessionId }),
           changed: async (from, to) => {
-            const copy = await projectManager.openSession({
+            const copy = await projectManager.openSessionRepository({
               tenantId: identity.tenantId,
               projectId,
               sessionId: payload.sessionId,
@@ -1177,7 +1177,7 @@ describe("a setup on its own network, end to end (ADR 0257)", () => {
           bound: (input) => waited.bound(input),
           listeners: (input) => waited.listeners(input),
           record: (input) => waited.record(input),
-          cancel: (input) => waited.cancel(input),
+          end: (input) => waited.end(input),
           // The setup's time is minutes; a test of its end caps it.
           settle: (input) => {
             const cap =

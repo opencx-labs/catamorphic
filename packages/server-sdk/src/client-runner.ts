@@ -1,12 +1,14 @@
 import type { KeyObject } from "node:crypto";
 import {
   assertReceiptCarried,
+  executeFileOperation,
   fitCommandResult,
   isCommandResult,
   OPERATION_NOT_OPENED_ERROR,
   openRemoteOperation,
   type RemoteOperation,
   SANDBOX_UNKNOWN_ERROR,
+  type TransferFetch,
 } from "@catamorphic/core";
 import {
   parseCacheVolumeKey,
@@ -139,6 +141,12 @@ export function startClientRunner(args: {
   maxSandboxes?: number;
   /** Operations run at once; 4 by default. */
   concurrency?: number;
+  /**
+   * How this runner makes transfers' requests (ADR 0375): files it sends
+   * and receives stream on their one-time URLs. The global fetch by
+   * default.
+   */
+  fetch?: TransferFetch;
   /**
    * Return this machine to its pool (ADR 0205): destroy every sandbox it
    * holds and delete members' volumes and sign-ins. Only a pooled worker
@@ -285,6 +293,7 @@ export function startClientRunner(args: {
           ? await executeClientOperation({
               provider: args.provider,
               operation,
+              fetch: args.fetch ?? fetch,
               ...(args.resetMachine ? { resetMachine: args.resetMachine } : {}),
               ...(args.harnessSignIn
                 ? { harnessSignIn: args.harnessSignIn }
@@ -395,11 +404,13 @@ function openOperationFor(args: {
 async function executeClientOperation({
   provider,
   operation,
+  fetch: transferFetch,
   resetMachine,
   harnessSignIn,
 }: {
   provider: SandboxProvider;
   operation: RemoteOperation;
+  fetch: TransferFetch;
   resetMachine?: () => Promise<void>;
   harnessSignIn?: (
     request: Extract<
@@ -433,19 +444,16 @@ async function executeClientOperation({
         operation.command,
         operation.options,
       );
+    // Files arrive and leave on their transfers (ADR 0375).
     case "upload":
-      return provider.uploadFiles(
-        operation.sandboxId,
-        operation.files,
-        operation.basePath,
-        operation.side ? { side: operation.side } : undefined,
-      );
     case "download":
-      return provider.downloadFile(
-        operation.sandboxId,
-        operation.path,
-        operation.side ? { side: operation.side } : undefined,
-      );
+    case "file.read":
+    case "file.write":
+      return executeFileOperation({
+        provider,
+        operation,
+        fetch: transferFetch,
+      });
     case "clone":
       return provider.gitClone(
         operation.sandboxId,

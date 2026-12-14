@@ -113,7 +113,7 @@ shard runs suites serially so apps do not compete for native focus. Vitest
 shards whole files and preserves ordered tests sharing one app.
 
 Linux runs every file on every CI run. macOS minutes cost ten times as much, so
-macOS runs (ADR 0375, `.github/workflows/macos.yml`):
+macOS runs (ADR 0392, `.github/workflows/macos.yml`):
 
 - on pull requests and manual CI runs, only `MACOS_NATIVE_SPECS` in
   `scripts/ci-shards.ts`: the specs that behave differently on macOS, and the

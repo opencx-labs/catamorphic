@@ -1,4 +1,4 @@
-# 0375 - macOS CI runs the native subset on pull requests and the full suite before a release
+# 0392 - macOS CI runs the native subset on pull requests and the full suite before a release
 
 - **Status:** Accepted (amends 0129)
 - **Date:** 2026-12-06

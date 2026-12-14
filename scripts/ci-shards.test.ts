@@ -100,7 +100,7 @@ describe("the macOS-native desktop subset", () => {
       .map(({ file, lines }) => `${file}: ${lines[0]}`);
     // A spec that behaves differently on macOS: add it to MACOS_NATIVE_SPECS
     // (pull requests run it on macOS) or, when macOS adds nothing Linux
-    // lacks, to MACOS_ALIKE_SPECS with the reason (ADR 0375).
+    // lacks, to MACOS_ALIKE_SPECS with the reason (ADR 0392).
     expect(unclassified).toEqual([]);
     const withCode = new Set(
       specs.filter(({ lines }) => lines.length > 0).map(({ file }) => file),

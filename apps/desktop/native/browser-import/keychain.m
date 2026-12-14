@@ -37,7 +37,7 @@ int main(int argc, const char *argv[]) {
     if (argc != 3 || isatty(STDOUT_FILENO)) return 64;
     NSString *service = [NSString stringWithUTF8String:argv[1]];
     NSString *account = [NSString stringWithUTF8String:argv[2]];
-    NSSet *browsers = [NSSet setWithArray:@[@"Chrome", @"Microsoft Edge", @"Brave", @"Opera", @"Arc", @"Chromium"]];
+    NSSet *browsers = [NSSet setWithArray:@[@"Chrome", @"Microsoft Edge", @"Brave", @"Opera", @"Arc", @"Aside", @"Chromium"]];
     if (!service || !account || ![browsers containsObject:account] ||
         ![service isEqualToString:[account stringByAppendingString:@" Safe Storage"]]) return 64;
     int authentication = authenticateUser(account);

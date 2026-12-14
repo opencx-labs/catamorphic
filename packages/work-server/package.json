@@ -1,6 +1,6 @@
 {
   "name": "@catamorphic/work-server",
-  "version": "0.1.0-alpha.45",
+  "version": "0.1.0-alpha.56",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -46,6 +46,7 @@
     "@catamorphic/microsandbox": "workspace:*",
     "@catamorphic/otel": "workspace:*",
     "@catamorphic/registry": "workspace:*",
+    "@catamorphic/s3": "workspace:*",
     "@catamorphic/sandbox": "workspace:*",
     "@catamorphic/server-sdk": "workspace:*",
     "@catamorphic/workflow": "workspace:*",

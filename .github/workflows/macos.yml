@@ -1,7 +1,7 @@
 name: macOS
 
 # Native macOS coverage, called by the workflows that decide how much of it
-# runs (ADR 0375): pull requests run the macOS-native desktop subset and run
+# runs (ADR 0392): pull requests run the macOS-native desktop subset and run
 # the confinement probes when something they depend on changed; every desktop
 # release runs the full suite on its exact commit. Run it by hand to check a
 # branch on the full suite before a release does.

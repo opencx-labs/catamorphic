@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { commitFiles } from "../bare-commit.js";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
 import { InMemoryObjectStore } from "../in-memory-object-store.js";
@@ -14,6 +15,20 @@ import {
   OriginObjects,
 } from "../origin-objects.js";
 import { CommitNotPublishedError, ProjectManager } from "../project-manager.js";
+import { saveSession, sessionFile } from "./session-saves.js";
+
+/** Every origin a test opened: closed, their refills stopped, before its folder goes (ADR 0383). */
+const opened: ObjectRemoteBackend[] = [];
+function newOrigin(
+  opts: ConstructorParameters<typeof ObjectRemoteBackend>[0],
+): ObjectRemoteBackend {
+  const origin = new ObjectRemoteBackend(opts);
+  opened.push(origin);
+  return origin;
+}
+async function closeOrigins(): Promise<void> {
+  await Promise.all(opened.splice(0).map((origin) => origin.close()));
+}
 
 /** A folder for an object-store origin's packs on this machine. */
 const originCache = () => mkdtempSync(join(tmpdir(), "work-origin-cache-"));
@@ -31,6 +46,7 @@ describe("ProjectManager", () => {
   });
 
   afterEach(async () => {
+    await closeOrigins();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
@@ -65,7 +81,7 @@ describe("ProjectManager", () => {
 
   it("discards temporary work without touching a host-mapped project folder", async () => {
     const rootPath = path.join(tmpDir, "user-project");
-    const remote = new ObjectRemoteBackend({
+    const remote = newOrigin({
       cachePath: originCache(),
       store: new InMemoryObjectStore(),
     });
@@ -76,18 +92,27 @@ describe("ProjectManager", () => {
     });
     const head = await project.resolveRef();
     await project.writeFile("draft.txt", "User's uncommitted work");
-    const isolated = await manager.openEphemeral({
+    const isolated = await manager.openOrigin({
       tenantId: TENANT,
       projectId: PROJECT,
+      refs: ["refs/heads/main"],
     });
     const isolatedPath = isolated.repoPath;
     try {
       expect(isolatedPath).not.toBe(rootPath);
-      await isolated.writeFile("watcher.ts", "Temporary source");
-      await isolated.commit("Watcher", {
-        name: "Test",
-        email: "test@example.com",
+      const main = await isolated.resolveRef("refs/heads/main");
+      const written = await commitFiles({
+        repoPath: isolatedPath,
+        parent: main,
+        changes: [{ path: "watcher.ts", content: "Temporary source" }],
+        message: "Watcher",
+        author: { name: "Test", email: "test@example.com" },
       });
+      expect((await isolated.readAllFilesAtRef(written))["watcher.ts"]).toBe(
+        "Temporary source",
+      );
+      // Written as objects only: no ref of its own or the origin moved.
+      expect(await isolated.resolveRef("refs/heads/main")).toBe(main);
       expect(await project.resolveRef()).toBe(head);
       expect(await project.readFile("draft.txt")).toBe(
         "User's uncommitted work",
@@ -106,7 +131,7 @@ describe("ProjectManager", () => {
       const remote =
         kind === "filesystem"
           ? new FsRemoteBackend(path.join(tmpDir, "origins"))
-          : new ObjectRemoteBackend({
+          : newOrigin({
               cachePath: originCache(),
               store: new InMemoryObjectStore(),
             });
@@ -201,7 +226,7 @@ describe("ProjectManager", () => {
       const remote =
         kind === "filesystem"
           ? new FsRemoteBackend(path.join(tmpDir, "origins"))
-          : new ObjectRemoteBackend({
+          : newOrigin({
               cachePath: originCache(),
               store: new InMemoryObjectStore(),
             });
@@ -343,7 +368,7 @@ describe("ProjectManager", () => {
 
 it("moves session checkpoints between machine caches without publishing or mixing sessions", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cat-session-work-"));
-  const remote = new ObjectRemoteBackend({
+  const remote = newOrigin({
     store: new InMemoryObjectStore(),
     cachePath: originCache(),
   });
@@ -362,27 +387,41 @@ it("moves session checkpoints between machine caches without publishing or mixin
     const base = await main.resolveRef("HEAD");
     await main.dispose();
     await a.setSessionBase({ ...args, commit: base, history: "whole" });
-    const first = await a.openSession(args);
-    await first.writeFile("notes.md", "first turn");
-    await first.dispose();
-    await a.checkpointSession({ ...args, base, message: "First turn", author });
-    const next = await b.openSession(args);
-    expect(await next.readFile("notes.md")).toBe("first turn");
-    await next.writeFile("notes.md", "second turn");
-    await next.dispose();
-    await b.checkpointSession({
-      ...args,
+    await saveSession({
+      manager: a,
+      args,
+      base,
+      message: "First turn",
+      author,
+      work: { files: { "notes.md": "first turn" } },
+    });
+    expect(await sessionFile({ manager: b, args, path: "notes.md" })).toBe(
+      "first turn",
+    );
+    await saveSession({
+      manager: b,
+      args,
       base,
       message: "Second turn",
       author,
+      work: { files: { "notes.md": "second turn" } },
     });
-    const returned = await a.openSession({ ...args, refresh: true });
-    expect(await returned.readFile("notes.md")).toBe("second turn");
-    await returned.dispose();
-    const other = await b.openSession({ ...args, sessionId: "session-two" });
-    expect(await other.readFile("notes.md")).toBe("original");
-    await other.dispose();
+    expect(await sessionFile({ manager: a, args, path: "notes.md" })).toBe(
+      "second turn",
+    );
+    // Saving a chat publishes nothing of the project's.
+    expect(await a.mainCommit({ tenantId: TENANT, projectId: PROJECT })).toBe(
+      base,
+    );
+    // Another chat has nothing of this one's.
+    const two = { ...args, sessionId: "session-two" };
+    expect(await b.sessionCheckpoint(two)).toBeNull();
+    await b.setSessionBase({ ...two, commit: base, history: "whole" });
+    expect(await sessionFile({ manager: b, args: two, path: "notes.md" })).toBe(
+      "original",
+    );
   } finally {
+    await closeOrigins();
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

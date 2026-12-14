@@ -49,7 +49,7 @@ export function discoverTestFiles(input: {
 }
 
 /**
- * Desktop specs whose behavior or assertions differ on macOS (ADR 0375).
+ * Desktop specs whose behavior or assertions differ on macOS (ADR 0392).
  * Pull requests run only these on the macOS runner; the full suite runs on
  * macOS before a release or by hand. `ci-shards.test.ts` fails when a spec
  * gains macOS-specific code without being classified here or in
@@ -396,7 +396,7 @@ function planLinux(root: string): Record<string, unknown> {
 }
 
 /**
- * macOS lanes (ADR 0375): the native subset or the full desktop suite, and
+ * macOS lanes (ADR 0392): the native subset or the full desktop suite, and
  * whether the confinement probes run: `changed` (pull requests) runs them only
  * when something they depend on changed.
  */

@@ -246,8 +246,11 @@ over the content when opening and away from it when closing (closing from
 open, 100 ms after its items start to leave, `lib/sidebar-leave.ts`); the
 compositor runs it without layout. Once it is still, the content takes or
 gives back the space in a view transition (`lib/sidebar-transition.ts`):
-GPU snapshots of its old and new layout cross-fade in place while the real
-content lays out once behind them. A page cannot resize without the window
+the real content lays out once behind a GPU snapshot of its old layout,
+which fades away on top of it. With the header in the sidebar the content
+never waits: closing, it lays out at full width under the still panel on
+the toggle; opening, it rides the panel's edge by a translate and lays out
+once at rest, where it already is (ADR 0200, amended 2026-12-12). A page cannot resize without the window
 waiting for it to repaint (40–300 ms by page), so that wait falls in the
 short hold between the slide and the fade, while nothing moves. Do not animate the size of anything beside a
 page, terminal, editor or app frame. The one remaining size animation is
@@ -866,7 +869,7 @@ than once. These synthetic measurements do not establish whole-app latency,
 internet/TLS performance or a CPU/memory quota. A loaded module is reused;
 unsubscribed workers retire after the existing idle timeout.
 
-The dedicated macOS (`macos.yml`, ADR 0375) and Linux module-confinement CI jobs
+The dedicated macOS (`macos.yml`, ADR 0392) and Linux module-confinement CI jobs
 retain raw JSON artifacts. The resource comparison for this change is in
 [PR #332](https://github.com/opencx-labs/catamorphic/pull/332). To reproduce on a
 supported host, after installing the worktree dependencies:

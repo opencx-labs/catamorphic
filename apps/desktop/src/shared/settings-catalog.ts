@@ -87,6 +87,9 @@ export const SETTINGS_CATALOG: readonly SettingsEntry[] = [
         ...(key === "windowButtons"
           ? ["traffic lights", "close", "minimize", "zoom", "title bar"]
           : []),
+        ...(key === "closeWindowClosesTabs"
+          ? ["window", "close", "hide", "background", "quit", "tabs"]
+          : []),
       ],
       ...("macOnly" in definition ? { macOnly: definition.macOnly } : {}),
     };
@@ -96,6 +99,12 @@ export const SETTINGS_CATALOG: readonly SettingsEntry[] = [
     label: "Theme",
     category: "appearance",
     keywords: ["dark", "light", "system", "colors", "preset", "appearance"],
+  },
+  {
+    id: "theme.grain",
+    label: "Grain",
+    category: "appearance",
+    keywords: ["grain", "noise", "texture", "film", "sidebar", "background"],
   },
   {
     id: "theme.fonts.sans",

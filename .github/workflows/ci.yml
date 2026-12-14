@@ -34,6 +34,17 @@ jobs:
               core.setOutput("allowed", "true");
               return;
             }
+            // A branch of this repository was pushed by someone with write
+            // access, the scheduled harness bump's bot included; its pull
+            // request gets full CI, so a red bump cannot pass `checks`.
+            if (
+              context.payload.pull_request.head.repo?.full_name ===
+              `${context.repo.owner}/${context.repo.repo}`
+            ) {
+              core.info("The head branch is in this repository; full CI allowed: true");
+              core.setOutput("allowed", "true");
+              return;
+            }
 
             const username = context.payload.pull_request.user.login;
             let permission = "none";
@@ -270,7 +281,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Native macOS coverage (ADR 0375). Pull requests and manual runs take the
+  # Native macOS coverage (ADR 0392). Pull requests and manual runs take the
   # macOS-native subset, and the confinement probes when their inputs changed
   # (always on a manual run). A push to main runs none: the PR ran it against
   # an up-to-date base, and the full suite runs on every release's commit
@@ -423,7 +434,7 @@ jobs:
           ALLOWED: ${{ needs.access.outputs.allowed }}
           RESULTS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
-        # macOS skips only on a push to main, by design (ADR 0375).
+        # macOS skips only on a push to main, by design (ADR 0392).
         run: |
           test "$ALLOWED" = true
           echo "$RESULTS" | jq -e --arg event "$EVENT" 'to_entries | all(.value.result == "success" or (.key == "macos" and .value.result == "skipped" and $event == "push"))'

@@ -458,6 +458,7 @@ function startAttempt(
     /** The session's options as the agent last described them. */
     let options: acp.SessionConfigOption[] | null | undefined;
     if (earlier && reopen) {
+      const reopening = connection;
       const session: acp.LoadSessionRequest = {
         sessionId: earlier,
         cwd: attempt.workingDirectory,
@@ -476,21 +477,25 @@ function startAttempt(
         options = restored?.configOptions;
         loaded = true;
       } catch (error) {
-        // Only the agent's own answer that the session is gone counts: a
-        // crash, an interrupt, a sign-in or a passing error ends this turn
-        // and leaves the session to the next one. An agent that answers a
-        // lost session with a plain internal error (OpenCode's "service
-        // failure") shows it is gone by no longer listing it.
+        // Only the session's absence counts: a crash, an interrupt, a
+        // sign-in or another error ends this turn and leaves the session
+        // to the next one.
         const gone =
-          sessionGone(error) ||
-          (error instanceof acp.RequestError &&
-            !PASSING_CODES.has(error.code) &&
-            Boolean(capabilities?.sessionCapabilities?.list) &&
-            !(await listsSession({
-              connection,
-              sessionId: earlier,
-              until,
-            }).catch(() => true)));
+          !interrupted &&
+          (await sessionGone({
+            error,
+            sessionId: earlier,
+            ...(capabilities?.sessionCapabilities?.list
+              ? {
+                  listing: () =>
+                    sessionListing({
+                      connection: reopening,
+                      sessionId: earlier,
+                      until,
+                    }),
+                }
+              : {}),
+          }));
         if (interrupted || !gone) throw error;
         refused = error instanceof Error ? error.message : String(error);
       }
@@ -501,7 +506,8 @@ function startAttempt(
       if (loaded && !reopened) {
         if (
           capabilities?.sessionCapabilities?.list &&
-          (await listsSession({ connection, sessionId: earlier, until }))
+          (await sessionListing({ connection, sessionId: earlier, until })) !==
+            "unlisted"
         )
           throw new Error(
             `${agentName} couldn't load its earlier session, though it still has it. Send your message again to retry.`,
@@ -510,12 +516,23 @@ function startAttempt(
       }
     }
     // The earlier session is gone (refused, or the agent no longer reopens
-    // sessions): Work is told, and runs the turn again on a new thread that
-    // is handed the conversation (ADR 0245).
+    // sessions): Work is told (ADR 0245), and the turn goes on here in a new
+    // session, told the input Work builds for one now: the whole
+    // conversation, then the turn (ADR 0379). Refused that, the attempt
+    // ends, and the next turn starts a new thread handed the conversation.
+    let input = attempt.input;
+    /** Why the new session stands in for the earlier one. */
+    let replacing: string | undefined;
     if (earlier && !reopened) {
       const reason = `${agentName} couldn't reopen its earlier session${refused ? ` (${refused})` : ""}.`;
       host.emit({ type: "thread.lost", reason });
-      throw new Error(reason);
+      const told = await until(host.replaceThread());
+      if (!told) throw new Error(reason);
+      input = {
+        ...(input ?? { itemId: "", attachments: [] }),
+        text: told.text,
+      };
+      replacing = reason;
     }
     let opened: string;
     if (reopened && earlier) opened = earlier;
@@ -530,6 +547,8 @@ function startAttempt(
       options = created.configOptions;
     }
     sessionId = opened;
+    // Only once it is open does Work record it in the lost one's place.
+    if (replacing) host.emit({ type: "thread.replaced", reason: replacing });
     // The definition's model and effort, where the agent offers them
     // (ADR 0255, 0328); what it cannot take is told once the turn starts.
     const unapplied: Extract<HarnessEvent, { type: "setting.unapplied" }>[] =
@@ -611,7 +630,7 @@ function startAttempt(
       connection.request(acp.methods.agent.session.prompt, {
         sessionId: opened,
         prompt: promptBlocks({
-          attempt,
+          attempt: { ...attempt, input },
           takesImages: capabilities?.promptCapabilities?.image === true,
           newSession: !reopened,
         }),
@@ -1145,16 +1164,22 @@ const REPLAYED: ReadonlySet<string> = new Set([
 
 /** How many pages of an agent's sessions to look through for one. */
 const LIST_PAGES = 10;
+/**
+ * How long to wait before asking a second time for a session an agent
+ * answered with an unexplained error and did not list.
+ */
+const RELIST_MS = 500;
 
 /**
  * Whether the agent lists the session among its own, most recent first by
- * its own order, a page at a time. A failure to list is passing: it throws.
+ * its own order, a page at a time: `unknown` when it lists more than
+ * {@link LIST_PAGES} pages without it. A failure to list throws.
  */
-async function listsSession(input: {
+async function sessionListing(input: {
   connection: acp.ClientContext;
   sessionId: string;
   until: <T>(promise: Promise<T>) => Promise<T>;
-}): Promise<boolean> {
+}): Promise<"listed" | "unlisted" | "unknown"> {
   let cursor: string | undefined;
   for (let page = 0; page < LIST_PAGES; page++) {
     const { sessions, nextCursor } = await input.until(
@@ -1164,38 +1189,84 @@ async function listsSession(input: {
       ),
     );
     if (sessions.some((listed) => listed.sessionId === input.sessionId))
-      return true;
-    if (!nextCursor) return false;
+      return "listed";
+    if (!nextCursor) return "unlisted";
     cursor = nextCursor;
   }
-  return false;
+  return "unknown";
 }
 
-/** What a refused reopen answers when the session is gone for good. */
-const GONE_CODES: ReadonlySet<number> = new Set([
-  acp.RequestError.resourceNotFound().code,
-  acp.RequestError.invalidParams().code,
-  acp.RequestError.methodNotFound("").code,
-]);
-/** What it answers when something passing stood in the way. */
+/** What a refused reopen answers when something passing stood in the way. */
 const PASSING_CODES: ReadonlySet<number> = new Set([
   acp.RequestError.authRequired().code,
   acp.RequestError.requestCancelled().code,
 ]);
+/** Words saying something is missing, in an error's message or data. */
+const MISSING = "not found|no such|unknown|invalid|does ?n[o']t exist";
 
 /**
- * Whether a refused reopen says the session is gone, rather than something
- * passing: not found, a session id the agent does not take, or a method it
- * does not have; never a sign-in or a cancel. An agent that throws a plain
- * error answers "Internal error", its words in the error's data.
+ * Whether an error's words say this session is missing: the word
+ * "session" or its id, next to words saying so ("Invalid session
+ * identifier", "session-9 not found", "No such session"), or not found
+ * with its id. Words about other things (an invalid folder, a model not
+ * found) never count, even with the session's id elsewhere in the data.
  */
-function sessionGone(error: unknown): error is acp.RequestError {
+function namesSessionMissing(input: {
+  error: acp.RequestError;
+  sessionId: string;
+}): boolean {
+  const said = `${input.error.message} ${JSON.stringify(input.error.data ?? null)}`;
+  if (
+    input.error.code === acp.RequestError.resourceNotFound().code &&
+    said.includes(input.sessionId)
+  )
+    return true;
+  const session = `(?:\\bsession\\b|${input.sessionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`;
+  // At most one word between them.
+  const near = "\\W+(?:\\w+\\W+)?";
+  return new RegExp(
+    `(?:${MISSING})${near}${session}|${session}${near}(?:${MISSING})`,
+    "i",
+  ).test(said);
+}
+
+/**
+ * Whether a refused reopen means the session is gone (ADR 0245, 0379):
+ * only its absence counts, never an error about something else (a model,
+ * a folder, the MCP servers given), a sign-in or a cancel. An agent that
+ * no longer has the method has no session to reopen. One that lists its
+ * sessions is judged by its list: gone only when it does not list the
+ * session, asked once more after {@link RELIST_MS} for an error that does
+ * not say the session is missing (OpenCode answers a lost session with an
+ * internal error). A list too long to tell, or failing, leaves it to the
+ * error's own words, as for an agent that cannot list.
+ * One that cannot list is gone only when its error names the session as
+ * missing ({@link namesSessionMissing}; a plain thrown error reaches here
+ * as "Internal error", its words in the error's data).
+ */
+async function sessionGone(input: {
+  error: unknown;
+  sessionId: string;
+  listing?: () => Promise<"listed" | "unlisted" | "unknown">;
+}): Promise<boolean> {
+  const { error } = input;
   if (!(error instanceof acp.RequestError)) return false;
-  if (GONE_CODES.has(error.code)) return true;
   if (PASSING_CODES.has(error.code)) return false;
-  return /not found|no such|unknown session|invalid session|does ?n[o']t exist/i.test(
-    `${error.message} ${JSON.stringify(error.data ?? null)}`,
-  );
+  if (error.code === acp.RequestError.methodNotFound("").code) return true;
+  const namesAbsence = namesSessionMissing({
+    error,
+    sessionId: input.sessionId,
+  });
+  const { listing } = input;
+  if (!listing) return namesAbsence;
+  // A list that cannot tell (too long, or failing) leaves the error's own
+  // words to decide.
+  const listed = () => listing().catch((): "unknown" => "unknown");
+  const first = await listed();
+  if (first !== "unlisted") return first === "unknown" && namesAbsence;
+  if (namesAbsence) return true;
+  await new Promise((resolve) => setTimeout(resolve, RELIST_MS));
+  return (await listed()) === "unlisted";
 }
 
 function toJson(value: unknown): JsonValue {

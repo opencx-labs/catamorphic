@@ -26,7 +26,7 @@ import type {
 } from "./model.js";
 
 /** Bumped on any incompatible change to frames, commands or {@link AttemptStart}. */
-export const RUNNER_PROTOCOL_VERSION = 4;
+export const RUNNER_PROTOCOL_VERSION = 5;
 
 /**
  * The session an attempt's harness process works for, and its project, in
@@ -359,11 +359,22 @@ export type HarnessEvent =
   | { type: "thread"; ref: NativeRef; statePath?: string }
   /**
    * The native thread this attempt was bound to resume is gone: the harness
-   * cannot reopen it (deleted, pruned, expired). Work never resumes it
-   * again. An attempt that reports it, then fails before beginning the
-   * turn, runs once more on a new thread handed the conversation (ADR 0245).
+   * cannot reopen it (deleted, pruned, expired, or left behind in a sandbox
+   * since replaced). Work never resumes it again (ADR 0245). Before the turn
+   * begins, the harness may ask for a new thread's input
+   * (`AttemptHost.replaceThread`) and go on in a new thread (ADR 0379);
+   * otherwise the attempt ends as it does, and the next turn starts a new
+   * thread handed the conversation.
    */
   | { type: "thread.lost"; reason: string }
+  /**
+   * The harness opened a new native thread in place of the lost one, told
+   * the input `AttemptHost.replaceThread` answered, before the turn began
+   * (ADR 0379). Work records the new thread in the lost one's place, a
+   * notice with `reason`, and the handoff it was told. Its `thread` event
+   * follows as usual.
+   */
+  | { type: "thread.replaced"; reason: string }
   | { type: "turn.started"; ref?: NativeRef }
   | {
       type: "item.started";
@@ -494,7 +505,12 @@ export type HostCall =
       entries: JsonValue[];
     }
   | { kind: "native_state.load"; thread?: string; subpath?: string }
-  | { kind: "native_state.subpaths"; thread?: string };
+  | { kind: "native_state.subpaths"; thread?: string }
+  /**
+   * The input a new thread takes in place of the attempt's lost one (ADR
+   * 0379), answered `{ text }`, or null when Work will not replace it now.
+   */
+  | { kind: "thread.replace" };
 
 // ---------------------------------------------------------------------------
 // Frames (runner → host)
@@ -689,6 +705,15 @@ export interface AttemptHost {
     }): Promise<JsonValue[] | null>;
     subpaths(input?: { thread?: string }): Promise<string[]>;
   };
+  /**
+   * The input for a new native thread in place of the one this attempt
+   * resumes, which the harness found gone and reported with `thread.lost`
+   * (ADR 0379): the turn's input after a handoff of the whole conversation,
+   * built only now. Null when Work will not replace the thread in this
+   * attempt (the turn began, or it was replaced once already): the attempt
+   * then ends. Once the new thread is open, report `thread.replaced`.
+   */
+  replaceThread(): Promise<{ text: string } | null>;
   /** Aborted when the runner stops: end the harness promptly. */
   signal: AbortSignal;
 }

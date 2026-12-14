@@ -149,12 +149,20 @@ export interface PullRequestStatus {
   deletions: number;
   changedFiles: number;
   comments: number;
-  /** Absent when the head has no checks or they could not be read. */
+  /**
+   * Absent when the head has no checks. `unknown` when nothing read failed
+   * or is running but some kind could not be read: `unread` names it.
+   */
   checks?: {
-    state: "pending" | "success" | "failure";
+    state: "pending" | "success" | "failure" | "unknown";
     passed: number;
     failed: number;
     pending: number;
+    /**
+     * Kinds of checks the connection could not read, in the host's words
+     * (e.g. `commit statuses`), which the counts leave out.
+     */
+    unread?: string[];
   };
   updatedAt: string;
 }

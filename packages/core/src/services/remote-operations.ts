@@ -1,8 +1,12 @@
 import { type KeyObject, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import type { DB } from "@catamorphic/db";
 import { getTracer, type SpanAttributes, withSpan } from "@catamorphic/otel";
 import {
+  countedStream,
   ExecutorPublicKeySchema,
+  fileDigest,
+  fileSetStream,
   generateExecutorKeyPair,
   openOperation,
   PROCESS_SIGNALS,
@@ -19,6 +23,7 @@ import {
   SealedOperationSchema,
   type SignInHarness,
   sealOperation,
+  type VolumeArchive,
 } from "@catamorphic/sandbox";
 import type { Span } from "@opentelemetry/api";
 import { type Kysely, sql, type Transaction } from "kysely";
@@ -29,6 +34,11 @@ import {
   toJson,
   withoutNul,
 } from "./run-coordinator.js";
+import {
+  type HeldUpload,
+  TransfersService,
+  transfersCarried,
+} from "./transfers.js";
 import { type Wakeup, WorkWakeups } from "./work-wakeups.js";
 
 const tracer = getTracer("@catamorphic/core");
@@ -41,12 +51,18 @@ const signInHarnessSchema = z.enum([
   "claude-code",
   "codex",
 ]) satisfies z.ZodType<SignInHarness>;
-/** Where a machine streams a volume's archive (ADR 0360). */
+/**
+ * Where a machine streams bytes to or from (ADRs 0360, 0375): one request
+ * to a one-time URL, bound to the operation that carries it.
+ */
 const transferSchema = z.object({
+  id: z.string().uuid(),
+  key: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   url: z.string().url(),
   headers: stringMap.optional(),
 });
 
+/** The sha256 and length of the bytes a transfer moves. */
 const volumeArchiveSchema = z.object({
   digest: z.string().regex(/^[0-9a-f]{64}$/),
   sizeBytes: z.number().int().nonnegative(),
@@ -160,18 +176,48 @@ export const RemoteOperationSchema = z.discriminatedUnion("kind", [
       })
       .optional(),
   }),
+  // Files move by one-time URL, never in an operation (ADR 0375): the
+  // operation names the transfer and what its bytes hash to. An upload is
+  // a set of files (`fileSetStream`) placed under `basePath`; a download
+  // one file the provider reads as text. The machine checks what it
+  // received against `content`, and answers what it sent.
   z.object({
     kind: z.literal("upload"),
     sandboxId: z.string(),
-    files: stringMap,
     basePath: z.string(),
     side: sideSchema.optional(),
+    from: transferSchema,
+    content: volumeArchiveSchema,
   }),
   z.object({
     kind: z.literal("download"),
     sandboxId: z.string(),
     path: z.string(),
     side: sideSchema.optional(),
+    /** The machine sends at most this many bytes of the file's start. */
+    maxBytes: z.number().int().positive(),
+    /** The file may grow while it is read (a log). */
+    growing: z.boolean().optional(),
+    to: transferSchema,
+  }),
+  // One file's bytes as they are (ADR 0375): a save's pack out, a
+  // session's seed pack in.
+  z.object({
+    kind: z.literal("file.read"),
+    sandboxId: z.string(),
+    cwd: z.string(),
+    path: z.string().min(1),
+    side: sideSchema.optional(),
+    to: transferSchema,
+  }),
+  z.object({
+    kind: z.literal("file.write"),
+    sandboxId: z.string(),
+    cwd: z.string(),
+    path: z.string().min(1),
+    side: sideSchema.optional(),
+    from: transferSchema,
+    content: volumeArchiveSchema,
   }),
   z.object({
     kind: z.literal("clone"),
@@ -388,16 +434,38 @@ export const RemoteOperationResultSchema = z.union([
 
 /**
  * The most one operation, or one receipt, may hold: its JSON in bytes,
- * before it is sealed (ADR 0366). The queue is a table of rows, and a row is
- * written, rewritten and deleted once per operation, so anything sized by a
- * repository must arrive in parts or by another road (a checkout by Git, a
- * cache archive by its own transfer). The largest thing that legitimately
- * travels whole today is a preview's request or response body, 16 MiB, which
- * is 21.4 MiB as base64 inside its description; a member's personal files
- * are at most 16.7 MiB the same way, and a seed part or a save's chunk is
- * 4 MiB. 24 MiB leaves room for the largest of those and refuses the rest.
+ * before it is sealed (ADRs 0366, 0375). The queue carries control
+ * messages only: anything sized by a repository, a file set or a build
+ * moves on a one-time transfer URL, so a row is a few kilobytes, written,
+ * rewritten and deleted once per operation. The largest legitimate message
+ * is a piece of a process's input or output: at most
+ * {@link REMOTE_PROCESS_CHUNK_BYTES} of text, which JSON may grow sixfold
+ * where it escapes control characters (768 KiB). Next is a `create` with a
+ * 64 KiB Dockerfile and an Environment's variables. A command's output is
+ * trimmed to fit, keeping its end. 1 MiB holds the largest of those and
+ * refuses the rest.
  */
-export const REMOTE_OPERATION_MAX_BYTES = 24 * 1024 * 1024;
+export const REMOTE_OPERATION_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The most of a process's input one operation writes, and of its output
+ * one read returns, on a remote machine (ADR 0375): the forwarding
+ * provider splits larger writes and asks for no larger reads, so either
+ * fits {@link REMOTE_OPERATION_MAX_BYTES} however its text escapes.
+ */
+export const REMOTE_PROCESS_CHUNK_BYTES = 128 * 1024;
+
+/** The most one file read from a sandbox may stream (ADR 0375). */
+const FILE_READ_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+/**
+ * The most a downloaded file may be when its caller asks for all of it
+ * (ADR 0375): a caller holds it as one string. A preview's response is the
+ * largest that needs it whole, 16 MiB as base64. A caller that keeps only a
+ * part (an agent reading a log) asks for that part with `maxBytes`.
+ */
+export const FILE_DOWNLOAD_MAX_BYTES = 24 * 1024 * 1024;
+/** How long a file's transfer may take, and its operation. */
+const FILE_TRANSFER_TIMEOUT_MS = 30 * 60_000;
 
 /**
  * An operation, or the receipt of one, is larger than the queue carries
@@ -415,7 +483,7 @@ export class RemoteOperationTooLargeError extends Error {
     what: "operation" | "receipt";
   }) {
     super(
-      `The ${args.what} of a '${args.kind}' operation is ${args.bytes} bytes; the queue carries at most ${REMOTE_OPERATION_MAX_BYTES} in one ${args.what}. Send it in parts.`,
+      `The ${args.what} of a '${args.kind}' operation is ${args.bytes} bytes; the queue carries at most ${REMOTE_OPERATION_MAX_BYTES} in one ${args.what}. Bulk bytes move by transfer URL.`,
     );
     this.name = "RemoteOperationTooLargeError";
     this.kind = args.kind;
@@ -795,6 +863,99 @@ function sandboxCapabilitiesIn(
 }
 
 /**
+ * A file asked for whole is larger than a caller may hold (ADR 0375): read
+ * part of it (`maxBytes`), or stream it.
+ */
+export class FileTooLargeError extends Error {
+  constructor(args: { path: string; limitBytes: number }) {
+    super(
+      `${args.path} is larger than ${args.limitBytes} bytes, the most read whole from a remote machine; read part of it`,
+    );
+    this.name = "FileTooLargeError";
+  }
+}
+
+/** UTF-8 text in pieces of at most `maxBytes`, never splitting a character. */
+function utf8Pieces(text: string, maxBytes: number): string[] {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return [text];
+  const pieces: string[] = [];
+  let start = 0;
+  while (start < bytes.length) {
+    let end = Math.min(start + maxBytes, bytes.length);
+    while (end > start + 1 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+    pieces.push(bytes.subarray(start, end).toString("utf8"));
+    start = end;
+  }
+  return pieces;
+}
+
+/** The sha256 and length of a stream, read once to its end. */
+async function digestOf(
+  stream: AsyncIterable<Uint8Array>,
+): Promise<VolumeArchive> {
+  const counted = countedStream(stream, Number.POSITIVE_INFINITY);
+  for await (const _ of counted.stream);
+  return counted.result();
+}
+
+/**
+ * The bytes a machine sends in answer to `operation` (ADR 0375), as they
+ * arrive: the operation's receipt comes once they were all taken, and
+ * must name the bytes that passed. A reader that stops early fails the
+ * machine's request, and so its operation.
+ */
+async function* receiveFileStream(args: {
+  held: HeldUpload;
+  operation: Promise<unknown>;
+}): AsyncGenerator<Uint8Array> {
+  const answered = args.operation.then(
+    (answer) => ({ answer }),
+    (error: unknown) => ({ error }),
+  );
+  const first = await Promise.race([
+    args.held.arrived.then((counted) => ({ counted })),
+    answered,
+  ]);
+  if (!("counted" in first)) {
+    if ("error" in first) throw first.error;
+    throw new Error("The machine answered without sending the file");
+  }
+  let settled = false;
+  let whole = false;
+  try {
+    yield* first.counted.stream;
+    whole = true;
+  } catch (error) {
+    // The machine hears why: a body that did not open, or was too large.
+    settled = true;
+    args.held.done(error);
+    throw error;
+  } finally {
+    if (!settled && !whole)
+      args.held.done(new Error("The file's reader stopped"));
+  }
+  args.held.done();
+  const end = await answered;
+  if ("error" in end) throw end.error;
+  const sent = volumeArchiveSchema.parse(end.answer);
+  const passed = first.counted.result();
+  if (sent.digest !== passed.digest || sent.sizeBytes !== passed.sizeBytes)
+    throw new Error(
+      "The file the machine sent is not the one that arrived: it changed on its way",
+    );
+}
+
+/** {@link receiveFileStream}, read by `consume`. */
+async function receiveFile(args: {
+  held: HeldUpload;
+  operation: Promise<unknown>;
+  consume: (stream: AsyncIterable<Uint8Array>) => Promise<void>;
+}): Promise<void> {
+  await args.consume(receiveFileStream(args));
+}
+
+/**
  * A sandbox provider whose every operation is executed elsewhere: by a
  * member's desktop runner or by a remote worker (ADR 0164). `call` delivers
  * one operation and resolves with the runner's response. `processes` says
@@ -804,15 +965,32 @@ function forwardingSandboxProvider(args: {
   workspaceRoot: string;
   processes: boolean;
   capabilities?: readonly SandboxCapability[];
+  /** The control plane's transfers: how files move (ADR 0375). */
+  transfers?: TransfersService;
   call: (operation: RemoteOperation) => Promise<unknown>;
 }): SandboxProvider {
   const { call } = args;
+  const transfers = () => {
+    if (!args.transfers)
+      throw new Error(
+        "This control plane serves no transfers: files cannot move to or from a remote machine",
+      );
+    return args.transfers;
+  };
   const processes: SandboxProcessProvider = {
     startProcess: async (options) =>
       processSchema.parse(await call({ kind: "process.start", ...options })),
+    // No read asks for more than one operation's answer carries.
     readProcessOutput: async (options) =>
       processOutputSchema.parse(
-        await call({ kind: "process.read", ...options }),
+        await call({
+          kind: "process.read",
+          ...options,
+          maxBytes: Math.min(
+            options.maxBytes ?? REMOTE_PROCESS_CHUNK_BYTES,
+            REMOTE_PROCESS_CHUNK_BYTES,
+          ),
+        }),
       ),
     signalProcess: async (options) =>
       processSchema.parse(await call({ kind: "process.signal", ...options })),
@@ -820,8 +998,17 @@ function forwardingSandboxProvider(args: {
       z
         .array(processSchema)
         .parse(await call({ kind: "process.list", ...options })),
-    writeProcessInput: async (options) => {
-      await call({ kind: "process.write", ...options });
+    // Input larger than one operation carries is written in order, a
+    // piece an operation; only the last piece ends the input.
+    writeProcessInput: async ({ end, ...options }) => {
+      const pieces = utf8Pieces(options.data, REMOTE_PROCESS_CHUNK_BYTES);
+      for (const [index, data] of pieces.entries())
+        await call({
+          kind: "process.write",
+          ...options,
+          data,
+          ...(end && index === pieces.length - 1 ? { end } : {}),
+        });
     },
   };
   return {
@@ -847,24 +1034,118 @@ function forwardingSandboxProvider(args: {
       z
         .object({ exitCode: z.number(), result: z.string() })
         .parse(await call({ kind: "execute", sandboxId, command, options })),
+    // Files go by one-time URL, never in an operation (ADR 0375): the
+    // machine fetches them as one stream, read from `files` as it goes.
     uploadFiles: async (sandboxId, files, basePath, options) => {
-      await call({
-        kind: "upload",
-        sandboxId,
-        files,
-        basePath,
-        ...(options?.side ? { side: options.side } : {}),
+      if (Object.keys(files).length === 0) return;
+      const content = await digestOf(fileSetStream(files));
+      const held = await transfers().download({
+        source: () => fileSetStream(files),
+        archive: content,
+        minutes: FILE_TRANSFER_TIMEOUT_MS / 60_000,
       });
-    },
-    downloadFile: async (sandboxId, path, options) =>
-      z.string().parse(
+      try {
         await call({
-          kind: "download",
+          kind: "upload",
           sandboxId,
-          path,
+          basePath,
           ...(options?.side ? { side: options.side } : {}),
-        }),
-      ),
+          from: held.transfer,
+          content,
+        });
+      } finally {
+        await held.close();
+      }
+    },
+    downloadFile: async (sandboxId, path, options) => {
+      // All of it, up to the most a caller may hold: one byte more says
+      // the file is larger. Or the start a caller asked for, never more
+      // than that most either.
+      const maxBytes =
+        options?.maxBytes === undefined
+          ? FILE_DOWNLOAD_MAX_BYTES + 1
+          : Math.max(
+              1,
+              Math.floor(Math.min(options.maxBytes, FILE_DOWNLOAD_MAX_BYTES)),
+            );
+      const held = await transfers().upload({
+        maxBytes,
+        minutes: FILE_TRANSFER_TIMEOUT_MS / 60_000,
+      });
+      try {
+        const parts: Uint8Array[] = [];
+        await receiveFile({
+          held,
+          operation: call({
+            kind: "download",
+            sandboxId,
+            path,
+            ...(options?.side ? { side: options.side } : {}),
+            maxBytes,
+            ...(options?.growing ? { growing: true } : {}),
+            to: held.transfer,
+          }),
+          consume: async (stream) => {
+            for await (const part of stream) parts.push(part);
+          },
+        });
+        const bytes = Buffer.concat(parts);
+        if (
+          options?.maxBytes === undefined &&
+          bytes.byteLength > FILE_DOWNLOAD_MAX_BYTES
+        )
+          throw new FileTooLargeError({
+            path,
+            limitBytes: FILE_DOWNLOAD_MAX_BYTES,
+          });
+        return bytes.toString("utf8");
+      } finally {
+        await held.close();
+      }
+    },
+    readFile: (at) =>
+      (async function* () {
+        const held = await transfers().upload({
+          maxBytes: FILE_READ_MAX_BYTES,
+          minutes: FILE_TRANSFER_TIMEOUT_MS / 60_000,
+        });
+        try {
+          yield* receiveFileStream({
+            held,
+            operation: call({
+              kind: "file.read",
+              sandboxId: at.sandboxId,
+              cwd: at.cwd,
+              path: at.path,
+              ...(at.side ? { side: at.side } : {}),
+              to: held.transfer,
+            }),
+          });
+        } finally {
+          await held.close();
+        }
+      })(),
+    writeFile: async (at) => {
+      const content = await fileDigest(at.source);
+      const held = await transfers().download({
+        source: () => createReadStream(at.source),
+        archive: content,
+        minutes: FILE_TRANSFER_TIMEOUT_MS / 60_000,
+      });
+      try {
+        await call({
+          kind: "file.write",
+          sandboxId: at.sandboxId,
+          cwd: at.cwd,
+          path: at.path,
+          ...(at.side ? { side: at.side } : {}),
+          from: held.transfer,
+          content,
+        });
+      } finally {
+        await held.close();
+      }
+    },
     gitClone: async (sandboxId, url, path, options) => {
       await call({ kind: "clone", sandboxId, url, path, options });
     },
@@ -1022,6 +1303,14 @@ function operationTimeoutMs(operation: RemoteOperation): number {
   // A cache's archive is gigabytes over the network.
   if (operation.kind === "volume.save" || operation.kind === "volume.restore")
     return VOLUME_ARCHIVE_TIMEOUT_MS;
+  // A file's bytes stream on their transfer while the operation runs.
+  if (
+    operation.kind === "upload" ||
+    operation.kind === "download" ||
+    operation.kind === "file.read" ||
+    operation.kind === "file.write"
+  )
+    return FILE_TRANSFER_TIMEOUT_MS;
   // A command's own timeout plus a margin, never less than five minutes.
   const commandSeconds =
     operation.kind === "execute" ? (operation.options?.timeout ?? 0) : 0;
@@ -1061,6 +1350,7 @@ const WORK_POLL_MS = 250;
 export class RemoteOperationQueue {
   private lastSweep = 0;
   private readonly wakeups: OperationWakeups;
+  private readonly transfers: TransfersService | undefined;
 
   constructor(
     private readonly db: Kysely<DB>,
@@ -1070,9 +1360,15 @@ export class RemoteOperationQueue {
        * default. Tests give replicas sharing a process their own.
        */
       wakeups?: OperationWakeups;
+      /**
+       * The control plane's transfers (ADR 0375): files a provider of this
+       * queue moves go by them. Without, moving a file fails.
+       */
+      transfers?: TransfersService;
     } = {},
   ) {
     this.wakeups = options.wakeups ?? LOCAL_WAKEUPS;
+    this.transfers = options.transfers;
   }
 
   /**
@@ -1097,6 +1393,7 @@ export class RemoteOperationQueue {
     return forwardingSandboxProvider({
       workspaceRoot: args.workspaceRoot,
       processes: args.processes,
+      ...(this.transfers ? { transfers: this.transfers } : {}),
       ...(args.capabilities
         ? { capabilities: sandboxCapabilitiesIn(args.capabilities) }
         : {}),
@@ -1273,17 +1570,29 @@ export class RemoteOperationQueue {
     });
     // Its answer is sealed to a key only this wait holds.
     const reply = generateExecutorKeyPair();
-    await this.db
-      .insertInto("remote_operations")
-      .values({
-        id,
+    const transferIds = transfersCarried(args.operation);
+    await this.db.transaction().execute(async (transaction) => {
+      await transaction
+        .insertInto("remote_operations")
+        .values({
+          id,
+          executor: args.executor,
+          lease_token: args.leaseToken,
+          reply_key: reply.publicKey,
+          operation: toJson(sealed),
+          expires_at: sql`now() + make_interval(secs => ${Math.ceil(timeoutMs / 1000)})`,
+        })
+        .execute();
+      // Its transfers serve this operation alone, while it runs on this
+      // executor under this lease (ADR 0375).
+      await TransfersService.bind({
+        transaction,
+        transferIds,
+        operationId: id,
         executor: args.executor,
-        lease_token: args.leaseToken,
-        reply_key: reply.publicKey,
-        operation: toJson(sealed),
-        expires_at: sql`now() + make_interval(secs => ${Math.ceil(timeoutMs / 1000)})`,
-      })
-      .execute();
+        leaseToken: args.leaseToken,
+      });
+    });
     // Whether this replica serves the executor's poll: then the operation
     // leaves at once rather than at the poll's next look (ADR 0207).
     args.span.setAttribute(
@@ -1596,6 +1905,8 @@ export class RemoteOperationQueue {
       .deleteFrom("remote_operations")
       .where("expires_at", "<", sql<Date>`now() - interval '10 minutes'`)
       .execute();
+    // And the transfers no operation finished with (ADR 0375).
+    await this.transfers?.sweep();
   }
 
   private sweepSoon(): void {

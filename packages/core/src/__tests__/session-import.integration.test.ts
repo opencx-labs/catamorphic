@@ -500,6 +500,64 @@ describe("imported sessions", () => {
     expect(result).toEqual({ outcome: "own", sessionId: null });
   });
 
+  it("binds an empty import to the session its tool names later, and then reads that session into it (ADR 0391)", async () => {
+    const project = await projects.create(identity, { name: "Bind later" });
+    // A Codex terminal chat: made before Codex picked its thread's id.
+    const made = await importInto(
+      project.id,
+      transcript([], { harness: "codex", nativeSessionId: "waiting-1" }),
+      "sha-empty",
+    );
+    const sessionId = made.sessionId ?? "";
+    const thread = "01a274b9-663c-78b2-b85d-857f1ed31381";
+    const bind = (nativeSessionId: string, harness = "codex") =>
+      sessions.bindImportedSession(identity, project.id, {
+        sessionId,
+        harness,
+        nativeSessionId,
+        sourcePath: `/home/me/.codex/sessions/rollout-${nativeSessionId}.jsonl`,
+      });
+    // Another tool's session is not this chat's.
+    expect(await bind(thread, "claude-code")).toEqual({ outcome: "refused" });
+    expect(await bind(thread)).toEqual({ outcome: "bound" });
+    expect(await bind(thread)).toEqual({ outcome: "unchanged" });
+    expect(
+      (await sessions.get(identity, project.id, sessionId)).imported,
+    ).toMatchObject({
+      harness: "codex",
+      nativeSessionId: thread,
+      sourcePath: `/home/me/.codex/sessions/rollout-${thread}.jsonl`,
+    });
+    // The thread's turns now land in this chat, not in a new one.
+    const read = await importInto(
+      project.id,
+      transcript([firstTurn({ done: true })], {
+        harness: "codex",
+        nativeSessionId: thread,
+      }),
+      "sha-thread",
+    );
+    expect(read).toEqual({ outcome: "updated", sessionId });
+    // With turns in it, it stays on its thread.
+    expect(await bind("01a274b9-0000-7000-8000-000000000002")).toEqual({
+      outcome: "refused",
+    });
+    // Nor does an empty import take a session another import holds.
+    const second = await importInto(
+      project.id,
+      transcript([], { harness: "codex", nativeSessionId: "waiting-2" }),
+      "sha-empty-2",
+    );
+    expect(
+      await sessions.bindImportedSession(identity, project.id, {
+        sessionId: second.sessionId ?? "",
+        harness: "codex",
+        nativeSessionId: thread,
+        sourcePath: "",
+      }),
+    ).toEqual({ outcome: "refused" });
+  });
+
   it("logs nothing for a re-read turn whose tool calls did not change", async () => {
     const project = await projects.create(identity, { name: "Unchanged" });
     const turn: ImportedTurn = {

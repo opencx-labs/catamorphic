@@ -121,10 +121,12 @@ export interface PullRequestStatus {
   changedFiles: number;
   comments: number;
   checks?: {
-    state: "pending" | "success" | "failure";
+    state: "pending" | "success" | "failure" | "unknown";
     passed: number;
     failed: number;
     pending: number;
+    /** Kinds of checks that could not be read, which the counts leave out. */
+    unread?: string[];
   };
   updatedAt: string;
 }

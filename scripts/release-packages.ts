@@ -13,7 +13,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { desktopReleaseKind, verifyDesktopRelease } from "./desktop-release.js";
+import {
+  desktopReleaseKind,
+  moveNextReleaseNotes,
+  verifyDesktopRelease,
+  verifyReleaseNotes,
+} from "./desktop-release.js";
 import { toolRuntime } from "./tool-runtime.js";
 
 export const NPM_REGISTRY = "https://registry.npmjs.org";
@@ -88,12 +93,16 @@ export function npmReleaseTag(version: string): "alpha" | "latest" {
   return desktopReleaseKind(version) === "preview" ? "alpha" : "latest";
 }
 
-/** One version, including private apps; no commits or tags are created. */
+/**
+ * One version, including private apps, and the collected release notes
+ * named for it; no commits or tags are created.
+ */
 export function setReleaseVersion(input: {
   rootPath: string;
   version: string;
 }) {
   desktopReleaseKind(input.version);
+  moveNextReleaseNotes(input);
   for (const workspace of workspacePackages(input.rootPath)) {
     const filename = path.join(workspace.directory, "package.json");
     writeFileSync(
@@ -1102,6 +1111,9 @@ if (import.meta.main) {
         ? { version: requiredOption("--version") }
         : {}),
     });
+    // Not part of verifyReleasePackages: the merge gate runs that while
+    // next.md legitimately collects notes between releases.
+    verifyReleaseNotes({ rootPath });
     console.log(
       `${release.packages.length} libraries and all apps share ${release.version}`,
     );

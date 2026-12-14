@@ -35,6 +35,8 @@ export function withSandboxPaths(
         request: (key, request, options) =>
           host.request(key, outward(request), options),
         nativeState: host.nativeState,
+        // A new thread's input, as the attempt's own: in this sandbox's paths.
+        replaceThread: async () => inward(await host.replaceThread()),
         signal: host.signal,
         now: () => host.now(),
       };

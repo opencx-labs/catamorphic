@@ -8,6 +8,10 @@
  * resolved profile theme is then applied as inline tokens by ThemeProvider.
  */
 :root {
+  /* The theme's grain (0 through 1, lib/theme.tsx) and the noise it works
+     into the sidebar color: one tile, drawn once from an inline SVG. */
+  --theme-grain: 0;
+  --grain-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='g' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.75' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='.33 .33 .33 0 0 .33 .33 .33 0 0 .33 .33 .33 0 0 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='3' intercept='-1'/%3E%3CfeFuncG type='linear' slope='3' intercept='-1'/%3E%3CfeFuncB type='linear' slope='3' intercept='-1'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
   color-scheme: light dark;
   /* Pre-JS defaults, mirrored in shared/theme-fonts.ts. */
   --font-sans: "Inter", system-ui, -apple-system, sans-serif;
@@ -1283,6 +1287,23 @@ kbd {
     box-shadow: 0 0 0 3px
       color-mix(in srgb, var(--color-accent) 18%, transparent);
   }
+
+  /* The sidebar's address, after Arc: a soft well of the sidebar's own
+     wash showing the site, no outline at rest; focused, it is a field
+     like any other. */
+  .field.sidebar-address {
+    transition:
+      border-color 150ms var(--ease-standard),
+      box-shadow 150ms var(--ease-standard),
+      background-color 150ms var(--ease-standard);
+  }
+  .field.sidebar-address:not(:focus) {
+    border-color: transparent;
+    background-color: color-mix(in oklab, var(--color-fg) 7%, transparent);
+  }
+  .field.sidebar-address:not(:focus):hover {
+    background-color: color-mix(in oklab, var(--color-fg) 10%, transparent);
+  }
 }
 
 /* A press on a surface the agent holds shows its veil for a moment: a sheet
@@ -1827,6 +1848,51 @@ kbd {
 .row-reveal:focus-visible,
 .row-reveal[aria-expanded="true"] {
   opacity: 1;
+}
+/* Sidebar rows, after Arc: a row is bare at rest, a faint wash of the text
+   color under the pointer, and the row in front lifts off the sidebar as a
+   pill: the raised surface on a light sidebar, a brighter wash on a dark one,
+   with a hairline edge and a soft shadow beneath. Pinned tiles are wells of
+   the same wash, so the pinned grid reads as one surface. All of it mixes
+   the theme's own tokens, so every preset and override keeps it. */
+.sidebar-row {
+  transition:
+    background-color 150ms var(--ease-standard),
+    box-shadow 150ms var(--ease-standard),
+    scale 100ms var(--ease-standard);
+}
+.sidebar-row:hover {
+  background: color-mix(in oklab, var(--color-fg) 7%, transparent);
+}
+/* A press gives a little, as Arc's and Zen's rows do (not while renaming). */
+.sidebar-row:active:not(:has(input)) {
+  scale: 0.98;
+}
+.sidebar-row.sidebar-tile {
+  border-radius: var(--radius-lg);
+  background: color-mix(in oklab, var(--color-fg) 9%, transparent);
+}
+.sidebar-row.sidebar-tile:hover {
+  background: color-mix(in oklab, var(--color-fg) 13%, transparent);
+}
+/* On a light sidebar, tiles are wells of white, as Arc's favorites are. */
+[data-theme="light"] .sidebar-row.sidebar-tile {
+  background: color-mix(in oklab, var(--color-bg-raised) 50%, transparent);
+}
+[data-theme="light"] .sidebar-row.sidebar-tile:hover {
+  background: color-mix(in oklab, var(--color-bg-raised) 75%, transparent);
+}
+.sidebar-row[data-contextual="row"] {
+  background: color-mix(in oklab, var(--color-fg) 12%, var(--color-sidebar));
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--color-fg) 10%, transparent),
+    0 1px 2px rgb(0 0 0 / 0.18);
+}
+[data-theme="light"] .sidebar-row[data-contextual="row"] {
+  background: var(--color-bg-raised);
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--color-fg) 8%, transparent),
+    0 0.8px 1.5px rgb(0 0 0 / 0.15);
 }
 /* Secondary row text can yield its whole width at rest while keeping the
    same pointer and keyboard reveal as the row's controls. */
@@ -2543,6 +2609,27 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   }
 }
 
+/* The sidebar color with the theme's grain worked in: the noise blends into
+   the color (overlay keeps its average), and a veil of the plain color over
+   it lets through as much as the grain asks. At 0 the veil is opaque and
+   the surface is the plain color. Painted with the surface's own
+   background, so nothing stacks or composites differently. */
+.sidebar-grain,
+.sidebar-inner {
+  --grain-veil: color-mix(
+    in srgb,
+    var(--color-sidebar) calc(100% - var(--theme-grain) * 100%),
+    transparent
+  );
+  background-color: var(--color-sidebar);
+  background-image:
+    linear-gradient(var(--grain-veil), var(--grain-veil)), var(--grain-texture);
+  background-size:
+    auto,
+    180px 180px;
+  background-blend-mode: normal, overlay;
+}
+
 /* Bare icon tabs. Both sidebars share the same quiet chrome and motion: the
    panel slides with a transform (closing from open, once its items have
    started to leave), and the aside
@@ -2564,7 +2651,6 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--color-sidebar);
   /* The theme's picture (ThemeBackdrop) sits between this and the items. */
   isolation: isolate;
   /* Under reduced motion the global near-zero duration still ends the slide
@@ -2618,6 +2704,21 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   [data-surface-key^="browser:"]:not([data-workspace-slot]) {
   right: auto;
   width: var(--push-pinned-width);
+}
+/* Heavy content whose header is in the sidebar rides the left panel's edge
+   as it opens (lib/sidebar-motion.ts, ride): a translate with the panel's
+   duration and easing, so the content arrives where the settle docks it.
+   Docking drops the translate and this transition together, so it ends at
+   once instead of sliding back. */
+[data-sidebar="left"][data-ride][data-docked="false"] ~ .workspace-surface {
+  transition: translate 200ms var(--ease-standard);
+}
+[data-sidebar="left"][data-ride][data-docked="false"]:is(
+    [data-motion="opening"],
+    [data-motion="open"]
+  )
+  ~ .workspace-surface {
+  translate: var(--left-sidebar-width, 0px) 0;
 }
 .sidebar-traces {
   position: absolute;
@@ -2778,23 +2879,40 @@ div:has(> button:focus-visible) > [data-menu-focus] {
     translate: 0;
   }
 }
+/* The handle spans the gap from the sidebar's edge to the content's and
+   2px into the content; its line is drawn on the content's edge itself. Its
+   place and width are set inline (tabbed-sidebar.tsx). Above the content,
+   whose pages and panes stack up to z-40. */
 .sidebar-resizer {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 5px;
+  z-index: 45;
   cursor: col-resize;
   touch-action: none;
 }
-[data-sidebar="left"] > .sidebar-inner > .sidebar-resizer {
-  right: 0;
+/* Closed, the sidebar has no edge to take: the handle stays (its value is
+   still read) but takes no pointer. */
+.tabbed-sidebar[aria-hidden="true"] > .sidebar-resizer {
+  display: none;
 }
-[data-sidebar="right"] > .sidebar-inner > .sidebar-resizer {
-  left: 0;
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color 150ms ease;
 }
-.sidebar-resizer:hover,
-.sidebar-resizer:active {
-  background: color-mix(in srgb, var(--color-accent) 25%, transparent);
+[data-sidebar="left"] > .sidebar-resizer::after {
+  right: 1px;
+}
+[data-sidebar="right"] > .sidebar-resizer::after {
+  left: 1px;
+}
+.sidebar-resizer:hover::after,
+.tabbed-sidebar[data-resizing] > .sidebar-resizer::after {
+  background: color-mix(in srgb, var(--color-accent) 60%, transparent);
 }
 /* Config reload snapshots crossfade only the sidebars; the live workspace
    stays put. Every open project renders a workspace (inactive ones are
@@ -2831,15 +2949,17 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   pointer-events: none;
 }
 /* The content taking or giving back a still sidebar's space
-   (lib/sidebar-transition.ts) cross-fades in place: its box takes its new
-   place at once, the old snapshot stays where the content was (a rule the
-   transition writes) and fades out as the new one fades in. Neither is
-   scaled or moved, so nothing in the content slides or stretches. A chat
-   tab over the content does the same from its own place. Linear over
-   300ms (a sanctioned exception, DESIGN.md): the standard curve does most
-   of a fade in its first quarter, which reads as a snap. The pair blends
-   plus-lighter, as a browser cross-fade does, so the content never dims
-   toward what is behind it midway (a custom animation drops that). */
+   (lib/sidebar-transition.ts) dissolves in place: its box takes its new
+   place at once and the new content shows there whole, while the old
+   snapshot stays where the content was (a rule the transition writes), on
+   top, and fades away. Neither is scaled or moved, so nothing in the
+   content slides or stretches, and nothing fades in from what is behind
+   the content: a pair fading across each other showed the window's
+   background, a pale slab where the sidebar had been, until the new
+   content came up (amended 2026-12-12). A chat tab over the content does
+   the same from its own place. Linear over 200ms (a sanctioned exception,
+   DESIGN.md): the standard curve does most of a fade in its first
+   quarter, which reads as a snap. */
 ::view-transition-group(workspace-content),
 ::view-transition-group(*.dock-tab) {
   animation: none;
@@ -2850,26 +2970,15 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 ::view-transition-new(*.dock-tab) {
   inline-size: auto;
   block-size: auto;
-  mix-blend-mode: plus-lighter;
-  animation-duration: 300ms;
-  animation-timing-function: linear;
-  animation-fill-mode: both;
+  animation: none;
 }
 ::view-transition-old(workspace-content),
 ::view-transition-old(*.dock-tab) {
-  animation-name: content-fade-out;
-}
-::view-transition-new(workspace-content),
-::view-transition-new(*.dock-tab) {
-  animation-name: content-fade-in;
+  z-index: 1;
+  animation: content-fade-out 200ms linear both;
 }
 @keyframes content-fade-out {
   to {
-    opacity: 0;
-  }
-}
-@keyframes content-fade-in {
-  from {
     opacity: 0;
   }
 }
@@ -2910,9 +3019,12 @@ div:has(> button:focus-visible) > [data-menu-focus] {
 }
 
 /* With the header in the sidebar, the right toggle shares the toolbar row
-   of the full or right pane. Keep that corner clear of content actions. */
+   of the full view or the pane in its top right corner. Keep that corner clear of content actions. */
 [data-header-placement="sidebar"]
-  :is([data-workspace-slot="full"], [data-workspace-slot="right"])
+  :is(
+    [data-workspace-slot="full"],
+    [data-workspace-slot="pane"][data-pane-edges~="top"][data-pane-edges~="right"]
+  )
   :is([data-editor-toolbar], [data-browser-toolbar], [data-settings] > header) {
   padding-right: 52px;
 }
@@ -2935,7 +3047,10 @@ div:has(> button:focus-visible) > [data-menu-focus] {
    of the sidebar toggle and of a floating surface's own controls; an open
    workflow panel takes that corner instead, its header making the room. */
 [data-header-placement="sidebar"]
-  :where([data-workspace-slot="full"], [data-workspace-slot="right"])
+  :where(
+    [data-workspace-slot="full"],
+    [data-workspace-slot="pane"][data-pane-edges~="top"][data-pane-edges~="right"]
+  )
   .workflow-controls {
   right: 52px;
 }
@@ -3080,29 +3195,51 @@ div:has(> button:focus-visible) > [data-menu-focus] {
   left: anchor(left, 0px);
 }
 [data-dock-host] [data-floating-chat] {
-  max-width: min(100%, 52rem);
+  max-width: min(100%, var(--floating-chat-width, 52rem));
+}
+/* Dragging its size, it follows the pointer, not its own easing. */
+[data-floating-chat][data-resizing] {
+  transition: none;
+}
+/* Docked to a side, that side stays put: only the far corner resizes. */
+[data-dock-placement="left"] [data-resize-edge$="left"],
+[data-dock-placement="right"] [data-resize-edge$="right"] {
+  display: none;
 }
 /* A chat in a tab lies over the content from outside its frame, which
    clips nothing of it: it takes the frame's corners where they meet
    (--content-frame-radius, 0 with the frame off). Below, always; above,
    only when nothing sits over the content (the header in the sidebar). A
-   split's side by the divider stays square. */
+   pane's corners by a divider stay square: data-pane-edges names the
+   view's edges a tiled chat reaches. */
 [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="right"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="left"][data-pane-edges~="bottom"]
+  ) {
   border-bottom-left-radius: var(--content-frame-radius, 0px);
 }
 [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="left"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="right"][data-pane-edges~="bottom"]
+  ) {
   border-bottom-right-radius: var(--content-frame-radius, 0px);
 }
 [data-chat-header-in-sidebar]
   [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="right"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="left"][data-pane-edges~="top"]
+  ) {
   border-top-left-radius: var(--content-frame-radius, 0px);
 }
 [data-chat-header-in-sidebar]
   [data-dock-host]:not([data-dock-native])
-  [data-chat-tab]:not([data-split-slot="left"]) {
+  [data-chat-tab]:is(
+    :not([data-pane-edges]),
+    [data-pane-edges~="right"][data-pane-edges~="top"]
+  ) {
   border-top-right-radius: var(--content-frame-radius, 0px);
 }
 [data-dock-placement="left"] [data-floating-chat] {

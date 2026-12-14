@@ -141,6 +141,24 @@ describe("one release version", () => {
     ).toThrow("alpha");
   });
 
+  it("gives the collected release notes the new version", () => {
+    const { rootPath, write } = fixture();
+    write(
+      "docs/releases/next.md",
+      "## Breaking changes\n\nUpgrade together.\n",
+    );
+    setReleaseVersion({ rootPath, version: "0.1.0-alpha.31" });
+    expect(
+      readFileSync(
+        path.join(rootPath, "docs/releases/0.1.0-alpha.31.md"),
+        "utf8",
+      ),
+    ).toBe("## Breaking changes\n\nUpgrade together.\n");
+    expect(
+      readFileSync(path.join(rootPath, "docs/releases/next.md"), "utf8"),
+    ).toBe("");
+  });
+
   it("rejects a release tag or workspace whose version drifted", () => {
     const { rootPath, write, library } = fixture();
     expect(() =>
@@ -605,7 +623,7 @@ it("keeps default dispatch read-only, isolates bootstrap repair and publishes on
   expect(workflow.concurrency.group).not.toContain("github.ref");
   expect(workflow.concurrency["cancel-in-progress"]).toBe(false);
   expect(workflow.concurrency.queue).toBe("max");
-  // Nothing is signed unless the full macOS suite passed on this commit (ADR 0375).
+  // Nothing is signed unless the full macOS suite passed on this commit (ADR 0392).
   expect(desktop?.needs).toEqual(["prepare-npm", "macos-suite"]);
   expect(workflow.jobs["macos-suite"]?.uses).toBe(
     "./.github/workflows/macos.yml",

@@ -119,7 +119,12 @@ it("keeps a split and leaves chats where the user has since put them", () => {
   const split: Workspace = {
     ...workspace(),
     activeTabKey: "palette:b",
-    split: { leftKey: "palette:a", rightKey: "palette:b", ratio: 0.5 },
+    split: {
+      direction: "row",
+      ratio: 0.5,
+      first: { key: "palette:a" },
+      second: { key: "palette:b" },
+    },
   };
   const left = restoreSurface(split, { tab: "palette:a" });
   expect(left.split).toEqual(split.split);

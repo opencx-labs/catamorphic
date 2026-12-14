@@ -597,6 +597,15 @@ export class AttemptRunner {
             : [];
         },
       },
+      replaceThread: async () => {
+        const result = await this.call({ kind: "thread.replace" });
+        return result &&
+          typeof result === "object" &&
+          !Array.isArray(result) &&
+          typeof result.text === "string"
+          ? { text: result.text }
+          : null;
+      },
       signal: this.abort.signal,
     };
     return api;

@@ -48,7 +48,14 @@ export function toAccelerator(binding: string): string | undefined {
   const parsed = parseBinding(binding);
   if (!parsed) return undefined;
   return [
-    ...[...parsed.modifiers].map((mod) => (mod === "Cmd" ? "CmdOrCtrl" : mod)),
+    // Cmd beside Ctrl is the Super key off a Mac (and Cmd on one).
+    ...[...parsed.modifiers].map((mod) =>
+      mod === "Cmd"
+        ? parsed.modifiers.has("Ctrl")
+          ? "Super"
+          : "CmdOrCtrl"
+        : mod,
+    ),
     parsed.key.replace(/^Arrow/, ""),
   ].join("+");
 }

@@ -96,7 +96,11 @@ account. Verify:
    or `x.y.z-alpha.n` for Preview. This updates every workspace manifest and
    `bun.lock`; `apps/desktop/package.json` remains the version source. Do not
    edit just the desktop version. `bun run release:verify` and the merge gate
-   reject drift.
+   reject drift. The same command renames the breaking notes collected in
+   `docs/releases/next.md`, when there are any, to
+   `docs/releases/<version>.md` and leaves an empty `next.md`;
+   `bun run release:verify` refuses a release that leaves notes in `next.md`
+   (see [docs/releases](../../docs/releases/README.md)).
 2. Merge the release change to `main` and wait for CI to pass.
 3. Create and push an annotated `desktop-v<version>` tag at that exact commit.
 
@@ -119,7 +123,10 @@ not match the desktop package version. It then:
 5. Rewrites generated update metadata to the tagged GitHub asset URLs.
 6. Creates or updates the GitHub release and uploads the DMG, ZIP, blockmaps,
    update metadata, and SHA-256 checksums. Preview builds are prereleases;
-   Stable builds are the latest full release.
+   Stable builds are the latest full release. The notes are the channel
+   sentence, then `docs/releases/<version>.md` when it exists, then GitHub's
+   generated list of pull requests. A rerun keeps the notes the release
+   already has.
 7. Generates the applicable Homebrew casks from the released DMG checksum,
    validates their Ruby syntax and style, then advances the casks and channel
    feeds together in the Homebrew tap. Stable releases advance both channels

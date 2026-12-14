@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { commitFiles } from "../bare-commit.js";
 import { CheckoutRemoteBackend } from "../checkout-remote-backend.js";
 import { FsBackend } from "../fs-backend.js";
 import { FsRemoteBackend } from "../fs-remote-backend.js";
@@ -275,22 +276,28 @@ describe("opening a local repository", () => {
     );
     await fs.writeFile(path.join(root, "file.txt"), "private draft");
     const index = await fs.readFile(path.join(root, ".git/index"));
-    const ephemeral = await manager.openEphemeral({
+    const bare = await manager.openOrigin({
       tenantId: tenant,
       projectId: project,
+      refs: ["refs/heads/main"],
     });
     try {
-      await ephemeral.writeFile("watcher.ts", "export const watcher = true;");
-      const sha = await ephemeral.commit("Watcher", {
-        name: "Test",
-        email: "test@example.com",
+      const sha = await commitFiles({
+        repoPath: bare.repoPath,
+        parent: head,
+        changes: [
+          { path: "watcher.ts", content: "export const watcher = true;" },
+        ],
+        message: "Watcher",
+        author: { name: "Test", email: "test@example.com" },
       });
       await push({
-        dev: ephemeral,
+        dev: bare,
         remote,
         tenantId: tenant,
         projectId: project,
         remoteBranch: "watchers/test",
+        localSha: sha,
       });
       await remote.withOrigin(tenant, project, async (origin) => {
         expect(await origin.resolveRef("refs/heads/watchers/test")).toBe(sha);
@@ -299,7 +306,7 @@ describe("opening a local repository", () => {
         expect(await origin.resolveRef("refs/heads/main")).toBe(head);
       });
     } finally {
-      await ephemeral.dispose();
+      await bare.dispose();
     }
     expect(await fs.readFile(path.join(root, ".git/index"))).toEqual(index);
     expect(await fs.readFile(path.join(root, "file.txt"), "utf8")).toBe(

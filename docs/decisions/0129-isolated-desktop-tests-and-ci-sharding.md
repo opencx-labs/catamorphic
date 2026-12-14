@@ -1,6 +1,6 @@
 # 0129 - Isolated desktop tests and CI sharding
 
-- **Status:** Accepted; test-cache policy superseded by 0131; Linux runner family superseded by 0310; which macOS specs run when amended by 0375
+- **Status:** Accepted; test-cache policy superseded by 0131; Linux runner family superseded by 0310; which macOS specs run when amended by 0392
 - **Date:** 2026-09-11
 
 ## Context

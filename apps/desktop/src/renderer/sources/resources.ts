@@ -249,6 +249,9 @@ export function tabsSource(deps: WorkSourceDeps): SectionSource {
                 : {}),
               label,
               description: tab.detail,
+              // A tab reads by its title, as in Arc: the page's address
+              // waits for the pointer, beside the row's hover card.
+              descriptionVisibility: "hover",
               icon:
                 tab.kind === "browser" && tab.faviconUrl
                   ? tab.faviconUrl

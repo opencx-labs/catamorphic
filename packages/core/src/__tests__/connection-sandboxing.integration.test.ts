@@ -237,6 +237,130 @@ describe("connection actions by agent sandboxing (ADR 0182)", () => {
       agentSessionId: "session-1",
     });
 
+  it("checks tool discovery, contained lookups and Git refs before using credentials", async () => {
+    const events: string[] = [];
+    let admitted = true;
+    const guarded = new ConnectionBroker(
+      connections,
+      providers,
+      allocations,
+      undefined,
+      {
+        guards: [
+          {
+            name: "actions-only",
+            review: async () => ({
+              verdict: "deny",
+              reason: "ordinary action",
+            }),
+          },
+          {
+            name: "access",
+            reviewDiscovery: true,
+            async review(context) {
+              events.push(
+                [
+                  context.agentSessionId,
+                  context.connection.alias,
+                  context.action,
+                  context.discovery,
+                ].join("/"),
+              );
+              return admitted
+                ? { verdict: "allow" }
+                : { verdict: "deny", reason: "revoked" };
+            },
+          },
+        ],
+        projectRemote: async () => "https://forge.test/org/repo.git",
+        sessionSandboxing: async () => "contained",
+      },
+    );
+    const session = {
+      identity: admin,
+      allocationId,
+      agentSessionId: "session-1",
+    };
+    const tools = () => guarded.listActions({ ...session, alias: "chat" });
+    const refs = () =>
+      guarded.gitAccess({
+        ...session,
+        alias: "repo",
+        access: "read",
+        remoteUrl: "https://forge.test/org/repo",
+      });
+    await expect(tools()).resolves.toContainEqual(
+      expect.objectContaining({ name: "search" }),
+    );
+    await expect(refs()).resolves.toMatchObject({
+      credentials: { password: "token-read" },
+    });
+    admitted = false;
+    await expect(tools()).rejects.toThrow("revoked");
+    await expect(refs()).rejects.toThrow("revoked");
+    await expect(
+      guarded.invoke({
+        ...session,
+        caller: "agent",
+        alias: "chat",
+        action: "search",
+        input: {},
+      }),
+    ).rejects.toThrow("revoked");
+    const list = "session-1/chat/tools/list/true";
+    const git = "session-1/repo/git:read/true";
+    expect(events).toEqual([list, git, list, git, list]);
+    const audit = await db
+      .selectFrom("connection_audit_events")
+      .select(["action", "outcome"])
+      .where("allocation_id", "=", allocationId)
+      .where("event_type", "=", "connection.discovery")
+      .execute();
+    expect(audit).toHaveLength(5);
+    expect(audit).toContainEqual({ action: "git:read", outcome: "denied" });
+    expect(audit).toContainEqual({ action: "tools/list", outcome: "allowed" });
+  });
+
+  it("never lets approval override a discovery escalation", async () => {
+    const guarded = new ConnectionBroker(
+      connections,
+      providers,
+      allocations,
+      undefined,
+      {
+        guards: [
+          {
+            name: "policy",
+            kinds: ["annotated"],
+            reviewDiscovery: true,
+            review: async () => ({
+              verdict: "escalate",
+              reason: "unavailable",
+            }),
+          },
+        ],
+        approve: async () => "allow",
+        projectRemote: async () => "https://forge.test/org/repo.git",
+      },
+    );
+    const session = {
+      identity: admin,
+      allocationId,
+      agentSessionId: "session-1",
+    };
+    await expect(
+      guarded.gitAccess({
+        ...session,
+        alias: "repo",
+        access: "read",
+        remoteUrl: "https://forge.test/org/repo",
+      }),
+    ).resolves.toMatchObject({ credentials: { password: "token-read" } });
+    await expect(
+      guarded.listActions({ ...session, alias: "chat" }),
+    ).rejects.toThrow(ConnectionActionDeniedError);
+  });
+
   it("passes workflow cancellation and the deadline through the broker, and refuses a canceled dispatch", async () => {
     const original = declared.invoke;
     const calls: Array<Parameters<ConnectionProvider["invoke"]>[0]> = [];

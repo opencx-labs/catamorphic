@@ -31,6 +31,11 @@ const CHUNK_BYTES = 4 * 1024 * 1024;
  * more lines to wake the import.
  */
 const REREAD_OPEN_MS = 10 * 60_000 + SETTLE_MS;
+/**
+ * How long a chat a terminal let go is still read: what its CLI wrote last,
+ * and the re-read that ends a turn it left open.
+ */
+const RELEASED_READ_MS = REREAD_OPEN_MS + 60_000;
 /** Files changed this close before the last look began are read again. */
 const SCAN_MARGIN_MS = 60_000;
 
@@ -52,6 +57,23 @@ export interface ImportingProfile {
    */
   importers: Partial<Record<ImportedHarness, string>>;
   projectIds: string[];
+}
+
+/**
+ * A chat a terminal holds (ADR 0391): its Claude Code session or Codex
+ * thread is read wherever its sign-in keeps it, into the chat Work made for
+ * it, whatever the agents' "Sync chats from" switches say.
+ */
+export interface HeldSession {
+  harness: ImportedHarness;
+  nativeSessionId: string;
+  projectId: string;
+  agentId: string;
+  /**
+   * Where the CLI keeps its transcripts: Claude Code's
+   * `<config dir>/projects`, Codex's `<CODEX_HOME>/sessions`.
+   */
+  root: string;
 }
 
 export interface ExternalSessionImporterDeps {
@@ -78,6 +100,8 @@ export interface ExternalSessionImporterDeps {
   }): Promise<{
     outcome: "created" | "updated" | "unchanged" | "own" | "taken_over";
   }>;
+  /** Chats terminals hold (ADR 0391). */
+  held?(): Promise<HeldSession[]>;
   /** The main checkout a worktree belongs to, when it is one. */
   mainCheckout?(cwd: string): Promise<string | undefined>;
   /** A chat was imported or grew: chat lists look again. */
@@ -160,6 +184,12 @@ export class ExternalSessionImporter {
   private readonly realRoots = new Map<string, string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly watchers = new Map<ImportedHarness, fs.FSWatcher>();
+  /** Chats terminals hold, by their CLI's session id. */
+  private held = new Map<string, HeldSession>();
+  /** Chats a terminal let go, read until `until` (ADR 0391). */
+  private released = new Map<string, { held: HeldSession; until: number }>();
+  /** Their transcript folders, watched whether or not importing is on. */
+  private readonly heldWatchers = new Map<string, fs.FSWatcher>();
   private queue = Promise.resolve();
   private disposed = false;
 
@@ -205,6 +235,92 @@ export class ExternalSessionImporter {
       else this.unwatch(harness);
     }
     if (enabled.size > 0) this.enqueue(() => this.catchUp());
+    this.enqueue(() => this.refreshHeld());
+  }
+
+  /**
+   * A terminal's CLI wrote to a held chat (its hooks say so): read it now
+   * rather than once it settles.
+   */
+  hint(nativeSessionId: string): void {
+    if (this.disposed) return;
+    const held = this.held.get(nativeSessionId);
+    if (!held) return;
+    this.enqueue(async () => {
+      const file = await this.heldFile(held);
+      if (!file) return;
+      clearTimeout(this.timers.get(file));
+      this.timers.delete(file);
+      await this.process(file);
+    });
+  }
+
+  /** Watch and read the chats terminals hold now; forget the rest. */
+  private async refreshHeld(): Promise<void> {
+    const list = (await this.deps.held?.()) ?? [];
+    if (this.disposed) return;
+    const next = new Map(list.map((held) => [held.nativeSessionId, held]));
+    // One let go is read a while longer before it is forgotten.
+    const until = this.now().getTime() + RELEASED_READ_MS;
+    for (const [id, held] of this.held)
+      if (!next.has(id)) this.released.set(id, { held, until });
+    for (const id of next.keys()) this.released.delete(id);
+    this.held = next;
+    const roots = new Set(list.map((held) => held.root));
+    for (const [root, watcher] of this.heldWatchers)
+      if (!roots.has(root)) {
+        watcher.close();
+        this.heldWatchers.delete(root);
+      }
+    for (const root of roots) {
+      if (this.heldWatchers.has(root)) continue;
+      try {
+        fs.mkdirSync(root, { recursive: true });
+        const watcher = fs.watch(root, { recursive: true }, (_event, name) => {
+          if (typeof name === "string") this.schedule(path.join(root, name));
+        });
+        watcher.on("error", (error) =>
+          this.deps.log?.(`Stopped watching ${root}`, error),
+        );
+        this.heldWatchers.set(root, watcher);
+      } catch (error) {
+        this.deps.log?.(`Cannot watch ${root}`, error);
+      }
+    }
+    for (const held of list) {
+      if (this.disposed) return;
+      const file = await this.heldFile(held);
+      if (!file) continue;
+      try {
+        await this.process(file);
+      } catch (error) {
+        this.deps.log?.(`Could not import ${file}`, error);
+      }
+    }
+  }
+
+  /** A held chat's transcript, once the CLI wrote it. */
+  private async heldFile(held: HeldSession): Promise<string | undefined> {
+    const known = this.sources.get(heldKey(held))?.files.keys().next();
+    if (known && !known.done) return known.value;
+    if (held.harness === "codex")
+      return (await threadFiles(held.root, held.nativeSessionId)).at(-1);
+    const name = `${held.nativeSessionId}.jsonl`;
+    const folders = await fsp
+      .readdir(held.root, { withFileTypes: true })
+      .catch(() => []);
+    for (const folder of folders) {
+      if (!folder.isDirectory()) continue;
+      const file = path.join(held.root, folder.name, name);
+      if (
+        await fsp.access(file).then(
+          () => true,
+          () => false,
+        )
+      )
+        return file;
+    }
+    return undefined;
   }
 
   /** Every scheduled read done (tests and shutdown). */
@@ -221,6 +337,8 @@ export class ExternalSessionImporter {
   dispose(): Promise<void> {
     this.disposed = true;
     for (const harness of [...this.watchers.keys()]) this.unwatch(harness);
+    for (const watcher of this.heldWatchers.values()) watcher.close();
+    this.heldWatchers.clear();
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     return this.queue;
@@ -285,8 +403,11 @@ export class ExternalSessionImporter {
   private unwatch(harness: ImportedHarness): void {
     this.watchers.get(harness)?.close();
     this.watchers.delete(harness);
+    // A chat a terminal holds is read whatever the sync says: what was read
+    // of it stays.
+    const kept = new Set(this.holding().map(heldKey));
     for (const key of [...this.sources.keys(), ...this.skipped.keys()])
-      if (key.startsWith(`${harness}:`)) {
+      if (key.startsWith(`${harness}:`) && !kept.has(key)) {
         this.sources.delete(key);
         this.skipped.delete(key);
       }
@@ -338,7 +459,69 @@ export class ExternalSessionImporter {
         ? { harness: "codex", key: `codex:${thread}`, nativeSessionId: thread }
         : undefined;
     }
+    // A held chat's sign-in may keep its transcripts in a home of its own.
+    for (const held of this.holding()) {
+      if (!file.startsWith(`${held.root}${path.sep}`)) continue;
+      if (held.harness === "codex") {
+        const thread = ROLLOUT.exec(path.basename(file))?.[1];
+        if (
+          thread &&
+          this.heldFor({ harness: "codex", nativeSessionId: thread })
+        )
+          return {
+            harness: "codex",
+            key: `codex:${thread}`,
+            nativeSessionId: thread,
+          };
+        continue;
+      }
+      const parts = path.relative(held.root, file).split(path.sep);
+      const name = parts[1];
+      if (parts.length !== 2 || !name?.endsWith(".jsonl")) continue;
+      const nativeSessionId = name.slice(0, -".jsonl".length);
+      if (this.heldFor({ harness: "claude-code", nativeSessionId }))
+        return {
+          harness: "claude-code",
+          key: `claude-code:${name}`,
+          nativeSessionId,
+        };
+    }
     return undefined;
+  }
+
+  /** The terminal that holds this session, if one does (ADR 0391). */
+  private heldFor(id: {
+    harness: ImportedHarness;
+    nativeSessionId: string;
+  }): HeldSession | undefined {
+    const held =
+      this.held.get(id.nativeSessionId) ?? this.stillRead(id.nativeSessionId);
+    return held?.harness === id.harness ? held : undefined;
+  }
+
+  /** A chat a terminal let go lately; forgotten once its time is up. */
+  private stillRead(nativeSessionId: string): HeldSession | undefined {
+    const released = this.released.get(nativeSessionId);
+    if (!released) return undefined;
+    if (released.until > this.now().getTime()) return released.held;
+    this.released.delete(nativeSessionId);
+    const key = heldKey(released.held);
+    if (!this.held.has(nativeSessionId)) {
+      this.sources.delete(key);
+      this.skipped.delete(key);
+    }
+    return undefined;
+  }
+
+  /** The chats terminals hold, and those they let go lately. */
+  private holding(): HeldSession[] {
+    return [
+      ...this.held.values(),
+      ...[...this.released.keys()].flatMap((id) => {
+        const held = this.stillRead(id);
+        return held ? [held] : [];
+      }),
+    ];
   }
 
   /**
@@ -386,7 +569,7 @@ export class ExternalSessionImporter {
   private async process(file: string): Promise<void> {
     if (this.disposed) return;
     const id = this.sourceOf(file);
-    if (!id || !this.watchers.has(id.harness)) return;
+    if (!id || (!this.watchers.has(id.harness) && !this.heldFor(id))) return;
     const verdict = this.skipped.get(id.key);
     if (verdict === null) return;
     if (verdict !== undefined) {
@@ -423,10 +606,14 @@ export class ExternalSessionImporter {
       };
       this.sources.set(id.key, source);
     }
-    // A Codex thread may span segment files: the first read finds them all.
+    // A Codex thread may span segment files: the first read finds them all,
+    // in its held chat's home when a terminal holds it.
     const files =
       id.harness === "codex" && source.files.size === 0
-        ? await threadFiles(this.root("codex"), id.key.slice("codex:".length))
+        ? await threadFiles(
+            this.heldFor(id)?.root ?? this.root("codex"),
+            id.key.slice("codex:".length),
+          )
         : [...new Set([...source.files.keys(), file])].sort((a, b) =>
             path.basename(a).localeCompare(path.basename(b)),
           );
@@ -504,37 +691,14 @@ export class ExternalSessionImporter {
       this.skip(source, null);
       return;
     }
-    const started = Date.parse(transcript.startedAt);
-    const state = this.readState();
-    const profiles = this.deps.profiles().filter((profile) => {
-      const since = state.since[profile.id]?.[source.harness];
-      return (
-        profile.importers[source.harness] !== undefined &&
-        since !== undefined &&
-        started >= Date.parse(since)
-      );
-    });
-    if (profiles.length === 0) {
-      // It started before importing was on: no backfill.
-      this.skip(source, null);
-      return;
-    }
-    const targets: { profile: ImportingProfile; projectId: string }[] = [];
-    for (const profile of profiles) {
-      const projectId = await this.projectFor(profile, transcript.cwd);
-      if (projectId) targets.push({ profile, projectId });
-    }
-    if (targets.length === 0) {
-      // No project of any profile's holds it, until projects change.
-      this.skip(source, this.projectsKey());
-      return;
-    }
+    const targets = await this.targets(source, transcript);
+    if (!targets) return;
     const sourcePath = [...source.files.keys()].at(-1) ?? "";
     const contentSha256 = source.hash.copy().digest("hex");
     const native = source.native;
     // Its records are kept until every project that holds the chat has them.
     let delivered = true;
-    for (const { profile, projectId } of targets) {
+    for (const { projectId, agentId } of targets) {
       if (this.disposed) return;
       const sent = source.sent.get(projectId) ?? new Map<string, string>();
       const turns = transcript.turns.filter(
@@ -551,7 +715,7 @@ export class ExternalSessionImporter {
         sourcePath,
         contentSha256,
         sourceModifiedAt: source.modifiedAt.toISOString(),
-        agentId: profile.importers[source.harness] ?? null,
+        agentId,
         ...(source.harness === "claude-code" ? { native } : {}),
       });
       // Work's own chat, or one continued here: the tool's file is no
@@ -578,6 +742,52 @@ export class ExternalSessionImporter {
       )
     )
       this.schedule(sourcePath, REREAD_OPEN_MS);
+  }
+
+  /**
+   * Where a transcript goes: a held chat's into its own chat, any other
+   * into the project of each profile that imports its tool and holds its
+   * folder. Undefined (and the session skipped) when nothing takes it.
+   */
+  private async targets(
+    source: Source,
+    transcript: ImportedTranscript,
+  ): Promise<{ projectId: string; agentId: string | null }[] | undefined> {
+    const held = this.heldFor({
+      harness: source.harness,
+      nativeSessionId: transcript.nativeSessionId,
+    });
+    if (held) return [{ projectId: held.projectId, agentId: held.agentId }];
+    const started = Date.parse(transcript.startedAt);
+    const state = this.readState();
+    const profiles = this.deps.profiles().filter((profile) => {
+      const since = state.since[profile.id]?.[source.harness];
+      return (
+        profile.importers[source.harness] !== undefined &&
+        since !== undefined &&
+        started >= Date.parse(since)
+      );
+    });
+    if (profiles.length === 0) {
+      // It started before importing was on: no backfill.
+      this.skip(source, null);
+      return undefined;
+    }
+    const targets: { projectId: string; agentId: string | null }[] = [];
+    for (const profile of profiles) {
+      const projectId = await this.projectFor(profile, transcript.cwd);
+      if (projectId)
+        targets.push({
+          projectId,
+          agentId: profile.importers[source.harness] ?? null,
+        });
+    }
+    if (targets.length === 0) {
+      // No project of any profile's holds it, until projects change.
+      this.skip(source, this.projectsKey());
+      return undefined;
+    }
+    return targets;
   }
 
   /** The profiles' projects and folders: a session no project held waits for a change. */
@@ -687,6 +897,13 @@ async function listFiles(root: string, depth: number): Promise<string[]> {
 }
 
 /** A Codex thread's rollout segments, oldest first. */
+/** The source key a held chat's transcript is read under. */
+function heldKey(held: HeldSession): string {
+  return held.harness === "codex"
+    ? `codex:${held.nativeSessionId}`
+    : `claude-code:${held.nativeSessionId}.jsonl`;
+}
+
 async function threadFiles(root: string, thread: string): Promise<string[]> {
   const candidates = await listFiles(root, 4);
   return candidates

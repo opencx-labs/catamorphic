@@ -14,8 +14,10 @@ import {
   type ConnectionModelEndpoint,
   type ConnectionProvider,
   type ConnectionProviderRegistry,
+  ConnectionUpstreamError,
   type GitRemoteCredentials,
   isConnectionAuthorizationExpiredError,
+  isConnectionUpstreamError,
 } from "./connection-providers.js";
 import {
   isHttpMethodCapability,
@@ -110,9 +112,8 @@ export class ConnectionBroker {
     alias: string;
     agentSessionId?: string;
   }) {
-    const { binding, provider } = await this.resolveInvocation({
-      ...args,
-    });
+    const { allocation, binding, provider } =
+      await this.resolveInvocation(args);
     await this.connections.refreshIfNeeded({
       identity: args.identity,
       connectionId: binding.connectionId,
@@ -125,6 +126,12 @@ export class ConnectionBroker {
         inputSchema: { type: "object", additionalProperties: true } as Json,
       }));
     }
+    await this.reviewDiscovery({
+      ...args,
+      projectId: allocation.projectId,
+      binding,
+      action: "tools/list",
+    });
     return this.connections.withCredential({
       identity: args.identity,
       connectionId: binding.connectionId,
@@ -209,8 +216,10 @@ export class ConnectionBroker {
           "contained" &&
         !(await this.readsOnly({
           identity: args.identity,
-          connectionId: binding.connectionId,
-          capabilities: binding.capabilities,
+          projectId: allocation.projectId,
+          allocationId: allocation.id,
+          agentSessionId: args.agentSessionId,
+          binding,
           provider,
           action: args.action,
         }))
@@ -236,7 +245,12 @@ export class ConnectionBroker {
     };
     await requireSandboxing();
     const review = await this.review({
-      ...args,
+      identity: args.identity,
+      allocationId: args.allocationId,
+      action: args.action,
+      input: args.input,
+      ...(args.agentSessionId ? { agentSessionId: args.agentSessionId } : {}),
+      ...(args.caller ? { caller: args.caller } : {}),
       projectId: allocation.projectId,
       connection: {
         id: binding.connectionId,
@@ -267,6 +281,8 @@ export class ConnectionBroker {
     await requireSandboxing();
     /** The revision of the connection whose authorization the call used. */
     let used: number | undefined;
+    /** A copy of the credential the call used, to keep it out of a reason. */
+    let usedMaterial: Uint8Array | undefined;
     try {
       await this.connections.refreshIfNeeded({
         identity: args.identity,
@@ -290,6 +306,7 @@ export class ConnectionBroker {
         connectionId: binding.connectionId,
         use: (material, connection) => {
           used = connection.revision;
+          usedMaterial = material.slice();
           args.signal?.throwIfAborted();
           if (args.signal && args.deadlineAt)
             requireAttemptTime({
@@ -322,6 +339,21 @@ export class ConnectionBroker {
       });
       return result;
     } catch (cause) {
+      // An upstream failure's reason is safe by its contract (ADR 0377), so
+      // the audit says why the call failed; any other failure stays opaque.
+      const reason = isConnectionUpstreamError(cause)
+        ? safeUpstreamReason({ reason: cause.message, material: usedMaterial })
+        : undefined;
+      const upstream =
+        reason !== undefined && isConnectionUpstreamError(cause)
+          ? {
+              reason,
+              ...(typeof cause.status === "number" &&
+              Number.isSafeInteger(cause.status)
+                ? { status: cause.status }
+                : {}),
+            }
+          : undefined;
       await this.connections.audit({
         identity: args.identity,
         projectId: allocation.projectId,
@@ -331,7 +363,9 @@ export class ConnectionBroker {
         outcome: "error",
         action: args.action,
         argumentsDigest: digest,
-        metadata: review.metadata,
+        metadata: upstream
+          ? { ...jsonObject(review.metadata), upstream }
+          : review.metadata,
       });
       if (
         cause instanceof ConnectionUnavailableError ||
@@ -368,7 +402,14 @@ export class ConnectionBroker {
         cause instanceof ConnectionActionRefusedError
       )
         throw cause;
+      if (upstream)
+        throw new ConnectionUpstreamError({
+          reason: upstream.reason,
+          ...(upstream.status !== undefined ? { status: upstream.status } : {}),
+        });
       throw new Error("Connection action failed");
+    } finally {
+      usedMaterial?.fill(0);
     }
   }
 
@@ -488,6 +529,14 @@ export class ConnectionBroker {
               action: `push through '${args.alias}'`,
             }),
           );
+        }
+        if (!args.review) {
+          await this.reviewDiscovery({
+            ...args,
+            projectId: allocation.projectId,
+            binding,
+            action: capability,
+          });
         }
         const review = args.review
           ? await this.review({
@@ -899,6 +948,14 @@ export class ConnectionBroker {
       });
   }
 
+  /** Whether this provider's tool and Git ref lookups have a guard (ADR 0380). */
+  reviewsDiscovery({ kind }: { kind: string }): boolean {
+    return this.gateway.guards.some(
+      (guard) =>
+        guard.reviewDiscovery && (!guard.kinds || guard.kinds.includes(kind)),
+    );
+  }
+
   /** Whether any guard reviews connections of `kind` (ADR 0183). */
   reviews(kind: string): boolean {
     return this.gateway.guards.some(
@@ -1007,6 +1064,7 @@ export class ConnectionBroker {
     input: Json;
     caller?: "agent" | "workflow";
     agentSessionId?: string;
+    discovery?: true;
     /** The member acting, when the caller already knows it. */
     actor?: string;
   }): Promise<
@@ -1035,6 +1093,7 @@ export class ConnectionBroker {
         ...(args.agentSessionId ? { agentSessionId: args.agentSessionId } : {}),
         allocationId: args.allocationId,
         connection: args.connection,
+        ...(args.discovery ? { discovery: true } : {}),
         action: args.action,
         input: args.input,
       },
@@ -1058,7 +1117,12 @@ export class ConnectionBroker {
         metadata: metadata(outcome.records),
       };
     }
-    if (caller !== "agent" || !args.agentSessionId || !this.gateway.approve) {
+    if (
+      args.discovery ||
+      caller !== "agent" ||
+      !args.agentSessionId ||
+      !this.gateway.approve
+    ) {
       return {
         verdict: "deny",
         reason: `requires human approval (${outcome.reason})`,
@@ -1082,22 +1146,87 @@ export class ConnectionBroker {
         };
   }
 
+  /** A discovery decision precedes credential use, including internal lookups (ADR 0380). */
+  private async reviewDiscovery(args: {
+    identity: Identity;
+    projectId: string;
+    allocationId: string;
+    agentSessionId?: string;
+    binding: ResolvedConnectionBinding;
+    action: "tools/list" | "git:read" | "git:write";
+  }) {
+    const {
+      identity,
+      projectId,
+      allocationId,
+      agentSessionId,
+      binding,
+      action,
+    } = args;
+    if (!this.reviewsDiscovery({ kind: binding.providerKind })) return;
+    const review = await this.review({
+      identity,
+      projectId,
+      allocationId,
+      action,
+      discovery: true,
+      input: {},
+      ...(agentSessionId ? { caller: "agent", agentSessionId } : {}),
+      connection: {
+        id: binding.connectionId,
+        kind: binding.providerKind,
+        alias: binding.alias,
+      },
+    });
+    await this.connections.audit({
+      identity,
+      projectId,
+      allocationId,
+      connectionId: binding.connectionId,
+      action,
+      eventType: "connection.discovery",
+      outcome: review.verdict === "allow" ? "allowed" : "denied",
+      metadata: {
+        ...jsonObject(review.metadata),
+        ...(agentSessionId ? { sessionId: agentSessionId } : {}),
+      },
+    });
+    if (review.verdict === "deny")
+      throw new ConnectionActionDeniedError(review.reason);
+    // Git already revalidates the binding immediately before issuing credentials.
+    if (action === "tools/list") {
+      const current = await this.resolveInvocation({
+        identity,
+        allocationId,
+        alias: binding.alias,
+        ...(agentSessionId ? { agentSessionId } : {}),
+      });
+      if (JSON.stringify(current.binding) !== JSON.stringify(binding))
+        throw new ConnectionActionDeniedError(
+          "Connection authorization changed; retry the action",
+        );
+    }
+  }
+
   /** Whether a provider action only reads (ADR 0176). */
   private async readsOnly(args: {
     identity: Identity;
-    connectionId: string;
-    capabilities: readonly string[];
+    projectId: string;
+    allocationId: string;
+    agentSessionId: string;
+    binding: ResolvedConnectionBinding;
     provider: ConnectionProvider;
     action: string;
   }): Promise<boolean> {
     if (args.provider.readOnly) return args.provider.readOnly(args.action);
     const listActions = args.provider.listActions;
     if (!listActions) return false;
+    await this.reviewDiscovery({ ...args, action: "tools/list" });
     const actions = await this.connections.withCredential({
       identity: args.identity,
-      connectionId: args.connectionId,
+      connectionId: args.binding.connectionId,
       use: (material) =>
-        listActions({ material, capabilities: args.capabilities }),
+        listActions({ material, capabilities: args.binding.capabilities }),
     });
     const annotations = actions.find(
       (candidate) => candidate.name === args.action,
@@ -1212,6 +1341,59 @@ export class ConnectionBroker {
     if (!provider) throw new Error("Connection provider is unavailable");
     return { allocation, binding, provider };
   }
+}
+
+/** The longest upstream reason the broker passes on. */
+const MAX_UPSTREAM_REASON_CHARS = 1_000;
+/** The shortest run of a credential a reason may not repeat. */
+const CREDENTIAL_WINDOW_CHARS = 16;
+
+/**
+ * An upstream failure's reason as the broker passes it on (ADR 0377): with
+ * control characters and runs of whitespace made single spaces, and capped.
+ * A provider promises its reason is safe; the broker does not take that on
+ * trust for the credential it handed over. Undefined, so the failure stays
+ * opaque, when the reason is empty or repeats 16 characters of any secret
+ * in the credential the call used.
+ */
+function safeUpstreamReason(args: {
+  reason: string;
+  material: Uint8Array | undefined;
+}): string | undefined {
+  const reason = args.reason.replace(/[\p{Cc}\s]+/gu, " ").trim();
+  if (!reason) return undefined;
+  if (
+    args.material &&
+    credentialRuns(args.material).some((run) => reason.includes(run))
+  )
+    return undefined;
+  return reason.slice(0, MAX_UPSTREAM_REASON_CHARS);
+}
+
+/**
+ * Every run of {@link CREDENTIAL_WINDOW_CHARS} characters in a credential's
+ * secrets: its string values when it is JSON, else its text, each split at
+ * whitespace. Shorter words (kinds, names, ids) are not secrets.
+ */
+function credentialRuns(material: Uint8Array): string[] {
+  const text = new TextDecoder().decode(material);
+  const values: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") values.push(value);
+    else if (Array.isArray(value)) for (const item of value) collect(item);
+    else if (typeof value === "object" && value !== null)
+      for (const item of Object.values(value)) collect(item);
+  };
+  try {
+    collect(JSON.parse(text));
+  } catch {
+    values.push(text);
+  }
+  const runs = new Set<string>();
+  for (const word of values.flatMap((value) => value.split(/\s+/)))
+    for (let start = 0; start + CREDENTIAL_WINDOW_CHARS <= word.length; start++)
+      runs.add(word.slice(start, start + CREDENTIAL_WINDOW_CHARS));
+  return [...runs];
 }
 
 function jsonObject(value: Json | undefined): JsonObject {

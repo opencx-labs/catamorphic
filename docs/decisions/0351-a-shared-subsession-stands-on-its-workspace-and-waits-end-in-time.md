@@ -1,6 +1,6 @@
 # 0351 — A shared subsession stands on its workspace, and a tool's wait ends before the agent's client gives up
 
-- **Status:** Proposed
+- **Status:** Proposed (amended by [0374](0374-the-server-keeps-no-working-trees-a-chat-is-a-ref.md): a shared subsession's turn reads its workspace session's ref)
 - **Date:** 2026-11-25
 - **Amends:** 0241, 0264, 0271, 0322, 0323
 

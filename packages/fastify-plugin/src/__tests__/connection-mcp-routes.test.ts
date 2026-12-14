@@ -1,4 +1,7 @@
-import { ConnectionActionDeniedError } from "@catamorphic/core";
+import {
+  ConnectionActionDeniedError,
+  ConnectionUpstreamError,
+} from "@catamorphic/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestApp } from "./test-app.js";
 
@@ -31,6 +34,11 @@ function appWithBroker(
 ) {
   const invoke = vi.fn(async (input: { action: string }) => {
     if (input.action === "explode") throw new Error("raw provider secret");
+    if (input.action === "upstream")
+      throw new ConnectionUpstreamError({
+        reason: "GitHub answered 403: Resource not accessible by integration",
+        status: 403,
+      });
     if (input.action === "scan") {
       throw new ConnectionActionDeniedError("the query reads every row");
     }
@@ -60,7 +68,7 @@ function appWithBroker(
               {
                 alias: "workspace",
                 providerKind: args.provider === "mcp" ? "remote-mcp" : "http",
-                capabilities: ["lookup", "explode", "scan"],
+                capabilities: ["lookup", "explode", "scan", "upstream"],
               },
             ],
           },
@@ -252,6 +260,49 @@ describe("connection capability MCP gateway", () => {
     expect(JSON.stringify(called.json())).not.toContain("secret");
     expect(called.json()).toMatchObject({
       error: { code: -32_000, message: "Connection action failed" },
+    });
+  });
+
+  it("tells the agent why the upstream system failed a call", async () => {
+    const { app } = appWithBroker();
+    const failed = await rpc({
+      app,
+      token: "valid",
+      payload: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "upstream", arguments: {} },
+      },
+    });
+    expect(failed.json()).toMatchObject({
+      result: {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "GitHub answered 403: Resource not accessible by integration",
+          },
+        ],
+      },
+    });
+
+    const listing = appWithBroker({
+      listFailure: new ConnectionUpstreamError({
+        reason: "Upstream answered 503: Service Unavailable",
+        status: 503,
+      }),
+    });
+    const listed = await rpc({
+      app: listing.app,
+      token: "valid",
+      payload: { jsonrpc: "2.0", id: 2, method: "tools/list" },
+    });
+    expect(listed.json()).toMatchObject({
+      error: {
+        code: -32_000,
+        message: "Upstream answered 503: Service Unavailable",
+      },
     });
   });
 

@@ -7,7 +7,10 @@ import {
   RemoteReceiptRefusedError,
   SealedRemoteOperationSchema,
 } from "@catamorphic/core";
-import { ExecutorPublicKeySchema } from "@catamorphic/sandbox";
+import {
+  ExecutorPublicKeySchema,
+  RUNNER_FILE_TRANSFERS,
+} from "@catamorphic/sandbox";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -74,7 +77,9 @@ export function registerClientRunnerRoutes(
           .status(503)
           .send({ error: "Client execution is not enabled by this host" });
       const { publicKey, ...body } = request.body;
-      if (!publicKey)
+      // A runner of a release before files moved on transfer URLs (ADR
+      // 0375) could take no file: it must be updated first.
+      if (!publicKey || !body.capabilities?.includes(RUNNER_FILE_TRANSFERS))
         return reply.status(400).send({
           error:
             "This version of Work cannot receive operations from this server. Update Work on this computer.",

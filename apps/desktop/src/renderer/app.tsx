@@ -53,7 +53,11 @@ import {
   chatBookmarkUrl,
   parseChatBookmarkUrl,
 } from "../shared/bookmark-target.js";
-import type { ChatLiveSignals, PendingChatMessage } from "../shared/chat.js";
+import {
+  agentRunsInTerminal,
+  type ChatLiveSignals,
+  type PendingChatMessage,
+} from "../shared/chat.js";
 import type { WorkspaceNavigation } from "../shared/desktop-workspace.js";
 import { type DownloadRecord, fileUrlFor } from "../shared/downloads.js";
 import type { HistoryEntry } from "../shared/history.js";
@@ -74,6 +78,7 @@ import {
   type SidebarSurface,
   workSourceName,
 } from "../shared/sidebar.js";
+import { sidebarSurfaceUrl } from "../shared/sidebar-source.js";
 import { siteHost, siteOrigin } from "../shared/site-settings.js";
 import {
   isBrowserFile,
@@ -109,6 +114,7 @@ import { ChatRegistration } from "./components/chat-registration.js";
 import { CommandPalette } from "./components/command-palette.js";
 import { ConfigureAgentModal } from "./components/configure-agent-modal.js";
 import { ConnectorsModal } from "./components/connectors-modal.js";
+import { CopiedToast } from "./components/copied-toast.js";
 import { DeleteProjectModal } from "./components/delete-project-modal.js";
 import { EditorPane } from "./components/editor-pane.js";
 import {
@@ -218,6 +224,22 @@ import {
 } from "./lib/keybindings.js";
 import { prefersReducedMotion } from "./lib/motion.js";
 import { notifyDesktop, playChime } from "./lib/notify.js";
+import {
+  equalizePanes,
+  hasPane,
+  neighborPane,
+  type PaneDirection,
+  type PaneDivider,
+  type PaneSide,
+  paneDividers,
+  paneInnerBorders,
+  paneInsets,
+  paneKeys,
+  paneOuterEdges,
+  resizePane,
+  setPaneRatio,
+  tilePane,
+} from "./lib/pane-tree.js";
 import { isMoving, useUnsavedFilesForMove } from "./lib/project-move.js";
 import { quiet } from "./lib/quiet.js";
 import {
@@ -2086,7 +2108,7 @@ export function App({
       const exists = ws.tabs.some((existing) => tabKey(existing) === key);
       const split =
         mode === "side" && ws.activeTabKey && ws.activeTabKey !== key
-          ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+          ? tilePane(ws.split, ws.activeTabKey, key)
           : null;
       return {
         ...ws,
@@ -2120,11 +2142,16 @@ export function App({
   };
 
   // Chrome's New Tab analog: a fresh tab whose content is the palette.
-  const openPaletteTab = () => {
+  // Takes no argument: it is handed straight to buttons, whose click
+  // event must not read as a side to split.
+  const openPaletteTab = () => openNewTab();
+  /** A New Tab; with a side, beside the focused pane, splitting it. */
+  const openNewTab = (side?: PaneSide) => {
     updateWorkspace((ws) =>
       transitionWorkspace(ws, {
         type: "new-palette",
         name: crypto.randomUUID(),
+        ...(side ? { side } : {}),
       }),
     );
     setNewTabFocusRequest((request) => request + 1);
@@ -2280,7 +2307,7 @@ export function App({
         // Side: tile the new page to the right of the current view.
         const split =
           opts?.side && ws.activeTabKey
-            ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+            ? tilePane(ws.split, ws.activeTabKey, key)
             : opts?.background
               ? ws.split
               : null;
@@ -2342,7 +2369,8 @@ export function App({
   /** Open a shell beside the work in focus: its chat's workspace or the project. */
   const openTerminalTab = (opts?: {
     chatLocalId?: string;
-    side?: boolean;
+    /** Beside the focused pane, splitting it: true for its right. */
+    side?: boolean | PaneSide;
     floatingTool?: "terminal";
     macroId?: string;
     floating?: boolean;
@@ -2396,9 +2424,16 @@ export function App({
           : ws.chats,
         activeTabKey: floating ? ws.activeTabKey : key,
         floatingKey: floating ? key : undefined,
-        split:
-          opts?.side && ws.activeTabKey
-            ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+        // A floating terminal leaves the tiling under it as it is.
+        split: floating
+          ? ws.split
+          : opts?.side && ws.activeTabKey
+            ? tilePane(
+                hasPane(ws.split, ws.activeTabKey) ? ws.split : null,
+                ws.activeTabKey,
+                key,
+                opts.side === true ? "right" : opts.side,
+              )
             : null,
       };
     });
@@ -2426,13 +2461,15 @@ export function App({
         floatingKey: opts?.floating ? key : undefined,
         split:
           opts?.side && ws.activeTabKey
-            ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+            ? tilePane(ws.split, ws.activeTabKey, key)
             : null,
       };
     });
   };
 
   const [linkError, setLinkError] = useState<string | null>(null);
+  /** Counts keyboard copies of the page's link; each one shows the toast. */
+  const [copiedNotice, setCopiedNotice] = useState({ count: 0, label: "" });
   /** One resolver for clicked links, file chips, sidebar files, and agent tools. */
   const openLinkedSurface = async (
     value: string,
@@ -3154,11 +3191,11 @@ export function App({
               mode === "side" &&
               targetWorkspace.activeTabKey &&
               targetWorkspace.activeTabKey !== chatTabKey(entry.localId)
-                ? {
-                    leftKey: targetWorkspace.activeTabKey,
-                    rightKey: chatTabKey(entry.localId),
-                    ratio: 0.5,
-                  }
+                ? tilePane(
+                    targetWorkspace.split,
+                    targetWorkspace.activeTabKey,
+                    chatTabKey(entry.localId),
+                  )
                 : null,
           }),
         };
@@ -3477,6 +3514,44 @@ export function App({
     closeTab(chatTabKey(localId));
   };
 
+  /**
+   * The agent a new chat runs in the terminal with (ADR 0391): the chosen
+   * agent when it opens its chats there, or when asked for a terminal chat
+   * (the first Claude Code or Codex agent if the chosen one has no CLI).
+   * Undefined for a chat view: an incognito, worktree or connected project's
+   * chat always is one.
+   */
+  const terminalChatAgent = (opts?: {
+    incognito?: boolean;
+    worktree?: boolean;
+    agentId?: string;
+    terminal?: boolean;
+  }): string | undefined => {
+    if (
+      !projectId ||
+      remoteSurfaceStatus !== null ||
+      opts?.incognito ||
+      opts?.worktree
+    )
+      return undefined;
+    const agents = agentsData?.agents ?? [];
+    const chosen = agents.find(
+      (agent) => agent.id === (opts?.agentId ?? effectiveDefaultAgentId),
+    );
+    if (
+      chosen &&
+      agentRunsInTerminal(chosen) &&
+      (opts?.terminal || chosen.opensInTerminal)
+    )
+      return chosen.id;
+    return opts?.terminal
+      ? (
+          agents.find((agent) => agent.harness === "claude-code") ??
+          agents.find(agentRunsInTerminal)
+        )?.id
+      : undefined;
+  };
+
   // Cmd+N and the palette open the floating aside, or the New Tab in
   // front: a chat asked for from one opens in it. The dock's + keeps its
   // chats in the dock (`inNewTab: false`).
@@ -3487,9 +3562,12 @@ export function App({
       worktree?: boolean;
       agentId?: string;
       inNewTab?: boolean;
+      /** A terminal chat, whatever the agent's own choice (ADR 0391). */
+      terminal?: boolean;
     },
   ) => {
     if (!requireAgents()) return;
+    const terminalAgentId = terminalChatAgent(opts);
     updateWorkspace((ws) => {
       // Already looking at a fresh chat (no session yet)? Don't stack
       // another empty one on top — Cmd+N/+ is a no-op there, except that
@@ -3514,7 +3592,9 @@ export function App({
         // A fresh plain chat doesn't satisfy "new INCOGNITO chat".
         Boolean(active.incognito) === Boolean(opts?.incognito) &&
         // Nor does a fresh worktree chat a plain one; the reverse takes one.
-        (!active.worktree || opts?.worktree)
+        (!active.worktree || opts?.worktree) &&
+        // A terminal chat and a chat view are not each other (ADR 0391).
+        Boolean(active.terminal) === Boolean(terminalAgentId)
       ) {
         // Floating over a New Tab, the fresh chat moves into that tab.
         const kept = (reused: Workspace) =>
@@ -3577,7 +3657,9 @@ export function App({
         ws.chats.every((chat) => chat.mode !== "tab");
       const entry = newChatEntry(
         forceMode ?? (noTabsOpen || inNewTab ? "tab" : "partial"),
-        opts,
+        terminalAgentId
+          ? { ...opts, agentId: terminalAgentId, terminal: true }
+          : opts,
       );
       const next = {
         ...ws,
@@ -3751,10 +3833,9 @@ export function App({
         (placement === "split" || placement === "side") &&
         ws.activeTabKey &&
         ws.activeTabKey !== key
-          ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+          ? tilePane(ws.split, ws.activeTabKey, key)
           : placement === "tab" ||
-              (mode === "partial" &&
-                (ws.split?.leftKey === key || ws.split?.rightKey === key))
+              (mode === "partial" && hasPane(ws.split, key))
             ? null
             : ws.split;
       return {
@@ -3791,6 +3872,89 @@ export function App({
       })),
     [updateWorkspace],
   );
+
+  // A terminal chat's session is made as it opens (ADR 0391): it has no
+  // first message to make it, and its CLI starts bound to it.
+  const startingTerminalChats = useRef(new Set<string>());
+  useEffect(() => {
+    if (!projectId) return;
+    for (const chat of workspace.chats) {
+      if (
+        !chat.terminal ||
+        chat.sessionId ||
+        chat.terminalError ||
+        !chat.agentId ||
+        startingTerminalChats.current.has(chat.localId)
+      )
+        continue;
+      const { localId, agentId } = chat;
+      startingTerminalChats.current.add(localId);
+      desktopApi
+        .terminalChatStart({ projectId, agentId })
+        .then(({ sessionId }) => onSessionCreated(localId, sessionId))
+        .catch((error: unknown) =>
+          updateWorkspace((ws) => ({
+            ...ws,
+            chats: ws.chats.map((entry) =>
+              entry.localId === localId
+                ? { ...entry, terminalError: ipcErrorText(error) }
+                : entry,
+            ),
+          })),
+        )
+        .finally(() => startingTerminalChats.current.delete(localId));
+    }
+  }, [projectId, workspace.chats, onSessionCreated, updateWorkspace]);
+
+  /**
+   * Whether a chat can go on in its CLI's own interface (ADR 0391): a fresh
+   * plain chat, or one imported from Claude Code or Codex. Its view says so
+   * when Work has continued the import since, or its agent runs another
+   * tool.
+   */
+  const canRunInTerminal = (chat: ChatDockEntry) => {
+    if (chat.terminal || chat.incognito || chat.worktree) return false;
+    if (!terminalChatAgent({ agentId: chat.agentId, terminal: true }))
+      return false;
+    if (!chat.sessionId) return true;
+    const harness = sessionsQuery.data?.items.find(
+      (session) => session.id === chat.sessionId,
+    )?.imported?.harness;
+    return harness === "claude-code" || harness === "codex";
+  };
+
+  /** Show a chat in its terminal, or in the chat view again (ADR 0391). */
+  const setChatInTerminal = async (localId: string, inTerminal: boolean) => {
+    const chat = workspaceRef.current.chats.find(
+      (entry) => entry.localId === localId,
+    );
+    if (!chat || !projectId || Boolean(chat.terminal) === inTerminal) return;
+    if (inTerminal && !canRunInTerminal(chat)) return;
+    const change = (patch: Partial<ChatDockEntry>) =>
+      updateWorkspace((ws) => ({
+        ...ws,
+        chats: ws.chats.map((entry) => {
+          if (entry.localId !== localId) return entry;
+          const { terminal: _terminal, terminalError: _error, ...rest } = entry;
+          return { ...rest, ...patch };
+        }),
+      }));
+    if (!inTerminal) {
+      if (chat.sessionId)
+        await desktopApi
+          .terminalChatRelease({ projectId, sessionId: chat.sessionId })
+          .catch(() => undefined);
+      change({});
+      return;
+    }
+    // A fresh chat starts in the terminal; one with a session is adopted
+    // by its view, which says why when it cannot be.
+    const agentId = chat.sessionId
+      ? chat.agentId
+      : terminalChatAgent({ agentId: chat.agentId, terminal: true });
+    if (!chat.sessionId && !agentId) return;
+    change({ terminal: true, ...(agentId ? { agentId } : {}) });
+  };
 
   // Only the entry's agent and harness (bound once, never unbound): the
   // chat stays where and how it is shown.
@@ -4232,7 +4396,7 @@ export function App({
             // nothing focused it simply becomes the active tab.
             const split =
               ws.activeTabKey && ws.activeTabKey !== key
-                ? { leftKey: ws.activeTabKey, rightKey: key, ratio: 0.5 }
+                ? tilePane(ws.split, ws.activeTabKey, key)
                 : null;
             return {
               ...ws,
@@ -4610,16 +4774,49 @@ export function App({
     );
   };
 
+  /**
+   * Cmd+1 through Cmd+8 go to the tab in that place, and Cmd+9 to the last,
+   * as in Chrome and Arc: a press on that tab, so a split keeps its panes.
+   */
+  const selectTabAt = (place: number) => {
+    const keys = orderedTabKeys(workspaceRef.current);
+    const key = place < 0 ? keys.at(-1) : keys[place];
+    if (key && key !== workspaceRef.current.activeTabKey) selectTab(key);
+  };
+
+  /**
+   * Cmd+Shift+C copies the address of the page in front, and
+   * Cmd+Alt+Shift+C copies it as a Markdown link, as Arc, Dia and Zen do.
+   */
+  const copyPageLink = (format: "url" | "markdown") => {
+    const ws = workspaceRef.current;
+    const page = ws.browsers.find(
+      (browser) => browserTabKey(browser.localId) === ws.activeTabKey,
+    );
+    const url = page ? page.url || page.initialUrl : "";
+    if (!page || !/^https?:/i.test(url)) return;
+    const title = (page.label || page.title || url).replace(/[[\]]/g, "\\$&");
+    const text = format === "markdown" ? `[${title}](${url})` : url;
+    void navigator.clipboard.writeText(text).then(
+      () =>
+        setCopiedNotice((notice) => ({
+          count: notice.count + 1,
+          label: format === "markdown" ? "Markdown link copied" : "Link copied",
+        })),
+      (cause: unknown) =>
+        setLinkError(
+          cause instanceof Error ? cause.message : "Could not copy the link",
+        ),
+    );
+  };
+
   /** Cmd+\: tile the active tab beside the previously focused one. */
   const toggleSplit = () => {
     const ws = workspaceRef.current;
     const keys = orderedTabKeys(ws);
     const active = ws.activeTabKey;
     if (!active || !keys.includes(active)) return;
-    if (
-      ws.split &&
-      (active === ws.split.leftKey || active === ws.split.rightKey)
-    ) {
+    if (hasPane(ws.split, active)) {
       updateWorkspace((current) => ({ ...current, split: null }));
       return;
     }
@@ -4631,9 +4828,38 @@ export function App({
     if (!partner) return;
     updateWorkspace((current) => ({
       ...current,
-      split: { leftKey: active, rightKey: partner, ratio: 0.5 },
+      split: tilePane(null, active, partner, "right"),
     }));
   };
+
+  /**
+   * Ghostty's new split: the focused pane halves and a new tab takes the
+   * side given. From a terminal it is a terminal, as in Ghostty; from
+   * anything else a New Tab, to open a page, chat or file there.
+   */
+  const splitFocusedPane = (side: PaneSide) => {
+    const active = workspaceRef.current.activeTabKey;
+    if (!active) return;
+    if (active.startsWith("terminal:")) openTerminalTab({ side });
+    else openNewTab(side);
+  };
+  /** Ghostty's goto_split: focus the pane beside the focused one. */
+  const focusPane = (side: PaneSide) => {
+    const ws = workspaceRef.current;
+    const target =
+      ws.activeTabKey && neighborPane(ws.split, ws.activeTabKey, side);
+    if (target) selectTab(target);
+  };
+  /** Ghostty's resize_split: move the focused pane's divider a step. */
+  const resizeFocusedPane = (side: PaneSide) =>
+    updateWorkspace((ws) =>
+      ws.split && ws.activeTabKey && hasPane(ws.split, ws.activeTabKey)
+        ? { ...ws, split: resizePane(ws.split, ws.activeTabKey, side) }
+        : ws,
+    );
+  /** Ghostty's split zoom: the focused pane alone, then its splits again. */
+  const toggleZoomPane = () =>
+    updateWorkspace((ws) => transitionWorkspace(ws, { type: "zoom-pane" }));
 
   /** User claims an agent-driven surface; the agent is told on its next
       action and may reclaim or move on. */
@@ -4833,30 +5059,36 @@ export function App({
 
   // Divider drag: ratio updates live; the overlay keeps webviews from
   // swallowing the mousemoves.
-  const [dividerDragging, setDividerDragging] = useState(false);
-  const startDividerDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const region = event.currentTarget.parentElement;
-    if (!region) return;
-    const rect = region.getBoundingClientRect();
-    setDividerDragging(true);
-    const onMove = (move: globalThis.MouseEvent) => {
-      const ratio = Math.min(
-        0.8,
-        Math.max(0.2, (move.clientX - rect.left) / rect.width),
-      );
-      updateWorkspace((ws) =>
-        ws.split ? { ...ws, split: { ...ws.split, ratio } } : ws,
-      );
+  const [dividerAxis, setDividerAxis] = useState<PaneDirection | null>(null);
+  const dividerDragging = dividerAxis !== null;
+  const startDividerDrag =
+    (divider: PaneDivider) => (event: ReactMouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const region = event.currentTarget.parentElement;
+      if (!region) return;
+      const rect = region.getBoundingClientRect();
+      setDividerAxis(divider.direction);
+      const { area, direction, path } = divider;
+      const onMove = (move: globalThis.MouseEvent) => {
+        // The branch's own area, in pixels, is what its ratio divides.
+        const ratio =
+          direction === "row"
+            ? (move.clientX - rect.left - area.left * rect.width) /
+              Math.max(1, area.width * rect.width)
+            : (move.clientY - rect.top - area.top * rect.height) /
+              Math.max(1, area.height * rect.height);
+        updateWorkspace((ws) =>
+          ws.split ? { ...ws, split: setPaneRatio(ws.split, path, ratio) } : ws,
+        );
+      };
+      const onUp = () => {
+        setDividerAxis(null);
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
     };
-    const onUp = () => {
-      setDividerDragging(false);
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
 
   /**
    * Open an attached surface: "tab" focuses it full-width; "split" tiles
@@ -4912,14 +5144,17 @@ export function App({
       return;
     }
     const current = workspaceRef.current;
-    if (
-      mode === "tab" &&
-      current.split &&
-      (key === current.split.leftKey || key === current.split.rightKey)
-    ) {
+    // A pane beside one other grows across it before the split drops; in
+    // a deeper tiling it takes the view at once.
+    const root =
+      current.split && "direction" in current.split ? current.split : null;
+    const firstKey = root && "key" in root.first ? root.first.key : undefined;
+    const secondKey =
+      root && "key" in root.second ? root.second.key : undefined;
+    if (mode === "tab" && root && (key === firstKey || key === secondKey)) {
       const expandingSplit = {
-        ...current.split,
-        ratio: key === current.split.leftKey ? 1 : 0,
+        ...root,
+        ratio: key === firstKey ? 1 : 0,
       };
       updateWorkspace((ws) => ({
         ...ws,
@@ -5207,6 +5442,18 @@ export function App({
     "new-incognito-chat": () => {
       if (incognitoAllowed) addChat(undefined, { incognito: true });
     },
+    "new-terminal-chat": () => {
+      if (terminalChatAgent({ terminal: true }))
+        addChat(undefined, { terminal: true });
+    },
+    "chat-in-terminal": () => {
+      const chat = actionChat(workspaceRef.current);
+      if (chat) void setChatInTerminal(chat.localId, true);
+    },
+    "chat-in-chat-view": () => {
+      const chat = actionChat(workspaceRef.current);
+      if (chat) void setChatInTerminal(chat.localId, false);
+    },
     "toggle-chat-minimized": toggleChatMinimized,
     "focus-chips": () => {
       const ws = workspaceRef.current;
@@ -5234,7 +5481,33 @@ export function App({
     "next-chat": () => cycleChat(1),
     "prev-tab": () => cycleTab(-1),
     "next-tab": () => cycleTab(1),
+    "select-tab-1": () => selectTabAt(0),
+    "select-tab-2": () => selectTabAt(1),
+    "select-tab-3": () => selectTabAt(2),
+    "select-tab-4": () => selectTabAt(3),
+    "select-tab-5": () => selectTabAt(4),
+    "select-tab-6": () => selectTabAt(5),
+    "select-tab-7": () => selectTabAt(6),
+    "select-tab-8": () => selectTabAt(7),
+    "select-last-tab": () => selectTabAt(-1),
+    "copy-page-link": () => copyPageLink("url"),
+    "copy-page-markdown-link": () => copyPageLink("markdown"),
     "split-view": toggleSplit,
+    "split-right": () => splitFocusedPane("right"),
+    "split-down": () => splitFocusedPane("down"),
+    "focus-pane-left": () => focusPane("left"),
+    "focus-pane-right": () => focusPane("right"),
+    "focus-pane-up": () => focusPane("up"),
+    "focus-pane-down": () => focusPane("down"),
+    "resize-pane-left": () => resizeFocusedPane("left"),
+    "resize-pane-right": () => resizeFocusedPane("right"),
+    "resize-pane-up": () => resizeFocusedPane("up"),
+    "resize-pane-down": () => resizeFocusedPane("down"),
+    "equalize-panes": () =>
+      updateWorkspace((ws) =>
+        ws.split ? { ...ws, split: equalizePanes(ws.split) } : ws,
+      ),
+    "zoom-pane": toggleZoomPane,
     "new-browser-tab": (mode) =>
       openBrowserTab("", {
         side: mode === "side",
@@ -6914,12 +7187,15 @@ export function App({
   // change, a plain tab open) silently falls back to the single view —
   // no updater needs to know about splits.
   chatLabelsRef.current = chatLabels;
-  const { split, viewSlots } = workspaceLayout(workspace);
-  const splitRatio = split?.ratio ?? 0.5;
+  const {
+    split,
+    viewSlots,
+    rects: paneRectsByKey,
+  } = workspaceLayout(workspace);
+  const tiledKeys = paneKeys(split);
   const SLOT_CLASSES = {
     full: "absolute inset-0 flex flex-col",
-    left: "absolute inset-y-0 left-0 flex flex-col border-r border-border",
-    right: "absolute inset-y-0 right-0 flex flex-col",
+    pane: "absolute flex flex-col",
     floating:
       "absolute z-30 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-bg shadow-2xl",
   } as const;
@@ -6928,9 +7204,16 @@ export function App({
   // pointer 1:1.
   const paneGeometryTransition = dividerDragging
     ? ""
-    : " transition-[left,right] duration-200 ease-standard";
+    : " transition-[left,right,top,bottom] duration-200 ease-standard";
   const paneClass = (key: string) => {
     const slot = viewSlots[key];
+    if (slot === "pane") {
+      // A hairline between panes: each draws its own right and bottom
+      // edge unless that edge is the tiled area's.
+      const rect = paneRectsByKey[key];
+      const edges = rect ? paneInnerBorders(rect) : "";
+      return `${SLOT_CLASSES.pane}${edges ? ` ${edges} border-border` : ""}${paneGeometryTransition}`;
+    }
     if (slot) return SLOT_CLASSES[slot] + paneGeometryTransition;
     // What a floating chat grows over as it becomes a tab stays in place
     // beneath it until the chat covers it (useRecedingSurface).
@@ -6942,17 +7225,16 @@ export function App({
       ? `${heldBrowser(key.slice("browser:".length)) ? "opacity-0" : "invisible"} absolute inset-0 flex flex-col`
       : "hidden";
   };
-  /** Ratio-driven pane geometry (50/50 until the divider is dragged). */
+  /** Each pane's place in the tiled area, from the split tree. */
   const paneStyle = (key: string): React.CSSProperties | undefined => {
     const slot = viewSlots[key];
-    if (slot === "left") return { right: `${(1 - splitRatio) * 100}%` };
-    if (slot === "right") return { left: `${splitRatio * 100}%` };
+    const rect = paneRectsByKey[key];
+    if (slot === "pane" && rect) return paneInsets(rect);
     if (slot === "floating") return { inset: "max(12px, 8%) max(12px, 8%)" };
     return undefined;
   };
   /** Clicking anywhere in an unfocused pane focuses it. */
-  const isSplitSlot = (key: string) =>
-    viewSlots[key] === "left" || viewSlots[key] === "right";
+  const isSplitSlot = (key: string) => viewSlots[key] === "pane";
   const paneFocusProps = (key: string) => ({
     // A pane out of sight takes none of the person's input, whatever it
     // holds: a page an agent works in stays laid out over the shown one,
@@ -6964,6 +7246,16 @@ export function App({
         ? true
         : undefined,
     "data-workspace-slot": viewSlots[key],
+    "data-pane-place":
+      viewSlots[key] === "pane" ? tiledKeys.indexOf(key) + 1 : undefined,
+    "data-pane-edges":
+      viewSlots[key] === "pane" && paneRectsByKey[key]
+        ? paneOuterEdges(paneRectsByKey[key])
+        : undefined,
+    "data-pane-focused":
+      viewSlots[key] === "pane" && workspace.activeTabKey === key
+        ? true
+        : undefined,
     "data-surface-key": key,
     "data-floating-surface": viewSlots[key] === "floating" ? key : undefined,
     "data-floating-state":
@@ -6991,11 +7283,9 @@ export function App({
     )
       selectTab(key);
   };
-  const splitCompanionKey = split
-    ? workspace.activeTabKey === split.leftKey
-      ? split.rightKey
-      : split.leftKey
-    : undefined;
+  const splitCompanionKeys = tiledKeys.filter(
+    (key) => key !== workspace.activeTabKey,
+  );
   const floatingBar = (key: string) =>
     workspace.floatingKey === key ? (
       <FloatingPanelBar
@@ -7263,11 +7553,21 @@ export function App({
   if (paletteTargetAgentId) {
     paletteSwitchableAgentIds.delete(paletteTargetAgentId);
   }
+  const activePageHasLink = workspace.browsers.some(
+    (browser) =>
+      browserTabKey(browser.localId) === workspace.activeTabKey &&
+      /^https?:/i.test(browser.url || browser.initialUrl),
+  );
   const paletteActionAvailability: Partial<Record<ActionId, boolean>> = {
     "reopen-tab": workspace.closedTabs.length > 0,
     // A Git project on this computer (ADR 0215); connected projects' chats
     // run on their server.
     "new-worktree-chat": worktreesAvailable && remoteSurfaceStatus === null,
+    // Claude Code's own interface for a local project's chat (ADR 0391).
+    "new-terminal-chat": terminalChatAgent({ terminal: true }) !== undefined,
+    "chat-in-terminal":
+      paletteTargetChat !== undefined && canRunInTerminal(paletteTargetChat),
+    "chat-in-chat-view": paletteTargetChat?.terminal === true,
     "remote-environment": remoteSurfaceStatus !== null,
     // The server's dialogs, for the people it gives them to (ADR 0234).
     "server-secrets": remoteSurfaceStatus !== null,
@@ -7295,9 +7595,23 @@ export function App({
         paletteFloatingChats[0]?.mode !== "partial"),
     "prev-tab": paletteTabKeys.length > 1,
     "next-tab": paletteTabKeys.length > 1,
+    "copy-page-link": activePageHasLink,
+    "copy-page-markdown-link": activePageHasLink,
     "browser-back": workspace.activeTabKey?.startsWith("browser:") === true,
     "browser-forward": workspace.activeTabKey?.startsWith("browser:") === true,
     "split-view": workspace.split !== null || paletteTabKeys.length > 1,
+    "split-right": workspace.activeTabKey !== undefined,
+    "split-down": workspace.activeTabKey !== undefined,
+    "focus-pane-left": split !== null,
+    "focus-pane-right": split !== null,
+    "focus-pane-up": split !== null,
+    "focus-pane-down": split !== null,
+    "resize-pane-left": split !== null,
+    "resize-pane-right": split !== null,
+    "resize-pane-up": split !== null,
+    "resize-pane-down": split !== null,
+    "equalize-panes": split !== null,
+    "zoom-pane": split !== null || workspace.zoomedSplit !== undefined,
     "close-tab":
       workspace.activeTabKey !== null ||
       workspace.chats.some((chat) => chat.mode === "partial"),
@@ -7307,8 +7621,12 @@ export function App({
     "configure-agent":
       (agentsData?.agents.length ?? 0) > 0 ||
       Object.keys(projectAgentNames).length > 0,
+    // A chat in its terminal runs that CLI: it changes agent in the chat
+    // view (ADR 0391).
     "switch-agent":
-      focusedChat !== undefined && paletteSwitchableAgentIds.size > 0,
+      focusedChat !== undefined &&
+      focusedChat.terminal !== true &&
+      paletteSwitchableAgentIds.size > 0,
     "session-status": focusedChat !== undefined,
     "open-chat-terminal": paletteTargetChat?.sessionId !== undefined,
     "open-chat-preview": remoteChatSession(paletteTargetChat?.sessionId),
@@ -7615,7 +7933,7 @@ export function App({
     if (request.ready) return;
     setThemeCustomization(null);
     themeHandoffRef.current.sendToAgent(
-      "Help me make a theme for Work. Ask me about the colors and style I have in mind, then customize my theme.",
+      "Help me make a theme for Work. Ask me about the colors and style I have in mind, then make it and keep it as a named theme in my theme list.",
       "tab",
     );
   }, [
@@ -7756,7 +8074,7 @@ export function App({
       projectId,
       sessionId: sidebarSessionChat?.sessionId ?? undefined,
       path: sidebarEditor?.filePath ?? undefined,
-      url: sidebarBrowser?.url || sidebarBrowser?.initialUrl || undefined,
+      url: sidebarSurfaceUrl(sidebarBrowser),
       selection: Boolean(sidebarEditor && sidebarHasSelection),
     },
     shallowEqual,
@@ -8154,7 +8472,7 @@ export function App({
       overflow={prefs?.tabOverflow ?? "scroll"}
       tabs={allTabs}
       activeKey={focusedTabKey}
-      secondaryKey={splitCompanionKey}
+      secondaryKeys={splitCompanionKeys}
       highlightKey={targetedTabKey}
       groups={tabGroups}
       onSelect={tabStrip.onSelect}
@@ -8214,7 +8532,7 @@ export function App({
             }
             // Clip, not hide: a closed right sidebar waits past the right edge,
             // and a scroll container here would let scrollIntoView shift the app.
-            className="relative flex h-full overflow-clip bg-sidebar"
+            className="sidebar-grain relative flex h-full overflow-clip"
           >
             {/* Agent pointers: glow + scroll on data-point-key elements. The
           workspace object is the re-resolve trigger — a pointed tab may
@@ -8267,6 +8585,10 @@ export function App({
                 </button>
               </div>
             )}
+            <CopiedToast
+              count={copiedNotice.count}
+              label={copiedNotice.label}
+            />
             <Dialogs.DisabledControlHints />
             <Dialogs.MobilePairingModal
               open={mobilePairing.open}
@@ -8450,6 +8772,7 @@ export function App({
               }}
             />
             <TabbedSidebar
+              contentGap={prefs?.contentFrame ? prefs.contentPadding : 0}
               key={`left:${activeProfile?.id}:${projectId}:${sidebarPoseKey}`}
               side="left"
               scope={`${activeProfile?.id}:${projectId}`}
@@ -9241,23 +9564,54 @@ export function App({
 
                   {/* Split divider: drag to resize. The full-region overlay
                   during a drag keeps webviews from swallowing the moves. */}
-                  {split && (
-                    // biome-ignore lint/a11y/noStaticElementInteractions: pointer-only resize handle; the split is keyboard-reachable via Cmd+\ and tab focus
+                  {paneDividers(split).map((divider) => {
+                    const { area, direction, ratio } = divider;
+                    const row = direction === "row";
+                    return (
+                      // biome-ignore lint/a11y/noStaticElementInteractions: pointer-only resize handle; panes resize from the keyboard too (Resize split)
+                      <div
+                        key={`${direction}:${divider.path.join("/")}`}
+                        data-split-divider={direction}
+                        onMouseDown={startDividerDrag(divider)}
+                        className={`absolute z-40 ${
+                          row
+                            ? "w-[7px] -translate-x-1/2 cursor-col-resize"
+                            : "h-[7px] -translate-y-1/2 cursor-row-resize"
+                        } ${
+                          dividerDragging
+                            ? ""
+                            : "transition-[left,top,width,height] duration-200 ease-standard"
+                        }`}
+                        style={
+                          row
+                            ? {
+                                left: `${(area.left + area.width * ratio) * 100}%`,
+                                top: `${area.top * 100}%`,
+                                height: `${area.height * 100}%`,
+                              }
+                            : {
+                                top: `${(area.top + area.height * ratio) * 100}%`,
+                                left: `${area.left * 100}%`,
+                                width: `${area.width * 100}%`,
+                              }
+                        }
+                      >
+                        <div
+                          className={`${
+                            row ? "mx-auto h-full w-px" : "my-auto h-px w-full"
+                          } bg-transparent transition-colors duration-150 hover:bg-accent/60`}
+                        />
+                      </div>
+                    );
+                  })}
+                  {dividerAxis && (
                     <div
-                      data-split-divider
-                      onMouseDown={startDividerDrag}
-                      className={`absolute inset-y-0 z-40 w-[7px] -translate-x-1/2 cursor-col-resize ${
-                        dividerDragging
-                          ? ""
-                          : "transition-[left] duration-200 ease-standard"
+                      className={`absolute inset-0 z-50 ${
+                        dividerAxis === "row"
+                          ? "cursor-col-resize"
+                          : "cursor-row-resize"
                       }`}
-                      style={{ left: `${splitRatio * 100}%` }}
-                    >
-                      <div className="mx-auto h-full w-px bg-transparent transition-colors duration-150 hover:bg-accent/60" />
-                    </div>
-                  )}
-                  {dividerDragging && (
-                    <div className="absolute inset-0 z-50 cursor-col-resize" />
+                    />
                   )}
 
                   {/* Dragging a tab: side drop zones tile it left or right. While
@@ -9315,6 +9669,7 @@ export function App({
                       fork={chatForks[entry.localId] ?? false}
                       unread={unreadByChat[entry.localId] ?? false}
                       attention={attentionByChat[entry.localId] ?? false}
+                      working={signalsByChat[entry.localId]?.working ?? false}
                       attentionRevision={
                         attentionByChat[entry.localId]
                           ? sessionsById.get(entry.sessionId ?? "")
@@ -9335,14 +9690,7 @@ export function App({
                         entry.localId === workspace.activeChatId &&
                         chatVisible(workspace, entry)
                       }
-                      slot={
-                        viewSlots[chatTabKey(entry.localId)] === "left"
-                          ? "left"
-                          : viewSlots[chatTabKey(entry.localId)] === "right"
-                            ? "right"
-                            : "full"
-                      }
-                      splitRatio={splitRatio}
+                      paneRect={paneRectsByKey[chatTabKey(entry.localId)]}
                       splitResizing={dividerDragging}
                       bubbleClearance="strip"
                       backdropTab={
@@ -9687,6 +10035,7 @@ export function App({
               )}
             </main>
             <TabbedSidebar
+              contentGap={prefs?.contentFrame ? prefs.contentPadding : 0}
               key={`right:${activeProfile?.id}:${projectId}:${sidebarPoseKey}`}
               side="right"
               headerActions={
