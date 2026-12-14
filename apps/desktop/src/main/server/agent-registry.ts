@@ -413,6 +413,11 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
       throw new Error(
         "A Codex agent that signs in with an API key runs its chats in the chat view. Sign it in with ChatGPT to run them in the terminal.",
       );
+    // Without its key the CLI would fall back to the machine's own login.
+    if (config.auth === "api-key" && !config.apiKey)
+      throw new Error(
+        `The API key for "${config.name}" is unavailable. Unlock your system keychain or update the key in agent settings, then try again.`,
+      );
     const { component, environment } =
       await this.ensureNativeComponents(harness);
     const permissions = effectiveHarnessPermissions({

@@ -68,6 +68,11 @@ export interface TerminalChatRecord {
   nativeSessionId: string;
   /** Codex has not named its thread yet: there is nothing to read. */
   waiting?: boolean;
+  /**
+   * Where the CLI last launched writes its transcripts (its sign-in's
+   * home): read from there without asking the agent again.
+   */
+  root?: string;
 }
 
 /** A held chat as the importer reads it: where its transcript is kept. */
@@ -214,12 +219,14 @@ export interface TerminalChatsDeps {
    * A chat's import, to open it in the terminal: its Claude Code id, its
    * agent, and whether Work already ran a turn in it.
    */
+  /** The chat's import; undefined when the chat is gone or never was one. */
   importedSession(input: { projectId: string; sessionId: string }): Promise<
     | {
         harness: string;
         nativeSessionId: string;
         agentId: string | null;
         continuedInWork: boolean;
+        archived?: boolean;
       }
     | undefined
   >;
@@ -504,7 +511,9 @@ export function terminalChatCommand(input: {
       file: input.scriptFile,
       content: [
         "#!/bin/sh",
-        // Written by Work for one terminal chat (ADR 0391).
+        // Written by Work for one terminal chat (ADR 0391). It holds the
+        // sign-in, so it goes as soon as the shell has it open.
+        'rm -f -- "$0"',
         ...exports,
         `exec ${[input.agent.executablePath, ...input.args].map(shellQuote).join(" ")}`,
         "",
@@ -548,6 +557,8 @@ export class TerminalChats {
   private server: Server | undefined;
   private port: number | undefined;
   private listening: Promise<void> | undefined;
+  private reconciling: Promise<void> | undefined;
+  private reconcileAgain = false;
 
   constructor(private readonly deps: TerminalChatsDeps) {
     this.state = this.read();
@@ -585,6 +596,7 @@ export class TerminalChats {
       harness: agent.harness,
       nativeSessionId,
       ...(codex ? { waiting: true } : {}),
+      root: terminalChatTranscripts(agent),
     });
     return { sessionId };
   }
@@ -608,11 +620,23 @@ export class TerminalChats {
     const agent = await this.deps.agent(imported.agentId);
     if (agent.harness !== harness)
       throw new Error(`This chat's agent does not run ${cli}.`);
+    // The CLI goes on with the session only from the home its agent signs
+    // in with: one synced from elsewhere would start over empty.
+    const root = terminalChatTranscripts(agent);
+    const found =
+      harness === "codex"
+        ? await codexThreadWritten(root, imported.nativeSessionId)
+        : await transcriptExists(root, imported.nativeSessionId);
+    if (!found)
+      throw new Error(
+        `This chat's ${cli} session is not where its agent signs in, so ${cli} would start over. Continue it in the chat view.`,
+      );
     this.hold(input.sessionId, {
       projectId: input.projectId,
       agentId: imported.agentId,
       harness,
       nativeSessionId: imported.nativeSessionId,
+      root,
     });
   }
 
@@ -631,6 +655,13 @@ export class TerminalChats {
       (await this.deps.workingDirectory(input)) ??
       this.deps.projectRoot(input.projectId);
     if (!cwd) throw new Error("This chat's working folder is unavailable.");
+    // Its agent's sign-in may have moved: read where this CLI will write.
+    const root = terminalChatTranscripts(agent);
+    if (record.root !== root && this.state.chats[input.sessionId] === record) {
+      this.state.chats[input.sessionId] = { ...record, root };
+      this.write();
+      this.deps.heldChanged();
+    }
     const base = `http://127.0.0.1:${this.port}/terminal-chats/${encodeURIComponent(input.sessionId)}`;
     const token = this.token(input.sessionId);
     const folder = this.folder(input.sessionId);
@@ -681,10 +712,25 @@ export class TerminalChats {
         ...(tmux ? { tmux } : {}),
       });
     if (launch.script) {
-      await fsp.writeFile(launch.script.file, launch.script.content, {
-        mode: 0o700,
-      });
-      await fsp.chmod(launch.script.file, 0o700);
+      // tmux attaches a session that runs: its script would only keep the
+      // sign-in on disk. One that starts deletes its script as it runs.
+      const running =
+        tmux && launch.tmuxSession
+          ? (
+              await this.runTmux(tmux, [
+                "has-session",
+                "-t",
+                `=${launch.tmuxSession}`,
+              ])
+            ).ok
+          : false;
+      if (running) await fsp.rm(launch.script.file, { force: true });
+      else {
+        await fsp.writeFile(launch.script.file, launch.script.content, {
+          mode: 0o700,
+        });
+        await fsp.chmod(launch.script.file, 0o700);
+      }
     }
     // The main process spawns it: the script stays here.
     const { script: _script, ...spawn } = launch;
@@ -754,6 +800,18 @@ export class TerminalChats {
   }): Promise<void> {
     const record = this.state.chats[input.sessionId];
     if (!record || record.projectId !== input.projectId) return;
+    // The CLI ends first, so what it wrote last is read while the chat is
+    // still held (the importer keeps reading a let-go chat for a while).
+    const tmux = await this.deps.tmux();
+    if (tmux) {
+      const name = terminalChatTmuxName(input.sessionId);
+      // Its window is linked into its group's session too: killing only its
+      // own session would leave the CLI running there.
+      const window = await this.tmuxWindow(tmux, name);
+      if (window) await this.runTmux(tmux, ["kill-window", "-t", window]);
+      await this.runTmux(tmux, ["kill-session", "-t", `=${name}`]);
+    }
+    if (this.state.chats[input.sessionId] !== record) return;
     delete this.state.chats[input.sessionId];
     this.write();
     this.deps.heldChanged();
@@ -762,14 +820,53 @@ export class TerminalChats {
     await fsp
       .rm(this.folder(input.sessionId), { recursive: true, force: true })
       .catch(() => undefined);
-    const tmux = await this.deps.tmux();
-    if (!tmux) return;
-    const name = terminalChatTmuxName(input.sessionId);
-    // Its window is linked into its group's session too: killing only its
-    // own session would leave the CLI running there.
-    const window = await this.tmuxWindow(tmux, name);
-    if (window) await this.runTmux(tmux, ["kill-window", "-t", window]);
-    await this.runTmux(tmux, ["kill-session", "-t", `=${name}`]);
+  }
+
+  /**
+   * Lets go of held chats that are no longer the terminal's: deleted,
+   * archived, or continued by a Work turn (a workflow's message, another
+   * chat's), which ends the hold as continuing any import does. A chat
+   * whose state cannot be read now stays held.
+   */
+  reconcile(): Promise<void> {
+    // One look at a time; a change meanwhile looks once more after it.
+    if (this.reconciling) {
+      this.reconcileAgain = true;
+      return this.reconciling;
+    }
+    this.reconciling = (async () => {
+      do {
+        this.reconcileAgain = false;
+        await this.reconcileOnce();
+      } while (this.reconcileAgain);
+    })().finally(() => {
+      this.reconciling = undefined;
+    });
+    return this.reconciling;
+  }
+
+  private async reconcileOnce(): Promise<void> {
+    for (const [sessionId, record] of Object.entries(this.state.chats)) {
+      const input = { projectId: record.projectId, sessionId };
+      const imported = await this.deps.importedSession(input).then(
+        (value) => ({ value }),
+        () => undefined,
+      );
+      if (!imported) continue;
+      const chat = imported.value;
+      if (!chat || chat.archived === true || chat.continuedInWork)
+        await this.release(input).catch((error: unknown) =>
+          this.deps.log?.("A terminal chat could not let go", error),
+        );
+    }
+  }
+
+  /** Serve the tools and hooks when CLIs may be running from before. */
+  serveHeld(): void {
+    if (Object.keys(this.state.chats).length === 0) return;
+    void this.listen().catch((error: unknown) =>
+      this.deps.log?.("Terminal chats could not listen", error),
+    );
   }
 
   /**
@@ -897,15 +994,16 @@ export class TerminalChats {
     const chats: HeldTerminalChat[] = [];
     for (const [sessionId, record] of Object.entries(this.state.chats)) {
       if (record.waiting) continue;
-      const agent = await this.deps
-        .agent(record.agentId)
-        .catch(() => undefined);
-      if (!agent) continue;
-      chats.push({
-        sessionId,
-        ...record,
-        root: terminalChatTranscripts(agent),
-      });
+      // Held before the root was kept: ask the agent once.
+      const root =
+        record.root ??
+        (await this.deps.agent(record.agentId).then(
+          (agent) => terminalChatTranscripts(agent),
+          () => undefined,
+        ));
+      if (!root) continue;
+      const { waiting: _waiting, ...rest } = record;
+      chats.push({ sessionId, ...rest, root });
     }
     return chats;
   }
@@ -1089,6 +1187,7 @@ export class TerminalChats {
       agentId: record.agentId,
       harness: record.harness,
       nativeSessionId: thread.nativeSessionId,
+      ...(record.root ? { root: record.root } : {}),
     };
     this.write();
     this.deps.heldChanged();
@@ -1211,7 +1310,7 @@ export class TerminalChats {
 
 function chatRecord(value: unknown): TerminalChatRecord | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { projectId, agentId, nativeSessionId, harness, waiting } =
+  const { projectId, agentId, nativeSessionId, harness, waiting, root } =
     value as Record<string, unknown>;
   if (
     typeof projectId !== "string" ||
@@ -1225,6 +1324,7 @@ function chatRecord(value: unknown): TerminalChatRecord | undefined {
     harness: harness === "codex" ? "codex" : "claude-code",
     nativeSessionId,
     ...(waiting === true ? { waiting: true } : {}),
+    ...(typeof root === "string" && root ? { root } : {}),
   };
 }
 

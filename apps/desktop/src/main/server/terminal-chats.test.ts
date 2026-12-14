@@ -275,10 +275,15 @@ describe("TerminalChats", () => {
   let tmux: string | undefined;
   let binds: Parameters<TerminalChatsDeps["bindSession"]>[0][];
   let bindOutcome: "bound" | "unchanged" | "refused";
+  /** tmux commands and held-list changes, in the order they came. */
+  let order: string[];
+  let agentFails: boolean;
+  let importedError: Error | undefined;
 
   /** Just enough of tmux: sessions holding linked window ids. */
   const fakeTmux = (args: string[]) => {
     tmuxCalls.push(args);
+    order.push(`tmux ${args[0]}`);
     const session = (target = "") =>
       target.replace(/^=/, "").split(":")[0] ?? "";
     const [command, ...rest] = args;
@@ -338,6 +343,7 @@ describe("TerminalChats", () => {
     const built = new TerminalChats({
       stateFile: path.join(dir, "terminal-chats.json"),
       agent: async (agentId) => {
+        if (agentFails) throw new Error("The agent's install is unavailable.");
         if (agentId === "codex-agent")
           return {
             harness: "codex",
@@ -357,7 +363,10 @@ describe("TerminalChats", () => {
         created.push(input);
         return { sessionId: `session-${created.length}` };
       },
-      importedSession: async () => imported,
+      importedSession: async () => {
+        if (importedError) throw importedError;
+        return imported;
+      },
       projectRoot: (projectId) =>
         projectId === "project-1" ? projectRoot : undefined,
       workingDirectory: async () => undefined,
@@ -374,6 +383,7 @@ describe("TerminalChats", () => {
       tmux: async () => tmux,
       heldChanged: () => {
         changes += 1;
+        order.push("held changed");
       },
       hint: (id) => hints.push(id),
       settled: (input) => settled.push(input),
@@ -399,6 +409,9 @@ describe("TerminalChats", () => {
     tmux = undefined;
     binds = [];
     bindOutcome = "bound";
+    order = [];
+    agentFails = false;
+    importedError = undefined;
   });
 
   afterEach(async () => {
@@ -560,6 +573,8 @@ describe("TerminalChats", () => {
     const folder = path.join(dir, "terminal-chats", sessionId);
     const script = await fs.readFile(path.join(folder, "launch.sh"), "utf8");
     expect(script).toContain("'--session-id'");
+    // It holds the sign-in: it deletes itself as the shell opens it.
+    expect(script.split("\n")[1]).toBe('rm -f -- "$0"');
     // Work's own instructions go with it: its browser before any other.
     expect(script).toContain("'--append-system-prompt-file'");
     expect(
@@ -577,9 +592,20 @@ describe("TerminalChats", () => {
       terminal.launch({ projectId: "project-2", sessionId }),
     ).rejects.toThrow("No terminal holds this chat.");
 
+    // tmux runs it already: attaching needs no script on disk.
+    tmuxSessions.set(terminalChatTmuxName(sessionId), ["@3"]);
+    await terminal.launch({ projectId: "project-1", sessionId });
+    await expect(fs.access(path.join(folder, "launch.sh"))).rejects.toThrow();
+    tmuxSessions.delete(terminalChatTmuxName(sessionId));
+
+    order = [];
     await terminal.release({ projectId: "project-1", sessionId });
     expect(terminal.holds(sessionId)).toBe(false);
     expect(settled).toEqual([{ projectId: "project-1", sessionId }]);
+    // The CLI ends before the chat is let go, so its last lines are read.
+    expect(order.indexOf("tmux kill-session")).toBeLessThan(
+      order.indexOf("held changed"),
+    );
     // Its own session ended (it held no window in this fake).
     expect(tmuxCalls).toContainEqual([
       "kill-session",
@@ -695,8 +721,18 @@ describe("TerminalChats", () => {
     await expect(terminal.adopt(input)).rejects.toThrow(
       "This chat's agent does not run Codex.",
     );
-    // A Codex thread goes back to its Codex, bound to its thread already.
+    // A Codex thread goes back to its Codex, bound to its thread already,
+    // once it is where the agent signs in (else Codex would start over).
     imported = { ...imported, agentId: "codex-agent" };
+    await expect(
+      terminal.adopt({ ...input, sessionId: "imported-codex" }),
+    ).rejects.toThrow("Codex would start over");
+    const day = path.join(dir, "codex-home", "sessions", "2026", "12", "14");
+    await fs.mkdir(day, { recursive: true });
+    await fs.writeFile(
+      path.join(day, `rollout-2026-12-14T10-00-00-${NATIVE}.jsonl`),
+      "{}\n",
+    );
     await terminal.adopt({ ...input, sessionId: "imported-codex" });
     expect((await terminal.held()).map((chat) => chat.harness)).toEqual([
       "codex",
@@ -709,11 +745,91 @@ describe("TerminalChats", () => {
     };
     await expect(terminal.adopt(input)).rejects.toThrow("continued in Work");
     imported = { ...imported, continuedInWork: false };
+    await expect(terminal.adopt(input)).rejects.toThrow(
+      "Claude Code would start over",
+    );
+    const folder = path.join(configDir, "projects", "-work-web");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, `${NATIVE}.jsonl`), "{}\n");
     await terminal.adopt(input);
     expect(terminal.holds("imported-1")).toBe(true);
     // Held already: nothing to look up again.
     imported = undefined;
     await terminal.adopt(input);
+  });
+
+  it("lets a chat go once it is deleted, archived or continued by a Work turn, and keeps one it cannot read", async () => {
+    tmux = "/usr/bin/tmux";
+    const terminal = build();
+    const chat = async () =>
+      (
+        await terminal.start({
+          projectId: "project-1",
+          agentId: "claude-agent",
+        })
+      ).sessionId;
+    const live = {
+      harness: "claude-code",
+      nativeSessionId: NATIVE,
+      agentId: "claude-agent",
+      continuedInWork: false,
+    };
+    const first = await chat();
+    // Its state cannot be read now: it stays.
+    importedError = new Error("database busy");
+    await terminal.reconcile();
+    expect(terminal.holds(first)).toBe(true);
+    importedError = undefined;
+    // An ordinary terminal chat stays.
+    imported = live;
+    await terminal.reconcile();
+    expect(terminal.holds(first)).toBe(true);
+    // Continued by a Work turn (a workflow's message): its terminal goes.
+    imported = { ...live, continuedInWork: true };
+    await terminal.reconcile();
+    expect(terminal.holds(first)).toBe(false);
+    expect(tmuxCalls).toContainEqual([
+      "kill-session",
+      "-t",
+      `=${terminalChatTmuxName(first)}`,
+    ]);
+    // Archived.
+    const second = await chat();
+    imported = { ...live, archived: true };
+    await terminal.reconcile();
+    expect(terminal.holds(second)).toBe(false);
+    // Deleted.
+    const third = await chat();
+    imported = undefined;
+    await terminal.reconcile();
+    expect(terminal.holds(third)).toBe(false);
+  });
+
+  it("serves CLIs still running from before as soon as Work starts, and reads them without asking their agent", async () => {
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    await terminal.launch({ projectId: "project-1", sessionId });
+    const { url, authorization } = await endpoint(sessionId);
+    await terminal.dispose();
+
+    // Work starts again; no view opened the chat yet.
+    const again = build();
+    again.serveHeld();
+    await again.listen();
+    const hook = await fetch(url.replace(/\/mcp$/, "/hook"), {
+      method: "POST",
+      headers: { authorization, "content-type": "application/json" },
+      body: JSON.stringify({ hook_event_name: "Stop" }),
+    });
+    expect(hook.status).toBe(204);
+    // Its agent's install is unavailable: its transcript is still read.
+    agentFails = true;
+    expect((await again.held()).map((chat) => chat.sessionId)).toEqual([
+      sessionId,
+    ]);
   });
 
   it("serves the chat's tools to the CLI over MCP, only with its token", async () => {

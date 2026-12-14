@@ -70,6 +70,10 @@ export function TerminalChatPane({
   const generation = useRef(0);
   const onTmuxSessionRef = useRef(onTmuxSession);
   onTmuxSessionRef.current = onTmuxSession;
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
+  const onEntryChangeRef = useRef(onEntryChange);
+  onEntryChangeRef.current = onEntryChange;
 
   /** Attach to the chat's terminal, starting its CLI if it is not running. */
   const open = useCallback(
@@ -127,6 +131,23 @@ export function TerminalChatPane({
             onExit={() => {
               setTerminal({ state: "ended" });
               onTmuxSessionRef.current(undefined);
+              // Work let the chat go (a Work turn went on with it, or it
+              // was archived): it shows in the chat view again.
+              if (sessionId)
+                void desktopApi
+                  .terminalChatHolds({ projectId, sessionId })
+                  .then((held) => {
+                    if (held) return;
+                    const latest = entryRef.current;
+                    if (latest.terminal !== true) return;
+                    const {
+                      terminal: _terminal,
+                      terminalError: _error,
+                      ...rest
+                    } = latest;
+                    onEntryChangeRef.current(rest);
+                  })
+                  .catch(() => undefined);
             }}
           />
         ) : (

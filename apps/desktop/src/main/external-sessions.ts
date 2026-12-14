@@ -31,6 +31,11 @@ const CHUNK_BYTES = 4 * 1024 * 1024;
  * more lines to wake the import.
  */
 const REREAD_OPEN_MS = 10 * 60_000 + SETTLE_MS;
+/**
+ * How long a chat a terminal let go is still read: what its CLI wrote last,
+ * and the re-read that ends a turn it left open.
+ */
+const RELEASED_READ_MS = REREAD_OPEN_MS + 60_000;
 /** Files changed this close before the last look began are read again. */
 const SCAN_MARGIN_MS = 60_000;
 
@@ -181,6 +186,8 @@ export class ExternalSessionImporter {
   private readonly watchers = new Map<ImportedHarness, fs.FSWatcher>();
   /** Chats terminals hold, by their CLI's session id. */
   private held = new Map<string, HeldSession>();
+  /** Chats a terminal let go, read until `until` (ADR 0391). */
+  private released = new Map<string, { held: HeldSession; until: number }>();
   /** Their transcript folders, watched whether or not importing is on. */
   private readonly heldWatchers = new Map<string, fs.FSWatcher>();
   private queue = Promise.resolve();
@@ -253,12 +260,11 @@ export class ExternalSessionImporter {
     const list = (await this.deps.held?.()) ?? [];
     if (this.disposed) return;
     const next = new Map(list.map((held) => [held.nativeSessionId, held]));
+    // One let go is read a while longer before it is forgotten.
+    const until = this.now().getTime() + RELEASED_READ_MS;
     for (const [id, held] of this.held)
-      if (!next.has(id)) {
-        const key = heldKey(held);
-        this.sources.delete(key);
-        this.skipped.delete(key);
-      }
+      if (!next.has(id)) this.released.set(id, { held, until });
+    for (const id of next.keys()) this.released.delete(id);
     this.held = next;
     const roots = new Set(list.map((held) => held.root));
     for (const [root, watcher] of this.heldWatchers)
@@ -397,8 +403,11 @@ export class ExternalSessionImporter {
   private unwatch(harness: ImportedHarness): void {
     this.watchers.get(harness)?.close();
     this.watchers.delete(harness);
+    // A chat a terminal holds is read whatever the sync says: what was read
+    // of it stays.
+    const kept = new Set(this.holding().map(heldKey));
     for (const key of [...this.sources.keys(), ...this.skipped.keys()])
-      if (key.startsWith(`${harness}:`)) {
+      if (key.startsWith(`${harness}:`) && !kept.has(key)) {
         this.sources.delete(key);
         this.skipped.delete(key);
       }
@@ -451,11 +460,14 @@ export class ExternalSessionImporter {
         : undefined;
     }
     // A held chat's sign-in may keep its transcripts in a home of its own.
-    for (const held of this.held.values()) {
+    for (const held of this.holding()) {
       if (!file.startsWith(`${held.root}${path.sep}`)) continue;
       if (held.harness === "codex") {
         const thread = ROLLOUT.exec(path.basename(file))?.[1];
-        if (thread && this.held.get(thread)?.harness === "codex")
+        if (
+          thread &&
+          this.heldFor({ harness: "codex", nativeSessionId: thread })
+        )
           return {
             harness: "codex",
             key: `codex:${thread}`,
@@ -467,7 +479,7 @@ export class ExternalSessionImporter {
       const name = parts[1];
       if (parts.length !== 2 || !name?.endsWith(".jsonl")) continue;
       const nativeSessionId = name.slice(0, -".jsonl".length);
-      if (this.held.has(nativeSessionId))
+      if (this.heldFor({ harness: "claude-code", nativeSessionId }))
         return {
           harness: "claude-code",
           key: `claude-code:${name}`,
@@ -482,8 +494,34 @@ export class ExternalSessionImporter {
     harness: ImportedHarness;
     nativeSessionId: string;
   }): HeldSession | undefined {
-    const held = this.held.get(id.nativeSessionId);
+    const held =
+      this.held.get(id.nativeSessionId) ?? this.stillRead(id.nativeSessionId);
     return held?.harness === id.harness ? held : undefined;
+  }
+
+  /** A chat a terminal let go lately; forgotten once its time is up. */
+  private stillRead(nativeSessionId: string): HeldSession | undefined {
+    const released = this.released.get(nativeSessionId);
+    if (!released) return undefined;
+    if (released.until > this.now().getTime()) return released.held;
+    this.released.delete(nativeSessionId);
+    const key = heldKey(released.held);
+    if (!this.held.has(nativeSessionId)) {
+      this.sources.delete(key);
+      this.skipped.delete(key);
+    }
+    return undefined;
+  }
+
+  /** The chats terminals hold, and those they let go lately. */
+  private holding(): HeldSession[] {
+    return [
+      ...this.held.values(),
+      ...[...this.released.keys()].flatMap((id) => {
+        const held = this.stillRead(id);
+        return held ? [held] : [];
+      }),
+    ];
   }
 
   /**

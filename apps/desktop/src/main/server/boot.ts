@@ -8,6 +8,7 @@ import {
 import { ClaudeCodeTranscriptReader } from "@catamorphic/claude-code";
 import { CodexRolloutReader } from "@catamorphic/codex";
 import {
+  AgentSessionNotFoundError,
   type ConnectionProvider,
   projectDataDirectory,
   startEventDispatcher,
@@ -1684,13 +1685,15 @@ export async function startEmbeddedServer(
     },
     importedSession: async ({ projectId, sessionId }) => {
       const sessions = catamorphic.core.agentSessions;
-      if (!sessions) return undefined;
-      const detail = await sessions.get(
-        terminalChatIdentity,
-        projectId,
-        sessionId,
-      );
-      if (!detail.imported) return undefined;
+      if (!sessions) throw new Error("agent sessions unavailable");
+      const detail = await sessions
+        .get(terminalChatIdentity, projectId, sessionId)
+        .catch((error: unknown) => {
+          // A deleted chat is gone; anything else is asked again later.
+          if (error instanceof AgentSessionNotFoundError) return undefined;
+          throw error;
+        });
+      if (!detail?.imported) return undefined;
       return {
         harness: detail.imported.harness,
         nativeSessionId: detail.imported.nativeSessionId,
@@ -1698,6 +1701,7 @@ export async function startEmbeddedServer(
         continuedInWork: detail.snapshot.turns.some(
           (turn) => turn.providerThreadId !== null,
         ),
+        archived: detail.visibility === "archived",
       };
     },
     projectRoot: (projectId) => projectRoots.getSync(projectId) ?? undefined,
@@ -1784,6 +1788,23 @@ export async function startEmbeddedServer(
     log: (message, error) => console.warn(`[desktop] ${message}`, error),
   });
   externalSessions.refresh();
+  // CLIs still running in tmux from before reach Work again at once; a
+  // chat deleted, archived or continued by a Work turn lets its terminal go.
+  terminalChats.serveHeld();
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  const reconcileTerminalChats = () => {
+    if (reconcileTimer) return;
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined;
+      void terminalChats.reconcile();
+    }, 500);
+    reconcileTimer.unref?.();
+  };
+  const stopReconciling = [
+    catamorphic.core.wakeups.subscribe("chats", reconcileTerminalChats),
+    catamorphic.core.wakeups.subscribe("sessions", reconcileTerminalChats),
+  ];
+  reconcileTerminalChats();
   app.addHook("onResponse", (request, _reply, done) => {
     // A request that changes chats (from any window, tool or client) hints
     // beside core's own hints; other project requests never do.
@@ -2073,6 +2094,8 @@ export async function startEmbeddedServer(
       const compactionStopped = tableCompactor.stop();
       stopOriginCompaction();
       const sessionImports = externalSessions.dispose();
+      for (const stop of stopReconciling) stop();
+      clearTimeout(reconcileTimer);
       const terminalChatsStopped = terminalChats.dispose();
       sessionHints.dispose();
       sessionsListeners.clear();

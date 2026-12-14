@@ -499,13 +499,52 @@ describe("ExternalSessionImporter", () => {
       transcript: { harness: "claude-code", nativeSessionId: OLD },
     });
 
-    // Let go: the importer forgets it, and other chats stay unread.
+    // Let go: no hint reads it any more.
     held.length = 0;
     importer.refresh();
     await importer.idle();
     importer.hint(OLD);
     await importer.idle();
     expect(imports).toHaveLength(1);
+  });
+
+  it("reads a chat a terminal let go a while longer, so a turn its CLI left open ends (ADR 0391)", async () => {
+    const root = path.join(dir, "agent-home", "projects");
+    const held = [
+      {
+        harness: "claude-code" as const,
+        nativeSessionId: OLD,
+        projectId: "project-1",
+        agentId: "terminal-agent",
+        root,
+      },
+    ];
+    importer = build({ held: async () => held });
+    importer.refresh();
+    await importer.idle();
+    // A prompt, and a CLI that was ended before it answered.
+    const folder = path.join(root, "-work-web");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(
+      path.join(folder, `${OLD}.jsonl`),
+      `${claudeLines(projectRoot, ["Still working?"], 1, OLD).slice(0, 1).join("\n")}\n`,
+    );
+    importer.hint(OLD);
+    await importer.idle();
+    expect(imports.at(-1)?.transcript.turns[0]?.completedAt).toBeNull();
+
+    // The terminal lets it go; the re-read that ends the open turn still
+    // comes through.
+    held.length = 0;
+    importer.refresh();
+    await importer.idle();
+    now = new Date(ENABLED_AT.getTime() + 10 * 60_000 + 30_000);
+    await importer.idle();
+    expect(imports.at(-1)?.transcript.turns[0]?.completedAt).not.toBeNull();
+    expect(imports.at(-1)).toMatchObject({
+      projectId: "project-1",
+      agentId: "terminal-agent",
+    });
   });
 
   it("reads a Codex thread a terminal holds from its own home, into its chat (ADR 0391)", async () => {

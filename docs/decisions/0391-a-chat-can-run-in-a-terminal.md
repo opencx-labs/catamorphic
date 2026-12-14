@@ -38,7 +38,8 @@ Codex's interface takes a key only as a model provider of its own.
 "New terminal chat" in the palette makes one whatever the agent's switch.
 Any chat a terminal holds can continue in the chat view, and a fresh chat
 or an imported Claude Code or Codex chat Work never ran a turn in can open
-in the terminal on an agent of the same tool, from the header's toggle, the chat's command menu or the palette.
+in the terminal on an agent of the same tool, when its session is in the
+home that agent signs in with (anywhere else, the CLI would start over), from the header's toggle, the chat's command menu or the palette.
 
 **tmux keeps it, when it is installed.** The chat's terminal runs
 `tmux -L work new-session -A -s work-<first 8 of the session id>` around
@@ -56,7 +57,9 @@ chats as windows. Moving a chat moves its window; the chat's own session
 keeps it too, so the view Work attaches never changes. Work places a
 window once tmux made it, and again on each `SessionStart` hook.
 tmux starts a launch script in the chat's private folder that sets the
-sign-in and runs the CLI, so a key never shows in a process list.
+sign-in and runs the CLI, so a key never shows in a process list; the
+script deletes itself as the shell opens it, and none is written to attach
+a session tmux already runs.
 Without tmux the CLI runs in the terminal directly and resumes its session
 the next time the chat opens. The main process owns one terminal per chat,
 which every window's view attaches to, as an agent terminal's are.
@@ -102,8 +105,13 @@ thread it has not written cannot be resumed).
 Terminal chats stay on this computer, as every import does (0233). A
 message sent to a terminal chat from elsewhere (a workflow, another chat)
 runs as a Work turn and ends the terminal's hold, as continuing any
-import does; typing it into the CLI instead is follow-up work, as is a
-Codex agent on an API key. A remote or connected project's chats do not
+import does, and so do deleting and archiving the chat: Work looks at the
+chats it holds whenever chats change, ends their CLI, and the view goes
+back to the chat view. Ending a hold ends the CLI first, and the importer
+reads a chat it let go a while longer, so a turn the CLI left open still
+ends. When Work starts, it serves the chats it holds at once, for CLIs
+still running in tmux. Typing a message from elsewhere into the CLI
+instead is follow-up work, as is a Codex agent on an API key. A remote or connected project's chats do not
 open in the terminal. The first Codex terminal chat shows Codex's own
 "Hooks need review" prompt; a chat whose hooks the person did not trust
 never learns its thread, so the CLI works but Work's copy stays empty. The held chats, the port, the key and the groups modules gave live in
