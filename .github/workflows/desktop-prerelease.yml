@@ -68,9 +68,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Nothing is signed or published unless the full macOS suite passed on
+  # this exact commit (ADR 0392): pull requests run only its native subset.
+  macos-suite:
+    name: Full macOS suite on the released commit
+    if: (github.event_name != 'workflow_dispatch' || inputs.repair_npm_run == '') && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos.yml
+    with:
+      suite: full
+      confinement: always
+
   build-macos:
     name: Build, sign, and notarize macOS
-    needs: prepare-npm
+    needs: [prepare-npm, macos-suite]
     if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: macos-15
     timeout-minutes: 90
