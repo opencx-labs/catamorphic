@@ -1,10 +1,15 @@
-import { LoaderCircle, MessageSquare, SquareTerminal } from "lucide-react";
+import {
+  Check,
+  Copy,
+  LoaderCircle,
+  MessageSquare,
+  SquareTerminal,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatDockEntry } from "../../shared/chat.js";
 import { desktopApi } from "../lib/desktop-api.js";
 import { ipcErrorText } from "../lib/remote-workspace.js";
 import { TerminalScreen } from "../screens/terminal-screen.js";
-import { CopyButton } from "./copy-button.js";
 import { ShortcutHint } from "./shortcut-hint.js";
 
 type Terminal =
@@ -19,7 +24,7 @@ type Terminal =
  * terminal (tmux around the CLI when it is installed) runs in the main
  * process; this view attaches while it is shown and lets go when it is
  * not, so hidden chats cost nothing and every window shows the same CLI.
- * Its controls live in the chat's header ({@link TerminalChatControls}).
+ * Its controls live in the chat's header ({@link ChatViewToggle}).
  */
 export function TerminalChatPane({
   projectId,
@@ -92,10 +97,10 @@ export function TerminalChatPane({
   return (
     <div
       data-testid="terminal-chat"
-      className={`flex min-h-0 flex-col px-2 pb-2 ${tab ? "pt-12" : "pt-2"} ${className ?? ""}`}
+      className={`flex min-h-0 flex-col ${tab ? "pt-11" : ""} ${className ?? ""}`}
     >
-      {/* One framed surface, its corners inside the chat's own. */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border bg-bg-inset">
+      {/* Flush under the header, as a terminal tab is. */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
         {terminal.state === "open" && visible && !failure ? (
           <TerminalScreen
             key={terminal.terminalId}
@@ -153,22 +158,50 @@ export function TerminalChatPane({
   );
 }
 
+const HEADER_BUTTON =
+  "grid size-7 cursor-pointer place-items-center rounded-md text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg disabled:cursor-default disabled:opacity-60";
+
 /**
- * A terminal chat's header controls: the tmux session keeping its CLI
- * (hover to copy `tmux attach`), and the way back to the chat view.
+ * The chat header's way between its two views (ADR 0390), always in the
+ * same place: in the chat view, on into Claude Code's own interface; in
+ * the terminal, copy its `tmux attach` and back to the chat view.
  */
-export function TerminalChatControls({
+export function ChatViewToggle({
   projectId,
   entry,
   tmuxSession,
+  onOpenInTerminal,
   onEntryChange,
 }: {
   projectId: string;
   entry: ChatDockEntry;
   tmuxSession: string | undefined;
+  /** Offered only where the chat can run in a terminal. */
+  onOpenInTerminal: (() => void) | undefined;
   onEntryChange: (entry: ChatDockEntry) => void;
 }) {
   const [leaving, setLeaving] = useState(false);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1200);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
+  if (entry.terminal !== true)
+    return onOpenInTerminal ? (
+      <ShortcutHint label="Continue in terminal (Claude Code in tmux)">
+        <button
+          type="button"
+          aria-label="Continue in terminal"
+          data-testid="chat-to-terminal"
+          className={HEADER_BUTTON}
+          onClick={onOpenInTerminal}
+        >
+          <SquareTerminal className="size-3.5" aria-hidden />
+        </button>
+      </ShortcutHint>
+    ) : null;
 
   /** The chat goes on in Work's chat view; its terminal and tmux session end. */
   const continueInChat = async () => {
@@ -189,27 +222,30 @@ export function TerminalChatControls({
     }
   };
 
+  const attach = tmuxSession ? `tmux attach -t ${tmuxSession}` : undefined;
   return (
-    <span
-      data-testid="terminal-chat-controls"
-      className="flex items-center gap-0.5 rounded-lg border border-border bg-bg-raised p-0.5"
-    >
-      {tmuxSession && (
-        <span
-          data-copyable
-          data-testid="terminal-chat-tmux"
-          className="flex h-7 items-center gap-1 pl-2 pr-0.5 text-[11px] text-fg-muted"
-        >
-          <SquareTerminal className="size-3.5 text-fg-faint" aria-hidden />
-          <span className="font-mono">
-            {/* Its id's first part: tmux's own status line has it whole. */}
-            {tmuxSession.slice(0, "work-".length + 8)}
-          </span>
-          <CopyButton
-            value={`tmux attach -t ${tmuxSession}`}
-            label="Copy tmux attach command"
-          />
-        </span>
+    <>
+      {attach && (
+        <ShortcutHint label={copied ? "Copied" : `Copy “${attach}”`}>
+          <button
+            type="button"
+            aria-label="Copy tmux attach command"
+            data-testid="terminal-chat-copy-attach"
+            className={HEADER_BUTTON}
+            onClick={() =>
+              void navigator.clipboard.writeText(attach).then(
+                () => setCopied(true),
+                () => {},
+              )
+            }
+          >
+            {copied ? (
+              <Check className="size-3.5 text-success" aria-hidden />
+            ) : (
+              <Copy className="size-3.5" aria-hidden />
+            )}
+          </button>
+        </ShortcutHint>
       )}
       <ShortcutHint label="Continue in chat view (ends Claude Code here)">
         <button
@@ -217,8 +253,8 @@ export function TerminalChatControls({
           aria-label="Continue in chat view"
           data-testid="terminal-chat-to-chat-view"
           disabled={leaving}
+          className={HEADER_BUTTON}
           onClick={() => void continueInChat()}
-          className="grid size-7 cursor-pointer place-items-center rounded-md text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg disabled:cursor-default disabled:opacity-60"
         >
           {leaving ? (
             <LoaderCircle
@@ -230,6 +266,6 @@ export function TerminalChatControls({
           )}
         </button>
       </ShortcutHint>
-    </span>
+    </>
   );
 }

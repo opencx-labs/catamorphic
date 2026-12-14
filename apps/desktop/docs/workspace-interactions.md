@@ -255,11 +255,13 @@ Its bubble restores the same conversation and draft.
 
 A terminal chat (ADR 0390) presents as any chat (floating, minimized, a tab,
 a split pane) with Claude Code's own interface where its transcript and
-composer would be, under a bar naming its tmux session, and its chips below.
-Only a shown terminal chat attaches a view to its one terminal; hiding it
-detaches without ending the CLI. Its bar's Chat view, and "Continue in chat
-view" in the palette, end the terminal and tmux session and show the same
-chat in the chat view.
+composer would be, flush under its header, and its chips below. Only a shown
+terminal chat attaches a view to its one terminal; hiding it detaches without
+ending the CLI. The header's view toggle sits first in its controls in both
+views: "Continue in terminal" in the chat view (where the chat can run
+there), and in the terminal "Copy tmux attach command" and "Continue in chat
+view", which, like the palette's, ends the terminal and tmux session and
+shows the same chat in the chat view.
 
 A fork opens as a tab tiled beside the current view. A chat floating over that
 view minimizes to its bubble so it cannot cover the new pane; a tabbed parent

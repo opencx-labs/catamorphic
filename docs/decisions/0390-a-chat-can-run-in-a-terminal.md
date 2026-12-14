@@ -19,10 +19,11 @@ who like the chat view must notice none of this.
 interface.** It is an ordinary session, created up front as an import
 (0233) bound to a Claude Code session id Work chose, so it is in the chat
 list, the palette and search from its first second, and any agent may
-continue it later (0276). Its view is a terminal in the chat's place,
-under a bar that names its tmux session and offers the chat view, with the
-chat's chips below it; the transcript and the composer give way to the
-CLI's own.
+continue it later (0276). Its view is a terminal flush in the chat's
+place, with the chat's chips below it; the transcript and the composer give
+way to the CLI's own. The chat's header keeps one view toggle in the same
+place: in the chat view it continues in the terminal, in the terminal it
+copies `tmux attach` and continues in the chat view.
 
 **Opt in per agent.** A Claude Code agent's "Open new chats in the
 terminal" switch (`opensInTerminal`, off by default) makes that agent's new
@@ -30,7 +31,7 @@ local chats terminal chats. Nothing changes for anyone who leaves it off.
 "New terminal chat" in the palette makes one whatever the agent's switch.
 Any chat a terminal holds can continue in the chat view, and a fresh chat
 or an imported Claude Code chat Work never ran a turn in can open in the
-terminal, from the chat's command menu or the palette.
+terminal, from the header's toggle, the chat's command menu or the palette.
 
 **tmux keeps it, when it is installed.** The chat's terminal runs
 `tmux new-session -A -s work-<session id>` around the CLI, on the person's

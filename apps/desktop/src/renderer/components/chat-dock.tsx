@@ -207,10 +207,7 @@ import {
   SurfaceError,
   SurfaceErrorBoundary,
 } from "./surface-error-boundary.js";
-import {
-  TerminalChatControls,
-  TerminalChatPane,
-} from "./terminal-chat-pane.js";
+import { ChatViewToggle, TerminalChatPane } from "./terminal-chat-pane.js";
 import { VoiceButton } from "./voice-button.js";
 
 /** Images in replies wait for the person to show them (ADR 0277). */
@@ -2102,7 +2099,12 @@ function ChatDockContent({
     !isIncognito &&
     !entry.worktree &&
     activeAgent?.harness === "claude-code" &&
-    (!chat.sessionId || chat.session?.imported?.harness === "claude-code")
+    (!chat.sessionId ||
+      (chat.session?.imported?.harness === "claude-code" &&
+        // Once Work has run a turn, the chat stays Work's.
+        !Object.values(chat.state?.turns ?? {}).some(
+          (turn) => turn.providerThreadId !== null,
+        )))
       ? activeAgent.id
       : undefined;
   const openInTerminal = terminalAgentId
@@ -3065,19 +3067,18 @@ function ChatDockContent({
             data-chat-controls=""
             className={`z-10 flex shrink-0 items-center gap-1 ${presentsAsTab ? "absolute right-2 top-2" : "relative"}`}
           >
-            {terminalView && (
-              <TerminalChatControls
-                projectId={projectId}
-                entry={entry}
-                tmuxSession={terminalTmux}
-                onEntryChange={onEntryChange}
-              />
-            )}
             <TodoProgress
               todos={chat.session?.todos ?? []}
               useDismiss={usePopoverDismiss}
             />
             <span className="flex items-center gap-0.5 rounded-lg border border-border bg-bg-raised p-0.5">
+              <ChatViewToggle
+                projectId={projectId}
+                entry={entry}
+                tmuxSession={terminalTmux}
+                onOpenInTerminal={openInTerminal}
+                onEntryChange={onEntryChange}
+              />
               <SessionInspector
                 projectId={projectId}
                 onOpenArtifact={(target) => onLinkClick?.(target, "tab")}
@@ -3551,6 +3552,10 @@ function ChatDockContent({
                         : ""
                   }`
                 : "mx-auto max-w-3xl"
+            } ${
+              // Under a terminal the chips run its width, with no composer
+              // after them to give them room below.
+              terminalView && chipSession ? "max-w-none px-2 py-1.5" : ""
             }`}
           >
             {/* The chips (ADR 0239): what the chat holds, recorded and

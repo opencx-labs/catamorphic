@@ -894,8 +894,11 @@ the historical log explains how it arrived here.
 
 A terminal chat (ADR 0390) is a Work chat shown as Claude Code's own
 interface: the terminal takes the transcript's and the composer's place,
-under a thin bar that names its tmux session, copies `tmux attach` and
-offers the chat view, and the chat's chips stay below it as in any chat.
+flush under the header with no frame or second bar, and the chat's chips
+stay below it, running its width. The header's controls group starts with
+one view toggle in the same place in both views (terminal icon in the chat
+view; copy `tmux attach` and a chat icon in the terminal), so switching
+never moves the pointer.
 Nothing else of the chat view is drawn there: the CLI asks its own
 questions and approvals. It is opt-in per Claude Code agent ("Open new
 chats in the terminal", off by default), so people who like the chat view
