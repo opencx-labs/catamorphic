@@ -67,7 +67,7 @@
     "directory": "packages/registry"
   },
   "publishConfig": {
-    "access": "public",
+    "access": "restricted",
     "registry": "https://registry.npmjs.org"
   }
 }

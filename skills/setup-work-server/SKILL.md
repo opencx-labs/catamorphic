@@ -20,6 +20,10 @@ Look at the repository and running deployment for:
 - auth middleware, session verification, users, organizations, roles;
 - database clients, migrations, storage, deployment manifests;
 - whether this uses `@catamorphic/work-server` or embeds the lower-level SDK;
+- whether the person has `catamorphic` npm organization access: every
+  `@catamorphic/*` package a server or host installs is restricted to it,
+  except workflow, app and parser (ADR 0376). They need a read-only granular
+  token in `~/.npmrc` and as a build secret for images;
 - how trusted the executed code is, and which clients people will use.
 
 Summarize what is already decided, then ask only what the evidence does not

@@ -3,6 +3,13 @@
 Preserve the application's working architecture unless the user asks to
 change it. Catamorphic is mounted as libraries in the host process.
 
+The libraries a host installs (`@catamorphic/server-sdk`,
+`@catamorphic/fastify-plugin` and the rest) are restricted to the
+`catamorphic` npm organization; only workflow, app and parser are public
+(ADR 0376). The host's CI and image builds need a read-only granular token for
+the organization, supplied as a build secret and never committed or written
+into an image.
+
 ## Map the visible host
 
 | Host concern | Catamorphic boundary |

@@ -17,6 +17,17 @@ import { desktopReleaseKind, verifyDesktopRelease } from "./desktop-release.js";
 import { toolRuntime } from "./tool-runtime.js";
 
 export const NPM_REGISTRY = "https://registry.npmjs.org";
+/**
+ * The only packages anyone may install without catamorphic npm organization
+ * access (ADR 0376): every Work project installs them. Every other
+ * publishable package is restricted.
+ */
+export const PUBLIC_PACKAGES: ReadonlySet<string> = new Set([
+  "@catamorphic/app",
+  "@catamorphic/parser",
+  "@catamorphic/workflow",
+]);
+export type PackageAccess = "public" | "restricted";
 const REPOSITORY = "git+https://github.com/opencx-labs/catamorphic.git";
 const dependencySections = [
   "dependencies",
@@ -82,6 +93,19 @@ export function workspacePackages(rootPath: string): WorkspacePackage[] {
           : [];
       }),
   );
+}
+
+/** A package's declared npm access, which must match the allowlist. */
+export function packageAccess(manifest: Manifest): PackageAccess {
+  const declared = manifest.publishConfig?.access;
+  const expected: PackageAccess = PUBLIC_PACKAGES.has(manifest.name)
+    ? "public"
+    : "restricted";
+  if (declared !== expected)
+    throw new Error(
+      `${manifest.name}: publishConfig.access must be "${expected}" (ADR 0376), found ${declared === undefined ? "none" : `"${declared}"`}`,
+    );
+  return expected;
 }
 
 export function npmReleaseTag(version: string): "alpha" | "latest" {
@@ -162,15 +186,20 @@ export function verifyReleasePackages(input: {
       !manifest.name.startsWith("@catamorphic/") ||
       manifest.license !== "Apache-2.0" ||
       manifest.publishConfig?.registry !== NPM_REGISTRY ||
-      manifest.publishConfig.access !== "public" ||
       manifest.repository?.url !== REPOSITORY
     )
-      throw new Error(`${manifest.name}: missing public npm release metadata`);
+      throw new Error(`${manifest.name}: missing npm release metadata`);
+    const access = packageAccess(manifest);
     for (const section of dependencySections) {
       for (const [name, range] of Object.entries(manifest[section] ?? {})) {
         if (name.startsWith("@catamorphic/")) {
           if (!publicNames.has(name))
             throw new Error(`${manifest.name} depends on unpublished ${name}`);
+          // An anonymous install of a public package must never need a token.
+          if (access === "public" && !PUBLIC_PACKAGES.has(name))
+            throw new Error(
+              `${manifest.name} is public but depends on restricted ${name}`,
+            );
           if (range !== "workspace:*" && range !== version)
             throw new Error(`${manifest.name}: ${name} must use workspace:*`);
         } else if (/^(file:|link:|workspace:)/.test(range)) {
@@ -179,7 +208,7 @@ export function verifyReleasePackages(input: {
       }
     }
   }
-  if (publicPackages.length === 0) throw new Error("No public libraries found");
+  if (publicPackages.length === 0) throw new Error("No libraries found");
   return { version, packages: publicationOrder(publicPackages) };
 }
 
@@ -210,7 +239,18 @@ export function verifyPackedPackage(input: {
       `Archive identity differs from ${expected.name}@${expected.version}`,
     );
   if (manifest.private) throw new Error(`${manifest.name}: archive is private`);
+  // Public packages ship compiled JavaScript and declarations only (ADR 0376).
+  const publicPackage = packageAccess(manifest) === "public";
   for (const file of files) {
+    if (
+      publicPackage &&
+      (/^src\//.test(file) ||
+        /\.map$/.test(file) ||
+        (/\.(?:[cm]?tsx?)$/.test(file) && !/\.d\.[cm]?ts$/.test(file)))
+    )
+      throw new Error(
+        `${manifest.name}: public archive ships source or a source map: ${file}`,
+      );
     if (
       /(^|\/)(?:__tests__|__fixtures__|node_modules|\.git)(\/|$)/.test(file) ||
       (/(^|\/)fixtures(\/|$)/.test(file) &&
@@ -228,6 +268,14 @@ export function verifyPackedPackage(input: {
     ...Object.values(manifest.bin ?? {}),
   ]) {
     const target = entry.replace(/^\.\//, "");
+    if (
+      publicPackage &&
+      target !== "package.json" &&
+      !target.startsWith("dist/")
+    )
+      throw new Error(
+        `${manifest.name}: public export ${entry} must resolve into dist/`,
+      );
     if (
       !files.some(
         (file) =>
@@ -279,6 +327,7 @@ function inspectArchive(
     .map((file) => file.replace(/^package\//, ""))
     .filter((file) => !file.endsWith("/"));
   verifyPackedPackage({ manifest, files, expected });
+  return manifest;
 }
 
 export function packReleasePackages(input: {
@@ -628,14 +677,36 @@ process.emit("SIGTERM");
   }
 }
 
+/**
+ * Current registry metadata. Restricted packages are read with
+ * `NPM_READ_TOKEN` (a read-only token for the catamorphic organization);
+ * without one, npm answers 401 or 404 and the read fails, since a missing
+ * restricted package and a hidden one look alike.
+ */
 export async function registeredPackage(
   name: string,
+  options: { token?: string } = { token: process.env.NPM_READ_TOKEN },
 ): Promise<RegistryPackage> {
+  const token = options.token?.trim() || undefined;
   // Match npm's canonical scoped path and fresh metadata reads. Cached
   // install metadata can hide a just-published version for five minutes.
-  const response = await fetch(
-    `${NPM_REGISTRY}/${name.replace("/", "%2f")}?write=true`,
-  );
+  const url = `${NPM_REGISTRY}/${name.replace("/", "%2f")}?write=true`;
+  const response = token
+    ? await fetch(url, { headers: { authorization: `Bearer ${token}` } })
+    : await fetch(url);
+  const restricted = !PUBLIC_PACKAGES.has(name);
+  if (
+    !token &&
+    restricted &&
+    (response.status === 401 || response.status === 404)
+  )
+    throw new Error(
+      `npm answered ${response.status} for restricted ${name}: set NPM_READ_TOKEN to a read-only token for the catamorphic organization`,
+    );
+  if (response.status === 401 || response.status === 403)
+    throw new Error(
+      `npm refused NPM_READ_TOKEN for ${name} (${response.status}): it may have expired or lack read access to the catamorphic organization`,
+    );
   if (response.status === 404) return {};
   if (!response.ok)
     throw new Error(`npm lookup for ${name} failed (${response.status})`);
@@ -643,6 +714,40 @@ export async function registeredPackage(
   if (!isRegistryPackage(value))
     throw new Error(`npm returned invalid package metadata for ${name}`);
   return value;
+}
+
+/**
+ * Whether npm serves a package to anyone: a restricted package that still
+ * answers anonymously has not been switched by an npm owner yet.
+ */
+export async function anonymouslyReadable(name: string): Promise<boolean> {
+  const response = await fetch(
+    `${NPM_REGISTRY}/${name.replace("/", "%2f")}?write=true`,
+  );
+  if (response.ok) return true;
+  if (response.status === 401 || response.status === 404) return false;
+  throw new Error(`npm lookup for ${name} failed (${response.status})`);
+}
+
+/**
+ * The `--access` one publication passes. npm documents that `--access`, and
+ * `publishConfig.access`, which npm applies like the flag, change an
+ * existing package's access as `npm access set status` would; so the flag
+ * always names the package's own access, and a restricted package npm still
+ * serves to anyone stops the release instead of being switched by it.
+ */
+export function publicationAccess(input: {
+  name: string;
+  access: PackageAccess;
+  anonymouslyReadable: boolean;
+}): PackageAccess {
+  if (input.access === "public" && !PUBLIC_PACKAGES.has(input.name))
+    throw new Error(`${input.name} is not allowed to publish publicly`);
+  if (input.access === "restricted" && input.anonymouslyReadable)
+    throw new Error(
+      `${input.name} is restricted but npm still serves it publicly; an npm owner runs \`npm access set status=private ${input.name}\` before this release (ADR 0376)`,
+    );
+  return input.access;
 }
 
 function isRegistryPackage(value: unknown): value is RegistryPackage {
@@ -992,7 +1097,21 @@ async function preflightReleasePackages(input: {
     inventory.packages.map((pkg) => registeredPackage(pkg.name)),
   );
   const pending = publicationPlan({ packages: inventory.packages, registered });
-  return { inventory, pending };
+  const access = new Map<string, PackageAccess>();
+  for (const pkg of inventory.packages) {
+    const manifest = inspectArchive(path.join(directory, pkg.filename), pkg);
+    access.set(
+      pkg.name,
+      publicationAccess({
+        name: pkg.name,
+        access: packageAccess(manifest),
+        anonymouslyReadable:
+          !PUBLIC_PACKAGES.has(pkg.name) &&
+          (await anonymouslyReadable(pkg.name)),
+      }),
+    );
+  }
+  return { inventory, pending, access };
 }
 
 async function publishReleasePackages(input: {
@@ -1000,9 +1119,11 @@ async function publishReleasePackages(input: {
   directory: string;
 }) {
   const { directory } = input;
-  const { inventory, pending } = await preflightReleasePackages(input);
+  const { inventory, pending, access } = await preflightReleasePackages(input);
   const runtime = toolRuntime({ rootPath: input.rootPath, env: process.env });
   for (const pkg of pending) {
+    const chosen = access.get(pkg.name);
+    if (!chosen) throw new Error(`No access decided for ${pkg.name}`);
     const result = spawnSync(
       runtime.nodePath,
       [
@@ -1010,8 +1131,9 @@ async function publishReleasePackages(input: {
         "publish",
         path.join(directory, pkg.filename),
         "--ignore-scripts",
+        // On the command line, so it wins over any publishConfig.access.
         "--access",
-        "public",
+        chosen,
         "--tag",
         npmReleaseTag(inventory.version),
         "--registry",
@@ -1049,7 +1171,7 @@ async function verifyPublishedRelease(inventory: Inventory) {
       throw new Error(`${pkg.name}: an alpha release must not advance latest`);
   }
   console.log(
-    `Verified ${inventory.packages.length} public npm packages at ${inventory.version} (${npmReleaseTag(inventory.version)})`,
+    `Verified ${inventory.packages.length} npm packages at ${inventory.version} (${npmReleaseTag(inventory.version)})`,
   );
 }
 
@@ -1121,12 +1243,12 @@ if (import.meta.main) {
       directory: path.resolve(requiredOption("--directory")),
     });
   } else if (command === "preflight") {
-    const { inventory, pending } = await preflightReleasePackages({
+    const { inventory, pending, access } = await preflightReleasePackages({
       rootPath,
       directory: path.resolve(requiredOption("--directory")),
     });
     console.log(
-      `Verified npm channels for ${inventory.packages.length} libraries; ${pending.length} versions pending`,
+      `Verified npm channels for ${inventory.packages.length} libraries (${[...access.values()].filter((value) => value === "public").length} public); ${pending.length} versions pending`,
     );
   } else if (command === "repair-bootstrap") {
     await repairBootstrapRelease({

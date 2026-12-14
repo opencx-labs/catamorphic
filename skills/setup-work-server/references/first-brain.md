@@ -9,6 +9,11 @@ secret or a password.
 ## 1. Build your Work server
 
 Create a small Bun project with an exact `@catamorphic/work-server` release.
+It is restricted to the `catamorphic` npm organization (ADR 0376): the
+person needs an npm account there and a read-only granular access token, set
+with `npm config set //registry.npmjs.org/:_authToken <token>`. Ask for it if
+the install answers 404 or 401; never print, commit or bake the token into the
+image.
 Follow [Your own image](../../../packages/work-server/README.md#your-own-image):
 copy/adapt the reference entry point, add the hooks this use case needs, and
 build a company-owned image on Bun. There is no stock image to pull or extend.
@@ -142,7 +147,11 @@ is project code under `.work/`, changed through ordinary review.
 - The repository ships no Dockerfile for the server: the image is your own,
   built as [Your own image](../../../packages/work-server/README.md#your-own-image)
   shows. Its minimal example installs Git and certificates beside Bun and
-  nothing else.
+  nothing else, and mounts the npm token as a build secret
+  (`docker build --secret id=npmrc,src=$HOME/.npmrc ...`).
+- An install that fails with 404 for `@catamorphic/work-server` or another
+  `@catamorphic/*` package (other than workflow, app and parser) means the
+  token is missing or its account is not in the `catamorphic` organization.
 - Send setup requests with `bun -e` inside the container, unless your image
   adds another request tool.
 - The login and OAuth consent forms are browser pages and expect an `Origin`

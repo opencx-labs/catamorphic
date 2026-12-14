@@ -91,7 +91,7 @@
     "directory": "packages/react"
   },
   "publishConfig": {
-    "access": "public",
+    "access": "restricted",
     "registry": "https://registry.npmjs.org"
   },
   "files": [

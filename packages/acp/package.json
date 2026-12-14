@@ -39,7 +39,7 @@
     "directory": "packages/acp"
   },
   "publishConfig": {
-    "access": "public",
+    "access": "restricted",
     "registry": "https://registry.npmjs.org"
   },
   "files": [

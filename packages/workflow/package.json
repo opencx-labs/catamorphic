@@ -25,9 +25,9 @@
   },
   "files": [
     "dist",
-    "src",
     "LICENSE.txt",
     "NOTICE.txt",
+    "!**/*.map",
     "!**/*.test.*",
     "!**/*.spec.*",
     "!**/__tests__/**",
@@ -46,7 +46,8 @@
       "src/project-layout.ts",
       "src/document-access.ts"
     ],
-    "splitting": false
+    "splitting": false,
+    "sourcemap": false
   },
   "devDependencies": {
     "@types/node": "^26.6.6"

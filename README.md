@@ -153,6 +153,16 @@ Use one release version across `@catamorphic/*` dependencies. Stable releases
 use npm's `latest` tag. The deployed Cloudflare bridge is a Worker application,
 rather than an npm library.
 
+Only `@catamorphic/workflow`, `@catamorphic/app` and `@catamorphic/parser` are
+public: every Work project installs them without credentials. Every other
+package, including the server SDK and `@catamorphic/work-server`, is restricted
+to the `catamorphic` npm organization ([ADR 0376](docs/decisions/0376-three-npm-packages-stay-public-and-the-rest-are-restricted.md)).
+Embedding the framework or running your own Work server needs an npm account
+in that organization and a read-only granular access token, set on your
+machine with `npm config set //registry.npmjs.org/:_authToken <token>` and
+supplied to image builds as a build secret, never committed or baked into an
+image.
+
 The packages under [`packages/`](packages) let a host application mount
 Catamorphic in-process without adopting Catamorphic's identity, deployment, or
 design choices. A host supplies auth, users and organizations, database,
