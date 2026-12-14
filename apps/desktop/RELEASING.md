@@ -7,9 +7,15 @@ with Stable and Preview channels defined by
 [ADR 0085](../../docs/decisions/0085-desktop-stable-and-preview-channels.md)
 and integrity-pinned, on-demand harness components defined by
 [ADR 0091](../../docs/decisions/0091-on-demand-desktop-harness-components.md).
-GitHub Releases is the canonical binary source. The Homebrew casks install the
-same notarized DMG, and the tap carries the small metadata files packaged apps
-use to discover updates.
+The downloads bucket at `https://downloads.work.software` is the canonical
+binary source
+([ADR 0374](../../docs/decisions/0374-desktop-downloads-are-served-from-our-own-bucket.md)).
+The Homebrew casks install the same notarized DMG, and the public tap carries
+the small metadata files packaged apps use to discover updates. Installed apps
+read those feeds from
+`https://raw.githubusercontent.com/opencx-labs/homebrew-tap/main/updates`,
+compiled into every copy, so the feed location never moves; only the URLs
+inside the feeds and casks point at the bucket.
 
 The npm libraries use this same release and version
 ([ADR 0285](../../docs/decisions/0285-one-version-for-work-and-the-framework.md)).
@@ -25,10 +31,17 @@ There is no separate library release or package version bump.
 3. Create the public `opencx-labs/homebrew-tap` repository with `main` as its
    default branch. The workflow maintains its `Casks` and `updates`
    directories.
-4. Create a `desktop-release` GitHub environment in this repository. Require a
+4. Add the `work.software` zone to Cloudflare (its DNS served by Cloudflare).
+   In R2, create the downloads bucket and connect the custom domain
+   `downloads.work.software` to it. Leave the bucket's `r2.dev` address
+   disabled; the custom domain is the only public address.
+5. Create an R2 API token with **Object Read & Write** permission, applied to
+   that bucket only. Record its access key id and secret access key, and the
+   Cloudflare account id.
+6. Create a `desktop-release` GitHub environment in this repository. Require a
    reviewer and restrict deployments to the `main` branch and `desktop-v*`
    tags.
-5. Configure these environment secrets:
+7. Configure these environment secrets:
 
 | Secret | Value |
 | --- | --- |
@@ -38,6 +51,10 @@ There is no separate library release or package version bump.
 | `APPLE_API_KEY_ID` | App Store Connect API key id |
 | `APPLE_API_ISSUER` | App Store Connect API issuer id |
 | `HOMEBREW_TAP_TOKEN` | Fine-grained token with Contents write access to `opencx-labs/homebrew-tap` |
+| `R2_ACCOUNT_ID` | Cloudflare account id; the workflow writes through `https://<account id>.r2.cloudflarestorage.com` |
+| `R2_BUCKET` | Name of the downloads bucket |
+| `R2_ACCESS_KEY_ID` | Access key id of the bucket-scoped R2 token |
+| `R2_SECRET_ACCESS_KEY` | Secret access key of the bucket-scoped R2 token |
 
 On macOS, encode a credential without line wrapping like this:
 
@@ -50,11 +67,12 @@ Never commit certificates, keys, passwords, or encoded credentials.
 ## Dry run
 
 Run the `Desktop release` workflow manually from the intended commit on `main`. A
-manual dispatch verifies Homebrew tap write access, builds, signs, notarizes,
-and verifies the app, then retains the DMG, ZIP, blockmaps, update metadata,
-and checksum file as workflow artifacts. It generates and validates the cask in
-the runner's checkout of the tap. It does not create a GitHub release or push
-changes to the Homebrew tap.
+manual dispatch verifies Homebrew tap write access and that the R2 credentials
+can read the downloads bucket, builds, signs, notarizes, and verifies the app,
+then retains the DMG, ZIP, blockmaps, update metadata, and checksum file as
+workflow artifacts. It generates and validates the cask in the runner's
+checkout of the tap. It writes nothing to the bucket and pushes nothing to the
+Homebrew tap.
 
 The disposable signing runner blocks UDP port 443 so Apple's ticket lookup uses
 HTTPS over TCP. This works around the hosted-runner
@@ -100,6 +118,13 @@ account. Verify:
 2. Merge the release change to `main` and wait for CI to pass.
 3. Create and push an annotated `desktop-v<version>` tag at that exact commit.
 
+To show notes in the in-app update prompt, add them to
+`apps/desktop/build/release-notes.md` in the release change. Packaging copies
+that file into the channel metadata (`releaseNotes`), and the prompt shows it
+as plain text; without it the prompt names only the version. The file stays
+until removed, so rewrite or delete it in each release change. Notes are
+public; write them for users rather than pasting pull request titles.
+
 The tag workflow rejects unsupported prerelease names and any tag that does
 not match the desktop package version. It then:
 
@@ -116,11 +141,15 @@ not match the desktop package version. It then:
 4. Verifies the signature, hardened Electron fuses in the packaged framework,
    Gatekeeper assessment, stapled ticket, bundle id,
    URL scheme, the icon's asset catalog, DMG, and ZIP.
-5. Rewrites generated update metadata to the tagged GitHub asset URLs.
-6. Creates or updates the GitHub release and uploads the DMG, ZIP, blockmaps,
-   update metadata, and SHA-256 checksums. Preview builds are prereleases;
-   Stable builds are the latest full release.
-7. Generates the applicable Homebrew casks from the released DMG checksum,
+5. Rewrites generated update metadata to the version's download URLs,
+   `https://downloads.work.software/desktop/<version>/...`.
+6. Uploads the DMG, ZIP, blockmaps, update metadata, and SHA-256 checksums to
+   `desktop/<version>/` in the downloads bucket, checksums last, and confirms
+   each public URL serves the expected size. Then it points the channel's
+   fixed-name download (`desktop/preview/Work-arm64.dmg`, and for Stable also
+   `desktop/stable/Work-arm64.dmg`) at the new DMG. No GitHub release is
+   created: the bucket and the workflow artifacts are the record.
+7. Generates the applicable Homebrew casks from the published DMG checksum,
    validates their Ruby syntax and style, then advances the casks and channel
    feeds together in the Homebrew tap. Stable releases advance both channels
    so Preview users converge on the vetted build.
@@ -129,9 +158,21 @@ not match the desktop package version. It then:
    versions use `latest`. This adds no package approval or token prompt to a
    release. The existing desktop environment review remains unchanged.
 
-The publication steps are rerunnable. Existing release assets are replaced,
-and an unchanged cask and feed produce no tap commit. GitHub assets are always
-published before the feed points clients to them.
+The publication steps are rerunnable, and a published version is never
+replaced. Versioned objects are write-once: an object already in the bucket is
+kept when its recorded SHA-256 and size match, and a difference fails the
+release. A rerun rebuilds and re-signs the app, so its files differ from the
+first attempt's. When the earlier attempt published the whole version (its
+`SHA256SUMS.txt` is present), the rerun uploads nothing, adopts the published
+checksums and update metadata, and continues with the channel download, casks
+and feeds. An unchanged cask and feed produce no tap commit. Downloads are
+always publicly reachable before a feed or cask points clients to them.
+
+When an attempt failed partway through uploading, the version is incomplete
+and a rerun with different files fails. No feed references an incomplete
+version, so either release a new version, or have an owner delete
+`desktop/<version>/` from the bucket in the Cloudflare dashboard and rerun the
+tag's workflow. Never delete a version whose `SHA256SUMS.txt` is present.
 
 Release workflow runs are serialized across tags and dry runs. A tag run checks
 existing npm channels before desktop publication and again before npm writes;
@@ -226,6 +267,23 @@ repository's verified Node runtime with its locally patched npm client. They use
 the same client as package smoke tests and trust setup; a global npm installation
 does not supply release tooling. See [dependency patch provenance](../../patches/README.md).
 
+## Downloads bucket
+
+| Object | Cache |
+| --- | --- |
+| `desktop/<version>/Work-<version>-arm64.dmg`, `.zip`, both `.blockmap` files, the channel metadata (`latest-mac.yml` or `alpha-mac.yml`) and `SHA256SUMS.txt` | `public, max-age=31536000, immutable`, written once |
+| `desktop/stable/Work-arm64.dmg`, `desktop/preview/Work-arm64.dmg` | `public, max-age=300`, replaced by each release of the channel |
+
+Each object records its SHA-256 as `sha256` object metadata, which the
+workflow compares before writing. The fixed-name downloads keep the versioned
+file name for the browser (`Content-Disposition`). The website's Download
+button links to `https://downloads.work.software/desktop/preview/Work-arm64.dmg`
+until the first Stable release, then to the Stable one.
+
+Versions published before the bucket existed are not in it. Their blockmaps
+are missing, so the first update from one of them downloads the full archive
+instead of a differential update.
+
 ## Work server deployments
 
 Releases publish `@catamorphic/work-server` with the other libraries.
@@ -238,6 +296,9 @@ There is no stock server image publication or image release gate.
 | --- | --- | --- | --- |
 | Stable | `x.y.z` | `opencx-labs/tap/work` | `latest-mac.yml` |
 | Preview | `x.y.z-alpha.n` | `opencx-labs/tap/work@alpha` | `alpha-mac.yml` |
+
+The DMG for each channel is also at
+`https://downloads.work.software/desktop/<stable|preview>/Work-arm64.dmg`.
 
 Installed builds default to Stable for stable versions and Preview for alpha
 versions. The persisted machine-wide choice is available under **Help > Update

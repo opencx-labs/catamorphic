@@ -94,10 +94,10 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0079](0079-desktop-browser-credential-broker.md) | Desktop browser credential broker | Accepted |
 | [0080](0080-installed-pairing-bootstrap.md) | Installed pairing uses a one-time start URL bootstrap | Accepted |
 | [0081](0081-recursive-agent-configurable-sidebar-trees.md) | Recursive, agent-configurable sidebar trees | Accepted |
-| [0082](0082-desktop-prerelease-distribution.md) | Desktop prerelease distribution | Accepted; update policy superseded by 0083, harness bundling superseded by 0091 |
-| [0083](0083-desktop-updates-and-migration-backups.md) | Desktop updates and migration backups | Accepted; channel policy updated by 0085 |
+| [0082](0082-desktop-prerelease-distribution.md) | Desktop prerelease distribution | Accepted; update policy superseded by 0083, harness bundling superseded by 0091, binary host superseded by 0374 |
+| [0083](0083-desktop-updates-and-migration-backups.md) | Desktop updates and migration backups | Accepted; channel policy updated by 0085, binary host superseded by 0374 |
 | [0084](0084-first-release-database-baseline.md) | First-release database schema baseline | Accepted |
-| [0085](0085-desktop-stable-and-preview-channels.md) | Desktop Stable and Preview release channels | Accepted |
+| [0085](0085-desktop-stable-and-preview-channels.md) | Desktop Stable and Preview release channels | Accepted; GitHub release states superseded by 0374 |
 | [0086](0086-provider-neutral-workflow-enablement-connections.md) | Provider-neutral workflow enablement connections | Accepted |
 | [0087](0087-workflow-woken-session-attention.md) | Workflow-woken sessions are the notification record | Superseded by 0156 (who a workflow's chat reaches) |
 | [0088](0088-desktop-web-links-stay-in-workspace.md) | Desktop web links stay in the workspace | Accepted |
@@ -378,3 +378,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0371](0371-an-attached-repository-is-taken-one-commit-at-a-time.md) | An attached repository is taken one commit at a time | Proposed (amends 0012, 0044, 0170, 0178, 0344, 0353, 0356) |
 | [0372](0372-a-cache-copy-is-made-while-the-machine-is-prepared-for-the-work-that-needs-it.md) | A cache copy is made while the machine is prepared for the work that needs it | Proposed (amends 0322, 0324, 0334, 0354, 0360, 0366) |
 | [0373](0373-an-uncertain-create-is-resolved-by-asking-the-machine.md) | An uncertain sandbox create is resolved by asking the machine, which fences the label it answered for | Proposed (amends 0192, 0207, 0348, 0361) |
+| [0374](0374-desktop-downloads-are-served-from-our-own-bucket.md) | Desktop downloads are served from our own bucket | Accepted (supersedes the binary host in 0082, 0083, 0085) |

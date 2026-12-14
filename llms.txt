@@ -15,7 +15,7 @@ Work is the product; Catamorphic is the open-source framework it is built on. Bo
 - Price: free; no account, subscription or hosted service required
 - Platform: macOS 13 or newer on Apple silicon (desktop); a mobile web companion; the Work server, a library composed into your own deployment
 - Releases: Preview only so far. Every release is a pre-release, and Stable has not been published yet.
-- Install: `brew install --cask opencx-labs/tap/work@alpha`, or the DMG on https://github.com/opencx-labs/catamorphic/releases
+- Install: `brew install --cask opencx-labs/tap/work@alpha`, or the DMG at https://downloads.work.software/desktop/preview/Work-arm64.dmg
 - AI: your own Claude Code or Codex account, your own Hermes Agent, or API keys (Anthropic, OpenAI, OpenRouter); providers bill you directly
 - Data: stays on your Mac by default; optionally on a server you run
 - Work server: install a pinned `@catamorphic/work-server` release, compose a small TypeScript entry point and hooks, and build your own image; Work publishes libraries rather than a stock server image. PGlite needs no external service; network Postgres supports disposable replicas. One deployment serves one trusted organization or household.
@@ -241,8 +241,8 @@ We built Work because we believe one well-built piece of software can replace mo
 
 ## Install
 
-- Mac with Apple silicon, macOS 13 or newer. Preview channel: `brew install --cask opencx-labs/tap/work@alpha`, or download the signed DMG from https://github.com/opencx-labs/catamorphic/releases.
-- Downloads and release notes: https://github.com/opencx-labs/catamorphic/releases
+- Mac with Apple silicon, macOS 13 or newer. Preview channel: `brew install --cask opencx-labs/tap/work@alpha`, or download the signed DMG from https://downloads.work.software/desktop/preview/Work-arm64.dmg.
+- Downloads: https://work.software, or a specific version at `https://downloads.work.software/desktop/<version>/Work-<version>-arm64.dmg` with its `SHA256SUMS.txt` beside it. When a release has notes, installed apps show them in the update prompt.
 
 ## Where to read more (source of truth)
 

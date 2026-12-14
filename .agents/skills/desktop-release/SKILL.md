@@ -6,8 +6,9 @@ description: "Use when preparing, dry-running, publishing, repairing, or verifyi
 # Desktop release
 
 Publish the signed, notarized macOS app and npm libraries from one
-immutable tag and version, keeping GitHub Releases, npm and the Homebrew Stable
-and Preview channels in step.
+immutable tag and version, keeping the downloads bucket
+(`https://downloads.work.software`), npm and the Homebrew Stable and Preview
+channels in step.
 
 ## Read first
 
@@ -29,8 +30,9 @@ When changing distribution, updates or harness packaging, also read ADRs
 [0082](../../../docs/decisions/0082-desktop-prerelease-distribution.md),
 [0083](../../../docs/decisions/0083-desktop-updates-and-migration-backups.md),
 [0085](../../../docs/decisions/0085-desktop-stable-and-preview-channels.md),
-[0091](../../../docs/decisions/0091-on-demand-desktop-harness-components.md) and
-[0146](../../../docs/decisions/0146-work-application-identity.md). When the release
+[0091](../../../docs/decisions/0091-on-demand-desktop-harness-components.md),
+[0146](../../../docs/decisions/0146-work-application-identity.md) and
+[0374](../../../docs/decisions/0374-desktop-downloads-are-served-from-our-own-bucket.md). When the release
 carries new migrations, use the `database-conventions` skill and read them; packaged
 apps back up the database before migrating (ADR 0083).
 
@@ -46,25 +48,27 @@ result. It does not authorize bypassing required reviewers, moving or force-push
 a public tag, weakening repository or environment protections, installing the app
 on the user's Mac, or reading secret values.
 
-If the user did not name a version and channel, look at the package version and
-published `desktop-v*` releases, propose the next version, and wait for
+If the user did not name a version and channel, look at the package version,
+the `desktop-v*` tags and the tap's feeds, propose the next version, and wait for
 confirmation. "Release" alone does not mean Stable.
 
 ## Stop before tagging if
 
 - the release commit is not on `main`, or CI for that exact commit did not pass;
 - the dry run for that exact commit did not succeed;
-- the `desktop-release` environment lacks one of the six secret names in
+- the `desktop-release` environment lacks one of the ten secret names in
   RELEASING.md or its reviewer and branch/tag protection;
-- the tag or a GitHub release for it already exists;
-- the tap or its token is not ready (the dry run checks tap write access).
+- the tag already exists, or `https://downloads.work.software/desktop/<version>/SHA256SUMS.txt`
+  already answers;
+- the tap, the downloads bucket or their credentials are not ready (the dry run
+  checks tap write access and bucket read access).
 - npm scope ownership and each library's trusted publisher are not ready.
   First publication needs one-time authenticated bootstrap; see RELEASING.md.
 
 ## 1. Prepare
 
 1. Work in a dedicated worktree. Fetch `origin` with tags. Record the `origin/main`
-   SHA, the latest `desktop-v*` release, and the intended version.
+   SHA, the latest `desktop-v*` tag, and the intended version.
 2. Check environment and ruleset metadata with `gh` (for example
    `gh secret list --env desktop-release` lists names only). Never print values.
 3. If the version needs a bump, run
@@ -97,8 +101,8 @@ gh run list --workflow desktop-prerelease.yml --limit 1 --json databaseId,headSh
 Confirm the run's `headSha` is the recorded SHA and watch it to completion
 (`gh run watch <id>`). The environment requires reviewer approval, so the run
 waits for a person. A dispatch signs, notarizes, verifies and uploads the DMG,
-ZIP, blockmaps, feed and `SHA256SUMS.txt` as workflow artifacts. It never creates
-a release or touches the tap. It also packs and tests every npm library without
+ZIP, blockmaps, feed and `SHA256SUMS.txt` as workflow artifacts. It never writes
+to the bucket or the tap. It also packs and tests every npm library without
 publishing. Work server deployments build their own images from the pinned
 libraries (ADR 0294).
 
@@ -109,22 +113,25 @@ harness first-use or update checks you did not perform.
 ## 3. Publish with an immutable tag
 
 Right before tagging, recheck that `origin/main` is still the validated SHA, that
-the tag and release do not exist, and rerun the verifier. Then:
+the tag and the version's downloads do not exist, and rerun the verifier. Then:
 
 ```sh
 git tag -a desktop-v<version> <sha> -m "Work <version>"
 git push origin refs/tags/desktop-v<version>
 ```
 
-The tag workflow is the only publisher. Preview creates a GitHub prerelease and
-advances `Casks/work@alpha.rb` and `updates/alpha-mac.yml`. Stable creates the
-latest release and advances both casks and both feeds (`latest-mac.yml`,
-`alpha-mac.yml`) so Preview users converge on it.
+The tag workflow is the only publisher. It writes `desktop/<version>/` to the
+downloads bucket and confirms it is public, then Preview moves
+`desktop/preview/Work-arm64.dmg` and advances `Casks/work@alpha.rb` and
+`updates/alpha-mac.yml`. Stable also moves `desktop/stable/Work-arm64.dmg` and
+advances both casks and both feeds (`latest-mac.yml`, `alpha-mac.yml`) so
+Preview users converge on it. There is no GitHub release.
 
-Watch the tag run to completion. Diagnose a failure before rerunning. The
-publication steps are idempotent (assets are replaced, unchanged tap files make no
-commit), so rerunning the same tag's workflow is safe once the cause was transient
-or external. If the tagged code is wrong, keep the tag as history, fix it in a new
+Watch the tag run to completion. Diagnose a failure before rerunning. Rerunning
+the same tag's workflow is safe once the cause was transient or external: a
+completely published version is adopted, never replaced, and unchanged tap files
+make no commit. A partly uploaded version with different files fails the rerun;
+follow RELEASING.md and ask the user before anything is deleted from the bucket. If the tagged code is wrong, keep the tag as history, fix it in a new
 PR, and release a new version. Never move, delete or reuse a published tag. If
 publication partly succeeded, leave the partial state and report it exactly.
 
@@ -138,18 +145,21 @@ when enabling this permission. Ordinary dry runs remain read-only.
 
 ## 4. Verify the public release
 
-Use a temporary directory for downloads and a tap clone. Confirm:
+Use a temporary directory for downloads and a tap clone. Confirm, with anonymous
+requests to `https://downloads.work.software`:
 
-- the release targets the tag, with the right prerelease or latest state;
-- the DMG, ZIP, both blockmaps, the channel feed and `SHA256SUMS.txt` exist, and
-  downloaded assets match the checksums;
+- the DMG, ZIP, both blockmaps, the channel feed and `SHA256SUMS.txt` exist under
+  `desktop/<version>/`, downloaded files match the checksums, and they are served
+  with `Cache-Control: public, max-age=31536000, immutable`;
+- the channel's fixed-name DMG (`desktop/preview/Work-arm64.dmg`, and for Stable
+  also `desktop/stable/Work-arm64.dmg`) has the version's DMG checksum;
 - the tap files for the channel (above) all advanced in one commit made after the
-  release was published, each cask names the version and DMG checksum, and each
-  feed points only at this release's assets;
+  tag run published the downloads, each cask names the version and DMG checksum,
+  and each feed points only at `https://downloads.work.software/desktop/<version>/`;
 - every public library has the same npm version and its published integrity
   matches the retained tarball; Preview advances `alpha` without changing
   `latest`, and Stable advances `latest`;
-- the release and workflow run URLs are recorded for the user.
+- the workflow run URL and the version's download URLs are recorded for the user.
 
 Do not run `brew install`, replace `/Applications/Work.app`, or run an updater
 against the user's copy without explicit permission. List the manual checks that
