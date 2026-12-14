@@ -836,6 +836,34 @@ export const BUILTIN_ACTIONS = [
       "ghost",
     ],
   },
+  // Terminal chats (ADR 0390): Claude Code's own interface in a chat's place.
+  {
+    id: "new-terminal-chat",
+    label: "New terminal chat",
+    icon: "SquareTerminal",
+    description:
+      "open a chat that runs in Claude Code's own interface, in a terminal where the chat would be, kept in tmux when it is installed",
+    defaultBinding: null,
+    keywords: ["terminal", "tmux", "claude code", "cli", "tui", "chat"],
+  },
+  {
+    id: "chat-in-terminal",
+    label: "Open chat in terminal",
+    icon: "SquareTerminal",
+    description:
+      "show this chat as Claude Code's own interface in a terminal (a new chat, or one from Claude Code that Work has not continued)",
+    defaultBinding: null,
+    keywords: ["terminal", "tmux", "claude code", "cli", "tui"],
+  },
+  {
+    id: "chat-in-chat-view",
+    label: "Continue in chat view",
+    icon: "MessageSquare",
+    description:
+      "end this chat's terminal and tmux session, and continue it in Work's chat view",
+    defaultBinding: null,
+    keywords: ["chat view", "terminal", "tmux", "composer", "transcript"],
+  },
   // Voice: hold to capture and release to send, in every app once allowed.
   {
     id: "dictate",

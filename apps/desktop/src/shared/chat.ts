@@ -101,6 +101,14 @@ export interface ChatDockEntry {
    * (host-managed; only meaningful while the chat is a tab).
    */
   surfacesCollapsed?: boolean;
+  /**
+   * The chat runs in Claude Code's own interface, in a terminal in its
+   * place (ADR 0390). Set before its session exists, Work makes the
+   * session for it with `agentId`.
+   */
+  terminal?: boolean;
+  /** Why its terminal could not start or hold the chat (not kept). */
+  terminalError?: string;
 }
 
 export interface ChatDockProps {

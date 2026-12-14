@@ -304,6 +304,7 @@ function ProfileAgentBody({
   const [instructions, setInstructions] = useState(agent.instructions);
   const [memory, setMemory] = useState(agent.memory);
   const [syncSessions, setSyncSessions] = useState(agent.syncSessions);
+  const [opensInTerminal, setOpensInTerminal] = useState(agent.opensInTerminal);
   const [auth, setAuth] = useState<AgentAuthMode>(agent.auth);
   const [apiKey, setApiKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
@@ -371,6 +372,7 @@ function ProfileAgentBody({
         ...(harness === "claude-code" || harness === "codex"
           ? { syncSessions }
           : {}),
+        ...(harness === "claude-code" ? { opensInTerminal } : {}),
         instructions,
         auth: effectiveAuth,
         connections,
@@ -624,6 +626,32 @@ function ProfileAgentBody({
                     onChange={(event) => setSyncSessions(event.target.checked)}
                     className="mt-0.5 shrink-0"
                     data-testid="agent-sync-sessions"
+                  />
+                </label>
+              )}
+              {harness === "claude-code" && (
+                <label className="flex cursor-pointer items-start justify-between gap-3 text-xs text-fg-muted">
+                  <span>
+                    <span className="block text-[12px] text-fg">
+                      Open new chats in the terminal
+                    </span>
+                    <span className="block text-[11px] text-fg-faint">
+                      New chats with this agent run in Claude Code's own
+                      interface, in a terminal where the chat would be, kept in
+                      tmux when it is installed. Work's browser, tabs and chips
+                      still work, and any chat can continue in the chat view.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-checked={opensInTerminal}
+                    checked={opensInTerminal}
+                    onChange={(event) =>
+                      setOpensInTerminal(event.target.checked)
+                    }
+                    className="mt-0.5 shrink-0"
+                    data-testid="agent-opens-in-terminal"
                   />
                 </label>
               )}

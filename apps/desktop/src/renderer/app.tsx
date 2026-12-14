@@ -3513,6 +3513,40 @@ export function App({
   // Cmd+N and the palette open the floating aside, or the New Tab in
   // front: a chat asked for from one opens in it. The dock's + keeps its
   // chats in the dock (`inNewTab: false`).
+  /**
+   * The Claude Code agent a new chat runs in the terminal with (ADR 0390):
+   * the chosen agent when it opens its chats there, or when asked for a
+   * terminal chat (the first Claude Code agent if the chosen one is not).
+   * Undefined for a chat view: an incognito, worktree or connected project's
+   * chat always is one.
+   */
+  const terminalChatAgent = (opts?: {
+    incognito?: boolean;
+    worktree?: boolean;
+    agentId?: string;
+    terminal?: boolean;
+  }): string | undefined => {
+    if (
+      !projectId ||
+      remoteSurfaceStatus !== null ||
+      opts?.incognito ||
+      opts?.worktree
+    )
+      return undefined;
+    const agents = agentsData?.agents ?? [];
+    const chosen = agents.find(
+      (agent) => agent.id === (opts?.agentId ?? effectiveDefaultAgentId),
+    );
+    if (
+      chosen?.harness === "claude-code" &&
+      (opts?.terminal || chosen.opensInTerminal)
+    )
+      return chosen.id;
+    return opts?.terminal
+      ? agents.find((agent) => agent.harness === "claude-code")?.id
+      : undefined;
+  };
+
   const addChat = (
     forceMode?: "tab",
     opts?: {
@@ -3520,9 +3554,12 @@ export function App({
       worktree?: boolean;
       agentId?: string;
       inNewTab?: boolean;
+      /** A terminal chat, whatever the agent's own choice (ADR 0390). */
+      terminal?: boolean;
     },
   ) => {
     if (!requireAgents()) return;
+    const terminalAgentId = terminalChatAgent(opts);
     updateWorkspace((ws) => {
       // Already looking at a fresh chat (no session yet)? Don't stack
       // another empty one on top — Cmd+N/+ is a no-op there, except that
@@ -3547,7 +3584,9 @@ export function App({
         // A fresh plain chat doesn't satisfy "new INCOGNITO chat".
         Boolean(active.incognito) === Boolean(opts?.incognito) &&
         // Nor does a fresh worktree chat a plain one; the reverse takes one.
-        (!active.worktree || opts?.worktree)
+        (!active.worktree || opts?.worktree) &&
+        // A terminal chat and a chat view are not each other (ADR 0390).
+        Boolean(active.terminal) === Boolean(terminalAgentId)
       ) {
         // Floating over a New Tab, the fresh chat moves into that tab.
         const kept = (reused: Workspace) =>
@@ -3610,7 +3649,9 @@ export function App({
         ws.chats.every((chat) => chat.mode !== "tab");
       const entry = newChatEntry(
         forceMode ?? (noTabsOpen || inNewTab ? "tab" : "partial"),
-        opts,
+        terminalAgentId
+          ? { ...opts, agentId: terminalAgentId, terminal: true }
+          : opts,
       );
       const next = {
         ...ws,
@@ -3823,6 +3864,71 @@ export function App({
       })),
     [updateWorkspace],
   );
+
+  // A terminal chat's session is made as it opens (ADR 0390): it has no
+  // first message to make it, and its CLI starts bound to it.
+  const startingTerminalChats = useRef(new Set<string>());
+  useEffect(() => {
+    if (!projectId) return;
+    for (const chat of workspace.chats) {
+      if (
+        !chat.terminal ||
+        chat.sessionId ||
+        chat.terminalError ||
+        !chat.agentId ||
+        startingTerminalChats.current.has(chat.localId)
+      )
+        continue;
+      const { localId, agentId } = chat;
+      startingTerminalChats.current.add(localId);
+      desktopApi
+        .terminalChatStart({ projectId, agentId })
+        .then(({ sessionId }) => onSessionCreated(localId, sessionId))
+        .catch((error: unknown) =>
+          updateWorkspace((ws) => ({
+            ...ws,
+            chats: ws.chats.map((entry) =>
+              entry.localId === localId
+                ? { ...entry, terminalError: ipcErrorText(error) }
+                : entry,
+            ),
+          })),
+        )
+        .finally(() => startingTerminalChats.current.delete(localId));
+    }
+  }, [projectId, workspace.chats, onSessionCreated, updateWorkspace]);
+
+  /** Show a chat in its terminal, or in the chat view again (ADR 0390). */
+  const setChatInTerminal = async (localId: string, inTerminal: boolean) => {
+    const chat = workspaceRef.current.chats.find(
+      (entry) => entry.localId === localId,
+    );
+    if (!chat || !projectId || Boolean(chat.terminal) === inTerminal) return;
+    const change = (patch: Partial<ChatDockEntry>) =>
+      updateWorkspace((ws) => ({
+        ...ws,
+        chats: ws.chats.map((entry) => {
+          if (entry.localId !== localId) return entry;
+          const { terminal: _terminal, terminalError: _error, ...rest } = entry;
+          return { ...rest, ...patch };
+        }),
+      }));
+    if (!inTerminal) {
+      if (chat.sessionId)
+        await desktopApi
+          .terminalChatRelease({ projectId, sessionId: chat.sessionId })
+          .catch(() => undefined);
+      change({});
+      return;
+    }
+    // A fresh chat starts in the terminal; one with a session is adopted
+    // by its view, which says why when it cannot be.
+    const agentId = chat.sessionId
+      ? chat.agentId
+      : terminalChatAgent({ agentId: chat.agentId, terminal: true });
+    if (!chat.sessionId && !agentId) return;
+    change({ terminal: true, ...(agentId ? { agentId } : {}) });
+  };
 
   // Only the entry's agent and harness (bound once, never unbound): the
   // chat stays where and how it is shown.
@@ -5309,6 +5415,18 @@ export function App({
     },
     "new-incognito-chat": () => {
       if (incognitoAllowed) addChat(undefined, { incognito: true });
+    },
+    "new-terminal-chat": () => {
+      if (terminalChatAgent({ terminal: true }))
+        addChat(undefined, { terminal: true });
+    },
+    "chat-in-terminal": () => {
+      const chat = actionChat(workspaceRef.current);
+      if (chat) void setChatInTerminal(chat.localId, true);
+    },
+    "chat-in-chat-view": () => {
+      const chat = actionChat(workspaceRef.current);
+      if (chat) void setChatInTerminal(chat.localId, false);
     },
     "toggle-chat-minimized": toggleChatMinimized,
     "focus-chips": () => {
@@ -7419,6 +7537,13 @@ export function App({
     // A Git project on this computer (ADR 0215); connected projects' chats
     // run on their server.
     "new-worktree-chat": worktreesAvailable && remoteSurfaceStatus === null,
+    // Claude Code's own interface for a local project's chat (ADR 0390).
+    "new-terminal-chat": terminalChatAgent({ terminal: true }) !== undefined,
+    "chat-in-terminal":
+      paletteTargetChat !== undefined &&
+      !paletteTargetChat.terminal &&
+      terminalChatAgent({ terminal: true }) !== undefined,
+    "chat-in-chat-view": paletteTargetChat?.terminal === true,
     "remote-environment": remoteSurfaceStatus !== null,
     // The server's dialogs, for the people it gives them to (ADR 0234).
     "server-secrets": remoteSurfaceStatus !== null,

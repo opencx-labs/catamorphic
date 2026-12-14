@@ -12,6 +12,7 @@ import type { EmbeddedServer } from "../server/boot.js";
 import type { ProjectRoot } from "../server/project-roots.js";
 import type { SessionCheckouts } from "../server/session-checkouts.js";
 import type { SignInRecovery } from "../server/sign-in-recovery.js";
+import type { TerminalChats } from "../server/terminal-chats.js";
 import type { DesktopTriggers } from "../server/triggers.js";
 import type { WorkspaceStateStore } from "../server/workspace-state.js";
 import type { SourceHostCall } from "../sidebar-source-ipc.js";
@@ -116,6 +117,11 @@ export type EngineApi = {
     | "discard"
   >;
   workspaceStates: Asks<WorkspaceStateStore, "get" | "set" | "delete">;
+  /** Chats a terminal holds (ADR 0390): the main process runs their CLI. */
+  terminalChats: Asks<
+    TerminalChats,
+    "start" | "adopt" | "launch" | "release" | "holds"
+  >;
   agentRegistry: Asks<
     DesktopAgentRegistry,
     | "claudeCodeStatus"

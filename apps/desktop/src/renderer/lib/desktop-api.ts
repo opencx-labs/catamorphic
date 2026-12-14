@@ -261,6 +261,8 @@ export interface AgentInfo {
   memory: boolean;
   /** Imports this tool's chats from outside Work (ADR 0233). */
   syncSessions: boolean;
+  /** New chats run in Claude Code's own interface, in a terminal (ADR 0390). */
+  opensInTerminal: boolean;
   connections: AgentConnectionsSetting;
   skills: AgentSkillsSetting;
   /** Per-connection tool policies layered on the profile's (by id). */
@@ -356,6 +358,7 @@ export function projectAgentAsInfo(agent: ProjectAgentInfo): AgentInfo {
     coordination: agent.coordination ?? "shared-first",
     memory: agent.memory === true,
     syncSessions: false,
+    opensInTerminal: false,
     connections: { mode: "all" },
     skills: agent.skills
       ? { mode: "picked", names: agent.skills }
@@ -382,6 +385,7 @@ export interface CreateAgentInput {
   coordination?: AgentCoordinationStrategy;
   memory?: boolean;
   syncSessions?: boolean;
+  opensInTerminal?: boolean;
   connections?: AgentConnectionsSetting;
   skills?: AgentSkillsSetting;
   delegation?: AgentDelegationPolicy;
@@ -403,6 +407,7 @@ export interface UpdateAgentInput {
   coordination?: AgentCoordinationStrategy;
   memory?: boolean;
   syncSessions?: boolean;
+  opensInTerminal?: boolean;
   connections?: AgentConnectionsSetting;
   skills?: AgentSkillsSetting;
   /** Per-connection tool policies (null clears). */
@@ -1674,6 +1679,31 @@ export interface CatamorphicDesktopApi {
     rows: number,
   ) => Promise<void>;
   terminalKill: (sessionId: string) => Promise<void>;
+  /**
+   * A new chat whose turns run in Claude Code's own interface (ADR 0390),
+   * created at once and held by a terminal.
+   */
+  terminalChatStart: (input: {
+    projectId: string;
+    agentId: string;
+  }) => Promise<{ sessionId: string }>;
+  /** An imported Claude Code chat back in its terminal. */
+  terminalChatAdopt: (input: {
+    projectId: string;
+    sessionId: string;
+  }) => Promise<void>;
+  /** The chat's one terminal, started if it is not running: attach to it. */
+  terminalChatOpen: (input: {
+    projectId: string;
+    sessionId: string;
+    cols?: number;
+    rows?: number;
+  }) => Promise<{ terminalId: string; tmuxSession?: string }>;
+  /** The chat continues in the chat view: its terminal and tmux session end. */
+  terminalChatRelease: (input: {
+    projectId: string;
+    sessionId: string;
+  }) => Promise<void>;
   resourcesRead: () => Promise<ResourceSnapshot>;
   resourcesEnd: (pid: number) => Promise<void>;
   terminalBuffer: (

@@ -395,3 +395,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0388](0388-reuse-recorded-main-trees-in-the-origin-cache.md) | Reuse recorded main trees in the origin cache | Accepted (refines 0376, 0387) |
 | [0389](0389-reuse-the-recorded-main-tree.md) | Reuse the recorded main tree across a moving remote | Accepted (refines 0387, 0388) |
 | [0390](0390-shallow-pins-preserve-history-boundaries.md) | Shallow pins preserve history boundaries | Accepted (refines 0371, 0389) |
+| [0390](0390-a-chat-can-run-in-a-terminal.md) | A chat can run in a terminal | Accepted |

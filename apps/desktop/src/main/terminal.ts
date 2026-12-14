@@ -73,6 +73,12 @@ interface TerminalSession {
   /** Set for agent-owned sessions. */
   agent?: { projectId: string; sessionId: string };
   /**
+   * The terminal chat whose CLI this runs (ADR 0390): one per chat, which
+   * every window's view of the chat shares. Never busy: the CLI is the
+   * chat, not a command in it.
+   */
+  terminalChat?: { projectId: string; sessionId: string };
+  /**
    * Its project moved to another window: the shell waits there to be taken
    * over (`catamorphic:terminal-adopt`) and ends if it is not, in time.
    */
@@ -473,6 +479,7 @@ export function registerTerminalSupport(
     shellName: string;
     projectId?: string;
     agent?: { projectId: string; sessionId: string };
+    terminalChat?: { projectId: string; sessionId: string };
     sender: WebContents | null;
     ownerProfileId?: string;
   }): string => {
@@ -491,6 +498,7 @@ export function registerTerminalSupport(
       busy: false,
       projectId: input.projectId,
       agent: input.agent,
+      ...(input.terminalChat ? { terminalChat: input.terminalChat } : {}),
       integration: {
         seen: false,
         active: false,
@@ -502,15 +510,12 @@ export function registerTerminalSupport(
     };
     sessions.set(sessionId, session);
     // Resources credits the shell and what runs in it (ADR 0266): an
-    // agent's terminal to its chat.
+    // agent's terminal, or a terminal chat's CLI, to its chat.
+    const chat = input.agent ?? input.terminalChat;
     const unregister = registerProcessOwner(
       pty.pid,
-      input.agent
-        ? {
-            kind: "chat",
-            sessionId: input.agent.sessionId,
-            projectId: input.agent.projectId,
-          }
+      chat
+        ? { kind: "chat", sessionId: chat.sessionId, projectId: chat.projectId }
         : { kind: "terminal", terminalId: sessionId, title: input.shellName },
     );
 
@@ -726,6 +731,129 @@ export function registerTerminalSupport(
   });
 
   /**
+   * Terminal chats (ADR 0390): the engine says how to launch a chat's CLI
+   * (tmux around Claude Code, or Claude Code itself), and main runs it in
+   * one terminal per chat that every view attaches to, as an agent
+   * terminal's views do. Closing a view leaves it running; tmux keeps the
+   * CLI past Work itself.
+   */
+  const chatTerminals = new Map<string, string>();
+  /** The tmux session each chat's terminal is attached to, when tmux keeps it. */
+  const chatTmux = new Map<string, string>();
+  const openingChats = new Map<
+    string,
+    Promise<{ terminalId: string; tmuxSession?: string }>
+  >();
+  const chatInput = z.object({
+    projectId: z.string().min(1).max(256),
+    sessionId: z.string().min(1).max(256),
+  });
+  const engineFor = (projectId: string, sender: WebContents) => {
+    if (!ipcPolicy?.canAccessProject(projectId, sender))
+      throw new Error("This project belongs to another profile.");
+    const engine = state.current;
+    if (!engine) throw new Error("Work is still starting.");
+    return engine;
+  };
+  const openChatTerminal = async (input: {
+    projectId: string;
+    sessionId: string;
+    cols?: number;
+    rows?: number;
+    profileId: string;
+    engine: NonNullable<ServerState["current"]>;
+  }): Promise<{ terminalId: string; tmuxSession?: string }> => {
+    const known = chatTerminals.get(input.sessionId);
+    if (known && sessions.get(known)?.running)
+      return {
+        terminalId: known,
+        ...(chatTmux.has(input.sessionId)
+          ? { tmuxSession: chatTmux.get(input.sessionId) }
+          : {}),
+      };
+    const launch = await input.engine.terminalChats.launch({
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+    });
+    if (lifecycle.disposed)
+      throw new Error("Terminal support is shutting down");
+    // Started from inside tmux, Work must not look nested to it.
+    const { TMUX: _tmux, TMUX_PANE: _pane, ...inherited } = process.env;
+    const pty = spawnPty(launch.file, launch.args, {
+      name: "xterm-256color",
+      cols: input.cols ?? 100,
+      rows: input.rows ?? 30,
+      cwd: launch.cwd,
+      env: {
+        ...inherited,
+        TERM: "xterm-256color",
+        COLORTERM: "truecolor",
+        ...launch.env,
+      },
+    });
+    const terminalId = track({
+      pty,
+      shellName: path.basename(launch.file),
+      projectId: input.projectId,
+      terminalChat: { projectId: input.projectId, sessionId: input.sessionId },
+      sender: null,
+      ownerProfileId: input.profileId,
+    });
+    chatTerminals.set(input.sessionId, terminalId);
+    if (launch.tmuxSession) chatTmux.set(input.sessionId, launch.tmuxSession);
+    else chatTmux.delete(input.sessionId);
+    return {
+      terminalId,
+      ...(launch.tmuxSession ? { tmuxSession: launch.tmuxSession } : {}),
+    };
+  };
+  ipcMain.handle("catamorphic:terminal-chat-start", (event, raw: unknown) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1).max(256),
+        agentId: z.string().min(1).max(512),
+      })
+      .parse(raw);
+    return engineFor(input.projectId, event.sender).terminalChats.start(input);
+  });
+  ipcMain.handle("catamorphic:terminal-chat-adopt", (event, raw: unknown) => {
+    const input = chatInput.parse(raw);
+    return engineFor(input.projectId, event.sender).terminalChats.adopt(input);
+  });
+  ipcMain.handle("catamorphic:terminal-chat-open", (event, raw: unknown) => {
+    const input = chatInput
+      .extend({
+        cols: dimensionInput.optional(),
+        rows: dimensionInput.optional(),
+      })
+      .parse(raw);
+    const engine = engineFor(input.projectId, event.sender);
+    const profileId = ipcPolicy?.profileFor(event.sender) ?? "";
+    // Two windows opening one chat at once share one CLI.
+    const pending =
+      openingChats.get(input.sessionId) ??
+      openChatTerminal({ ...input, profileId, engine }).finally(() =>
+        openingChats.delete(input.sessionId),
+      );
+    openingChats.set(input.sessionId, pending);
+    return pending;
+  });
+  ipcMain.handle(
+    "catamorphic:terminal-chat-release",
+    async (event, raw: unknown) => {
+      const input = chatInput.parse(raw);
+      const engine = engineFor(input.projectId, event.sender);
+      // The tmux session ends first, so its client leaves by itself.
+      await engine.terminalChats.release(input);
+      const terminalId = chatTerminals.get(input.sessionId);
+      chatTerminals.delete(input.sessionId);
+      chatTmux.delete(input.sessionId);
+      const session = terminalId ? sessions.get(terminalId) : undefined;
+      if (terminalId && session) end(terminalId, session);
+    },
+  );
+
+  /**
    * Busy tracking: a session is busy while its foreground process is not
    * the shell itself — node-pty's `process` reports the tty's foreground
    * process name. Polled (the pty has no event for it); changes are
@@ -733,7 +861,7 @@ export function registerTerminalSupport(
    * shell's lifetime.
    */
   const computeBusy = (session: TerminalSession): boolean => {
-    if (!session.running) return false;
+    if (!session.running || session.terminalChat) return false;
     // Shell-integration markers are exact — they catch pure-shell work
     // (builtins, functions, loops) that never changes the tty's
     // foreground process, which the heuristic below misses entirely.

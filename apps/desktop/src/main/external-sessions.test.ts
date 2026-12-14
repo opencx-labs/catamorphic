@@ -465,4 +465,45 @@ describe("ExternalSessionImporter", () => {
     expect(imports).toHaveLength(2);
     expect(imports[1]?.transcript.turns[0]?.completedAt).not.toBeNull();
   });
+
+  it("reads a chat a terminal holds into its own chat, whatever the profile's sync (ADR 0390)", async () => {
+    // Sync is off, the session is old, and its sign-in writes elsewhere.
+    const root = path.join(dir, "agent-home", "projects");
+    const held = [
+      {
+        nativeSessionId: OLD,
+        projectId: "project-1",
+        agentId: "terminal-agent",
+        root,
+      },
+    ];
+    importer = build({ held: async () => held });
+    importer.refresh();
+    await importer.idle();
+    expect(imports).toEqual([]);
+
+    const folder = path.join(root, "-work-web");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(
+      path.join(folder, `${OLD}.jsonl`),
+      `${claudeLines(projectRoot, ["From the terminal"], -600, OLD).join("\n")}\n`,
+    );
+    // The CLI's hook says it wrote: read without waiting for the watcher.
+    importer.hint(OLD);
+    await importer.idle();
+    expect(imports).toHaveLength(1);
+    expect(imports[0]).toMatchObject({
+      projectId: "project-1",
+      agentId: "terminal-agent",
+      transcript: { harness: "claude-code", nativeSessionId: OLD },
+    });
+
+    // Let go: the importer forgets it, and other chats stay unread.
+    held.length = 0;
+    importer.refresh();
+    await importer.idle();
+    importer.hint(OLD);
+    await importer.idle();
+    expect(imports).toHaveLength(1);
+  });
 });

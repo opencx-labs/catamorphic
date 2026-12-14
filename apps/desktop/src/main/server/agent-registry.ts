@@ -58,6 +58,7 @@ import { agentStateDirectory } from "../agent-state.js";
 import type { AgentConfig } from "../agents-store.js";
 import { readableAttachments } from "../composer-files.js";
 import type { ConnectorsService } from "../connectors.js";
+import { externalSessionHomes } from "../external-sessions.js";
 import {
   type ClaudeCodeInstallStatus,
   type DownloadableHarness,
@@ -105,6 +106,7 @@ import { composeSkillsNote, type HostSkillsRuntime } from "./host-skills.js";
 import { localAgentWorkspace } from "./local-agent-workspace.js";
 import { parseProjectAgentId } from "./project-agents.js";
 import { signInDebugLog } from "./sign-in-diagnostics.js";
+import type { TerminalChatAgent } from "./terminal-chats.js";
 import {
   type ProjectSessionContext,
   workspaceInstructions,
@@ -390,6 +392,41 @@ export class DesktopAgentRegistry implements CodingAgentRegistry {
     harness: DownloadableHarness,
   ): Promise<HarnessExecutable> {
     return this.harnessComponents.ensure(harness);
+  }
+
+  /**
+   * How a terminal chat runs this agent's Claude Code (ADR 0390): the same
+   * install its turns use, on its sign-in (an account's own home, its key,
+   * or the machine's login), and the home its transcripts land in.
+   */
+  async terminalChatAgent(agentId: string): Promise<TerminalChatAgent> {
+    const found = this.findConfig(agentId);
+    if (found?.config.harness !== "claude-code")
+      throw new Error("Only a Claude Code agent runs in the terminal.");
+    const { config } = found;
+    const { component, environment } =
+      await this.ensureNativeComponents("claude-code");
+    const { permissionMode } = effectiveHarnessPermissions({
+      harness: "claude-code",
+      permissions: config.harnessPermissions,
+    });
+    const configDir =
+      config.auth === "account"
+        ? this.agentHome(config.id)
+        : externalSessionHomes().claude;
+    return {
+      executablePath: component.executablePath,
+      environment: {
+        ...environment,
+        ...(config.auth === "account" ? { CLAUDE_CONFIG_DIR: configDir } : {}),
+        ...(config.auth === "api-key" && config.apiKey
+          ? { ANTHROPIC_API_KEY: config.apiKey }
+          : {}),
+      },
+      configDir,
+      ...(config.model ? { model: config.model } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
+    };
   }
 
   /** Which Claude Code runs: the person's own install or Work's copy. */

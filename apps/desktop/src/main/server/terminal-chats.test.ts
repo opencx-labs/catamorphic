@@ -1,0 +1,446 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { ExtraTool } from "@catamorphic/sandbox";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  claudeProjectFolder,
+  shellQuote,
+  type TerminalChatAgent,
+  TerminalChats,
+  type TerminalChatsDeps,
+  terminalChatCommand,
+  terminalChatSettings,
+  terminalChatTools,
+} from "./terminal-chats.js";
+
+/*
+ * Terminal chats (ADR 0390): which chats a terminal holds, how their CLI
+ * launches, and what it reaches Work through (tools over MCP, hooks).
+ */
+
+const NATIVE = "11111111-1111-4111-8111-111111111111";
+
+const agent = (configDir: string): TerminalChatAgent => ({
+  executablePath: "/opt/claude/bin/claude",
+  environment: { ANTHROPIC_API_KEY: "sk-ant-it's-secret" },
+  configDir,
+});
+
+const tool = (overrides: Partial<ExtraTool> = {}): ExtraTool => ({
+  name: "browser_open",
+  description: "Open a page in a Work tab",
+  parameters: { url: z.string() },
+  execute: async (args) => `opened ${(args as { url: string }).url}`,
+  ...overrides,
+});
+
+describe("terminalChatCommand", () => {
+  const base = {
+    sessionId: "session-1",
+    nativeSessionId: NATIVE,
+    cwd: "/work/web",
+    agent: agent("/home/claude"),
+    mcpConfigFile: "/data/mcp.json",
+    settingsFile: "/data/settings.json",
+    scriptFile: "/data/launch.sh",
+  };
+
+  it("runs the CLI itself without tmux, its sign-in in its environment", () => {
+    const launch = terminalChatCommand({ ...base, resume: false });
+    expect(launch).toEqual({
+      file: "/opt/claude/bin/claude",
+      args: [
+        "--session-id",
+        NATIVE,
+        "--mcp-config",
+        "/data/mcp.json",
+        "--settings",
+        "/data/settings.json",
+      ],
+      cwd: "/work/web",
+      env: { ANTHROPIC_API_KEY: "sk-ant-it's-secret" },
+    });
+  });
+
+  it("keeps the CLI in tmux, its sign-in in a script rather than its arguments", () => {
+    const launch = terminalChatCommand({
+      ...base,
+      resume: true,
+      tmux: "/opt/homebrew/bin/tmux",
+      agent: {
+        ...base.agent,
+        model: "claude-opus-5-5",
+        permissionMode: "bypassPermissions",
+      },
+    });
+    expect(launch.file).toBe("/opt/homebrew/bin/tmux");
+    expect(launch.args).toEqual([
+      "new-session",
+      "-A",
+      "-s",
+      "work-session-1",
+      "-c",
+      "/work/web",
+      "/bin/sh",
+      "/data/launch.sh",
+    ]);
+    expect(launch.tmuxSession).toBe("work-session-1");
+    expect(launch.env).toEqual({});
+    expect(launch.args.join(" ")).not.toContain("sk-ant");
+    expect(launch.script?.file).toBe("/data/launch.sh");
+    expect(launch.script?.content).toContain(
+      `export ANTHROPIC_API_KEY='sk-ant-it'\\''s-secret'`,
+    );
+    expect(launch.script?.content).toContain(
+      `exec '/opt/claude/bin/claude' '--resume' '${NATIVE}'`,
+    );
+    expect(launch.script?.content).toContain(
+      `'--model' 'claude-opus-5-5' '--permission-mode' 'bypassPermissions'`,
+    );
+  });
+
+  it("quotes any word for the shell", () => {
+    expect(shellQuote("plain")).toBe("'plain'");
+    expect(shellQuote("it's")).toBe(`'it'\\''s'`);
+  });
+
+  it("names the transcript folder as Claude Code does", () => {
+    expect(claudeProjectFolder("/Users/me/work/my.app")).toBe(
+      "-Users-me-work-my-app",
+    );
+  });
+
+  it("posts each hook to the chat's endpoint with its token, never failing the CLI", () => {
+    const settings = terminalChatSettings({
+      hookUrl: "http://127.0.0.1:4100/terminal-chats/session-1/hook",
+      token: "token-1",
+    });
+    expect(Object.keys(settings.hooks).sort()).toEqual([
+      "Notification",
+      "SessionEnd",
+      "Stop",
+      "UserPromptSubmit",
+    ]);
+    const command = settings.hooks.Stop[0]?.hooks[0]?.command ?? "";
+    expect(command).toContain("Authorization: Bearer token-1");
+    expect(command).toContain(
+      "'http://127.0.0.1:4100/terminal-chats/session-1/hook'",
+    );
+    expect(command.endsWith("|| true")).toBe(true);
+  });
+});
+
+describe("terminalChatTools", () => {
+  const context = {
+    projectId: "project-1",
+    sessionId: "session-1",
+    caller: { tenantId: "tenant", externalUserId: "user" },
+    workingDirectory: "/work/web",
+  };
+
+  it("leaves out what only a Work turn answers, and checks input before running", async () => {
+    const tools = terminalChatTools({
+      tools: [
+        { ...tool(), eager: true },
+        tool({ name: "spawn_subsession" }),
+        tool({ name: "update_todo_list" }),
+      ],
+      context,
+    });
+    expect(tools.map((entry) => entry.name)).toEqual(["browser_open"]);
+    const [open] = tools;
+    expect(open?.alwaysLoad).toBe(true);
+    expect(open?.inputSchema).toMatchObject({
+      type: "object",
+      properties: { url: { type: "string" } },
+    });
+    const signal = new AbortController().signal;
+    await expect(open?.call({ url: 42 }, signal)).resolves.toMatchObject({
+      isError: true,
+    });
+    await expect(
+      open?.call({ url: "https://example.com" }, signal),
+    ).resolves.toEqual({
+      content: [{ type: "text", text: "opened https://example.com" }],
+    });
+  });
+});
+
+describe("TerminalChats", () => {
+  let dir: string;
+  let configDir: string;
+  let projectRoot: string;
+  let created: Parameters<TerminalChatsDeps["createSession"]>[0][];
+  let hints: string[];
+  let settled: { projectId: string; sessionId: string }[];
+  let killed: string[];
+  let changes: number;
+  let imported: Awaited<ReturnType<TerminalChatsDeps["importedSession"]>>;
+  let chats: TerminalChats[];
+  let tmux: string | undefined;
+
+  const build = () => {
+    const built = new TerminalChats({
+      stateFile: path.join(dir, "terminal-chats.json"),
+      agent: async (agentId) => {
+        if (agentId !== "claude-agent")
+          throw new Error("Only a Claude Code agent runs in the terminal.");
+        return agent(configDir);
+      },
+      createSession: async (input) => {
+        created.push(input);
+        return { sessionId: `session-${created.length}` };
+      },
+      importedSession: async () => imported,
+      projectRoot: (projectId) =>
+        projectId === "project-1" ? projectRoot : undefined,
+      workingDirectory: async () => undefined,
+      tools: async ({ sessionId }) =>
+        terminalChatTools({
+          tools: [tool()],
+          context: {
+            projectId: "project-1",
+            sessionId,
+            caller: { tenantId: "tenant", externalUserId: "user" },
+            workingDirectory: projectRoot,
+          },
+        }),
+      tmux: async () => tmux,
+      heldChanged: () => {
+        changes += 1;
+      },
+      hint: (id) => hints.push(id),
+      settled: (input) => settled.push(input),
+      killTmuxSession: async (_tmux, name) => {
+        killed.push(name);
+      },
+    });
+    chats.push(built);
+    return built;
+  };
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "terminal-chats-"));
+    configDir = path.join(dir, "claude-home");
+    projectRoot = path.join(dir, "web");
+    await fs.mkdir(projectRoot, { recursive: true });
+    created = [];
+    hints = [];
+    settled = [];
+    killed = [];
+    changes = 0;
+    imported = undefined;
+    chats = [];
+    tmux = undefined;
+  });
+
+  afterEach(async () => {
+    for (const built of chats) await built.dispose();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /** What the CLI is given to reach Work: its MCP URL and token. */
+  const endpoint = async (sessionId: string) => {
+    const config = JSON.parse(
+      await fs.readFile(
+        path.join(dir, "terminal-chats", sessionId, "mcp.json"),
+        "utf8",
+      ),
+    );
+    const server = config.mcpServers.work;
+    return {
+      url: String(server.url),
+      authorization: String(server.headers.Authorization),
+    };
+  };
+
+  it("starts a chat bound to a Claude Code session it chose, and keeps it across launches", async () => {
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    expect(sessionId).toBe("session-1");
+    const [input] = created;
+    expect(input).toMatchObject({
+      projectId: "project-1",
+      agentId: "claude-agent",
+      cwd: projectRoot,
+    });
+    expect(input?.sourcePath).toBe(
+      path.join(
+        configDir,
+        "projects",
+        claudeProjectFolder(projectRoot),
+        `${input?.nativeSessionId}.jsonl`,
+      ),
+    );
+    expect(changes).toBe(1);
+    expect(terminal.holds(sessionId)).toBe(true);
+
+    const again = build();
+    expect(await again.held()).toEqual([
+      {
+        sessionId,
+        projectId: "project-1",
+        agentId: "claude-agent",
+        nativeSessionId: input?.nativeSessionId,
+        root: path.join(configDir, "projects"),
+      },
+    ]);
+    const stat = await fs.stat(path.join(dir, "terminal-chats.json"));
+    expect(stat.mode & 0o777).toBe(0o600);
+
+    await expect(
+      again.start({ projectId: "project-1", agentId: "codex-agent" }),
+    ).rejects.toThrow("Only a Claude Code agent");
+  });
+
+  it("launches in tmux with private files, and ends its tmux session when let go", async () => {
+    tmux = "/usr/bin/tmux";
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    const launch = await terminal.launch({ projectId: "project-1", sessionId });
+    expect(launch).not.toHaveProperty("script");
+    expect(launch.tmuxSession).toBe(`work-${sessionId}`);
+    // Nothing written yet: the CLI starts the session rather than resuming.
+    const folder = path.join(dir, "terminal-chats", sessionId);
+    const script = await fs.readFile(path.join(folder, "launch.sh"), "utf8");
+    expect(script).toContain("'--session-id'");
+    for (const [name, mode] of [
+      ["mcp.json", 0o600],
+      ["settings.json", 0o600],
+      ["launch.sh", 0o700],
+    ] as const)
+      expect((await fs.stat(path.join(folder, name))).mode & 0o777).toBe(mode);
+
+    await expect(
+      terminal.launch({ projectId: "project-2", sessionId }),
+    ).rejects.toThrow("No terminal holds this chat.");
+
+    await terminal.release({ projectId: "project-1", sessionId });
+    expect(terminal.holds(sessionId)).toBe(false);
+    expect(settled).toEqual([{ projectId: "project-1", sessionId }]);
+    expect(killed).toEqual([`work-${sessionId}`]);
+    await expect(fs.access(folder)).rejects.toThrow();
+  });
+
+  it("resumes a session Claude Code already wrote", async () => {
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    const native = created[0]?.nativeSessionId ?? "";
+    const folder = path.join(configDir, "projects", "-somewhere");
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, `${native}.jsonl`), "{}\n");
+    const launch = await terminal.launch({ projectId: "project-1", sessionId });
+    expect(launch.args.slice(0, 2)).toEqual(["--resume", native]);
+  });
+
+  it("adopts only a Claude Code import Work never continued", async () => {
+    const terminal = build();
+    const input = { projectId: "project-1", sessionId: "imported-1" };
+    imported = {
+      harness: "codex",
+      nativeSessionId: NATIVE,
+      agentId: "claude-agent",
+      continuedInWork: false,
+    };
+    await expect(terminal.adopt(input)).rejects.toThrow(
+      "Only a chat from Claude Code",
+    );
+    imported = { ...imported, harness: "claude-code", continuedInWork: true };
+    await expect(terminal.adopt(input)).rejects.toThrow("continued in Work");
+    imported = { ...imported, continuedInWork: false };
+    await terminal.adopt(input);
+    expect(terminal.holds("imported-1")).toBe(true);
+    // Held already: nothing to look up again.
+    imported = undefined;
+    await terminal.adopt(input);
+  });
+
+  it("serves the chat's tools to the CLI over MCP, only with its token", async () => {
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    await terminal.launch({ projectId: "project-1", sessionId });
+    const { url, authorization } = await endpoint(sessionId);
+
+    const refused = await fetch(url, {
+      method: "POST",
+      headers: { authorization: "Bearer wrong" },
+    });
+    expect(refused.status).toBe(401);
+    const unknown = await fetch(url.replace(sessionId, "session-9"), {
+      method: "POST",
+      headers: { authorization },
+    });
+    expect(unknown.status).toBe(404);
+
+    const client = new Client({ name: "claude-code", version: "1.0.0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: { headers: { Authorization: authorization } },
+      }),
+    );
+    try {
+      const listed = await client.listTools();
+      expect(listed.tools.map((entry) => entry.name)).toEqual(["browser_open"]);
+      const result = await client.callTool({
+        name: "browser_open",
+        arguments: { url: "https://example.com" },
+      });
+      expect(result.content).toEqual([
+        { type: "text", text: "opened https://example.com" },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("hears the CLI's hooks: reads the chat at once, and settles its tabs when a turn ends", async () => {
+    const terminal = build();
+    const { sessionId } = await terminal.start({
+      projectId: "project-1",
+      agentId: "claude-agent",
+    });
+    await terminal.launch({ projectId: "project-1", sessionId });
+    const { url, authorization } = await endpoint(sessionId);
+    const hook = url.replace(/\/mcp$/, "/hook");
+    const post = (body: unknown) =>
+      fetch(hook, {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    expect((await post({ hook_event_name: "UserPromptSubmit" })).status).toBe(
+      204,
+    );
+    expect(settled).toEqual([]);
+    expect((await post({ hook_event_name: "Stop" })).status).toBe(204);
+    expect(hints).toEqual([
+      created[0]?.nativeSessionId,
+      created[0]?.nativeSessionId,
+    ]);
+    expect(settled).toEqual([{ projectId: "project-1", sessionId }]);
+
+    // The port is kept: a CLI still running in tmux finds Work again.
+    const { port } = new URL(url);
+    await terminal.dispose();
+    const again = build();
+    await again.launch({ projectId: "project-1", sessionId });
+    expect(new URL((await endpoint(sessionId)).url).port).toBe(port);
+  });
+});

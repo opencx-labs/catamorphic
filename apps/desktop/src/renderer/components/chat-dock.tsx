@@ -44,6 +44,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import {
@@ -206,6 +207,7 @@ import {
   SurfaceError,
   SurfaceErrorBoundary,
 } from "./surface-error-boundary.js";
+import { TerminalChatPane } from "./terminal-chat-pane.js";
 import { VoiceButton } from "./voice-button.js";
 
 /** Images in replies wait for the person to show them (ADR 0277). */
@@ -931,6 +933,9 @@ function ChatDockContent({
   };
 
   const isTab = entry.mode === "tab";
+  // Claude Code's own interface stands in for the transcript and composer
+  // (ADR 0390).
+  const terminalView = entry.terminal === true;
   /** Outside a tab, the column the messages and the composer share. */
   const floatingColumn = isTab ? "" : "mx-auto w-full max-w-3xl";
   const frontSurface = entry.mode === "partial" || (isTab && tabActive);
@@ -2084,6 +2089,25 @@ function ChatDockContent({
   // Status opens this chat's inspector, as the palette's Status does.
   const [ownInspectRequests, setOwnInspectRequests] = useState(0);
   const hasSession = Boolean(chat.session);
+  // A Claude Code chat on this computer may go on in Claude Code's own
+  // interface (ADR 0390): a fresh one, or one imported from Claude Code
+  // that Work has not continued (its terminal says so when it has).
+  const terminalAgentId =
+    !authority &&
+    !isIncognito &&
+    !entry.worktree &&
+    activeAgent?.harness === "claude-code" &&
+    (!chat.sessionId || chat.session?.imported?.harness === "claude-code")
+      ? activeAgent.id
+      : undefined;
+  const openInTerminal = terminalAgentId
+    ? () =>
+        onEntryChange({
+          ...entry,
+          terminal: true,
+          ...(chat.sessionId ? {} : { agentId: terminalAgentId }),
+        })
+    : undefined;
   // Hosts hand new callbacks every render; the rows change only when what
   // is offered does, and run whatever the host gave last.
   const commandRunsRef = useRef({
@@ -2093,6 +2117,7 @@ function ChatDockContent({
     editPermissionMode,
     forkCurrent,
     archiveChat,
+    openInTerminal,
   });
   commandRunsRef.current = {
     editAgent,
@@ -2101,6 +2126,7 @@ function ChatDockContent({
     editPermissionMode,
     forkCurrent,
     archiveChat,
+    openInTerminal,
   };
   const offered = {
     agent: Boolean(editAgent),
@@ -2109,6 +2135,7 @@ function ChatDockContent({
     permissions: Boolean(editPermissionMode),
     fork: Boolean(forkCurrent),
     archive: Boolean(archiveChat),
+    terminal: Boolean(openInTerminal),
   };
   const chatCommands = useMemo(() => {
     const runs = commandRunsRef;
@@ -2162,6 +2189,15 @@ function ChatDockContent({
         opens: true,
         run: () => runs.current.editPermissionMode?.(),
       });
+    if (offered.terminal)
+      commands.push({
+        id: "open-in-terminal",
+        label: "Open in terminal",
+        detail: "Go on in Claude Code's own interface, kept in tmux",
+        icon: SquareTerminal,
+        keywords: ["terminal", "tmux", "claude code", "cli", "tui"],
+        run: () => runs.current.openInTerminal?.(),
+      });
     if (offered.fork)
       commands.push({
         id: "fork-chat",
@@ -2189,6 +2225,7 @@ function ChatDockContent({
     offered.permissions,
     offered.fork,
     offered.archive,
+    offered.terminal,
   ]);
   const slashRows = useSlashRows({
     active: menuKind === "/",
@@ -3384,66 +3421,80 @@ function ChatDockContent({
               {watcherQuery.stop.error.message}
             </p>
           )}
-          <ResourceLinkBoundary
-            projectId={projectId}
-            onOpen={(url, mode) => onLinkClick?.(url, mode)}
-          >
-            <ChatTimeline
-              visible={expanded && !lurking}
-              focusMessageId={entry.focusMessageId}
-              backgroundCommands={backgroundCommands}
+          {/* A terminal chat (ADR 0390): Claude Code's own interface where
+            the transcript would be; its chips stay below. */}
+          {terminalView ? (
+            <TerminalChatPane
+              projectId={projectId}
+              entry={entry}
+              visible={expanded && frontSurface && !lurking}
               className={lurking ? "hidden" : "min-h-0 flex-1"}
-              contentClassName={`transition-[max-width,padding-top] duration-250 ease-standard ${
-                isTab
-                  ? "mx-auto w-full max-w-4xl pt-12"
-                  : "mx-auto w-full max-w-3xl"
-              }`}
-              timeline={chat.timeline}
-              isLoading={chat.isLoading}
-              isReconnecting={chat.connectionLost}
-              requests={chat.state?.requests}
-              pending={chat.pending}
-              activeTurnId={activeTurnId}
-              activity={
-                chat.connectionLost || awaitingInput ? undefined : activity
-              }
-              workDisplay={workDisplay}
-              queue={chat.queue}
-              onEditQueued={chat.editQueued}
-              onCancelQueued={chat.cancelQueued}
-              onSendQueuedNow={chat.sendQueuedNow}
-              onSteerNow={chat.steerNow}
-              onHoldQueued={chat.holdQueued}
-              onRetry={(turnId) => void chat.retry(turnId)}
-              onInterrupt={(turnId) => void chat.interrupt(turnId)}
-              onRollback={rollback}
-              onResendFailed={(commandId) => void chat.resendFailed(commandId)}
-              onDismissFailed={chat.dismissFailed}
-              hasOlder={chat.hasOlder}
-              isLoadingOlder={chat.isLoadingOlder}
-              onLoadOlder={chat.loadOlder}
-              onReauth={reauth?.run}
-              reauthLabel={reauth?.label}
-              onChooseAgent={chooseAgent}
-              resolveAgentName={resolveAgentName}
-              renderAgentIcon={renderAgentIcon}
-              sourceHref={sourceHref}
-              renderAttachment={sentPill}
-              presentUserMessage={presentSkillMessage}
-              Hint={ShortcutHint}
-              error={chat.error?.message ?? null}
-              emptyState={emptyPrompt.empty}
-              onLinkClick={onLinkClick}
-              renderLink={renderLink}
-              renderImage={renderImage}
-              onFileClick={onFileClick}
-              resolveToolIcon={resolveToolIcon}
-              onFork={entry.sessionId ? onFork : undefined}
-              onReadAloud={readAloud}
-              readingAloud={readingAloud}
-              registerMessageNavigation={registerNavigation}
+              onEntryChange={onEntryChange}
             />
-          </ResourceLinkBoundary>
+          ) : (
+            <ResourceLinkBoundary
+              projectId={projectId}
+              onOpen={(url, mode) => onLinkClick?.(url, mode)}
+            >
+              <ChatTimeline
+                visible={expanded && !lurking}
+                focusMessageId={entry.focusMessageId}
+                backgroundCommands={backgroundCommands}
+                className={lurking ? "hidden" : "min-h-0 flex-1"}
+                contentClassName={`transition-[max-width,padding-top] duration-250 ease-standard ${
+                  isTab
+                    ? "mx-auto w-full max-w-4xl pt-12"
+                    : "mx-auto w-full max-w-3xl"
+                }`}
+                timeline={chat.timeline}
+                isLoading={chat.isLoading}
+                isReconnecting={chat.connectionLost}
+                requests={chat.state?.requests}
+                pending={chat.pending}
+                activeTurnId={activeTurnId}
+                activity={
+                  chat.connectionLost || awaitingInput ? undefined : activity
+                }
+                workDisplay={workDisplay}
+                queue={chat.queue}
+                onEditQueued={chat.editQueued}
+                onCancelQueued={chat.cancelQueued}
+                onSendQueuedNow={chat.sendQueuedNow}
+                onSteerNow={chat.steerNow}
+                onHoldQueued={chat.holdQueued}
+                onRetry={(turnId) => void chat.retry(turnId)}
+                onInterrupt={(turnId) => void chat.interrupt(turnId)}
+                onRollback={rollback}
+                onResendFailed={(commandId) =>
+                  void chat.resendFailed(commandId)
+                }
+                onDismissFailed={chat.dismissFailed}
+                hasOlder={chat.hasOlder}
+                isLoadingOlder={chat.isLoadingOlder}
+                onLoadOlder={chat.loadOlder}
+                onReauth={reauth?.run}
+                reauthLabel={reauth?.label}
+                onChooseAgent={chooseAgent}
+                resolveAgentName={resolveAgentName}
+                renderAgentIcon={renderAgentIcon}
+                sourceHref={sourceHref}
+                renderAttachment={sentPill}
+                presentUserMessage={presentSkillMessage}
+                Hint={ShortcutHint}
+                error={chat.error?.message ?? null}
+                emptyState={emptyPrompt.empty}
+                onLinkClick={onLinkClick}
+                renderLink={renderLink}
+                renderImage={renderImage}
+                onFileClick={onFileClick}
+                resolveToolIcon={resolveToolIcon}
+                onFork={entry.sessionId ? onFork : undefined}
+                onReadAloud={readAloud}
+                readingAloud={readingAloud}
+                registerMessageNavigation={registerNavigation}
+              />
+            </ResourceLinkBoundary>
+          )}
           {/* The strip has room for one line: what the agent is doing now
             (the timeline's activity row, with its spinner), never a slice
             of the transcript that happens to fit. */}
@@ -3520,484 +3571,503 @@ function ChatDockContent({
                 </div>
               </div>
             )}
-            {authority &&
-              !chat.sessionId &&
-              catalog.data?.startingActions.map((action) => (
-                <button
-                  type="button"
-                  key={`${action.label}:${action.prompt}`}
-                  className="mx-3 mb-2 rounded border border-border px-3 py-2 text-left text-xs hover:bg-bg-overlay"
-                  onClick={() => {
-                    setRemoteAgentId(action.agentId);
-                    rewriteText(action.prompt);
-                  }}
-                >
-                  {action.label}
-                </button>
-              ))}
-            {authority && !chat.sessionId && (
-              <label className="mx-3 mb-2 block text-xs text-fg-muted">
-                Project agent
-                <select
-                  aria-label="Project agent"
-                  value={selectedAgentId ?? ""}
-                  onChange={(event) => {
-                    setRemoteAgentId(event.target.value);
-                    setSelectedEnvironment(undefined);
-                  }}
-                  className="ml-2 rounded border border-border bg-bg px-2 py-1 text-fg"
-                >
-                  <option value="" disabled>
-                    Choose an agent
-                  </option>
-                  {catalog.data?.items.map((agent) => (
-                    <option
-                      key={agent.id}
-                      value={agent.id}
-                      disabled={!agent.available}
+            {!terminalView && (
+              <>
+                {authority &&
+                  !chat.sessionId &&
+                  catalog.data?.startingActions.map((action) => (
+                    <button
+                      type="button"
+                      key={`${action.label}:${action.prompt}`}
+                      className="mx-3 mb-2 rounded border border-border px-3 py-2 text-left text-xs hover:bg-bg-overlay"
+                      onClick={() => {
+                        setRemoteAgentId(action.agentId);
+                        rewriteText(action.prompt);
+                      }}
                     >
-                      {agent.name}
-                      {agent.available ? "" : " (unavailable)"}
-                    </option>
+                      {action.label}
+                    </button>
                   ))}
-                </select>
-              </label>
-            )}
-            {authority && !chat.sessionId && catalog.isError && (
-              <div role="alert" className="mx-3 mb-2 text-xs text-danger">
-                <p>Could not load this project's assistants.</p>
-                <button
-                  type="button"
-                  className="mt-1 underline"
-                  onClick={() => void catalog.refetch()}
-                >
-                  Try again
-                </button>
-              </div>
-            )}
-            {authority &&
-              !chat.sessionId &&
-              catalog.data &&
-              !catalog.isError &&
-              !catalog.data.items.some((agent) => agent.available) && (
-                <div role="status" className="mx-3 mb-2 text-xs text-fg-muted">
-                  <p>No assistant is ready for this project.</p>
-                  {catalog.data.items.map((agent) => (
-                    <p key={agent.id} className="mt-1">
-                      {catalog.data.items.length > 1 ? `${agent.name}: ` : ""}
-                      {agent.reason ??
-                        (agent.environments.items.some((item) => item.allowed)
-                          ? "An allowed place to run is unavailable. Connect this device below if offered, or ask the project builder to check execution settings."
-                          : "Ask the project builder to give your role access to a place to run the assistant.")}
-                    </p>
-                  ))}
-                  {catalog.data.items.length === 0 && (
-                    <p className="mt-1">
-                      Ask the project builder to enable an assistant for your
-                      role.
-                    </p>
-                  )}
-                  <button
-                    type="button"
-                    className="mt-1 underline"
-                    onClick={() => {
-                      void catalog.refetch();
-                      void environmentQuery.refetch();
-                    }}
-                  >
-                    Check again
-                  </button>
-                </div>
-              )}
-            {authority &&
-              environmentQuery.data?.items
-                .filter(
-                  (item) =>
-                    item.clientRequired && item.allowed && !item.available,
-                )
-                .map((item) =>
-                  // Connected but still unavailable: say why, rather than
-                  // offering to connect again.
-                  item.machineOnline ? (
-                    <p
-                      key={item.name}
+                {authority && !chat.sessionId && (
+                  <label className="mx-3 mb-2 block text-xs text-fg-muted">
+                    Project agent
+                    <select
+                      aria-label="Project agent"
+                      value={selectedAgentId ?? ""}
+                      onChange={(event) => {
+                        setRemoteAgentId(event.target.value);
+                        setSelectedEnvironment(undefined);
+                      }}
+                      className="ml-2 rounded border border-border bg-bg px-2 py-1 text-fg"
+                    >
+                      <option value="" disabled>
+                        Choose an agent
+                      </option>
+                      {catalog.data?.items.map((agent) => (
+                        <option
+                          key={agent.id}
+                          value={agent.id}
+                          disabled={!agent.available}
+                        >
+                          {agent.name}
+                          {agent.available ? "" : " (unavailable)"}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {authority && !chat.sessionId && catalog.isError && (
+                  <div role="alert" className="mx-3 mb-2 text-xs text-danger">
+                    <p>Could not load this project's assistants.</p>
+                    <button
+                      type="button"
+                      className="mt-1 underline"
+                      onClick={() => void catalog.refetch()}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                )}
+                {authority &&
+                  !chat.sessionId &&
+                  catalog.data &&
+                  !catalog.isError &&
+                  !catalog.data.items.some((agent) => agent.available) && (
+                    <div
                       role="status"
                       className="mx-3 mb-2 text-xs text-fg-muted"
                     >
-                      {item.label}: {item.reasons.join(" ")}
-                    </p>
-                  ) : (
-                    <div
-                      key={item.name}
-                      className="mx-3 mb-2 text-xs text-fg-muted"
-                    >
-                      <PendingButton
-                        type="button"
-                        pending={connectingRunner}
-                        onClick={() => {
-                          setConnectingRunner(true);
-                          setLocalRunnerError(undefined);
-                          void desktopApi
-                            .remoteEnableLocalExecution({
-                              projectId,
-                              environment: item.name,
-                            })
-                            .then(async () => {
-                              await Promise.all([
-                                catalog.refetch(),
-                                environmentQuery.refetch(),
-                              ]);
-                              setSelectedEnvironment(item.name);
-                            })
-                            .catch((error) =>
-                              setLocalRunnerError(
-                                error instanceof Error
-                                  ? error.message
-                                  : "Could not connect local execution",
-                              ),
+                      <p>No assistant is ready for this project.</p>
+                      {catalog.data.items.map((agent) => (
+                        <p key={agent.id} className="mt-1">
+                          {catalog.data.items.length > 1
+                            ? `${agent.name}: `
+                            : ""}
+                          {agent.reason ??
+                            (agent.environments.items.some(
+                              (item) => item.allowed,
                             )
-                            .finally(() => setConnectingRunner(false));
+                              ? "An allowed place to run is unavailable. Connect this device below if offered, or ask the project builder to check execution settings."
+                              : "Ask the project builder to give your role access to a place to run the assistant.")}
+                        </p>
+                      ))}
+                      {catalog.data.items.length === 0 && (
+                        <p className="mt-1">
+                          Ask the project builder to enable an assistant for
+                          your role.
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        className="mt-1 underline"
+                        onClick={() => {
+                          void catalog.refetch();
+                          void environmentQuery.refetch();
                         }}
-                        className="rounded border border-border px-2 py-1"
                       >
-                        Connect this device
-                      </PendingButton>
-                      <p className="mt-1">
-                        Let the assistant work on this device. Project
-                        permissions and conversation history stay on the company
-                        server.
-                      </p>
+                        Check again
+                      </button>
                     </div>
-                  ),
-                )}
-            {transferError && (
-              <div
-                role="alert"
-                data-testid="attachment-error"
-                className="mx-3 flex gap-2 text-xs text-danger"
-              >
-                <p className="whitespace-pre-wrap">{transferError}</p>
-                <button
-                  type="button"
-                  aria-label="Dismiss attachment error"
-                  onClick={() => setTransferError(undefined)}
-                >
-                  Dismiss
-                </button>
-              </div>
-            )}
-            {localRunnerError && (
-              <p role="alert" className="mx-3 text-xs text-danger">
-                {localRunnerError}
-              </p>
-            )}
-            <RemoteMessageConnectionGuard
-              projectId={projectId}
-              checkNonce={remoteCheckNonce}
-            />
-            {agentMissing && (
-              <div
-                data-testid="agent-missing-banner"
-                className="mx-3 mb-1 flex shrink-0 animate-fade-in items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 py-1.5 pl-3 pr-1.5 text-xs text-fg"
-              >
-                <span className="min-w-0 flex-1 truncate">
-                  {chooseAgent
-                    ? "This chat's agent was deleted."
-                    : "This chat's agent was deleted. Add an agent in Settings to continue."}
-                </span>
-                {chooseAgent && (
-                  <button
-                    type="button"
-                    onClick={chooseAgent}
-                    className="shrink-0 cursor-pointer rounded-md bg-warning/20 px-2 py-1 font-medium transition-colors duration-150 hover:bg-warning/30"
+                  )}
+                {authority &&
+                  environmentQuery.data?.items
+                    .filter(
+                      (item) =>
+                        item.clientRequired && item.allowed && !item.available,
+                    )
+                    .map((item) =>
+                      // Connected but still unavailable: say why, rather than
+                      // offering to connect again.
+                      item.machineOnline ? (
+                        <p
+                          key={item.name}
+                          role="status"
+                          className="mx-3 mb-2 text-xs text-fg-muted"
+                        >
+                          {item.label}: {item.reasons.join(" ")}
+                        </p>
+                      ) : (
+                        <div
+                          key={item.name}
+                          className="mx-3 mb-2 text-xs text-fg-muted"
+                        >
+                          <PendingButton
+                            type="button"
+                            pending={connectingRunner}
+                            onClick={() => {
+                              setConnectingRunner(true);
+                              setLocalRunnerError(undefined);
+                              void desktopApi
+                                .remoteEnableLocalExecution({
+                                  projectId,
+                                  environment: item.name,
+                                })
+                                .then(async () => {
+                                  await Promise.all([
+                                    catalog.refetch(),
+                                    environmentQuery.refetch(),
+                                  ]);
+                                  setSelectedEnvironment(item.name);
+                                })
+                                .catch((error) =>
+                                  setLocalRunnerError(
+                                    error instanceof Error
+                                      ? error.message
+                                      : "Could not connect local execution",
+                                  ),
+                                )
+                                .finally(() => setConnectingRunner(false));
+                            }}
+                            className="rounded border border-border px-2 py-1"
+                          >
+                            Connect this device
+                          </PendingButton>
+                          <p className="mt-1">
+                            Let the assistant work on this device. Project
+                            permissions and conversation history stay on the
+                            company server.
+                          </p>
+                        </div>
+                      ),
+                    )}
+                {transferError && (
+                  <div
+                    role="alert"
+                    data-testid="attachment-error"
+                    className="mx-3 flex gap-2 text-xs text-danger"
                   >
-                    Choose an agent
-                  </button>
+                    <p className="whitespace-pre-wrap">{transferError}</p>
+                    <button
+                      type="button"
+                      aria-label="Dismiss attachment error"
+                      onClick={() => setTransferError(undefined)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 )}
-              </div>
-            )}
-            {/* Proactive auth banner: the session is knowably dead
+                {localRunnerError && (
+                  <p role="alert" className="mx-3 text-xs text-danger">
+                    {localRunnerError}
+                  </p>
+                )}
+                <RemoteMessageConnectionGuard
+                  projectId={projectId}
+                  checkNonce={remoteCheckNonce}
+                />
+                {agentMissing && (
+                  <div
+                    data-testid="agent-missing-banner"
+                    className="mx-3 mb-1 flex shrink-0 animate-fade-in items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 py-1.5 pl-3 pr-1.5 text-xs text-fg"
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {chooseAgent
+                        ? "This chat's agent was deleted."
+                        : "This chat's agent was deleted. Add an agent in Settings to continue."}
+                    </span>
+                    {chooseAgent && (
+                      <button
+                        type="button"
+                        onClick={chooseAgent}
+                        className="shrink-0 cursor-pointer rounded-md bg-warning/20 px-2 py-1 font-medium transition-colors duration-150 hover:bg-warning/30"
+                      >
+                        Choose an agent
+                      </button>
+                    )}
+                  </div>
+                )}
+                {/* Proactive auth banner: the session is knowably dead
               (probe on focus/wake) — offer the re-login BEFORE a send
               fails. Dismissible; a health change re-arms it. */}
-            {authHealth !== "ok" &&
-              !authBannerDismissed &&
-              sessionAuthAgent &&
-              reauth && (
-                <div
-                  data-testid="auth-health-banner"
-                  className="mx-3 mb-1 flex shrink-0 animate-fade-in items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 py-1.5 pl-3 pr-1.5 text-xs text-fg"
-                >
-                  <span className="min-w-0 flex-1 truncate">
-                    {authHealth === "expired"
-                      ? `${activeAgent?.name}'s session has expired.`
-                      : `${activeAgent?.name} isn't signed in.`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={reauth.run}
-                    className="shrink-0 cursor-pointer rounded-md bg-warning/20 px-2 py-1 font-medium transition-colors duration-150 hover:bg-warning/30"
-                  >
-                    {reauth.label}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAuthBannerDismissed(true)}
-                    className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-fg-faint transition-colors duration-150 hover:bg-bg-overlay hover:text-fg"
-                    aria-label="Dismiss"
-                  >
-                    <X className="size-3" />
-                  </button>
-                </div>
-              )}
-            {chat.authenticationRequired?.requirements.map((requirement) => (
-              <AuthenticationRequiredCard
-                key={`${chat.authenticationRequired?.environment}:${requirement.alias}`}
-                projectId={projectId}
-                environment={chat.authenticationRequired?.environment ?? ""}
-                requirement={requirement}
-                onOpenLink={(url) => onLinkClick?.(url, "tab")}
-                onAuthorized={chat.resumeAfterAuthentication}
-              />
-            ))}
-            {/* Shrinks before the composer does: a card too short for its
+                {authHealth !== "ok" &&
+                  !authBannerDismissed &&
+                  sessionAuthAgent &&
+                  reauth && (
+                    <div
+                      data-testid="auth-health-banner"
+                      className="mx-3 mb-1 flex shrink-0 animate-fade-in items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 py-1.5 pl-3 pr-1.5 text-xs text-fg"
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {authHealth === "expired"
+                          ? `${activeAgent?.name}'s session has expired.`
+                          : `${activeAgent?.name} isn't signed in.`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={reauth.run}
+                        className="shrink-0 cursor-pointer rounded-md bg-warning/20 px-2 py-1 font-medium transition-colors duration-150 hover:bg-warning/30"
+                      >
+                        {reauth.label}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAuthBannerDismissed(true)}
+                        className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-fg-faint transition-colors duration-150 hover:bg-bg-overlay hover:text-fg"
+                        aria-label="Dismiss"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </div>
+                  )}
+                {chat.authenticationRequired?.requirements.map(
+                  (requirement) => (
+                    <AuthenticationRequiredCard
+                      key={`${chat.authenticationRequired?.environment}:${requirement.alias}`}
+                      projectId={projectId}
+                      environment={
+                        chat.authenticationRequired?.environment ?? ""
+                      }
+                      requirement={requirement}
+                      onOpenLink={(url) => onLinkClick?.(url, "tab")}
+                      onAuthorized={chat.resumeAfterAuthentication}
+                    />
+                  ),
+                )}
+                {/* Shrinks before the composer does: a card too short for its
                 requests scrolls them, never pushing the composer out. */}
-            <div
-              ref={requestsRef}
-              className="max-h-[50vh] min-h-0 overflow-y-auto"
-            >
-              {/* Its own box: grows with what it holds while the box around
+                <div
+                  ref={requestsRef}
+                  className="max-h-[50vh] min-h-0 overflow-y-auto"
+                >
+                  {/* Its own box: grows with what it holds while the box around
                   it is squeezed and scrolls, so the dock sees a question
                   that finishes opening there. */}
-              <div ref={requestsContentRef}>
-                {otherRequests.map((request) => (
-                  <ApprovalCard
-                    key={request.id}
-                    request={request}
-                    viewerId={authority?.externalUserId}
-                    busy={!expanded || responding.has(request.id)}
-                    onRespond={(response) => respond(request.id, response)}
-                    onOpenUrl={(url) => onLinkClick?.(url, "tab")}
-                  />
-                ))}
-                {/* Answered (or dismissed), a question reads as answered at
+                  <div ref={requestsContentRef}>
+                    {otherRequests.map((request) => (
+                      <ApprovalCard
+                        key={request.id}
+                        request={request}
+                        viewerId={authority?.externalUserId}
+                        busy={!expanded || responding.has(request.id)}
+                        onRespond={(response) => respond(request.id, response)}
+                        onOpenUrl={(url) => onLinkClick?.(url, "tab")}
+                      />
+                    ))}
+                    {/* Answered (or dismissed), a question reads as answered at
                   once: its panel closes as it was while the answer takes
                   its place in the conversation, and one whose answer is
                   refused opens again. */}
-                {shownQuestions.map(
-                  ({ item: request, present }) =>
-                    request.questions && (
-                      <ClosingCollapsible key={request.id} open={present}>
-                        <AgentQuestionPanel
-                          questions={request.questions}
-                          blocking={request.blocking}
-                          onSubmit={(response) => {
-                            answerSentHere(request.id);
-                            respond(request.id, response);
-                          }}
-                          onAnswerFiles={addFilesTo}
-                          onDismiss={() =>
-                            respond(request.id, {
-                              kind: "question",
-                              answers: [QUESTIONS_DISMISSED_MESSAGE],
-                            })
-                          }
-                          // A file still attaching to an answer goes with it.
-                          // A closing panel is inert, not dimmed.
-                          disabled={!expanded || pendingTransfers > 0}
-                        />
-                      </ClosingCollapsible>
-                    ),
-                )}
-              </div>
-            </div>
-            <form
-              ref={composerFormRef}
-              // The buttons inside share the composer's corners: their
-              // radius is the composer's minus its inset (DESIGN.md).
-              className="field relative m-3 mt-1 flex shrink-0 flex-col bg-bg-raised [--composer-inset:6px] [--composer-radius:12px] rounded-(--composer-radius) p-(--composer-inset)"
-              onSubmit={submit}
-            >
-              <ComposerMenu
-                id={menuId}
-                open={menuOpen}
-                label={menuKind === "@" ? "Mention" : "Skills and commands"}
-                anchorRef={composerFormRef}
-                rows={menuRows}
-                selected={menuSelected}
-                onHover={setMenuSelection}
-                onPick={(row) => pickMenuRow(row, "click")}
-              />
-              <div className="flex items-center gap-2">
-                {/* Any file attaches — as media when the agent takes it,
+                    {shownQuestions.map(
+                      ({ item: request, present }) =>
+                        request.questions && (
+                          <ClosingCollapsible key={request.id} open={present}>
+                            <AgentQuestionPanel
+                              questions={request.questions}
+                              blocking={request.blocking}
+                              onSubmit={(response) => {
+                                answerSentHere(request.id);
+                                respond(request.id, response);
+                              }}
+                              onAnswerFiles={addFilesTo}
+                              onDismiss={() =>
+                                respond(request.id, {
+                                  kind: "question",
+                                  answers: [QUESTIONS_DISMISSED_MESSAGE],
+                                })
+                              }
+                              // A file still attaching to an answer goes with it.
+                              // A closing panel is inert, not dimmed.
+                              disabled={!expanded || pendingTransfers > 0}
+                            />
+                          </ClosingCollapsible>
+                        ),
+                    )}
+                  </div>
+                </div>
+                <form
+                  ref={composerFormRef}
+                  // The buttons inside share the composer's corners: their
+                  // radius is the composer's minus its inset (DESIGN.md).
+                  className="field relative m-3 mt-1 flex shrink-0 flex-col bg-bg-raised [--composer-inset:6px] [--composer-radius:12px] rounded-(--composer-radius) p-(--composer-inset)"
+                  onSubmit={submit}
+                >
+                  <ComposerMenu
+                    id={menuId}
+                    open={menuOpen}
+                    label={menuKind === "@" ? "Mention" : "Skills and commands"}
+                    anchorRef={composerFormRef}
+                    rows={menuRows}
+                    selected={menuSelected}
+                    onHover={setMenuSelection}
+                    onPick={(row) => pickMenuRow(row, "click")}
+                  />
+                  <div className="flex items-center gap-2">
+                    {/* Any file attaches — as media when the agent takes it,
                   as a path pill otherwise — so the picker never filters
                   and never hides. */}
-                {/* Preparation shows in place on the attach button: a
+                    {/* Preparation shows in place on the attach button: a
                   status row above the composer shifted the whole dock
                   (and an open question) up and back for every paste. */}
-                <ShortcutHint
-                  label={
-                    pendingTransfers > 0
-                      ? "Preparing attachments…"
-                      : "Attach files"
-                  }
-                >
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-[calc(var(--composer-radius)-var(--composer-inset))] text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg"
-                    aria-label="Attach files"
-                  >
-                    {pendingTransfers > 0 ? (
-                      <LoaderCircle className="size-4 animate-spin" />
-                    ) : (
-                      <Paperclip className="size-4" />
+                    <ShortcutHint
+                      label={
+                        pendingTransfers > 0
+                          ? "Preparing attachments…"
+                          : "Attach files"
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-[calc(var(--composer-radius)-var(--composer-inset))] text-fg-muted transition-colors duration-150 hover:bg-bg-overlay hover:text-fg"
+                        aria-label="Attach files"
+                      >
+                        {pendingTransfers > 0 ? (
+                          <LoaderCircle className="size-4 animate-spin" />
+                        ) : (
+                          <Paperclip className="size-4" />
+                        )}
+                      </button>
+                    </ShortcutHint>
+                    {pendingTransfers > 0 && (
+                      <span role="status" className="sr-only">
+                        Preparing attachments…
+                      </span>
                     )}
-                  </button>
-                </ShortcutHint>
-                {pendingTransfers > 0 && (
-                  <span role="status" className="sr-only">
-                    Preparing attachments…
-                  </span>
-                )}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(event) => {
-                    addFiles([...(event.target.files ?? [])]);
-                    event.target.value = "";
-                  }}
-                />
-                {/* Prose and pills in one flow: pastes, selections, links,
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(event) => {
+                        addFiles([...(event.target.files ?? [])]);
+                        event.target.value = "";
+                      }}
+                    />
+                    {/* Prose and pills in one flow: pastes, selections, links,
                   tabs, images and documents sit inline where they were
                   dropped, enter with pill-in and leave with pill-out. */}
-                <ComposerInput
-                  ref={composerRef}
-                  onAnimationEnd={(event) => {
-                    if (event.animationName.startsWith("input-recall-")) {
-                      setRecallMotion((current) =>
-                        current &&
-                        event.animationName ===
-                          `input-recall-${current.direction}-${current.sequence % 2 === 0 ? "b" : "a"}`
-                          ? null
-                          : current,
-                      );
-                    }
-                  }}
-                  wrapperClassName="min-w-0 flex-1"
-                  className={`max-h-24 min-h-9 overflow-y-auto px-2.5 py-1.5 text-sm leading-6 ${
-                    recallMotion
-                      ? `animate-input-recall-${recallMotion.direction}-${recallMotion.sequence % 2 === 0 ? "b" : "a"}`
-                      : ""
-                  }`}
-                  onChange={(state) => {
-                    const previous = draftRef.current;
-                    draftRef.current = state.text;
-                    publishDraft();
-                    setPillCount(state.pillCount);
-                    setHasText(state.text.trim() !== "");
-                    readTrigger();
-                    // Typing (or pasting) exits history-recall mode; the
-                    // dock's own rewrites (recall itself) don't count.
-                    if (
-                      recall !== null &&
-                      !rewritingRef.current &&
-                      state.text !== previous
-                    )
-                      setRecall(null);
-                  }}
-                  onKeyDown={onKeyDown}
-                  onPaste={onComposerPaste}
-                  onOpenTab={
-                    onOpenSurface
-                      ? (key, mode) => onOpenSurface(key, mode)
-                      : undefined
-                  }
-                  onOpenPath={
-                    onFileClick
-                      ? (path, mode) =>
-                          onFileClick(path, modifiersForMode(mode))
-                      : undefined
-                  }
-                  maxPills={MAX_ATTACHMENTS}
-                  placeholder={
-                    // An open question takes free-text answers here too,
-                    // beside each question's Other answer (ADR 0195, 0244).
-                    // A permission request is no question: typing declines it.
-                    questionRequests.length > 0
-                      ? "Answer in your own words…"
-                      : accepts.length > 0
-                        ? composerPlaceholder
-                        : `${composerPlaceholder.replace(/…$/, "")} (text only)…`
-                  }
-                  ariaLabel="Message the assistant"
-                />
-                {/* Voice in this chat (ADR 0216): talk to its agent, then
+                    <ComposerInput
+                      ref={composerRef}
+                      onAnimationEnd={(event) => {
+                        if (event.animationName.startsWith("input-recall-")) {
+                          setRecallMotion((current) =>
+                            current &&
+                            event.animationName ===
+                              `input-recall-${current.direction}-${current.sequence % 2 === 0 ? "b" : "a"}`
+                              ? null
+                              : current,
+                          );
+                        }
+                      }}
+                      wrapperClassName="min-w-0 flex-1"
+                      className={`max-h-24 min-h-9 overflow-y-auto px-2.5 py-1.5 text-sm leading-6 ${
+                        recallMotion
+                          ? `animate-input-recall-${recallMotion.direction}-${recallMotion.sequence % 2 === 0 ? "b" : "a"}`
+                          : ""
+                      }`}
+                      onChange={(state) => {
+                        const previous = draftRef.current;
+                        draftRef.current = state.text;
+                        publishDraft();
+                        setPillCount(state.pillCount);
+                        setHasText(state.text.trim() !== "");
+                        readTrigger();
+                        // Typing (or pasting) exits history-recall mode; the
+                        // dock's own rewrites (recall itself) don't count.
+                        if (
+                          recall !== null &&
+                          !rewritingRef.current &&
+                          state.text !== previous
+                        )
+                          setRecall(null);
+                      }}
+                      onKeyDown={onKeyDown}
+                      onPaste={onComposerPaste}
+                      onOpenTab={
+                        onOpenSurface
+                          ? (key, mode) => onOpenSurface(key, mode)
+                          : undefined
+                      }
+                      onOpenPath={
+                        onFileClick
+                          ? (path, mode) =>
+                              onFileClick(path, modifiersForMode(mode))
+                          : undefined
+                      }
+                      maxPills={MAX_ATTACHMENTS}
+                      placeholder={
+                        // An open question takes free-text answers here too,
+                        // beside each question's Other answer (ADR 0195, 0244).
+                        // A permission request is no question: typing declines it.
+                        questionRequests.length > 0
+                          ? "Answer in your own words…"
+                          : accepts.length > 0
+                            ? composerPlaceholder
+                            : `${composerPlaceholder.replace(/…$/, "")} (text only)…`
+                      }
+                      ariaLabel="Message the assistant"
+                    />
+                    {/* Voice in this chat (ADR 0216): talk to its agent, then
                   carry on typing. Company chats live on the server. */}
-                {!authority && (
-                  <VoiceButton
-                    projectId={projectId}
-                    nativeMenus={nativeWindow}
-                    chat={{
-                      sessionId: chat.sessionId,
-                      agentId: chat.session?.agentId ?? selectedAgentId ?? null,
-                      agentName: activeAgent?.name ?? null,
-                      ensureSession: chat.ensureSession,
-                      focusComposer: () => composerRef.current?.focusToType(),
-                    }}
-                  />
-                )}
-                {/* Nothing to send while the agent works: the button stops
+                    {!authority && (
+                      <VoiceButton
+                        projectId={projectId}
+                        nativeMenus={nativeWindow}
+                        chat={{
+                          sessionId: chat.sessionId,
+                          agentId:
+                            chat.session?.agentId ?? selectedAgentId ?? null,
+                          agentName: activeAgent?.name ?? null,
+                          ensureSession: chat.ensureSession,
+                          focusComposer: () =>
+                            composerRef.current?.focusToType(),
+                        }}
+                      />
+                    )}
+                    {/* Nothing to send while the agent works: the button stops
                   the running turn instead. One button in the send button's
                   place and colour, the theme's accent: only its glyph
                   changes, crossing over, and its dimming eases. */}
-                <ShortcutHint
-                  label={
-                    stopsTurn
-                      ? "Stop"
-                      : // A message during a blocking question reaches the
-                        // agent at once (ADR 0195); otherwise it reaches it
-                        // at its next step, or queues (ADR 0240).
-                        chat.isWorking && !awaitingInput
-                        ? `${queueMessages ? "Queue" : "Send"} (${/Mac/.test(navigator.platform) ? "⌘↵" : "Ctrl+Enter"} ${queueMessages ? "sends now" : "stops and sends"})`
-                        : "Send"
-                  }
-                  shortcut={stopsTurn ? undefined : "↵"}
-                >
-                  <button
-                    type={stopsTurn ? "button" : "submit"}
-                    className="button-primary size-8 rounded-[calc(var(--composer-radius)-var(--composer-inset))] p-0 disabled:opacity-35"
-                    onClick={
-                      stopsTurn ? () => void chat.interrupt() : undefined
-                    }
-                    disabled={
-                      !stopsTurn &&
-                      (pendingTransfers > 0 ||
-                        (!draftRef.current.trim() && pillCount === 0))
-                    }
-                    data-disabled-reason={
-                      stopsTurn
-                        ? undefined
-                        : "Write a message or attach a file first"
-                    }
-                    aria-label={stopsTurn ? "Stop the agent" : "Send message"}
-                    data-testid={stopsTurn ? "chat-stop" : undefined}
-                  >
-                    <span className="grid place-items-center *:col-start-1 *:row-start-1 *:transition-[opacity,scale] *:duration-150 *:ease-standard">
-                      <ArrowUp
-                        aria-hidden="true"
-                        className={`size-4 ${stopsTurn ? "scale-50 opacity-0" : ""}`}
-                      />
-                      <Square
-                        aria-hidden="true"
-                        className={`size-3 fill-current ${stopsTurn ? "" : "scale-50 opacity-0"}`}
-                      />
-                    </span>
-                  </button>
-                </ShortcutHint>
-              </div>
-            </form>
+                    <ShortcutHint
+                      label={
+                        stopsTurn
+                          ? "Stop"
+                          : // A message during a blocking question reaches the
+                            // agent at once (ADR 0195); otherwise it reaches it
+                            // at its next step, or queues (ADR 0240).
+                            chat.isWorking && !awaitingInput
+                            ? `${queueMessages ? "Queue" : "Send"} (${/Mac/.test(navigator.platform) ? "⌘↵" : "Ctrl+Enter"} ${queueMessages ? "sends now" : "stops and sends"})`
+                            : "Send"
+                      }
+                      shortcut={stopsTurn ? undefined : "↵"}
+                    >
+                      <button
+                        type={stopsTurn ? "button" : "submit"}
+                        className="button-primary size-8 rounded-[calc(var(--composer-radius)-var(--composer-inset))] p-0 disabled:opacity-35"
+                        onClick={
+                          stopsTurn ? () => void chat.interrupt() : undefined
+                        }
+                        disabled={
+                          !stopsTurn &&
+                          (pendingTransfers > 0 ||
+                            (!draftRef.current.trim() && pillCount === 0))
+                        }
+                        data-disabled-reason={
+                          stopsTurn
+                            ? undefined
+                            : "Write a message or attach a file first"
+                        }
+                        aria-label={
+                          stopsTurn ? "Stop the agent" : "Send message"
+                        }
+                        data-testid={stopsTurn ? "chat-stop" : undefined}
+                      >
+                        <span className="grid place-items-center *:col-start-1 *:row-start-1 *:transition-[opacity,scale] *:duration-150 *:ease-standard">
+                          <ArrowUp
+                            aria-hidden="true"
+                            className={`size-4 ${stopsTurn ? "scale-50 opacity-0" : ""}`}
+                          />
+                          <Square
+                            aria-hidden="true"
+                            className={`size-3 fill-current ${stopsTurn ? "" : "scale-50 opacity-0"}`}
+                          />
+                        </span>
+                      </button>
+                    </ShortcutHint>
+                  </div>
+                </form>
+              </>
+            )}
           </div>
         </div>
       </section>

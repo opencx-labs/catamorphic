@@ -237,6 +237,10 @@ export function engineService({
       () => server.workspaceStates,
       ["get", "set", "delete"],
     ),
+    terminalChats: allow(
+      () => server.terminalChats,
+      ["start", "adopt", "launch", "release", "holds"],
+    ),
     agentRegistry: allow(
       () => server.agentRegistry,
       [
