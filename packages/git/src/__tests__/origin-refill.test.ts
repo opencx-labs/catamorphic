@@ -744,6 +744,87 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
     ).toEqual([]);
   }, 60_000);
 
+  it("pins a new review without reading an unrelated pack when main is already cached", async () => {
+    const host = await codeHost();
+    const inner = new InMemoryObjectStore();
+    await originOf({ host, inner });
+    let reads = 0;
+    const counted = gatedStore(inner, () => {
+      reads++;
+      return false;
+    });
+    const { manager, backend, mirror } = coldReplica(counted.store);
+    await manager.lendToMirror(args);
+    await backend.warmed(TENANT, PROJECT);
+
+    // A different replica publishes a pack after this one has gathered main.
+    const other = path.join(temp, "other");
+    git(temp, ["clone", "-q", host.work, other]);
+    for (let i = 0; i < 600; i++)
+      await fs.writeFile(path.join(other, `other-${i}.txt`), `other ${i}`);
+    git(other, ["add", "."]);
+    git(other, ["commit", "-qm", "Another session"]);
+    const saved = git(other, ["rev-parse", "HEAD"]);
+    const writer = newOrigin({
+      store: inner,
+      cachePath: path.join(temp, "other-cache"),
+    });
+    await writer.withOrigin(TENANT, PROJECT, async (origin) => {
+      const ref = "refs/sessions/other";
+      await origin.receive({ repoPath: other, commit: saved, ref });
+      await origin.updateRef({ ref, sha: saved });
+    });
+    const packs = () => inner.list(`${TENANT}/${PROJECT}/packs/`);
+    const original = await packs();
+    expect(original).toHaveLength(2);
+    expect(await backend.readyToLend(TENANT, PROJECT)).toBe(true);
+    await manager.lendToMirror(args);
+    const before = reads;
+    expect(before).toBeGreaterThan(0);
+    const sessionId = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+    const pin = `refs/work/base/${sessionId}`;
+    const ref = `refs/work/pins/${sessionId}/base`;
+    const { commit } = await pinInMirror({
+      mirrorPath: mirror,
+      url: host.url,
+      ref: "pr",
+      pin,
+      history: "none",
+      keep: (tip) =>
+        manager.keepInOrigin({ ...args, from: mirror, commit: tip, ref }),
+    });
+    expect(commit).toBe(host.head);
+    await manager.setSessionBase({
+      ...args,
+      sessionId,
+      pin,
+      commit,
+      history: "none",
+    });
+    expect(reads).toBe(before);
+    expect(await packs()).toEqual(original);
+    expect(
+      await backend.withOrigin(TENANT, PROJECT, (origin) =>
+        origin.resolveRef(ref),
+      ),
+    ).toBe(host.head);
+    const replica = newOrigin({
+      store: inner,
+      cachePath: path.join(temp, "fresh-cache"),
+    });
+    const target = path.join(temp, "recovered");
+    await initManagedRepository({ path: target, bare: true });
+    await replica.withOrigin(TENANT, PROJECT, (origin) =>
+      origin.send({ repoPath: target, commit: host.head }),
+    );
+    expect(git(target, ["show", `${host.head}:change.md`])).toBe(
+      "a pull request",
+    );
+    expect(git(target, ["show", `${host.head}:file-0.ts`])).toBe(
+      "export const value0 = 0;",
+    );
+  }, 60_000);
+
   it("lends only once the refill under way is over, not when main's pack is in", async () => {
     const host = await codeHost();
     // A second pack, a chat's large save, listed after main's.
