@@ -121,6 +121,7 @@ export function TerminalChatPane({
             active={visible}
             attachSessionId={terminal.terminalId}
             redrawOnAttach
+            pasteImagesAsCtrlV
             onTitle={() => {}}
             onExit={() => {
               setTerminal({ state: "ended" });

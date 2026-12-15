@@ -22,6 +22,22 @@ import { terminalGhostty } from "../lib/terminal-ghostty.js";
 // terminal mid tab-animation would stutter the slide-in.
 const TAB_OPEN_ANIMATION_MS = 200;
 
+const MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
+/** The key Claude Code and Codex read a clipboard image on. */
+const CTRL_V = "\x16";
+
+/**
+ * A paste that brings an image and no text: a screenshot, or a picture a
+ * clipboard manager such as Raycast pastes with Cmd+V. ghostty-web only
+ * passes text on, so such a paste would vanish.
+ */
+function pastesImageOnly(data: DataTransfer | null): boolean {
+  if (!data || data.getData("text/plain")) return false;
+  return [...data.items].some(
+    (item) => item.kind === "file" && item.type.startsWith("image/"),
+  );
+}
+
 export interface TerminalScreenProps {
   projectId: string;
   active: boolean;
@@ -56,6 +72,11 @@ export interface TerminalScreenProps {
    */
   redrawOnAttach?: boolean;
   /**
+   * Claude Code or Codex runs here: a paste of an image alone reaches it as
+   * Ctrl+V, on which it reads the image from the clipboard (ADR 0391).
+   */
+  pasteImagesAsCtrlV?: boolean;
+  /**
    * The chat whose working folder the shell opens in, locally or on its server.
    */
   chat?: TerminalChat;
@@ -86,6 +107,7 @@ export function TerminalScreen({
   adoptSessionId,
   readOnly = false,
   redrawOnAttach = false,
+  pasteImagesAsCtrlV = false,
   chat,
   onTitle,
   onExit,
@@ -117,6 +139,8 @@ export function TerminalScreen({
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
   const redrawOnAttachRef = useRef(redrawOnAttach);
+  const pasteImagesAsCtrlVRef = useRef(pasteImagesAsCtrlV);
+  pasteImagesAsCtrlVRef.current = pasteImagesAsCtrlV;
   const initialCommandRef = useRef(initialCommand);
   // Fixed for the terminal's life, like the shell it names.
   const chatRef = useRef(chat);
@@ -154,6 +178,21 @@ export function TerminalScreen({
         // opacity 0 — without this a phantom caret blinks at the
         // terminal's top-left corner.
         if (term.textarea) term.textarea.style.caretColor = "transparent";
+        // Captured on the way down, before ghostty-web's own paste handler
+        // on its textarea inside the container.
+        const onImagePaste = (event: ClipboardEvent) => {
+          if (!pasteImagesAsCtrlVRef.current) return;
+          if (!pastesImageOnly(event.clipboardData)) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          term?.input(CTRL_V, true);
+        };
+        container.addEventListener("paste", onImagePaste, { capture: true });
+        unsubscribes.push(() =>
+          container.removeEventListener("paste", onImagePaste, {
+            capture: true,
+          }),
+        );
         // App shortcuts (Cmd+W, Cmd+T, Ctrl+`…) must beat the shell:
         // returning true skips PTY encoding AND skips the encoder path's
         // stopPropagation, so the event bubbles on to the window-level
@@ -186,6 +225,22 @@ export function TerminalScreen({
             if (sessionId && !readOnlyRef.current && !attachSessionId) {
               void desktopApi.terminalKill(sessionId);
             }
+            return true;
+          }
+          // Ctrl+V on a Mac is a key, not a paste: Claude Code and Codex
+          // read an image from the clipboard on it. ghostty-web takes it
+          // for the paste shortcut of other platforms and drops it, so it
+          // is sent here as a real terminal would (^V).
+          if (
+            MAC &&
+            event.type === "keydown" &&
+            event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            event.code === "KeyV"
+          ) {
+            term?.input(CTRL_V, true);
             return true;
           }
           // Unbound Cmd-combos must never reach the encoder: libghostty's
