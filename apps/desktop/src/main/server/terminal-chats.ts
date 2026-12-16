@@ -493,6 +493,9 @@ export function terminalChatCommand(input: {
   return {
     file: input.tmux,
     args: [
+      // An app opened from the Dock has no LANG, and tmux then draws every
+      // character outside ASCII as "_": the CLIs' symbols among them.
+      "-u",
       "-L",
       TERMINAL_CHAT_TMUX_SOCKET,
       "new-session",
@@ -514,6 +517,9 @@ export function terminalChatCommand(input: {
         // Written by Work for one terminal chat (ADR 0391). It holds the
         // sign-in, so it goes as soon as the shell has it open.
         'rm -f -- "$0"',
+        // tmux's server may have started without a locale: the CLI and the
+        // commands it runs read and write UTF-8.
+        '[ -n "$LC_ALL$LC_CTYPE$LANG" ] || export LANG=en_US.UTF-8',
         ...exports,
         `exec ${[input.agent.executablePath, ...input.args].map(shellQuote).join(" ")}`,
         "",
@@ -894,13 +900,27 @@ export class TerminalChats {
    * any other group's), named for what the CLI titles it. Its own session
    * keeps it, so the view Work attaches is the same.
    */
-  async placeInGroup(sessionId: string): Promise<void> {
+  placeInGroup(sessionId: string): Promise<void> {
+    // One at a time: two at once could both find the window unlinked and
+    // link it twice into the same session.
+    const next = this.placing.then(() => this.placeInGroupNow(sessionId));
+    this.placing = next.catch(() => undefined);
+    return next;
+  }
+
+  private placing: Promise<void> = Promise.resolve();
+
+  private async placeInGroupNow(sessionId: string): Promise<void> {
     const tmux = await this.deps.tmux();
     if (!tmux || !this.state.chats[sessionId]) return;
     const own = terminalChatTmuxName(sessionId);
     const window = await this.tmuxWindow(tmux, own);
     if (!window) return;
     const target = terminalChatGroupSession(this.state.groups[sessionId]);
+    // A window in two sessions hangs tmux 3.6a's server when it closes with
+    // renumber-windows on (a tmux.conf may set it): this server is Work's
+    // alone, so its windows keep their numbers.
+    await this.runTmux(tmux, ["set-option", "-g", "renumber-windows", "off"]);
     await this.runTmux(tmux, [
       "set-option",
       "-w",
@@ -931,6 +951,7 @@ export class TerminalChats {
     if ((await this.runTmux(tmux, ["has-session", "-t", `=${target}`])).ok) {
       await this.runTmux(tmux, [
         "link-window",
+        "-d",
         "-s",
         window,
         "-t",
@@ -953,6 +974,7 @@ export class TerminalChats {
     if (!placeholder.ok) return;
     await this.runTmux(tmux, [
       "link-window",
+      "-d",
       "-s",
       window,
       "-t",

@@ -43,7 +43,6 @@ export function TerminalChatPane({
   entry,
   cli,
   visible,
-  tab,
   className,
   onTmuxSession,
   onEntryChange,
@@ -54,11 +53,6 @@ export function TerminalChatPane({
   cli: string;
   /** Shown now: only a shown chat attaches a view. */
   visible: boolean;
-  /**
-   * Shown as a tab: the chat's controls float over its top strip, which
-   * the terminal leaves to them, as the transcript does.
-   */
-  tab: boolean;
   className?: string;
   /** The tmux session keeping the CLI, once known (undefined without tmux). */
   onTmuxSession: (name: string | undefined) => void;
@@ -116,9 +110,9 @@ export function TerminalChatPane({
   return (
     <div
       data-testid="terminal-chat"
-      className={`flex min-h-0 flex-col ${tab ? "pt-11" : ""} ${className ?? ""}`}
+      className={`flex min-h-0 flex-col ${className ?? ""}`}
     >
-      {/* Flush under the header, as a terminal tab is. */}
+      {/* Edge to edge: in a tab, the chat's tools float over its top right. */}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {terminal.state === "open" && visible && !failure ? (
           <TerminalScreen
@@ -127,6 +121,7 @@ export function TerminalChatPane({
             active={visible}
             attachSessionId={terminal.terminalId}
             redrawOnAttach
+            pasteImagesAsCtrlV
             onTitle={() => {}}
             onExit={() => {
               setTerminal({ state: "ended" });

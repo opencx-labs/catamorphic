@@ -96,6 +96,7 @@ describe("terminalChatCommand", () => {
     });
     expect(launch.file).toBe("/opt/homebrew/bin/tmux");
     expect(launch.args).toEqual([
+      "-u",
       "-L",
       "work",
       "new-session",
@@ -122,6 +123,10 @@ describe("terminalChatCommand", () => {
     );
     expect(launch.script?.content).toContain(
       `'--model' 'claude-opus-5-5' '--permission-mode' 'bypassPermissions'`,
+    );
+    // A server started without a locale still gives the CLI UTF-8.
+    expect(launch.script?.content).toContain(
+      '[ -n "$LC_ALL$LC_CTYPE$LANG" ] || export LANG=en_US.UTF-8',
     );
   });
 
@@ -626,9 +631,28 @@ describe("TerminalChats", () => {
     // The CLI's own session, as tmux starts it.
     tmuxSessions.set(own, ["@7"]);
 
-    // No group yet: tmux keeps it under "Chats".
-    await terminal.placeInGroup(sessionId);
+    // No group yet: tmux keeps it under "Chats", linked once even when
+    // placed twice at once.
+    await Promise.all([
+      terminal.placeInGroup(sessionId),
+      terminal.placeInGroup(sessionId),
+    ]);
     expect(tmuxSessions.get("Chats")).toEqual(["@7"]);
+    // Linked without being selected in the group's session.
+    expect(
+      tmuxCalls
+        .filter(([command]) => command === "link-window")
+        .every((call) => call[1] === "-d"),
+    ).toBe(true);
+    // Before any window is in two sessions, closing one can't renumber
+    // (that hangs tmux 3.6a's server).
+    const renumber = tmuxCalls.findIndex(
+      (call) => call.join(" ") === "set-option -g renumber-windows off",
+    );
+    expect(renumber).toBeGreaterThanOrEqual(0);
+    expect(renumber).toBeLessThan(
+      tmuxCalls.findIndex(([command]) => command === "link-window"),
+    );
     expect(tmuxCalls).toContainEqual([
       "set-option",
       "-w",

@@ -199,6 +199,38 @@ it("uses the project folder outside a chat and takes the current project theme o
   expect(app.getRendererErrors()).toEqual([]);
 });
 
+it.runIf(process.platform === "darwin")(
+  "sends Ctrl+V to the shell, where Claude Code and Codex read a clipboard image",
+  async () => {
+    await app.press("w", commandModifier);
+    await app.waitFor(`!${terminal}`);
+    await key("t", "KeyT", 84, commandModifier);
+    await app.waitFor(
+      "!!document.querySelector('[data-palette=tab] textarea')",
+    );
+    const pty = await nextTerminal(() => key("`", "Backquote", 192, 2));
+    // Raw mode: the line discipline would take ^V as "literal next". The
+    // marker is printed in two parts so the echoed command can't match it.
+    // macOS od pads the hex byte with spaces that zsh preserves in $X.
+    const command =
+      "stty raw -echo; printf 'RAW_%s\\n' READY; X=$(head -c1 | od -An -tx1 | tr -d '[:space:]'); stty sane; printf 'CTRL_V=[%s]\\n' $X\r";
+    await app.eval(
+      `window.catamorphicDesktop.terminalWrite(${JSON.stringify(pty)},${JSON.stringify(command)})`,
+    );
+    await app.waitFor(
+      `window.catamorphicDesktop.terminalBuffer(${JSON.stringify(pty)}).then(b=>b?.buffer.includes('RAW_READY'))`,
+      { label: "shell in raw mode, waiting on one byte" },
+    );
+    await key("v", "KeyV", 86, 2);
+    await app.waitFor(
+      `window.catamorphicDesktop.terminalBuffer(${JSON.stringify(pty)}).then(b=>b?.buffer.includes('CTRL_V=[16]'))`,
+      { label: "Ctrl+V reached the shell as ^V" },
+    );
+    // Left open, as the test before left its own, for the next to close.
+    expect(app.getRendererErrors()).toEqual([]);
+  },
+);
+
 it("opens a shell from a floating chat in the same assigned checkout", async () => {
   await app.press("w", commandModifier);
   await app.waitFor(`!${terminal}`);
