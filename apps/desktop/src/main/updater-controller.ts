@@ -7,6 +7,8 @@ import {
 export interface UpdateInfoLike {
   version: string;
   releaseName?: string | null;
+  /** Text with `fullChangelog` off, which is how the controller sets it. */
+  releaseNotes?: string | readonly unknown[] | null;
 }
 
 export interface ProgressInfoLike {
@@ -84,16 +86,18 @@ function needsMove(error: unknown): boolean {
   );
 }
 
-function releaseUrl(version: string): string {
-  return `https://github.com/opencx-labs/catamorphic/releases/tag/desktop-v${version}`;
-}
-
-/** What the state says about a release found. */
+/**
+ * What the state says about a release found. Notes come only from the
+ * update feed: the source repository is private, so there is no public
+ * release page to link to (ADR 0393).
+ */
 function release(info: UpdateInfoLike) {
+  const notes =
+    typeof info.releaseNotes === "string" ? info.releaseNotes.trim() : "";
   return {
     version: info.version,
     ...(info.releaseName ? { releaseName: info.releaseName } : {}),
-    releaseUrl: releaseUrl(info.version),
+    ...(notes ? { releaseNotes: notes } : {}),
   };
 }
 

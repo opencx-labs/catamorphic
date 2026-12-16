@@ -880,7 +880,10 @@ export class ObjectOriginRepo implements OriginRepo {
       // stands on it is stored on it, as on any base. One whose mark
       // was all the store held is not a base: it is stored here.
       bases: [...bases.filter((sha) => !cured.includes(sha)), ...cured],
-      cold: input.cold,
+      // Even with main cached, another replica may have saved packs we
+      // lack. A new mirror pin must never fetch them to prove its tip is
+      // absent. Use the non-refilling reachability check (ADR 0383).
+      cold: input.cold || pin,
     });
     // Stored now with its parents: its lone mark goes last.
     for (const commit of lone)

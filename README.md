@@ -4,7 +4,7 @@
 
 # Catamorphic
 
-**The open-source core for agentic work environments.** Catamorphic brings
+**The local-first core for agentic work environments.** Catamorphic brings
 projects, agents, documents, browser tabs, terminals, apps, and automations
 into products whose identity and deployment belong to their host.
 Hosts can check connection use before agents list tools, look up Git
@@ -29,9 +29,9 @@ After the first Work Stable is published:
 brew install --cask opencx-labs/tap/work
 ```
 
-You can also download the signed and notarized DMG from
-[GitHub Releases](https://github.com/opencx-labs/catamorphic/releases) and drag
-Work into Applications. Installed builds let you choose when to download and
+You can also download the signed and notarized
+[Preview DMG](https://downloads.opencx.work/desktop/preview/Work-arm64.dmg)
+directly and drag Work into Applications. Installed builds let you choose when to download and
 restart, and a restart never waits on running agents: they continue where they
 left off once Work reopens. Switch channels under **Help > Update Channel**, or
 use `brew upgrade` with the same cask you installed. Work keeps a
@@ -874,11 +874,9 @@ and [ADR 0030](docs/decisions/0030-run-retention.md).
 
 ## Contributing
 
-Catamorphic is issue-first. If you do not have repository write access, open a
-[GitHub issue](https://github.com/opencx-labs/catamorphic/issues/new/choose)
-with the problem, concrete use case, constraints, and desired outcome. Public
-pull request creation is restricted to the core team and collaborators with
-write access.
+If you have repository access, start with an issue describing the problem,
+concrete use case, constraints, and desired outcome. The core team and
+collaborators with write access can open pull requests.
 
 AI makes producing code cheap, but it does not make a large generated change
 cheap to review. We review the compact source of intent first, then maintainers

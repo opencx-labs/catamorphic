@@ -56,8 +56,8 @@ class FakeUpdater implements UpdaterAdapter {
     this.dispatch("checking-for-update");
   }
 
-  available(version: string): void {
-    this.dispatch("update-available", { version });
+  available(version: string, extra: Partial<UpdateInfoLike> = {}): void {
+    this.dispatch("update-available", { version, ...extra });
   }
 
   notAvailable(): void {
@@ -225,6 +225,28 @@ describe("DesktopUpdaterController", () => {
 
     await controller.install();
     expect(updater.quitAndInstall).toHaveBeenCalledWith(false, true);
+  });
+
+  it("carries the feed's release notes and links to no release page", async () => {
+    const { controller, updater } = setup();
+
+    const checking = controller.check(true);
+    updater.available("0.1.0-alpha.2", { releaseNotes: "  Faster startup.\n" });
+    await checking;
+    expect(controller.current()).toMatchObject({
+      phase: "available",
+      version: "0.1.0-alpha.2",
+      releaseNotes: "Faster startup.",
+    });
+    expect(controller.current()).not.toHaveProperty("releaseUrl");
+
+    const quiet = setup();
+    const again = quiet.controller.check(true);
+    quiet.updater.available("0.1.0-alpha.2", {
+      releaseNotes: [{ version: "0.1.0-alpha.2", note: "listed" }],
+    });
+    await again;
+    expect(quiet.controller.current()).not.toHaveProperty("releaseNotes");
   });
 
   it("surfaces manual failures but suppresses background failures", async () => {

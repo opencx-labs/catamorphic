@@ -5,13 +5,7 @@ import { type DesktopUpdateState, desktopApi } from "../lib/desktop-api.js";
 import { Collapsible } from "./collapsible.js";
 import { ShortcutHint } from "./shortcut-hint.js";
 
-export function UpdateBanner({
-  hasActiveWork,
-  onOpenRelease,
-}: {
-  hasActiveWork: boolean;
-  onOpenRelease: (url: string) => void;
-}) {
+export function UpdateBanner({ hasActiveWork }: { hasActiveWork: boolean }) {
   const [state, setState] = useState<DesktopUpdateState | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
 
@@ -115,6 +109,15 @@ export function UpdateBanner({
           <p className="mt-0.5 text-xs leading-5 text-fg-muted">
             {content.description}
           </p>
+          {state.releaseNotes &&
+            (state.phase === "available" || state.phase === "downloaded") && (
+              <p
+                data-testid="desktop-update-notes"
+                className="mt-1.5 max-h-28 overflow-y-auto whitespace-pre-line text-xs leading-5 text-fg-muted"
+              >
+                {state.releaseNotes}
+              </p>
+            )}
           <Collapsible open={progress !== null}>
             <div className="mt-2 flex items-center gap-2">
               <div
@@ -174,15 +177,6 @@ export function UpdateBanner({
                 className="cursor-pointer rounded-md bg-bg-raised px-2.5 py-1.5 text-xs font-medium text-fg transition-colors duration-150 hover:bg-bg-inset"
               >
                 Check again
-              </button>
-            )}
-            {state.releaseUrl && (
-              <button
-                type="button"
-                onClick={() => onOpenRelease(state.releaseUrl ?? "")}
-                className="cursor-pointer px-1 py-1.5 text-xs font-medium text-accent hover:underline"
-              >
-                Release notes
               </button>
             )}
           </div>

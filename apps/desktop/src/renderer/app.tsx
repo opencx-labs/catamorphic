@@ -8566,10 +8566,7 @@ export function App({
             />
             <Dialogs.ExtensionPromptHost />
             <Dialogs.PasskeyHost onOpenPasswords={() => openPasswords()} />
-            <Dialogs.UpdateBanner
-              hasActiveWork={hasActiveWork}
-              onOpenRelease={(url) => openBrowserTab(url)}
-            />
+            <Dialogs.UpdateBanner hasActiveWork={hasActiveWork} />
             {linkError && (
               <div
                 role="alert"
