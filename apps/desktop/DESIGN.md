@@ -630,6 +630,13 @@ the same page styled three different ways.
   inside a card are plain hover rows, and pickers are the only bordered
   children. A list on a page is not filtered in place; the palette scope finds
   its rows and deep-links to them.
+- **Settings uses a continuous list.** Inside a category the same blocks
+  shed their outer boxes. Fine rules separate groups and single actions sit
+  opposite their labels, wrapping below when space runs out. The sticky
+  category rail holds the title, the palette search button with the current
+  Find shortcut, and icons beside category names. In narrow panes the selector
+  and search button stay above the list. The default star sits beside its
+  agent's name. The miniature window in Appearance uses the live theme tokens.
 - **No frame by default.** Content sits flush with the sidebars with no
   border, inset, or rounding. "Framed content" is an opt-in workspace setting
   that insets the workspace as a rounded, bordered window; the padding and

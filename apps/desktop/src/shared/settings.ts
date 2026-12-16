@@ -99,8 +99,7 @@ export const SETTINGS = {
   },
   contentFrame: {
     label: "Framed content",
-    description:
-      "Inset the workspace as a rounded, bordered window. Padding and corner radius apply while it is on.",
+    description: "Add an inset border to the workspace.",
     scopes: projectScopes,
     valid: boolean,
   },
