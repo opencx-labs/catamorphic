@@ -211,8 +211,9 @@ it.runIf(process.platform === "darwin")(
     const pty = await nextTerminal(() => key("`", "Backquote", 192, 2));
     // Raw mode: the line discipline would take ^V as "literal next". The
     // marker is printed in two parts so the echoed command can't match it.
+    // macOS od pads the hex byte with spaces that zsh preserves in $X.
     const command =
-      "stty raw -echo; printf 'RAW_%s\\n' READY; X=$(head -c1 | od -An -tx1); stty sane; printf 'CTRL_V=[%s]\\n' $X\r";
+      "stty raw -echo; printf 'RAW_%s\\n' READY; X=$(head -c1 | od -An -tx1 | tr -d '[:space:]'); stty sane; printf 'CTRL_V=[%s]\\n' $X\r";
     await app.eval(
       `window.catamorphicDesktop.terminalWrite(${JSON.stringify(pty)},${JSON.stringify(command)})`,
     );
