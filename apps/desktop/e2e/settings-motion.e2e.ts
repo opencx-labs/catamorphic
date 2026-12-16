@@ -127,9 +127,10 @@ it.each([1300, 900])(
       const nav = document.querySelector('nav[aria-label="Settings categories"]');
       return (nav.getClientRects().length > 0) === ${width === 1300};
     })()`);
-    const headerTop = await run<number>(
-      `return $('[data-settings] > header').getBoundingClientRect().top;`,
-    );
+    const searchTop = () =>
+      run<number>(`return [...document.querySelectorAll('[data-settings] [aria-label="Search settings"]')]
+        .find(button => button.getClientRects().length).getBoundingClientRect().top;`);
+    const initialTop = await searchTop();
     for (const id of ["notifications", "import"]) {
       await run(`
         const select = $('[aria-label="Settings category"]');
@@ -149,11 +150,7 @@ it.each([1300, 900])(
       expect(
         await run(`return $('[aria-label="Settings category"]').value;`),
       ).toBe(id);
-      expect(
-        await run(
-          `return $('[data-settings] > header').getBoundingClientRect().top;`,
-        ),
-      ).toBe(headerTop);
+      expect(await searchTop()).toBe(initialTop);
       expect(
         await run(`
           let parent = $('[data-settings-scroll]').parentElement;
@@ -165,5 +162,9 @@ it.each([1300, 900])(
         `),
       ).toBe(true);
     }
+    await run(`$('[data-settings-scroll]').scrollTop = 0;`);
+    await app.waitFor(
+      `document.querySelector('[aria-label="Settings category"]').value === 'agents'`,
+    );
   },
 );
