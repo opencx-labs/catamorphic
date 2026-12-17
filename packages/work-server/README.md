@@ -185,11 +185,12 @@ error message. Refresh the snapshot as runs finish.
 
 ### Watcher workspace
 
-Render `WatcherWorkspace` from `@catamorphic/ui` with the member's private
-threads, snapshot, checks, activity and host action handler. Import
-`@catamorphic/ui/watcher.css` and `@catamorphic/ui/routines.css` once. Never
-expose the sample role switcher, test posting or membership controls in a
-real deployment. The host authenticates every request independently.
+Render `WatcherWorkspace` from `@catamorphic/ui` with the authenticated
+member's own threads and snapshot. Import `@catamorphic/ui/watcher.css`.
+This view displays routines, Slack transcripts and run history. Serve it
+from a read-only API. Do not send a global transcript feed to the browser
+for client-side filtering. The separate `RoutinesPanel` is an opt-in
+editor for hosts that intentionally support web mutations.
 
 ### Slack DMs and channel mentions
 
@@ -230,7 +231,10 @@ Supply a structured model call without shell, service credentials or tools.
 Work validates its selection, applies it with the member's permissions and
 uses the saved state for the receipt. Reply once in the same DM. Save a
 question for a follow-up when `result.pending` is true. An undefined result
-hands ordinary chat back to the host. Skill approval stays in the panel.
+hands ordinary chat back to the host. A `review` result is a pending skill proposal. Present the exact draft as
+plain text in the member's verified DM. Accept only an explicit button on
+the original receipt with the same member, routine, revision and permission.
+Reject expired or superseded proposals and repeated decisions.
 The separate `handleRoutineMessage` helper accepts fixed commands only.
 
 To reuse existing project access, call `client.person(slackUserId)` on the

@@ -112,9 +112,9 @@ providers. Invitations grant admission after sign-in, and committed project
 roles decide what each member and agent may do.
 
 Hosts can offer [routine controls](packages/work-server/README.md#routine-controls)
-in a panel, by Slack DM or through mentions in a designated channel.
-Members schedule approved read-only checks,
-review results and stop a check early. Each routine uses a private workflow
+by Slack DM or through mentions in a designated channel. Members schedule
+approved checks and stop them early from Slack. A read-only viewer shows
+their routines, Slack transcripts and run history. Each routine uses a private workflow
 and can have its own end time, notes and reviewed skill.
 
 The zero-service setup keeps PGlite, git origins, credentials, and project data

@@ -231,6 +231,9 @@ it("reads status from Work and leaves ordinary chat and approvals to their own h
     send("Looks good", { action: "approve", target: "192ac0bf" }),
   ).rejects.toMatchObject({ name: "ZodError" });
   await expect(
+    send("No thanks", { action: "reject", target: "192ac0bf" }),
+  ).rejects.toMatchObject({ name: "ZodError" });
+  await expect(
     send("Run this now", {
       action: "run",
       target: "192ac0bf",
@@ -299,10 +302,21 @@ it("describes routes and match counts without disclosing delivery receipts", asy
   expect(requests.map((r) => r.input.action)).toEqual(["run"]);
 });
 
-it("does not send a member without review permission to a private review panel", async () => {
-  const { snapshot, send } = turn();
+it("shows a pending skill with a private human decision only to an eligible reviewer", async () => {
+  const { snapshot, send, requests } = turn();
   const request = () => send("Review the skill", { action: "review" });
-  expect((await request())?.reply).toContain("panel");
+  const result = await request();
+  expect(result?.review).toEqual({
+    id: "192ac0bf-aed0-44dc-8fc0-449222886622",
+    revision: 3,
+    name: "Checkout errors",
+    text: "Check retries",
+  });
+  expect(result?.reply).toContain(
+    "Routine 192ac0bf-aed0-44dc-8fc0-449222886622 · v3",
+  );
+  expect(result?.reply).toContain("buttons to approve or reject");
+  expect(result?.reply).toContain("Check retries");
   const current = snapshot.routines;
   snapshot.routines = current.map((routine) => ({
     ...routine,
@@ -314,5 +328,124 @@ it("does not send a member without review permission to a private review panel",
     ...r,
     canReview: false,
   }));
-  expect((await request())?.reply).toContain("don't have permission");
+  const denied = await request();
+  expect(denied?.reply).toContain("don't have permission");
+  expect(denied?.reply).not.toContain("Check retries");
+  expect(denied?.review).toBeUndefined();
+  expect(requests).toEqual([]);
+});
+
+it("returns the exact saved draft and new revision without applying a skill", async () => {
+  const { snapshot } = turn();
+  const current = snapshot.routines[0];
+  if (!current) throw new Error("Missing routine");
+  const text = "Keep A & B.\n".padEnd(4000, "x");
+  const requests: RoutineCommand[] = [];
+  const saved = { ...current, revision: 4, proposedSkill: text };
+  const propose = () =>
+    handleRoutineTurn({
+      message: "Propose a skill update",
+      eventId: "EvPropose",
+      threadId,
+      dm: "DUSER",
+      pending: [],
+      infer: async () => ({
+        call: { action: "propose", target: "192ac0bf", text },
+      }),
+      controls: {
+        snapshot: async () => snapshot,
+        command: async (input) => {
+          requests.push(input);
+          return { ...snapshot, routines: [saved] };
+        },
+      },
+    });
+  const result = await propose();
+  expect(requests).toEqual([
+    { action: "propose", id: current.id, revision: 3, text },
+  ]);
+  expect(result?.review).toEqual({
+    id: current.id,
+    revision: 4,
+    name: current.name,
+    text,
+  });
+  expect(result?.reply.endsWith(text)).toBe(true);
+  expect(result?.reply).toContain("v4");
+  expect(result?.proposal).toBeUndefined();
+  saved.proposedSkill = "Different concurrent change";
+  const replaced = await propose();
+  expect(replaced?.review).toBeUndefined();
+  expect(replaced?.reply).not.toContain(saved.proposedSkill);
+  saved.proposedSkill = text;
+  saved.canReview = false;
+  const revoked = await propose();
+  expect(revoked?.review).toBeUndefined();
+  expect(revoked?.reply).not.toContain(text);
+});
+
+it("checks review membership again after the model has selected a pending draft", async () => {
+  const { snapshot } = turn();
+  let current = snapshot;
+  const result = await handleRoutineTurn({
+    message: "Review this draft",
+    eventId: "EvReview",
+    threadId,
+    dm: "DUSER",
+    pending: [],
+    infer: async () => {
+      current = {
+        ...snapshot,
+        routines: snapshot.routines.map((r) => ({ ...r, canReview: false })),
+      };
+      return { call: { action: "review" } };
+    },
+    controls: {
+      snapshot: async () => current,
+      command: async () => {
+        throw new Error("Review must not mutate a routine");
+      },
+    },
+  });
+  expect(result?.reply).toContain("don't have permission");
+  expect(result?.review).toBeUndefined();
+});
+
+it("requires the member to identify an ambiguous or cross-thread draft", async () => {
+  const { snapshot, send, requests } = turn();
+  const first = snapshot.routines[0];
+  if (!first) throw new Error("Missing routine");
+  const other = {
+    ...first,
+    id: "2646b899-569a-403e-b2cf-ecbb2b221063",
+    proposedSkill: "Private delivery rule",
+  };
+  snapshot.routines.push(other);
+  const review = { action: "review", target: "2646b899" };
+  const ambiguous = await send("Which draft is ready?", review);
+  expect(ambiguous?.pending).toBe(true);
+  expect(ambiguous?.review).toBeUndefined();
+  other.threadId = "1750000000.000002";
+  const unrelated = await send(
+    "Review that",
+    review,
+    [],
+    [{ prompt: "2646b899", reply: "Ready" }],
+  );
+  expect(unrelated?.pending).toBe(true);
+  expect(unrelated?.review).toBeUndefined();
+  expect(unrelated?.reply).not.toContain(other.proposedSkill);
+  const own = await send("Review this draft", { action: "review" });
+  expect(own?.review?.id).toBe(first.id);
+  const explicit = await send("Review 2646b899", review);
+  expect(explicit?.review?.text).toBe(other.proposedSkill);
+  const write = {
+    action: "propose",
+    target: "2646b899",
+    text: "Update delivery",
+  };
+  expect((await send("Change this one", write))?.pending).toBe(true);
+  expect(requests).toEqual([]);
+  other.status = "stopped";
+  expect((await send("Review 2646b899", review))?.review).toBeUndefined();
 });

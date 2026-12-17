@@ -24,7 +24,6 @@ export type {
   RoutinesPanelProps,
 } from "./components/routines/types.js";
 export type {
-  WatcherAction,
   WatcherView,
   WatcherWorkspaceProps,
 } from "./components/watcher/types.js";

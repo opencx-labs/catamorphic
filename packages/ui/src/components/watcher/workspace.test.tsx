@@ -1,45 +1,35 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
-import type { WatcherView, WatcherWorkspaceProps } from "./types.js";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { Routine } from "../routines/types.js";
+import type { WatcherView } from "./types.js";
 import { WatcherWorkspace } from "./workspace.js";
 
 const request = "Watch #general for blocked invitations and tell #alerts";
 const threadId = "1797526800.000027";
-const draft = {
+const first = {
   id: "EvProposal",
   ts: threadId,
   prompt: request,
   reply: "Watch #general every 5 minutes and report matches to #alerts?",
+  decision: "confirmed",
 };
-const member: WatcherView = {
-  name: "Ali",
-  channels: [
-    { id: "CGENERAL", name: "general", allowed: true },
-    { id: "CALERTS", name: "alerts", allowed: true },
-  ],
-  activity: [],
-  threads: [],
-  snapshot: {
-    checks: [
-      {
-        id: "slack",
-        label: "Slack",
-        description: "Watch a channel",
-        routed: true,
-      },
-    ],
-    routines: [],
-  },
-};
-const watch: WatcherView["snapshot"]["routines"][number] = {
-  id: "31799c2a-13d3-472a-bf84-21a42ad8cf9b",
+const earlier = {
+  id: "earlier",
+  status: "completed",
+  summary: '{"matches":["1797526902.000004"]}',
+  createdAt: "2026-12-17T17:05:00Z",
+  startedAt: "2026-12-17T17:05:01Z",
+  completedAt: "2026-12-17T17:05:04Z",
+} satisfies Routine["runs"][number];
+const watch: Routine = {
+  id: "watch",
   revision: 2,
   name: "Blocked invitations",
   check: "slack",
   route: {
     source: "CGENERAL",
     destination: "CALERTS",
-    topic: "blocked invitations",
+    topic: "Invitations denied by policy",
   },
   status: "active",
   everyMinutes: 5,
@@ -51,180 +41,143 @@ const watch: WatcherView["snapshot"]["routines"][number] = {
   skill: "",
   proposedSkill: null,
   canReview: false,
+  runs: [
+    {
+      ...earlier,
+      id: "latest",
+      createdAt: "2026-12-17T17:10:00Z",
+      startedAt: null,
+      completedAt: null,
+      status: "queued",
+      summary: null,
+    },
+    earlier,
+  ],
+};
+const other: Routine = {
+  ...watch,
+  id: "health",
+  name: "Service health",
+  check: "health",
+  route: undefined,
+  threadId: null,
+  status: "paused",
   runs: [],
 };
-
-function workspace(initial: WatcherView) {
-  const action = vi.fn<WatcherWorkspaceProps["onAction"]>();
-  const profile = vi.fn();
-  const panel = (view: WatcherView) => (
-    <WatcherWorkspace
-      title="Watcher"
-      examples={[]}
-      view={view}
-      onAction={action}
-      profiles={
-        view.sample
-          ? [
-              { id: "owner", name: "Osama" },
-              { id: "member", name: "Ali" },
-            ]
-          : undefined
-      }
-      onProfile={profile}
-    />
-  );
-  const { rerender } = render(panel(initial));
-  return {
-    action,
-    profile,
-    update: (view: WatcherView) => rerender(panel(view)),
-  };
-}
-
-const button = (name: string | RegExp) => screen.getByRole("button", { name });
-async function press(name: string | RegExp) {
-  await act(async () => {
-    fireEvent.click(button(name));
-  });
-}
+const member: WatcherView = {
+  name: "Ali",
+  snapshot: { checks: [], routines: [other, watch] },
+  threads: [
+    {
+      id: "1797526803.000027",
+      turns: [
+        {
+          ...first,
+          id: "EvOther",
+          ts: "1797526803.000027",
+          prompt: "When was the last check?",
+          reply: "It finished at noon.",
+          decision: undefined,
+        },
+      ],
+    },
+    {
+      id: threadId,
+      turns: [
+        first,
+        {
+          id: "EvNext",
+          ts: "1797526802.000018",
+          prompt: "Start watch",
+          reply: "The watch is active.",
+        },
+      ],
+    },
+  ],
+};
+const workspace = (view: WatcherView) => (
+  <WatcherWorkspace title="Watcher" view={view} />
+);
+const tab = (name: string) =>
+  fireEvent.click(screen.getByRole("tab", { name }));
+const select = (name: RegExp) =>
+  fireEvent.click(screen.getByRole("button", { name }));
+const detail = () => within(screen.getByRole("article"));
 
 describe("WatcherWorkspace", () => {
-  it("sends a member's words once and starts only the proposal they confirm", async () => {
-    const { action, update } = workspace(member);
-    const pending: WatcherView = {
-      ...member,
-      threads: [{ id: threadId, turns: [{ ...draft, decision: "pending" }] }],
-    };
-    action.mockResolvedValueOnce(pending);
-    fireEvent.change(screen.getByLabelText("Ask Watcher"), {
-      target: { value: request },
-    });
-    await press("Send request");
-    update(pending);
-    expect(action.mock.calls).toEqual([
-      [{ action: "ask", text: request, thread: undefined }],
-    ]);
-    expect(screen.getByText(draft.reply)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();
-
-    const active: WatcherView = {
-      ...member,
-      threads: [{ id: threadId, turns: [{ ...draft, decision: "confirmed" }] }],
-      snapshot: { ...member.snapshot, routines: [watch] },
-    };
-    action.mockResolvedValueOnce(active);
-    await press("Start watch");
-    expect(action).toHaveBeenLastCalledWith({
-      action: "decide",
-      event: draft.id,
-      accept: true,
-    });
-    expect(action).toHaveBeenCalledTimes(2);
-    update(active);
-    expect(button("Check now")).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Start watch" })).toBeNull();
-  });
-
-  it("targets only the selected thread and uses the latest revision to stop a paused watch", async () => {
-    const other = {
-      ...watch,
-      id: "b2cf593c-e773-4256-8292-c4833951bf18",
-      threadId: "1797526801.000003",
-      name: "Build failures",
-    };
-    const selected = (
-      status: typeof watch.status,
-      revision: number,
-    ): WatcherView => ({
-      ...member,
-      threads: [
-        {
-          id: other.threadId,
-          turns: [
-            {
-              ...draft,
-              id: "EvOther",
-              ts: other.threadId,
-              prompt: "Watch build failures",
-            },
-          ],
-        },
-        { id: threadId, turns: [{ ...draft, decision: "confirmed" }] },
-      ],
-      snapshot: {
-        ...member.snapshot,
-        routines: [other, { ...watch, status, revision }],
-      },
-    });
-    const active = selected("active", 2);
-    const paused = selected("paused", 3);
-    const stopped = selected("stopped", 4);
-    const { action, update } = workspace(active);
-    action
-      .mockResolvedValueOnce(active)
-      .mockResolvedValueOnce(paused)
-      .mockResolvedValueOnce(stopped);
-    await press(request);
-    expect(screen.getByText(watch.name)).toBeVisible();
-    expect(screen.queryByText(other.name)).toBeNull();
-    await press("Check now");
-    await press(/^pause$/i);
-    update(paused);
-    expect(button("Check now")).toBeDisabled();
-    expect(button(/^resume$/i)).toBeEnabled();
-    await press(/^stop$/i);
-    update(stopped);
-    expect(screen.queryByRole("button", { name: "Check now" })).toBeNull();
-    expect(action.mock.calls.map(([command]) => command)).toEqual([
-      {
-        action: "routine",
-        command: { action: "run", id: watch.id, revision: 2 },
-      },
-      {
-        action: "routine",
-        command: { action: "pause", id: watch.id, revision: 2 },
-      },
-      {
-        action: "routine",
-        command: { action: "stop", id: watch.id, revision: 3 },
-      },
-    ]);
-  });
-
-  it("keeps channel samples and access changes in the test view and selects profiles by ID", async () => {
-    const { action, profile, update } = workspace(member);
-    expect(screen.queryByRole("button", { name: "Slack preview" })).toBeNull();
-    expect(screen.queryByLabelText("Test as")).toBeNull();
-    const sample = { ...member, sample: true };
-    update(sample);
-    const chooser = screen.getByLabelText("Test as");
-    expect(chooser).toHaveValue("member");
-    fireEvent.change(chooser, { target: { value: "owner" } });
-    expect(profile).toHaveBeenCalledWith("owner");
-    expect(action).not.toHaveBeenCalled();
-
-    update({ ...sample, name: "Osama" });
-    if (button("Slack preview").getAttribute("aria-pressed") === "false")
-      await press("Slack preview");
-    const preview = within(
-      screen.getByRole("complementary", { name: "Slack preview" }),
+  it("limits the browser to reading scoped lists and transcripts", () => {
+    const { container, rerender } = render(workspace(member));
+    for (const name of ["Routines", "Transcripts", "Run history"]) {
+      tab(name);
+      expect(screen.getByRole("navigation")).toBeVisible();
+      expect(
+        container.querySelector(
+          "form, input, textarea, select, [contenteditable]",
+        ),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("button", {
+          name: /^(New routine|Edit|Pause|Stop|Run now|Start watch|Approve|Dismiss|Send request|Slack preview)$/i,
+        }),
+      ).toBeNull();
+    }
+    rerender(
+      workspace({
+        name: "Osama",
+        threads: [],
+        snapshot: { checks: [], routines: [] },
+      }),
     );
-    fireEvent.click(preview.getByRole("button", { name: "alerts" }));
-    fireEvent.change(preview.getByLabelText("Sample message"), {
-      target: { value: "Another blocked invite." },
-    });
-    action.mockResolvedValue(sample);
-    await press("Add sample");
-    await press("Test channel access");
-    await act(async () => {
-      fireEvent.click(preview.getByRole("checkbox", { name: "#alerts" }));
-    });
-    expect(action.mock.calls).toEqual([
-      [{ action: "post", channel: "CALERTS", text: "Another blocked invite." }],
-      [{ action: "access", channel: "CALERTS", allowed: false }],
-    ]);
-    update(member);
-    expect(screen.queryByLabelText("Sample message")).toBeNull();
+    for (const name of ["Routines", "Transcripts", "Run history"]) {
+      tab(name);
+      expect(screen.getByText(/Slack/)).toBeVisible();
+      expect(screen.queryByText(watch.name)).toBeNull();
+      expect(screen.queryByText(request)).toBeNull();
+    }
+  });
+
+  it("shows the selected routine's schedule, route and ordered run summaries", () => {
+    render(workspace(member));
+    expect(detail().getByRole("heading", { name: other.name })).toBeVisible();
+    select(/Blocked invitations/);
+    expect(detail().getByRole("heading", { name: watch.name })).toBeVisible();
+    expect(detail().getByText("Every 5 min")).toBeVisible();
+    expect(detail().getByText("#CGENERAL → #CALERTS")).toBeVisible();
+    expect(detail().getByText("Invitations denied by policy")).toBeVisible();
+    expect(detail().getByText("1 match")).toBeVisible();
+    expect(screen.queryByText(/1797526902/)).toBeNull();
+    const labels = detail().getAllByText(/^(Queued|Completed)$/);
+    expect(labels.map((l) => l.textContent)).toEqual(["Completed", "Queued"]);
+  });
+
+  it("follows a run to its original Slack transcript and clears hidden records on refresh", () => {
+    const { rerender } = render(workspace(member));
+    tab("Run history");
+    select(/Completed/);
+    expect(detail().getByText("1 match")).toBeVisible();
+    expect(
+      detail().getByText("Started").nextElementSibling?.querySelector("time"),
+    ).toHaveAttribute("datetime", earlier.startedAt);
+    select(/View transcript/);
+    expect(screen.getByRole("tab", { name: "Transcripts" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(detail().getByText(first.reply)).toBeVisible();
+    expect(detail().getByText("The watch is active.")).toBeVisible();
+    expect(
+      detail()
+        .getAllByText(
+          /^(Watch #general for blocked invitations and tell #alerts|Start watch)$/,
+        )
+        .map((row) => row.textContent),
+    ).toEqual([request, "Start watch"]);
+    expect(screen.queryByRole("button", { name: "Start watch" })).toBeNull();
+    select(/When was the last check/);
+    expect(detail().getByText("It finished at noon.")).toBeVisible();
+    expect(detail().queryByText(first.reply)).toBeNull();
+    rerender(workspace({ ...member, threads: member.threads.slice(1) }));
+    expect(detail().getByText(first.reply)).toBeVisible();
+    expect(screen.queryByText("It finished at noon.")).toBeNull();
   });
 });

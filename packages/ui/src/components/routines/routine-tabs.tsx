@@ -12,7 +12,7 @@ const runNames = {
   canceled: "Canceled",
 };
 
-function matchCount(summary: string | null) {
+export function matchCount(summary: string | null) {
   if (!summary || summary.length > 6000) return "No verified result.";
   try {
     const data: unknown = JSON.parse(summary);
