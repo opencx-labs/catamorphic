@@ -27,7 +27,13 @@ import {
   type RoutineWorkflow,
 } from "./contract.js";
 import { type RoutineEntry, routineClaim, routineJournal } from "./journal.js";
-import { program, readWorkflow } from "./workflow.js";
+import {
+  analyzed,
+  pinnedProgram,
+  program,
+  reading,
+  readWorkflow,
+} from "./workflow.js";
 
 export interface RoutineMember {
   identity: Identity;
@@ -57,6 +63,13 @@ export interface RoutineOptions {
       signal: AbortSignal;
     },
   ) => Promise<string>;
+  /** Non-routed programs can separate evidence from isolated analysis. Return the full summary, including fallback evidence if analysis is unavailable. */
+  analysis?: {
+    read: RoutineOptions["check"];
+    analyze: (
+      input: Parameters<RoutineOptions["check"]>[0] & { evidence: string },
+    ) => Promise<z.infer<typeof analyzed>>;
+  };
 }
 
 const tracer = getTracer("@catamorphic/work-server");
@@ -295,7 +308,8 @@ export function createRoutineControls(options: RoutineOptions) {
   }
 
   /** Revalidate the actual immutable run pin, not just its workflow name. */
-  async function dispatch(context: HostCallContext) {
+  type Operation = "check" | "read" | "analyze";
+  async function dispatch(context: HostCallContext, operation: Operation) {
     context.signal.throwIfAborted();
     const { core, state, checks, member } = await load({
       identity: context.caller,
@@ -303,7 +317,18 @@ export function createRoutineControls(options: RoutineOptions) {
     });
     const row = await core.db
       .selectFrom("workflow_runs")
-      .select(["session_artifact_id", "provenance", "workflow_enablement_id"])
+      .innerJoin(
+        "workflow_run_states",
+        "workflow_run_states.run_id",
+        "workflow_runs.id",
+      )
+      .select([
+        "session_artifact_id",
+        "provenance",
+        "workflow_enablement_id",
+        "current_input",
+      ])
+      .where("current_step_index", "=", operation === "analyze" ? 1 : 0)
       .where("id", "=", context.runId)
       .where("project_id", "=", member.projectId)
       .where("workflow_name", "=", context.workflowName)
@@ -335,41 +360,87 @@ export function createRoutineControls(options: RoutineOptions) {
       (await statusOf(core, member, entry, source)) !== "active"
     )
       throw new AccessDeniedError();
+    const program = await pinnedProgram({ core, member, entry, source });
+    if (
+      !program ||
+      program.plan !== (operation === "check" ? "combined" : "separate")
+    )
+      throw new AccessDeniedError();
     await verify(member, entry.routine);
     context.signal.throwIfAborted();
-    return { member, routine: entry.routine };
+    return { member, routine: entry.routine, input: row.current_input };
+  }
+
+  async function invoke(
+    context: HostCallContext,
+    operation: Operation,
+    args: unknown,
+  ) {
+    const { member, routine, input } = await dispatch(context, operation);
+    const end = Math.min(
+      Date.parse(context.deadlineAt),
+      routine.expiresAt ? Date.parse(routine.expiresAt) : Infinity,
+    );
+    if (!Number.isFinite(end) || end <= Date.now())
+      throw new AccessDeniedError();
+    const signal = AbortSignal.any([
+      context.signal,
+      AbortSignal.timeout(Math.max(0, end - Date.now())),
+    ]);
+    signal.throwIfAborted();
+    const call = { ...member, routine, runId: context.runId, signal };
+    const result = await perform(operation, call, input, args);
+    signal.throwIfAborted();
+    // A cancel can settle the run before its worker sees the lost lease.
+    const latest = await dispatch(context, operation);
+    signal.throwIfAborted();
+    if (latest.routine.revision !== routine.revision || end <= Date.now())
+      throw new AccessDeniedError();
+    return result;
+  }
+
+  async function perform(
+    operation: Operation,
+    call: Parameters<RoutineOptions["check"]>[0],
+    input: unknown,
+    args: unknown,
+  ) {
+    const { routine } = call;
+    if (operation === "check")
+      return summary.parse({ summary: await options.check(call) });
+    if (!options.analysis || routine.route) throw new AccessDeniedError();
+    if (operation === "read") {
+      return reading.parse({
+        evidence: await options.analysis.read(call),
+        revision: routine.revision,
+      });
+    }
+    // An analysis accepts only the preceding durable step's recorded sample
+    // for this run and revision, never an arbitrary caller-supplied prompt.
+    const sample = reading.safeParse(input);
+    const supplied = reading.safeParse(args);
+    if (
+      !sample.success ||
+      !supplied.success ||
+      sample.data.revision !== routine.revision ||
+      supplied.data.revision !== routine.revision ||
+      supplied.data.evidence !== sample.data.evidence
+    )
+      throw new AccessDeniedError();
+    const { evidence } = sample.data;
+    if (!routine.instructions && !routine.memory && !routine.skill)
+      return { summary: evidence, status: "skipped" };
+    return analyzed.parse(
+      await options.analysis.analyze({ ...call, evidence }),
+    );
   }
 
   const provider: CapabilityProviderRuntime = {
     name: "work.routines",
     calls: {
-      async check(context) {
-        const { member, routine } = await dispatch(context);
-        const end = routine.expiresAt
-          ? Date.parse(routine.expiresAt)
-          : Infinity;
-        const signal =
-          end < Date.parse(context.deadlineAt)
-            ? AbortSignal.any([
-                context.signal,
-                AbortSignal.timeout(Math.max(0, end - Date.now())),
-              ])
-            : context.signal;
-        if (end <= Date.now()) throw new AccessDeniedError();
-        const result = await options.check({
-          ...member,
-          routine,
-          runId: context.runId,
-          signal,
-        });
-        signal.throwIfAborted();
-        // A cancel can settle the run before its worker sees the lost lease.
-        const latest = await dispatch(context);
-        signal.throwIfAborted();
-        if (latest.routine.revision !== routine.revision || end <= Date.now())
-          throw new AccessDeniedError();
-        return summary.parse({ summary: result });
-      },
+      check: (context, args) => invoke(context, "check", args),
+      read: (context, args) => invoke(context, "read", args),
+      analyze: (context, args) => invoke(context, "analyze", args),
     },
   };
 
@@ -516,7 +587,11 @@ export function createRoutineControls(options: RoutineOptions) {
           kind: "workflow",
           name,
           title: input.name,
-          source: program(name, input.everyMinutes),
+          source: program(
+            name,
+            input.everyMinutes,
+            !!options.analysis && !input.route,
+          ),
         });
         next = {
           name: input.name,
@@ -572,7 +647,11 @@ export function createRoutineControls(options: RoutineOptions) {
           revision: source.revision,
           title: next.name,
           files: {
-            [source.sourcePath]: program(source.name, next.everyMinutes),
+            [source.sourcePath]: program(
+              source.name,
+              next.everyMinutes,
+              !!options.analysis && !next.route,
+            ),
           },
         });
       }

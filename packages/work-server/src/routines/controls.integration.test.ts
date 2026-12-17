@@ -89,6 +89,7 @@ const create = {
 async function setup(
   { onTestFinished }: TestContext,
   verifyRoute?: RoutineOptions["verifyRoute"],
+  analysis?: RoutineOptions["analysis"],
 ) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "work-routines-"));
   let server: WorkServer;
@@ -105,7 +106,8 @@ async function setup(
   const access = { checks: [check], canReview: false };
   const calls: string[] = [];
   const gate = { release: new AbortController(), hold: false };
-  const controls = createRoutineControls({
+  const options: RoutineOptions = {
+    analysis,
     core: () => server.catamorphic.core,
     signingKey: randomBytes(32),
     verifyRoute,
@@ -116,7 +118,8 @@ async function setup(
       if (gate.hold) await once(gate.release.signal, "abort", { signal });
       return `${routine.memory} ${routine.skill} (${runId})`;
     },
-  });
+  };
+  const controls = createRoutineControls(options);
   server = await createWorkServer({
     ...testServerOptions({
       dataDir,
@@ -154,6 +157,7 @@ async function setup(
     panel,
     slack,
     controls,
+    options,
     access,
     check,
     calls,
@@ -387,6 +391,275 @@ it("uses the same private schedule for Slack and panel actions, with fresh acces
     status: "stopped",
     nextRunAt: null,
   });
+}, 120_000);
+
+it("pins evidence and tool-free analysis as separate steps, preserving legacy and routed checks", async (ctx) => {
+  const analyzed: string[] = [];
+  let available = true;
+  const { panel, owner, options, access, check, calls, finished } = await setup(
+    ctx,
+    async () => {},
+    {
+      read: async ({ runId }) => `Read ${runId}`,
+      analyze: async ({ evidence, routine }) => {
+        analyzed.push(evidence);
+        return {
+          summary: `${evidence} / ${routine.instructions}`,
+          status: available ? "completed" : "unavailable",
+        };
+      },
+    },
+  );
+  const legacy = createRoutineControls({
+    ...options,
+    analysis: undefined,
+  }).forMember(owner);
+  const command = { ...create, instructions: "Summarize privately" };
+  const [old] = (await legacy.command(command, "old")).routines;
+  if (!old) throw new Error("Missing original check");
+  const run = async (item: { id: string; revision: number }) => {
+    const state = await panel.command(
+      { id: item.id, revision: item.revision, action: "run" },
+      crypto.randomUUID(),
+    );
+    const id = state.routines.find((r) => r.id === item.id)?.runs[0]?.id;
+    if (!id) throw new Error("Missing run");
+    const row = await finished(id);
+    expect(row).toMatchObject({ status: "completed", error: null });
+    return row;
+  };
+  const first = await run(old);
+  expect(calls).toEqual([first.id]);
+  const original = await panel.workflow(old.id, first.id);
+  expect(original?.execution).toMatchObject({
+    plan: "combined",
+    analysis: null,
+    revision: null,
+  });
+  const [edited] = (
+    await panel.command(
+      {
+        action: "edit",
+        id: old.id,
+        revision: old.revision,
+        name: old.name,
+        instructions: command.instructions,
+        everyMinutes: 5,
+        expiresAt: null,
+      },
+      "update",
+    )
+  ).routines;
+  if (!edited) throw new Error("Missing edited check");
+  expect(await panel.workflow(old.id, first.id)).toBeNull();
+  const graph = await panel.workflow(edited.id);
+  expect(graph?.execution).toMatchObject({
+    plan: "separate",
+    commit: expect.stringMatching(/^[a-f0-9]{12}$/),
+    analysis: null,
+    revision: null,
+  });
+  expect(graph?.execution.commit).not.toBe(original?.execution.commit);
+  expect(
+    graph?.graph.nodes.map((n) => [n.label, n.metadata.operation]),
+  ).toEqual([
+    [old.name, "trigger"],
+    ["Read evidence", "read"],
+    [check.label, "read"],
+    ["Agent analysis", "analyze"],
+    ["Summarize evidence", "analyze"],
+    ["Return the result", "return"],
+  ]);
+  expect(graph?.graph.nodes[0]?.triggerBindings?.[0]?.display).toMatchObject({
+    label: "Every 5 min",
+    icon: "clock",
+  });
+  const second = await run(edited);
+  expect(second.result).toEqual({
+    summary: `Read ${second.id} / ${command.instructions}`,
+  });
+  expect(analyzed).toEqual([`Read ${second.id}`]);
+  const recorded = await panel.workflow(edited.id, second.id);
+  expect(recorded?.execution).toEqual({
+    ...graph?.execution,
+    analysis: "completed",
+    revision: edited.revision,
+  });
+  expect(
+    recorded?.steps
+      .filter((s) => s.status === "completed")
+      .map((s) => s.nodeId),
+  ).toEqual(
+    graph?.graph.nodes
+      .filter((n) => n.type === "durable-boundary")
+      .map((n) => n.id),
+  );
+  expect(JSON.stringify(recorded)).not.toContain(command.instructions);
+  expect(JSON.stringify(recorded)).not.toContain(`Read ${second.id}`);
+  available = false;
+  const failed = await run(edited);
+  expect((await panel.workflow(edited.id, failed.id))?.execution.analysis).toBe(
+    "unavailable",
+  );
+  const [empty] = (await panel.command(create, "plain")).routines;
+  if (!empty) throw new Error("Missing plain check");
+  const plain = await run(empty);
+  expect(plain.result).toEqual({ summary: `Read ${plain.id}` });
+  expect((await panel.workflow(empty.id, plain.id))?.execution).toMatchObject({
+    plan: "separate",
+    analysis: "skipped",
+    revision: empty.revision,
+  });
+  await panel.command(
+    {
+      action: "memory",
+      id: empty.id,
+      revision: empty.revision,
+      text: "Use counts",
+    },
+    "note",
+  );
+  expect((await panel.workflow(empty.id, plain.id))?.execution).toMatchObject({
+    analysis: "skipped",
+    revision: empty.revision,
+  });
+  access.checks = [check, { ...check, id: "messages", routed: true }];
+  const [routed] = (
+    await panel.command(
+      {
+        ...command,
+        check: "messages",
+        route: { source: "CONE", destination: "CTWO", topic: "flood" },
+      },
+      "channel",
+    )
+  ).routines;
+  if (!routed) throw new Error("Missing routed check");
+  const channel = await run(routed);
+  expect((await panel.workflow(routed.id, channel.id))?.execution.plan).toBe(
+    "combined",
+  );
+  expect(calls).toEqual([first.id, channel.id]);
+  expect(analyzed).toEqual([`Read ${second.id}`, `Read ${failed.id}`]);
+}, 120_000);
+
+it("rejects stale or forged evidence and rechecks access before publishing the agent's output", async (ctx) => {
+  const analyses: string[] = [];
+  const release = new AbortController();
+  const { panel, options, core, controls, owner, access, check, finished } =
+    await setup(ctx, undefined, {
+      read: async ({ runId }) => runId,
+      analyze: async ({ evidence, signal }) => {
+        analyses.push(evidence);
+        if (analyses.length === 1)
+          await once(release.signal, "abort", { signal });
+        return { summary: "Verified sample", status: "completed" };
+      },
+    });
+  const [item] = (
+    await panel.command(
+      { ...create, instructions: "Summarize privately" },
+      "start",
+    )
+  ).routines;
+  if (!item) throw new Error("Missing routine");
+  const source = await core.sessionArtifacts.get({
+    ...owner,
+    artifactId: item.id,
+  });
+  const launch = async () => {
+    const run = await core.privateWorkflows.run({
+      ...owner,
+      artifactId: item.id,
+      revision: source.revision,
+    });
+    return run.id;
+  };
+  // Hold the first authorization of the second boundary, after the
+  // evidence is durable. Change settings before the agent sees it.
+  const beforeAnalysis = new AbortController();
+  let waiting = false;
+  options.authorize = async () => {
+    if (!waiting && !beforeAnalysis.signal.aborted) {
+      const active = await core.db
+        .selectFrom("workflow_run_states")
+        .innerJoin(
+          "workflow_runs",
+          "workflow_runs.id",
+          "workflow_run_states.run_id",
+        )
+        .where("session_artifact_id", "=", item.id)
+        .where("current_step_index", "=", 1)
+        .where("status", "=", "running")
+        .select("run_id")
+        .executeTakeFirst();
+      if (active && !waiting) {
+        waiting = true;
+        await once(beforeAnalysis.signal, "abort");
+      }
+    }
+    return access;
+  };
+  const first = await launch();
+  try {
+    await expect.poll(() => waiting, { timeout: 20_000 }).toBe(true);
+    await panel.command(
+      {
+        action: "memory",
+        id: item.id,
+        revision: item.revision,
+        text: "Include the window",
+      },
+      "note",
+    );
+  } finally {
+    beforeAnalysis.abort();
+  }
+  expect(await finished(first)).toMatchObject({
+    status: "failed",
+    result: null,
+  });
+  expect((await panel.workflow(item.id, first))?.execution).toMatchObject({
+    revision: item.revision,
+    analysis: null,
+  });
+  expect(analyses).toEqual([]);
+
+  const revision = item.revision + 1;
+  const second = await launch();
+  try {
+    await expect.poll(() => analyses, { timeout: 20_000 }).toEqual([second]);
+    const analyze = controls.provider.calls?.analyze;
+    if (!analyze) throw new Error("Missing routine host operation");
+    const context = {
+      caller: owner.identity,
+      projectId: owner.projectId,
+      workflowName: source.name,
+      runId: second,
+      deadlineAt: new Date(Date.now() + 30000).toISOString(),
+      signal: new AbortController().signal,
+    };
+    await expect(
+      analyze(context, { evidence: first, revision }),
+    ).rejects.toBeInstanceOf(AccessDeniedError);
+    expect(analyses).toEqual([second]);
+    access.checks = [];
+  } finally {
+    release.abort();
+  }
+  expect(await finished(second)).toMatchObject({
+    status: "failed",
+    result: null,
+  });
+  expect(await panel.workflow(item.id, second)).toBeNull();
+
+  access.checks = [check];
+  const third = await launch();
+  expect(await finished(third)).toMatchObject({
+    status: "completed",
+    result: { summary: "Verified sample" },
+  });
+  expect(analyses).toEqual([second, third]);
 }, 120_000);
 
 it("rejects copied or replayed private state, even for an already handled request", async (ctx) => {

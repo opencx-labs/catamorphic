@@ -96,6 +96,12 @@ export type RoutineRun = RoutineSnapshot["routines"][number]["runs"][number];
 /** Read-only presentation of the retained workflow. No source, execution inputs, or host bindings. */
 export const RoutineWorkflowSchema = z.strictObject({
   routineId: target.id,
+  execution: z.strictObject({
+    plan: z.enum(["combined", "separate"]),
+    commit: z.string().regex(/^[a-f0-9]{12}$/),
+    analysis: z.enum(["completed", "unavailable", "skipped"]).nullable(),
+    revision: target.revision.nullable(),
+  }),
   revision: target.revision,
   graph: z.strictObject({
     nodes: z.array(
@@ -111,12 +117,18 @@ export const RoutineWorkflowSchema = z.strictObject({
           endLine: z.int(),
           endColumn: z.int(),
         }),
-        metadata: z.record(z.string(), z.string()),
+        metadata: z.strictObject({
+          operation: z.enum(["trigger", "check", "read", "analyze", "return"]),
+        }),
         parentId: z.string().optional(),
         triggerBindings: z
           .array(
             z.strictObject({
               kind: z.literal("schedule"),
+              display: z.strictObject({
+                label: z.string(),
+                icon: z.literal("clock"),
+              }),
               config: z.strictObject({
                 cron: z.string(),
                 timezone: z.string(),

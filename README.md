@@ -115,6 +115,8 @@ Hosts can offer [routine controls](packages/work-server/README.md#routine-contro
 by Slack DM or through mentions in a designated channel. Members schedule
 approved checks and stop them early from Slack. Each routine is a private
 workflow with its own schedule, optional end time, notes and reviewed skill.
+For personal checks, hosts can read evidence directly and use a separate
+step to summarize it without tools when the member has saved guidance.
 Hosts can show its graph alongside the prompt, skills, memory, Slack transcript
 and run history. Members can inspect each recorded step of a matching run
 in the read-only graph.

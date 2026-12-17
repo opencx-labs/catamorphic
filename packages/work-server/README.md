@@ -166,6 +166,31 @@ Scheduling and run commands also require `sessions:run` on scoped tokens.
 Checks run every 5, 10, 15, 30 or 60 minutes on UTC clock boundaries.
 Pause and stop cancel active runs. Only a paused routine can resume.
 
+### Optional analysis for personal checks
+
+Set `RoutineOptions.analysis` to `{ read, analyze }` to give new or edited
+personal checks separate steps for reading and analysis. Earlier workflows
+keep calling `options.check` until an `edit` command. Routed checks always use
+`options.check`.
+
+- In `read`, use approved host credentials to fetch evidence directly. Return
+  only text safe to store and share with the model.
+- In `analyze`, give the model only the evidence and relevant saved
+  instructions, memory and approved skill. Keep tools, credentials and skill
+  drafts out of the model request. Return `{ summary, status: "completed" }`
+  or use `"unavailable"` with a fallback summary that includes the evidence.
+  Without saved guidance, Work skips the model call and returns the evidence.
+
+Work checks the active run, pinned workflow and current step. It rejects
+analysis if the evidence differs from the preceding step's recorded output
+or the routine revision changed. Steps can retry. Use `runId` to deduplicate
+model calls.
+
+The member's signed private state holds the current guidance. Work records
+the evidence and revision, then the summary and analysis status, as step
+outputs. The run result contains only the summary. Work does not capture
+the host's assembled model prompt.
+
 ### Panel
 
 Call `snapshot()` and `command(input, requestId)` on the member's controls
@@ -203,6 +228,9 @@ routine ID to get the graph for its pinned workflow version. Include a run ID
 to get the latest recorded attempt for each step in that run. The method
 returns `null` if the workflow is unavailable or the run does not belong to
 that member, routine and pinned version. Clear the previous graph in that case.
+The response's `execution` field shows the plan and short commit. For separate
+steps it also shows the recorded revision and analysis outcome (`completed`,
+`skipped` or `unavailable`) when present. The graph omits step inputs and outputs.
 
 Validate the response with `RoutineWorkflowSchema.nullable()` from
 `@catamorphic/work-server/routines`. Give the diagram a parent with a height.

@@ -657,6 +657,13 @@
   min-height: 56px;
 }
 
+/* Keep both ellipsized lines inside the layout's described node height. */
+.catamorphic-step-node[data-has-subtitle] {
+  min-height: 56px;
+  padding-block: 8px;
+  line-height: 1.35;
+}
+
 .catamorphic-pause-node .catamorphic-node-icon {
   color: var(--color-warning, #d4a13a);
 }

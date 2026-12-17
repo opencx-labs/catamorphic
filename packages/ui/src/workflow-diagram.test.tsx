@@ -62,6 +62,92 @@ function OuterSelection() {
 }
 
 describe("WorkflowDiagram", () => {
+  it("reserves a second line for a step's opt-in subtitle and keeps the whole step selectable", async () => {
+    const select = vi.fn();
+    const label = "Compare delivery times across all regions in the last hour";
+    const subtitle = "Agent · <private> & regional checks";
+    const step = {
+      id: "check",
+      parentId: "read",
+      type: "step",
+      sourceRange,
+      label,
+      metadata: { subtitle },
+    } as const;
+    const nodes = graph.nodes.map((node) =>
+      node.id === step.id ? step : node,
+    );
+    render(<WorkflowDiagram graph={{ ...graph, nodes }} onSelect={select} />);
+    const heading = await screen.findByText(label);
+    const node = heading.closest(".react-flow__node");
+    expect(node).toHaveStyle({ width: "240px", height: "56px" });
+    const detail = screen.getByText(subtitle);
+    expect(detail.children).toHaveLength(0);
+    fireEvent.mouseOver(detail);
+    expect(heading.closest("[title]")).toHaveAttribute(
+      "title",
+      `${label}\n${subtitle}`,
+    );
+    fireEvent.click(detail);
+    expect(select).toHaveBeenLastCalledWith(step);
+    expect(node).toHaveClass("selected");
+    expect(detail).toBeInTheDocument();
+  });
+
+  it("preserves plain and batch sizes, combining a batch's own details with an optional subtitle", async () => {
+    const batch = {
+      batchStep: "true",
+      "batch:maxItems": "25",
+      "batch:maxWaitMs": "300",
+    };
+    const nodes: WorkflowDiagramProps["graph"]["nodes"] = [
+      {
+        id: "plain",
+        type: "step",
+        label: "Read files",
+        sourceRange,
+        metadata: {},
+      },
+      {
+        id: "empty",
+        type: "step",
+        label: "Read folders",
+        sourceRange,
+        metadata: { subtitle: "  " },
+      },
+      {
+        id: "batch",
+        type: "step",
+        label: "Batch files",
+        sourceRange,
+        metadata: batch,
+      },
+      {
+        id: "named",
+        type: "step",
+        label: "Batch folders",
+        sourceRange,
+        metadata: { ...batch, subtitle: "Code · Indexer" },
+      },
+    ];
+    render(<WorkflowDiagram graph={{ nodes, edges: [] }} />);
+    for (const label of ["Read files", "Read folders"]) {
+      const heading = await screen.findByText(label);
+      expect(heading.closest(".react-flow__node")).toHaveStyle({
+        height: "44px",
+      });
+      expect(heading.closest("[title]")).toBeNull();
+    }
+    for (const detail of [
+      "Batch · 25 items · 300ms",
+      "Code · Indexer · Batch · 25 items · 300ms",
+    ]) {
+      expect(screen.getByText(detail).closest(".react-flow__node")).toHaveStyle(
+        { height: "56px" },
+      );
+    }
+  });
+
   it("renders the host's schedule and selects existing nodes without exposing editor actions or changing the enclosing editor", async () => {
     const select = vi.fn();
     const { container } = render(
