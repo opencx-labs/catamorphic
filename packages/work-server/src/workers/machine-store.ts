@@ -7,6 +7,7 @@ import {
   WORKSPACE_IN_USE_SECONDS,
   type WorkerNode,
   type WorkerNodesService,
+  waitingSessionExecs,
 } from "@catamorphic/core";
 import type { DB } from "@catamorphic/db";
 import { accessTier, parseSignInCapability } from "@catamorphic/sandbox";
@@ -1119,7 +1120,7 @@ export class MachineStore {
       ])
       .where("placement_waits.tenant_id", "=", this.deps.tenantId)
       .where("placement_waits.last_tried_at", ">", waitFresh())
-      .where(queuedPlacementWait(this.deps.db))
+      .where(queuedPlacementWait(this.deps))
       .orderBy("placement_waits.waiting_since")
       .execute();
     const work: WaitingWork[] = [];
@@ -1166,7 +1167,7 @@ export class MachineStore {
           )
           .where("tenant_id", "=", this.deps.tenantId)
           .where("last_tried_at", ">", waitFresh())
-          .where(queuedPlacementWait(this.deps.db))
+          .where(queuedPlacementWait(this.deps))
           .as("waits"),
         eb
           .selectFrom("execution_allocations")
@@ -1396,9 +1397,12 @@ function waitFresh() {
 /**
  * Chats and runs reuse placement demand; waiting journals alone are no
  * demand, and neither is a job that needs no placement (a pause timeout, a
- * host call's follower): any replica runs it without a machine.
+ * host call's follower): any replica runs it without a machine. An exec
+ * waiting for a chat's first workspace is demand for that chat (ADR 0394).
  */
-function queuedPlacementWait(db: Kysely<DB>) {
+function queuedPlacementWait(args: { db: Kysely<DB>; tenantId: string }) {
+  const { db } = args;
+  const commands = waitingSessionExecs(args);
   const turns = db
     .selectFrom("agent_turns")
     .select("id")
@@ -1422,6 +1426,7 @@ function queuedPlacementWait(db: Kysely<DB>) {
   // Work for a stopped workspace (ADR 0361) is demand while it is tried:
   // a turn, or a person at a terminal or preview asking again.
   return sql<boolean>`(placement_waits.worker_node_id IS NOT NULL OR
-    (placement_waits.workload_kind = 'agent' AND EXISTS (${turns})) OR
+    (placement_waits.workload_kind = 'agent' AND
+      (EXISTS (${turns}) OR placement_waits.root_workload_id IN (${commands}))) OR
     (placement_waits.workload_kind = 'workflow' AND EXISTS (${jobs})))`;
 }

@@ -19,7 +19,13 @@ import {
   PROJECT_APP_DATA_DIR,
   PROJECT_WORKSPACE_ROOT,
 } from "@catamorphic/workflow/project-layout";
-import { type Kysely, type Selectable, sql, type Transaction } from "kysely";
+import {
+  type Expression,
+  type Kysely,
+  type Selectable,
+  sql,
+  type Transaction,
+} from "kysely";
 import { z } from "zod";
 import type { Identity } from "../identity.js";
 import { assertSessionWorkspaceAccess } from "./agent-session-access.js";
@@ -204,6 +210,51 @@ export class SetupEndedError extends SessionExecRefusedError {
 }
 
 type ActionRow = Selectable<DB["session_actions"]>;
+
+/**
+ * A parked command waiting for its chat's first workspace (ADR 0394).
+ * Follow the open pause to the action by primary key. A canceled workflow
+ * can leave a running action behind, and a process that did start can
+ * outlive its workspace. Neither should make another machine.
+ */
+export function waitingSessionExecs({
+  db,
+  tenantId,
+}: {
+  db: Kysely<DB>;
+  tenantId: string;
+}): Expression<{ id: string }> {
+  const key = `^${SESSION_EXEC_WAIT_PREFIX}([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$`;
+  return db
+    .selectFrom("workflow_pauses as pause")
+    .innerJoin("session_actions as action", (join) =>
+      join.on(
+        "action.id",
+        "=",
+        sql<string>`substring(pause.wait_key from ${key})::uuid`,
+      ),
+    )
+    .innerJoin("workflow_runs as run", "run.id", "pause.run_id")
+    .innerJoin("agent_sessions as chat", "chat.id", "action.session_id")
+    .innerJoin("projects as project", "project.id", "chat.project_id")
+    .select("chat.id")
+    .where("project.tenant_id", "=", tenantId)
+    .where("pause.status", "=", "open")
+    .where("pause.wait_key", "is not", null)
+    .where("run.status", "=", "waiting")
+    .whereRef("run.project_id", "=", "chat.project_id")
+    .where("chat.status", "=", "active")
+    .where("chat.allocation_id", "is", null)
+    .where("action.operation", "=", "exec")
+    .where("action.status", "=", "running")
+    .where(sql<boolean>`action.input->>'in' = 'session'`)
+    .where(sql<boolean>`action.progress->>'phase' IS DISTINCT FROM 'running'`)
+    .where(
+      sql<boolean>`action.created_at + make_interval(
+        secs => coalesce((action.input->>'timeoutSeconds')::int, ${DEFAULT_TIMEOUT_SECONDS})
+      ) > now()`,
+    );
+}
 
 export class SessionExecService {
   constructor(
@@ -492,6 +543,7 @@ export class SessionExecService {
       setupFor,
       in: args.in,
       start: true,
+      firstAttempt: action.status === "pending",
       ...(caller ? { caller } : {}),
     });
     const { handle, setup } = workspace;

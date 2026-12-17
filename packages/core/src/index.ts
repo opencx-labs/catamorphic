@@ -845,6 +845,7 @@ export {
   SessionArtifactsService,
   SessionArtifactValidationError,
 } from "./services/session-artifacts-service.js";
+export { waitingSessionExecs } from "./services/session-exec.js";
 export {
   type SessionAuthority,
   SessionAuthorityMismatchError,

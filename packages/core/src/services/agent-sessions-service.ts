@@ -14408,7 +14408,28 @@ export class AgentSessionsService {
       return { kind: "expired", reason: placed.refused };
     }
     if ("admitted" in placed) return { kind: "admitted" };
-    const recorded = await this.db.transaction().execute(async (trx) => {
+    const recorded = await this.recordWorkspaceWait({
+      identity,
+      session,
+      target,
+      wait: placed.wait,
+    });
+    // Closed or placed meanwhile: the next look sees it.
+    if (!recorded) return { kind: "admitted" };
+    return recorded.expired
+      ? { kind: "expired", reason: placementWaitExpired(recorded) }
+      : { kind: "waiting" };
+  }
+
+  /** A queued turn or a command that needs the workspace first (ADR 0394). */
+  private async recordWorkspaceWait(args: {
+    identity: Identity;
+    session: SessionRow;
+    target?: SessionRow;
+    wait: PlacementWaitTarget;
+  }) {
+    const { identity, session, target = session, wait } = args;
+    return this.db.transaction().execute(async (trx) => {
       const current = await trx
         .selectFrom("agent_sessions")
         .select(["status", "allocation_id"])
@@ -14425,17 +14446,11 @@ export class AgentSessionsService {
         projectId: session.project_id,
         workloadKind: "agent",
         rootWorkloadId: session.id,
-        target: placed.wait,
-        limitMinutes:
-          placed.wait.waitMinutes > 0 ? placed.wait.waitMinutes : null,
+        target: wait,
+        limitMinutes: wait.waitMinutes > 0 ? wait.waitMinutes : null,
         transaction: trx,
       });
     });
-    // Closed or placed meanwhile: the next look sees it.
-    if (!recorded) return { kind: "admitted" };
-    return recorded.expired
-      ? { kind: "expired", reason: placementWaitExpired(recorded) }
-      : { kind: "waiting" };
   }
 
   /** What admits a chat's workspace, shaped for every agent working in it. */
@@ -14663,6 +14678,8 @@ export class AgentSessionsService {
     projectId: string;
     sessionId: string;
     start: boolean;
+    /** A workflow command retries on its own clock (ADR 0394). */
+    command?: "first" | "retry";
   }): Promise<SessionWorkspaceHandle> {
     return withSpan(
       {
@@ -14768,7 +14785,21 @@ export class AgentSessionsService {
             // quietly. A chat waiting for a machine (ADR 0258) is admitted
             // the same way, or says why not.
             if (!allocation && session.allocation_id) throw notRunning();
-            await this.readmit(owner, projectId, session);
+            const placed = await this.readmit(owner, projectId, session, {
+              wait: input.command !== undefined && !session.allocation_id,
+            });
+            if ("wait" in placed) {
+              const recorded = await this.recordWorkspaceWait({
+                identity: owner,
+                session,
+                wait: placed.wait,
+              });
+              if (!recorded) continue;
+              // Opening an empty chat may already have recorded the wait.
+              // Its first command makes it demand even with no queued turn.
+              if (input.command === "first") this.wakeups?.notify("placement");
+              throw starting();
+            }
             continue;
           }
           const claim = await claimAllocationMaintenance({
@@ -14876,6 +14907,7 @@ export class AgentSessionsService {
     sessionId: string;
     /** The setup event the calling run was started by, if one. */
     setupFor: SetupRunFact | null;
+    firstAttempt?: boolean;
     in: "session" | "setup";
     start: boolean;
     /** The run's caller, whose access to the chat was settled. */
@@ -14915,6 +14947,7 @@ export class AgentSessionsService {
           projectId: input.projectId,
           sessionId: session.id,
           start: input.start,
+          command: input.firstAttempt ? "first" : "retry",
         }),
       };
     }
