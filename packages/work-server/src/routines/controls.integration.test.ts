@@ -1,0 +1,538 @@
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { AccessDeniedError } from "@catamorphic/core";
+import { DEFAULT_SCHEMA } from "@catamorphic/db";
+import { sql } from "kysely";
+import { expect, it, type TestContext } from "vitest";
+import {
+  createWorkServer,
+  SERVER_TENANT_ID,
+  type WorkServer,
+} from "../server.js";
+import { testServerOptions } from "../test-support.js";
+import { createRoutineControls } from "./controls.js";
+import { handleRoutineMessage } from "./slack.js";
+
+const operatorSecret = "routine-tests-private-operator-secret";
+
+async function provision(server: WorkServer) {
+  const create = async (resource: "projects" | "users", payload: unknown) => {
+    const result = await server.operatorApp.inject({
+      method: "POST",
+      url: `/_work/operator/${resource}`,
+      headers: {
+        authorization: `Bearer ${operatorSecret}`,
+        "content-type": "application/json",
+      },
+      payload: JSON.stringify(payload),
+    });
+    expect(result.statusCode, result.body).toBe(201);
+    return result;
+  };
+  const project = await create("projects", {
+    name: "Routine checks",
+    roles: [
+      {
+        slug: "member",
+        definition: {
+          version: 1,
+          name: "Member",
+          workflows: ["*"],
+          environments: ["default"],
+          permissions: ["private-state:write"],
+        },
+      },
+    ],
+    admission: {
+      mode: "invitation_only",
+      defaultRole: "member",
+      approvedDomains: [],
+    },
+  });
+  const projectId = project.json<{ project: { id: string } }>().project.id;
+  const member = async (username: string) => {
+    const response = await create("users", {
+      username,
+      name: username,
+      password: "test-password",
+      memberships: [{ projectId, roles: ["member"] }],
+    });
+    const identity = await server.catamorphic.core.memberships.identityFor({
+      tenantId: SERVER_TENANT_ID,
+      projectId,
+      externalUserId: response.json<{ user: { id: string } }>().user.id,
+    });
+    if (!identity) throw new Error("Missing test membership");
+    return { identity, projectId };
+  };
+  return { owner: await member("alice"), other: await member("bobby") };
+}
+
+const create = {
+  action: "create",
+  check: "health",
+  name: "Service health",
+  everyMinutes: 60,
+  expiresAt: null,
+  instructions: "",
+} as const;
+
+async function setup({ onTestFinished }: TestContext) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "work-routines-"));
+  let server: WorkServer;
+  onTestFinished(async () => {
+    gate.release.abort();
+    await server?.shutdown();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const check = {
+    id: "health",
+    label: "Service health",
+    description: "Read the latest sample",
+  };
+  const access = { checks: [check], canReview: false };
+  const calls: string[] = [];
+  const gate = { release: new AbortController(), hold: false };
+  const controls = createRoutineControls({
+    core: () => server.catamorphic.core,
+    signingKey: randomBytes(32),
+    authorize: async () => access,
+    check: async ({ routine, runId, signal }) => {
+      signal.throwIfAborted();
+      calls.push(runId);
+      if (gate.hold) await once(gate.release.signal, "abort", { signal });
+      return `${routine.memory} ${routine.skill} (${runId})`;
+    },
+  });
+  server = await createWorkServer({
+    ...testServerOptions({
+      dataDir,
+      publicBases: ["https://work.local:4700"],
+      env: { WORK_OPERATOR_SECRET: operatorSecret, PATH: process.env.PATH },
+    }),
+    hooks: { capabilityProviders: [controls.provider] },
+  });
+  const { owner, other } = await provision(server);
+  const core = server.catamorphic.core;
+  const panel = controls.forMember(owner);
+  const slack = (text: string, eventId: string) =>
+    handleRoutineMessage({
+      text,
+      eventId,
+      threadId: "D123:1.00",
+      controls: panel,
+    });
+  const finished = async (runId: string) => {
+    const result = () =>
+      core.db
+        .selectFrom("workflow_runs")
+        .select(["id", "status", "error", "result"])
+        .where("id", "=", runId)
+        .executeTakeFirstOrThrow();
+    await expect
+      .poll(async () => (await result()).status, { timeout: 30_000 })
+      .toMatch(/^(completed|failed|canceled)$/);
+    return result();
+  };
+  return {
+    core,
+    owner,
+    other,
+    panel,
+    slack,
+    controls,
+    access,
+    check,
+    calls,
+    gate,
+    finished,
+  };
+}
+
+it("uses the same private schedule for Slack and panel actions, with fresh access checks", async (ctx) => {
+  const {
+    core,
+    owner,
+    other,
+    panel,
+    slack,
+    controls,
+    access,
+    check,
+    calls,
+    gate,
+    finished,
+  } = await setup(ctx);
+  const request = "watch service health every 60m for 2 hours";
+  expect(await slack(request, "create")).toContain("active");
+  await slack(request, "create");
+  const first = await panel.snapshot();
+  expect(first.routines).toHaveLength(1);
+  const initial = first.routines[0];
+  if (!initial?.nextRunAt) throw new Error("No active routine schedule");
+  const id = initial.id;
+  const target = { id, revision: initial.revision };
+  const otherPanel = controls.forMember(other);
+  expect((await otherPanel.snapshot()).routines).toHaveLength(0);
+  await expect(
+    otherPanel.command({ ...target, action: "stop" }, "foreign"),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+
+  await slack("note: Canary.", "note");
+  await slack("propose skill: Count errors.", "draft");
+  const draft = (await panel.snapshot()).routines[0];
+  expect(draft).toMatchObject({
+    memory: "Canary.",
+    skill: "",
+    proposedSkill: "Count errors.",
+  });
+  if (!draft) throw new Error("Missing draft");
+  const approve = { action: "approve", id, revision: draft.revision } as const;
+  await expect(panel.command(approve, "denied")).rejects.toBeInstanceOf(
+    AccessDeniedError,
+  );
+  access.canReview = true;
+  await slack("propose skill: Count retries.", "next-draft");
+  await expect(panel.command(approve, "stale")).rejects.toThrow(/changed/);
+  const revision = (await panel.snapshot()).routines[0]?.revision;
+  await slack(`approve skill ${id} v${revision}`, "approved");
+
+  await Promise.all([slack("run now", "manual"), slack("run now", "manual")]);
+  const runs = core.db
+    .selectFrom("workflow_runs")
+    .select(["id", "status", "error"])
+    .where("session_artifact_id", "=", id);
+  const manual = await runs
+    .where("workflow_enablement_id", "is", null)
+    .execute();
+  expect(manual).toHaveLength(1);
+  const started = manual[0];
+  if (!started) throw new Error("Manual check did not start");
+  expect(await finished(started.id)).toMatchObject({
+    status: "completed",
+    error: null,
+  });
+  expect((await panel.snapshot()).routines[0]?.runs).toContainEqual(
+    expect.objectContaining({
+      id: started.id,
+      status: "completed",
+      summary: `Canary. Count retries. (${started.id})`,
+    }),
+  );
+  expect(await slack("history", "history")).toContain("Canary. Count retries.");
+
+  await slack("pause", "pause");
+  expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
+  await slack(`edit ${id} every 30m for 4 hours`, "edit");
+  expect((await panel.snapshot()).routines[0]).toMatchObject({
+    status: "paused",
+    nextRunAt: null,
+    everyMinutes: 30,
+  });
+  await slack("resume", "resume");
+  expect(await core.privateWorkflows.hasEnabled(owner)).toBe(true);
+  // Advance the real schedule via its clock input to exercise both dispatch paths.
+  await core.schedules.tick(owner);
+  const resumed = (await panel.snapshot()).routines[0];
+  if (!resumed?.nextRunAt) throw new Error("No next run after resuming");
+  expect(Date.parse(resumed.expiresAt ?? "")).toBeGreaterThan(
+    Date.parse(initial.expiresAt ?? ""),
+  );
+  const enabled = await core.workflowEnablements.list(owner);
+  expect(enabled.filter((e) => e.status === "active")).toMatchObject([
+    { expiresAt: resumed.expiresAt },
+  ]);
+
+  const fire = async (now: Date) => {
+    const tick = await core.schedules.tick({ ...owner, now });
+    expect(tick.enrolled).toBe(1);
+    const run = await runs
+      .where("workflow_enablement_id", "is not", null)
+      .orderBy("created_at", "desc")
+      .executeTakeFirstOrThrow();
+    return finished(run.id);
+  };
+  const due = new Date(resumed.nextRunAt);
+  const scheduled = await fire(due);
+  expect(scheduled).toMatchObject({ status: "completed", error: null });
+  expect(calls).toContain(scheduled.id);
+  const next = new Date(due.getTime() + 30 * 60_000);
+  expect((await panel.snapshot()).routines[0]?.nextRunAt).toBe(
+    next.toISOString(),
+  );
+
+  access.checks = [];
+  expect((await panel.snapshot()).routines).toHaveLength(0);
+  await expect(
+    panel.command({ action: "run", id, revision: resumed.revision }, "revoked"),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  await slack("run now", "manual");
+  expect(
+    await runs.where("workflow_enablement_id", "is", null).execute(),
+  ).toHaveLength(1);
+  const denied = await fire(next);
+  expect(denied).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("Not authorized"),
+  });
+  expect(calls).not.toContain(denied.id);
+  access.checks = [check];
+  // Hold a real host call open so stopping has to cancel an in-flight run.
+  gate.hold = true;
+  const running = await panel.command(
+    { id, revision: resumed.revision, action: "run" },
+    "last",
+  );
+  const inFlight = running.routines[0]?.runs[0]?.id;
+  if (!inFlight) throw new Error("No run to stop");
+  try {
+    await expect
+      .poll(() => calls.includes(inFlight), { timeout: 20_000 })
+      .toBe(true);
+    await slack("stop this routine", "stop");
+  } finally {
+    gate.release.abort();
+  }
+  expect(await finished(inFlight)).toMatchObject({ status: "canceled" });
+  expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
+  expect((await panel.snapshot()).routines[0]).toMatchObject({
+    status: "stopped",
+    nextRunAt: null,
+  });
+}, 120_000);
+
+it("rejects copied or replayed private state, even for an already handled request", async (ctx) => {
+  const { core, owner, other, panel, controls } = await setup(ctx);
+  const first = await panel.command(create, "same");
+  const routine = first.routines[0];
+  if (!routine) throw new Error("Routine not created");
+  expect((await panel.snapshot()).routines[0]?.id).toBe(routine.id);
+
+  const key = "routine-controls";
+  const saved = await core.privateState.read({ ...owner, key });
+  expect(saved.value).not.toBeNull();
+  await core.privateState.write({
+    ...other,
+    key,
+    value: saved.value,
+    ifVersion: 0,
+  });
+  await expect(controls.forMember(other).snapshot()).rejects.toBeInstanceOf(
+    AccessDeniedError,
+  );
+
+  await panel.command(
+    { action: "stop", id: routine.id, revision: routine.revision },
+    "stop",
+  );
+  expect((await panel.snapshot()).routines[0]?.status).toBe("stopped");
+  const current = await core.privateState.read({ ...owner, key });
+  await core.privateState.write({
+    ...owner,
+    key,
+    value: saved.value,
+    ifVersion: current.version,
+  });
+  await expect(panel.snapshot()).rejects.toBeInstanceOf(AccessDeniedError);
+  await expect(panel.command(create, "same")).rejects.toBeInstanceOf(
+    AccessDeniedError,
+  );
+  await core.privateState.delete({
+    ...owner,
+    key,
+    ifVersion: current.version + 1,
+  });
+  await expect(panel.snapshot()).rejects.toBeInstanceOf(AccessDeniedError);
+  expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
+}, 120_000);
+
+it("declines a changed private workflow both from the panel and at dispatch", async (ctx) => {
+  const { core, owner, panel, calls, finished } = await setup(ctx);
+  const routine = (await panel.command(create, "start")).routines[0];
+  if (!routine) throw new Error("Routine not created");
+  const address = { ...owner, artifactId: routine.id };
+  const artifact = await core.sessionArtifacts.get(address);
+  const original = await core.privateWorkflows.run({
+    ...address,
+    revision: artifact.revision,
+  });
+  expect(await finished(original.id)).toMatchObject({ status: "completed" });
+  expect(calls).toContain(original.id);
+
+  // Keep the same check and name while changing the independently editable revision.
+  const source = (await core.sessionArtifacts.files(address))[
+    artifact.sourcePath
+  ];
+  if (!source) throw new Error("Missing private workflow");
+  const updated = await core.sessionArtifacts.update({
+    ...address,
+    revision: artifact.revision,
+    files: { [artifact.sourcePath]: `${source}\n// Member edit\n` },
+  });
+  const target = { id: routine.id, revision: routine.revision };
+  await expect(
+    panel.command({ ...target, action: "run" }, "run"),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  const changed = await core.privateWorkflows.run({
+    ...address,
+    revision: updated.revision,
+  });
+  expect(await finished(changed.id)).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("Not authorized"),
+  });
+  expect(calls).not.toContain(changed.id);
+  await panel.command({ ...target, action: "stop" }, "stop");
+  expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
+}, 120_000);
+
+it("retries a failed schedule activation without a duplicate or a false receipt", async (ctx) => {
+  const { core, owner, panel } = await setup(ctx);
+  // This PGlite database belongs to the test. Reject a real activation write, leaving existing rows alone.
+  const failActivation = async (action: () => Promise<unknown>) => {
+    const table = sql.table(`${DEFAULT_SCHEMA}.workflow_enablements`);
+    await sql`ALTER TABLE ${table} ADD CONSTRAINT deny_test_activation CHECK (status <> 'active') NOT VALID`.execute(
+      core.db,
+    );
+    try {
+      await expect(action()).rejects.toThrow(/deny_test_activation/);
+      expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
+      expect(
+        (await panel.snapshot()).routines.filter((r) => r.status === "active"),
+      ).toHaveLength(0);
+    } finally {
+      await sql`ALTER TABLE ${table} DROP CONSTRAINT deny_test_activation`.execute(
+        core.db,
+      );
+    }
+  };
+  await failActivation(() => panel.command(create, "start"));
+  const [recovered, repeated] = await Promise.all([
+    panel.command(create, "start"),
+    panel.command(create, "start"),
+  ]);
+  expect(recovered.routines).toMatchObject([{ status: "active" }]);
+  expect(repeated.routines[0]?.id).toBe(recovered.routines[0]?.id);
+  expect(await core.workflowEnablements.list(owner)).toHaveLength(1);
+  const first = recovered.routines[0];
+  if (!first) throw new Error("Failed to recover routine");
+  const edit = {
+    action: "edit",
+    id: first.id,
+    revision: first.revision,
+    name: first.name,
+    instructions: first.instructions,
+    expiresAt: null,
+  } as const;
+  const results = await Promise.allSettled([
+    panel.command({ ...edit, everyMinutes: 15 }, "fifteen"),
+    panel.command({ ...edit, everyMinutes: 30 }, "thirty"),
+  ]);
+  expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  expect(results.filter((r) => r.status === "rejected")).toMatchObject([
+    {
+      reason: expect.objectContaining({
+        message: expect.stringMatching(/changed/),
+      }),
+    },
+  ]);
+  const current = (await panel.snapshot()).routines[0];
+  expect(current).toMatchObject({
+    status: "active",
+    everyMinutes: results[0]?.status === "fulfilled" ? 15 : 30,
+  });
+  if (!current) throw new Error("Missing edited routine");
+
+  await failActivation(() =>
+    panel.command(
+      { ...edit, revision: current.revision, everyMinutes: 10 },
+      "edit-failed",
+    ),
+  );
+  const paused = (await panel.snapshot()).routines[0];
+  expect(paused).toMatchObject({
+    status: "paused",
+    everyMinutes: 10,
+    nextRunAt: null,
+  });
+  if (!paused) throw new Error("Missing paused routine");
+  const resumed = await panel.command(
+    { action: "resume", id: first.id, revision: paused.revision },
+    "resume",
+  );
+  expect(resumed.routines).toMatchObject([
+    { id: first.id, status: "active", everyMinutes: 10 },
+  ]);
+}, 120_000);
+
+it("deduplicates a run after its receipt fails and withholds results after membership revocation", async (ctx) => {
+  const { core, owner, panel, gate, calls, finished } = await setup(ctx);
+  const routine = (await panel.command(create, "start")).routines[0];
+  if (!routine) throw new Error("Missing routine");
+  const run = {
+    action: "run",
+    id: routine.id,
+    revision: routine.revision,
+  } as const;
+  // Fail after enrollment, before the host can acknowledge the request.
+  const table = sql.table(`${DEFAULT_SCHEMA}.store_documents`);
+  await sql`ALTER TABLE ${table} ADD CONSTRAINT deny_test_receipt CHECK (path <> 'store/routine-controls.json') NOT VALID`.execute(
+    core.db,
+  );
+  try {
+    await expect(panel.command(run, "first")).rejects.toThrow(
+      /deny_test_receipt/,
+    );
+  } finally {
+    await sql`ALTER TABLE ${table} DROP CONSTRAINT deny_test_receipt`.execute(
+      core.db,
+    );
+  }
+  const manual = () =>
+    core.db
+      .selectFrom("workflow_runs")
+      .where("session_artifact_id", "=", routine.id)
+      .where("workflow_enablement_id", "is", null)
+      .select("id")
+      .execute();
+  const initial = await manual();
+  expect(initial).toHaveLength(1);
+  const first = initial[0];
+  if (!first) throw new Error("Missing enrolled run");
+  await panel.command(run, "first");
+  expect(await manual()).toEqual(initial);
+  expect(await finished(first.id)).toMatchObject({
+    status: "completed",
+    result: { summary: expect.stringContaining(first.id) },
+  });
+
+  gate.hold = true;
+  const pending = await panel.command(run, "second");
+  const id = pending.routines[0]?.runs[0]?.id;
+  if (!id || id === first.id) throw new Error("Missing second run");
+  try {
+    await expect.poll(() => calls.includes(id), { timeout: 20_000 }).toBe(true);
+    await core.memberships.revoke({
+      identity: {
+        tenantId: SERVER_TENANT_ID,
+        externalUserId: "work-setup-agent",
+      },
+      projectId: owner.projectId,
+      externalUserId: owner.identity.externalUserId,
+    });
+    await expect(panel.snapshot()).rejects.toBeInstanceOf(AccessDeniedError);
+    await expect(panel.command(run, "first")).rejects.toBeInstanceOf(
+      AccessDeniedError,
+    );
+  } finally {
+    gate.release.abort();
+  }
+  expect(await finished(id)).toMatchObject({
+    status: "failed",
+    result: null,
+    error: expect.stringContaining("Not authorized"),
+  });
+}, 120_000);

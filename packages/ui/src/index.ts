@@ -17,6 +17,12 @@ export {
 export { ProjectWorkflows } from "./components/access/project-workflows.js";
 export { WorkflowEnablementPanel } from "./components/access/workflow-enablement-panel.js";
 export { WorkflowReview } from "./components/access/workflow-review.js";
+export { RoutinesPanel } from "./components/routines/routines-panel.js";
+export type {
+  RoutineCommand,
+  RoutineSnapshot,
+  RoutinesPanelProps,
+} from "./components/routines/types.js";
 export {
   formatDefaultValue,
   friendlyParamName,

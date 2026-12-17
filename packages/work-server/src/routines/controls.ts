@@ -1,0 +1,625 @@
+import { randomUUID } from "node:crypto";
+import {
+  AccessDeniedError,
+  assertTokenScope,
+  type CapabilityProviderRuntime,
+  type CatamorphicCore,
+  type HostCallContext,
+  hasProjectPermission,
+  type Identity,
+  identityMayUseEnvironment,
+  intersectProjectPermissions,
+  intersectScope,
+  nextScheduledTime,
+  type SessionArtifact,
+  withReplicaClaim,
+} from "@catamorphic/core";
+import { getTracer, withSpan } from "@catamorphic/otel";
+import { z } from "zod";
+import {
+  type RoutineCheck,
+  type RoutineCommand,
+  RoutineCommandSchema,
+  type RoutineRecord,
+  type RoutineRun,
+  type RoutineSnapshot,
+} from "./contract.js";
+import { type RoutineEntry, routineClaim, routineJournal } from "./journal.js";
+
+export interface RoutineMember {
+  identity: Identity;
+  projectId: string;
+}
+
+export interface RoutineOptions {
+  core: () => CatamorphicCore;
+  /** A separate persistent secret shared by this host's replicas. */
+  signingKey: Uint8Array;
+  /** Recheck grants on each request and again when a scheduled run dispatches. */
+  authorize: (member: RoutineMember) => Promise<{
+    checks: RoutineCheck[];
+    canReview: boolean;
+  }>;
+  /** A trusted, read-only host operation. Text fields are data, never source. */
+  check: (
+    input: RoutineMember & {
+      routine: RoutineRecord;
+      runId: string;
+      signal: AbortSignal;
+    },
+  ) => Promise<string>;
+}
+
+const tracer = getTracer("@catamorphic/work-server");
+const requestKey = z.string().min(1).max(240);
+const summary = z.object({ summary: z.string().max(6000) });
+
+/** The only variable code is a generated export name and a validated cadence. */
+function program(name: string, minutes: RoutineRecord["everyMinutes"]) {
+  if (!/^watch[a-f0-9]{32}$/.test(name))
+    throw new Error("Unknown routine source");
+  const cron = minutes === 60 ? "0 * * * *" : `*/${minutes} * * * *`;
+  return `import { defineWorkflow, trigger, type BoundaryContext } from "@catamorphic/workflow";
+/** @displayname Run an approved check */
+export const ${name} = defineWorkflow(({ defineBoundary }) => ({
+  permissions: ["private-state:read"],
+  triggers: [trigger("schedule", { cron: "${cron}", timezone: "UTC" })],
+  steps: [
+    /** @displayname Read evidence */
+    defineBoundary({ run: ({ host }: BoundaryContext) => host["work.routines"].check({}) }),
+    /** @displayname Return the result */
+    defineBoundary({ run: ({ input }: BoundaryContext<{ summary: string }>) => input }),
+  ],
+}));`;
+}
+
+function effectiveStatus(entry: RoutineRecord) {
+  if (
+    entry.status !== "stopped" &&
+    entry.expiresAt &&
+    Date.parse(entry.expiresAt) <= Date.now()
+  )
+    return "expired";
+  return entry.status;
+}
+
+function change(
+  current: RoutineRecord,
+  command: Exclude<RoutineCommand, { action: "create" }>,
+  canReview: boolean,
+) {
+  if (current.revision !== command.revision)
+    throw new Error("This routine changed. Refresh before trying again.");
+  const status = effectiveStatus(current);
+  if (status === "stopped" || status === "expired")
+    throw new Error("This routine has ended.");
+  const next = { ...current, revision: current.revision + 1 };
+  switch (command.action) {
+    case "edit": {
+      const { name, instructions, everyMinutes, expiresAt } = command;
+      return { ...next, name, instructions, everyMinutes, expiresAt };
+    }
+    case "memory":
+      return { ...next, memory: command.text };
+    case "propose":
+      return { ...next, proposedSkill: command.text };
+    case "approve":
+    case "reject":
+      if (!canReview || !current.proposedSkill) throw new AccessDeniedError();
+      return {
+        ...next,
+        skill:
+          command.action === "approve" ? current.proposedSkill : current.skill,
+        proposedSkill: null,
+      };
+    case "stop":
+      return { ...next, status: "stopped" as const };
+    case "pause":
+      if (status !== "active")
+        throw new Error("Only active routines can be paused.");
+      return { ...next, status: "paused" as const };
+    case "resume":
+      if (status !== "paused")
+        throw new Error("Only paused routines can resume.");
+      return { ...next, status: "active" as const };
+    case "run":
+      if (status !== "active") throw new Error("Only active routines can run.");
+      return current;
+  }
+}
+
+async function history(
+  core: CatamorphicCore,
+  member: RoutineMember,
+  id: string,
+): Promise<RoutineRun[]> {
+  const rows = await core.db
+    .selectFrom("workflow_runs")
+    .select([
+      "id",
+      "status",
+      "created_at",
+      "started_at",
+      "completed_at",
+      "result",
+    ])
+    .where("session_artifact_id", "=", id)
+    .where("project_id", "=", member.projectId)
+    .where("external_user_id", "=", member.identity.externalUserId)
+    .where("parent_run_id", "is", null)
+    .orderBy("created_at", "desc")
+    .limit(20)
+    .execute();
+  return rows.map((row) => {
+    const status = row.status;
+    const result = summary.safeParse(row.result);
+    return {
+      id: row.id,
+      status:
+        status === "completed" ||
+        status === "failed" ||
+        status === "canceled" ||
+        status === "queued"
+          ? status
+          : "running",
+      createdAt: row.created_at.toISOString(),
+      startedAt: row.started_at?.toISOString() ?? null,
+      completedAt: row.completed_at?.toISOString() ?? null,
+      summary: result.success
+        ? result.data.summary
+        : status === "failed"
+          ? "The check failed. No verified result."
+          : null,
+    };
+  });
+}
+
+/** Keep both the calling grant and the current membership restrictions. */
+async function currentMember(
+  core: CatamorphicCore,
+  { identity, projectId }: RoutineMember,
+): Promise<RoutineMember> {
+  const live = await core.memberships.identityFor({
+    projectId,
+    tenantId: identity.tenantId,
+    externalUserId: identity.externalUserId,
+  });
+  if (!live?.scope || !identity.scope) throw new AccessDeniedError();
+  const executionScope = (identity.executionScope ?? []).flatMap((ref) => {
+    if (ref.projectId !== projectId) return [];
+    return ref.name === "*"
+      ? [...(live.executionScope ?? [])]
+      : identityMayUseEnvironment(live, projectId, ref.name)
+        ? [ref]
+        : [];
+  });
+  return {
+    projectId,
+    identity: {
+      ...identity,
+      scope: intersectScope(identity.scope, live).filter(
+        (ref) => ref.kind === "workflow" && ref.projectId === projectId,
+      ),
+      // These programs have no direct connections or control-plane operations.
+      connectionScope: [],
+      controlPlanePermissions: [],
+      executionScope,
+      projectPermissions: intersectProjectPermissions(
+        identity.projectPermissions ?? [],
+        live,
+      ),
+    },
+  };
+}
+
+function allowed(checks: RoutineCheck[], id: string) {
+  if (!checks.some((check) => check.id === id)) throw new AccessDeniedError();
+}
+
+/** A disabled, suspended or independently changed schedule cannot run here. */
+async function statusOf(
+  core: CatamorphicCore,
+  member: RoutineMember,
+  entry: RoutineEntry,
+  source: SessionArtifact,
+) {
+  const status = effectiveStatus(entry.routine);
+  if (status !== "active") return status;
+  if (!source.workflowEnablementId || source.commitSha !== entry.pin)
+    return "paused";
+  const enabled = await core.workflowEnablements.get({
+    identity: member.identity,
+    enablementId: source.workflowEnablementId,
+  });
+  return enabled.status === "active" &&
+    enabled.owner.type === "member" &&
+    enabled.owner.externalUserId === member.identity.externalUserId &&
+    identityMayUseEnvironment(
+      member.identity,
+      member.projectId,
+      enabled.environment,
+    ) &&
+    enabled.commitSha === entry.pin &&
+    enabled.expiresAt ===
+      (entry.routine.expiresAt
+        ? new Date(entry.routine.expiresAt).toISOString()
+        : null) &&
+    enabled.triggers.some(
+      (trigger) => trigger.kind === "schedule" && trigger.status === "active",
+    )
+    ? "active"
+    : "paused";
+}
+
+function checkDeadline(
+  routine: Pick<RoutineRecord, "everyMinutes" | "expiresAt">,
+) {
+  if (!routine.expiresAt) return;
+  const interval = routine.everyMinutes * 60_000;
+  const next = (Math.floor(Date.now() / interval) + 1) * interval;
+  if (Date.parse(routine.expiresAt) <= next)
+    throw new Error("Choose an end time after the next scheduled check.");
+}
+
+/**
+ * An opt-in controller over member-owned Work workflows. Only the host
+ * supplies the verified member and the operations available to that member.
+ */
+export function createRoutineControls(options: RoutineOptions) {
+  const journal = routineJournal(options.signingKey);
+
+  async function load(caller: RoutineMember) {
+    const core = options.core();
+    const member = await currentMember(core, caller);
+    const access = await options.authorize(member);
+    const state = await journal(core, member);
+    const canReview =
+      access.canReview &&
+      hasProjectPermission(
+        member.identity,
+        member.projectId,
+        "private-state:write",
+      );
+    return { ...access, member, core, state, canReview };
+  }
+
+  /** Revalidate the actual immutable run pin, not just its workflow name. */
+  async function dispatch(context: HostCallContext) {
+    context.signal.throwIfAborted();
+    const { core, state, checks, member } = await load({
+      identity: context.caller,
+      projectId: context.projectId,
+    });
+    const row = await core.db
+      .selectFrom("workflow_runs")
+      .select(["session_artifact_id", "provenance", "workflow_enablement_id"])
+      .where("id", "=", context.runId)
+      .where("project_id", "=", member.projectId)
+      .where("workflow_name", "=", context.workflowName)
+      .where("external_user_id", "=", member.identity.externalUserId)
+      .where("status", "=", "running")
+      .where("cancel_requested_at", "is", null)
+      .executeTakeFirst();
+    const entry = state.entries.find(
+      (item) => item.routine.id === row?.session_artifact_id,
+    );
+    if (
+      !row ||
+      !entry ||
+      !row.provenance ||
+      typeof row.provenance !== "object" ||
+      Array.isArray(row.provenance) ||
+      row.provenance.commitSha !== entry.pin
+    )
+      throw new AccessDeniedError();
+    allowed(checks, entry.routine.check);
+    const source = await core.sessionArtifacts.get({
+      ...member,
+      artifactId: entry.routine.id,
+    });
+    if (
+      source.name !== context.workflowName ||
+      (row.workflow_enablement_id &&
+        row.workflow_enablement_id !== source.workflowEnablementId) ||
+      (await statusOf(core, member, entry, source)) !== "active"
+    )
+      throw new AccessDeniedError();
+    context.signal.throwIfAborted();
+    return { member, routine: entry.routine };
+  }
+
+  const provider: CapabilityProviderRuntime = {
+    name: "work.routines",
+    calls: {
+      async check(context) {
+        const { member, routine } = await dispatch(context);
+        const end = routine.expiresAt
+          ? Date.parse(routine.expiresAt)
+          : Infinity;
+        const signal =
+          end < Date.parse(context.deadlineAt)
+            ? AbortSignal.any([
+                context.signal,
+                AbortSignal.timeout(Math.max(0, end - Date.now())),
+              ])
+            : context.signal;
+        if (end <= Date.now()) throw new AccessDeniedError();
+        const result = await options.check({
+          ...member,
+          routine,
+          runId: context.runId,
+          signal,
+        });
+        signal.throwIfAborted();
+        // A cancel can settle the run before its worker sees the lost lease.
+        const latest = await dispatch(context);
+        signal.throwIfAborted();
+        if (latest.routine.revision !== routine.revision || end <= Date.now())
+          throw new AccessDeniedError();
+        return summary.parse({ summary: result });
+      },
+    },
+  };
+
+  function forMember(caller: RoutineMember) {
+    async function snapshot(): Promise<RoutineSnapshot> {
+      const { core, member, state, checks, canReview } = await load(caller);
+      const routines: RoutineSnapshot["routines"] = [];
+      const sources = await core.sessionArtifacts.list({
+        ...member,
+        lifetime: "member",
+      });
+      const byId = new Map(sources.map((source) => [source.id, source]));
+      for (const entry of state.entries) {
+        const { routine } = entry;
+        const source = byId.get(routine.id);
+        if (
+          source?.status !== "active" ||
+          !checks.some((check) => check.id === routine.check)
+        )
+          continue;
+        const status = await statusOf(core, member, entry, source);
+        const next =
+          status === "active"
+            ? await nextScheduledTime({
+                db: core.db,
+                enablementId: source.workflowEnablementId,
+              })
+            : null;
+        routines.push({
+          ...routine,
+          canReview,
+          status,
+          nextRunAt:
+            next &&
+            (!routine.expiresAt ||
+              Date.parse(next) < Date.parse(routine.expiresAt))
+              ? next
+              : null,
+          runs: await history(core, member, routine.id),
+        });
+      }
+      return { checks, routines };
+    }
+
+    async function apply(
+      input: RoutineCommand,
+      requestId: string,
+      signal: AbortSignal,
+    ) {
+      const { core, member, state, checks, canReview } = await load(caller);
+      if (state.requests.includes(requestId)) return;
+      assertTokenScope(member.identity, "documents:write");
+      if (
+        ["create", "pause", "stop", "edit", "resume", "run"].includes(
+          input.action,
+        )
+      )
+        assertTokenScope(member.identity, "sessions:run");
+      if (
+        !hasProjectPermission(
+          member.identity,
+          member.projectId,
+          "private-state:write",
+        )
+      )
+        throw new AccessDeniedError();
+
+      let source: SessionArtifact;
+      let next: RoutineRecord;
+      const pending = state.entries.find(
+        (item) => item.pendingCreate === requestId,
+      );
+      if (pending) {
+        if (input.action !== "create") throw new AccessDeniedError();
+        allowed(checks, pending.routine.check);
+        source = await core.sessionArtifacts.get({
+          ...member,
+          artifactId: pending.routine.id,
+        });
+        if (source.commitSha !== pending.pin) throw new AccessDeniedError();
+        next = { ...pending.routine, status: "active" };
+        checkDeadline(next);
+      } else if (input.action === "create") {
+        allowed(checks, input.check);
+        checkDeadline(input);
+        const name = `watch${randomUUID().replaceAll("-", "")}`;
+        signal.throwIfAborted();
+        source = await core.sessionArtifacts.create({
+          ...member,
+          lifetime: "member",
+          kind: "workflow",
+          name,
+          title: input.name,
+          source: program(name, input.everyMinutes),
+        });
+        next = {
+          name: input.name,
+          check: input.check,
+          instructions: input.instructions,
+          expiresAt: input.expiresAt,
+          everyMinutes: input.everyMinutes,
+          threadId: input.threadId ?? null,
+          id: source.id,
+          revision: 1,
+          status: "active",
+          memory: "",
+          skill: "",
+          proposedSkill: null,
+        };
+      } else {
+        const entry = state.entries.find(
+          (item) => item.routine.id === input.id,
+        );
+        if (!entry) throw new AccessDeniedError();
+        allowed(checks, entry.routine.check);
+        source = await core.sessionArtifacts.get({
+          ...member,
+          artifactId: input.id,
+        });
+        // Stopping must still be possible after an out-of-band edit.
+        if (input.action !== "stop" && source.commitSha !== entry.pin)
+          throw new AccessDeniedError(
+            "Not authorized to run an independently edited routine. Stop it and create a new one.",
+          );
+        const status = await statusOf(core, member, entry, source);
+        next = change({ ...entry.routine, status }, input, canReview);
+      }
+
+      const address = { ...member, artifactId: source.id };
+      signal.throwIfAborted();
+      if (input.action === "edit" || input.action === "resume")
+        checkDeadline(next);
+      if (
+        input.action === "stop" ||
+        input.action === "pause" ||
+        input.action === "edit"
+      ) {
+        await core.privateWorkflows.stop({ ...address, signal });
+      }
+      if (input.action === "edit") {
+        signal.throwIfAborted();
+        source = await core.sessionArtifacts.update({
+          ...address,
+          revision: source.revision,
+          title: next.name,
+          files: {
+            [source.sourcePath]: program(source.name, next.everyMinutes),
+          },
+        });
+      }
+      const entry = { routine: next, pin: source.commitSha };
+      if (input.action === "run") {
+        // Work deduplicates enrollment even on a crash before the receipt.
+        await core.runs.triggerAtCommit({
+          ...member,
+          workflowName: source.name,
+          commitSha: source.commitSha,
+          remoteBranch: source.remoteBranch,
+          input: {},
+          deliveryKey: `routine:${requestId}`,
+        });
+      }
+      const activate =
+        next.status === "active" &&
+        (input.action === "create" ||
+          input.action === "edit" ||
+          input.action === "resume");
+      if (!activate) {
+        await state.save(entry, signal, requestId);
+        return;
+      }
+
+      // Sign the new pin before activation. Until the final receipt lands,
+      // dispatch sees a paused routine. A retry can reuse the same artifact.
+      if (!pending && input.action !== "resume") {
+        try {
+          await state.save(
+            {
+              ...entry,
+              routine: { ...next, status: "paused" },
+              ...(input.action === "create"
+                ? { pendingCreate: requestId }
+                : {}),
+            },
+            signal,
+          );
+        } catch (error) {
+          if (input.action === "create" && !signal.aborted)
+            await core.sessionArtifacts.discard(address);
+          throw error;
+        }
+      }
+      const target = { ...address, revision: source.revision };
+      const preview = await core.privateWorkflows.preview(target);
+      if (preview.commitSha !== entry.pin) throw new AccessDeniedError();
+      const fresh = await currentMember(core, caller);
+      allowed((await options.authorize(fresh)).checks, next.check);
+      if (
+        !hasProjectPermission(
+          fresh.identity,
+          fresh.projectId,
+          "private-state:write",
+        )
+      )
+        throw new AccessDeniedError();
+      signal.throwIfAborted();
+      try {
+        const enabled = await core.privateWorkflows.activate({
+          ...target,
+          ...fresh,
+          consentDigest: preview.consentDigest,
+          expiresAt: next.expiresAt ? new Date(next.expiresAt) : null,
+        });
+        if (
+          enabled.status !== "active" ||
+          enabled.commitSha !== entry.pin ||
+          !enabled.triggers.some(
+            (t) => t.kind === "schedule" && t.status === "active",
+          )
+        )
+          throw new Error(
+            "The schedule did not activate. Check its settings before resuming.",
+          );
+        await state.save(entry, signal, requestId);
+      } catch (error) {
+        // The activation may have committed even if its receipt failed.
+        signal.throwIfAborted();
+        await core.privateWorkflows.stop({ ...address, signal });
+        throw error;
+      }
+    }
+
+    async function command(
+      raw: RoutineCommand,
+      requestId: string,
+    ): Promise<RoutineSnapshot> {
+      const input = RoutineCommandSchema.parse(raw);
+      requestKey.parse(requestId);
+      return withSpan(
+        {
+          tracer,
+          name: "work.routines.command",
+          attributes: {
+            "catamorphic.project.id": caller.projectId,
+            "catamorphic.routine.action": input.action,
+          },
+        },
+        async () => {
+          // Serialize the whole lifecycle, including artifact publication,
+          // across Slack, the panel and other replicas. Keep CAS for the
+          // private document, which can also be written outside this path.
+          await withReplicaClaim({
+            db: options.core().db,
+            name: routineClaim(caller),
+            waitMs: 15_000,
+            operation: ({ signal }) => apply(input, requestId, signal),
+          });
+          return snapshot();
+        },
+      );
+    }
+    return { snapshot, command };
+  }
+  return { provider, forMember };
+}

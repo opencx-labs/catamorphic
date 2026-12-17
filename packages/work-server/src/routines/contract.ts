@@ -1,0 +1,79 @@
+import { z } from "zod";
+
+const settings = {
+  name: z.string().trim().min(1).max(80),
+  instructions: z.string().trim().max(2000),
+  everyMinutes: z.literal([5, 10, 15, 30, 60]),
+  expiresAt: z.iso.datetime().nullable(),
+};
+const target = {
+  id: z.uuid(),
+  revision: z.number().int().positive(),
+};
+const body = z.string().trim().max(4000);
+const check = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
+const threadId = z.string().min(1).max(200);
+
+export const RoutineCommandSchema = z.discriminatedUnion("action", [
+  z.strictObject({
+    action: z.literal("create"),
+    ...settings,
+    check,
+    threadId: threadId.optional(),
+  }),
+  z.strictObject({ action: z.literal("edit"), ...target, ...settings }),
+  z.strictObject({
+    action: z.enum(["pause", "resume", "stop", "run", "approve", "reject"]),
+    ...target,
+  }),
+  z.strictObject({ action: z.literal("memory"), ...target, text: body }),
+  z.strictObject({
+    action: z.literal("propose"),
+    ...target,
+    text: body.min(1),
+  }),
+]);
+
+export type RoutineCommand = z.infer<typeof RoutineCommandSchema>;
+export const RoutineRecordSchema = z.strictObject({
+  ...target,
+  ...settings,
+  check,
+  threadId: threadId.nullable(),
+  status: z.enum(["active", "paused", "stopped", "expired"]),
+  memory: body,
+  skill: body,
+  proposedSkill: body.nullable(),
+});
+export type RoutineRecord = z.infer<typeof RoutineRecordSchema>;
+
+export const RoutineSnapshotSchema = z.strictObject({
+  checks: z.array(
+    z.strictObject({ id: check, label: z.string(), description: z.string() }),
+  ),
+  routines: z.array(
+    RoutineRecordSchema.extend({
+      canReview: z.boolean(),
+      nextRunAt: z.iso.datetime().nullable(),
+      runs: z.array(
+        z.strictObject({
+          id: z.string(),
+          status: z.enum([
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "canceled",
+          ]),
+          createdAt: z.iso.datetime(),
+          startedAt: z.iso.datetime().nullable(),
+          completedAt: z.iso.datetime().nullable(),
+          summary: z.string().nullable(),
+        }),
+      ),
+    }),
+  ),
+});
+export type RoutineSnapshot = z.infer<typeof RoutineSnapshotSchema>;
+export type RoutineCheck = RoutineSnapshot["checks"][number];
+export type RoutineRun = RoutineSnapshot["routines"][number]["runs"][number];

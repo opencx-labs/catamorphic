@@ -96,6 +96,21 @@ export {
   startMdnsResponder,
 } from "./mdns.js";
 export {
+  type RoutineCheck,
+  type RoutineCommand,
+  RoutineCommandSchema,
+  type RoutineRecord,
+  type RoutineRun,
+  type RoutineSnapshot,
+  RoutineSnapshotSchema,
+} from "./routines/contract.js";
+export {
+  createRoutineControls,
+  type RoutineMember,
+  type RoutineOptions,
+} from "./routines/controls.js";
+export { handleRoutineMessage } from "./routines/slack.js";
+export {
   createWorkServer,
   SERVER_TENANT_ID,
   type WorkServer,

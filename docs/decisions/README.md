@@ -399,3 +399,4 @@ Settled design decisions live here as short Architecture Decision Records. They 
 | [0392](0392-macos-ci-runs-the-native-subset-on-pull-requests.md) | macOS CI runs the native subset on pull requests and the full suite before a release | Accepted (amends 0129) |
 | [0393](0393-desktop-downloads-are-served-from-our-own-bucket.md) | Desktop downloads are served from our own bucket | Accepted (supersedes the binary host in 0082, 0083, 0085) |
 | [0394](0394-workspace-commands-count-as-machine-demand.md) | Workspace commands count as machine demand | Accepted (refines 0258, 0324, 0349) |
+| [0395](0395-routines-use-member-private-workflows.md) | Routines use member-private workflows | Accepted (builds on 0307) |

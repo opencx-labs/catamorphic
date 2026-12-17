@@ -137,11 +137,14 @@ export class PrivateWorkflowsService {
       revision: number;
       environment?: string;
       consentDigest: string;
+      /** A member can bound the lifetime of a recurring check. */
+      expiresAt?: Date | null;
     },
   ) {
     const source = await this.source(input);
     const pin = {
       ...input,
+      expiresAt: input.expiresAt ?? undefined,
       workflowName: source.name,
       commitSha: source.commitSha,
       remoteBranch: source.remoteBranch,
@@ -182,6 +185,8 @@ export class PrivateWorkflowsService {
         current.status === "active" &&
         current.commitSha === source.commitSha &&
         current.consentDigest === input.consentDigest &&
+        (input.expiresAt === undefined ||
+          current.expiresAt === (input.expiresAt?.toISOString() ?? null)) &&
         (!input.environment || input.environment === current.environment)
       ) {
         await this.deps.enablements.revalidate({
@@ -195,6 +200,13 @@ export class PrivateWorkflowsService {
         enablementId: current.id,
         onUpdate: async (transaction) => {
           await assertRevision(transaction);
+          if (input.expiresAt !== undefined) {
+            await transaction
+              .updateTable("workflow_enablements")
+              .set({ expires_at: input.expiresAt })
+              .where("id", "=", current.id)
+              .execute();
+          }
           await transaction
             .updateTable("session_artifacts")
             .set({ workflow_enablement_id: null })

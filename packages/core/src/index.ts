@@ -818,7 +818,10 @@ export {
   sandboxSecretsFile,
   sandboxSecretsPrelude,
 } from "./services/sandbox-secrets.js";
-export { SchedulesService } from "./services/schedules-service.js";
+export {
+  nextScheduledTime,
+  SchedulesService,
+} from "./services/schedules-service.js";
 export { SECRETS_CAPABILITY } from "./services/secrets-capability.js";
 export {
   type SandboxSecretGap,

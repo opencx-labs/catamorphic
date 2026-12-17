@@ -111,6 +111,11 @@ the Work server supports local credentials and configured OAuth or OIDC
 providers. Invitations grant admission after sign-in, and committed project
 roles decide what each member and agent may do.
 
+Hosts can offer [routine controls](packages/work-server/README.md#routine-controls)
+in an embedded panel or a Slack DM. Members schedule approved read-only checks,
+review results and stop a check early. Each routine uses a private workflow
+and can have its own end time, notes and reviewed skill.
+
 The zero-service setup keeps PGlite, git origins, credentials, and project data
 under one data directory. A deployment can opt into real Postgres as it grows.
 The accepted multi-machine architecture uses server instances sharing one

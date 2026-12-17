@@ -121,6 +121,89 @@ is in the connection audit. Name `kinds` so a guard only sees the connections
 it judges. Examples:
 [secrets and the gateway](../../skills/setup-work-server/references/secrets-and-gateway.md#guards-are-host-code).
 
+## Routine controls
+
+Opt in when members should be able to schedule approved read-only checks.
+[Routine controls](src/routines/controls.ts) use Work's private workflows and
+run history. A member can set an end time or leave the check running.
+The host supplies the operations, authenticated routes and any Slack transport.
+
+```ts
+import {
+  createRoutineControls, createWorkServer, handleRoutineMessage,
+  type RoutineOptions, type WorkServer, type WorkServerConfig,
+} from "@catamorphic/work-server";
+
+async function start(config: WorkServerConfig, options: Omit<RoutineOptions, "core">) {
+  const controls = createRoutineControls({
+    ...options,
+    core: () => server.catamorphic.core,
+  });
+  const server: WorkServer = await createWorkServer({
+    config,
+    hooks: { capabilityProviders: [controls.provider] },
+  });
+  return { server, controls };
+}
+```
+
+- Keep a separate random `signingKey` of at least 32 bytes on the host,
+  stable across restarts and replicas. Losing it invalidates the signed
+  records in member-private state.
+- Resolve `controls.forMember({ identity, projectId })` from the authenticated
+  request. Preserve the caller's scope. The controller intersects it with live
+  membership. In `authorize`, return the checks currently allowed for that
+  member (`id`, `label`, `description`) and `canReview`. Remove a check to
+  revoke access. Work repeats authorization at dispatch and before returning
+  the result.
+- In `check({ routine, runId, signal, ...member })`, select a fixed operation
+  by `routine.check`. Honor cancellation, keep credentials on the host and
+  return a safe summary. Treat instructions, memory and skill text as data.
+
+Members need access to their private workflows and execution environment.
+Commands require `private-state:write` and, for scoped tokens, `documents:write`.
+Scheduling and run commands also require `sessions:run` on scoped tokens.
+Checks run every 5, 10, 15, 30 or 60 minutes on UTC clock boundaries.
+Pause and stop cancel active runs. Only a paused routine can resume.
+
+### Panel
+
+Call `snapshot()` and `command(input, requestId)` on the member's controls
+from your authenticated endpoints. Use `RoutineCommandSchema` and
+`RoutineSnapshotSchema` from `@catamorphic/work-server/routines` to validate
+requests and responses. Reuse the same request ID on retry and give each new
+command a unique ID across the member's routines and clients in this project.
+The [journal](src/routines/journal.ts) retains the last 512 receipts.
+A duplicate returns a fresh snapshot. Updates carry the routine ID and
+revision. A skill proposal stays pending until a member with review
+permission explicitly approves or rejects that revision.
+
+Import `RoutinesPanel` from `@catamorphic/ui` and import
+`@catamorphic/ui/routines.css` once. Pass the current `snapshot` and an async
+`onCommand` that replaces it with the command response. Reject with a safe
+error message. Refresh the snapshot as runs finish.
+
+### Slack DMs
+
+Verify the Slack delivery, workspace, app, sender and DM before calling
+[the message handler](src/routines/slack.ts). Accept original messages only.
+Exclude bots, edits and forwards. Map the sender to a Work member and
+derive the thread from the verified channel and root timestamp.
+
+```ts
+const reply = await handleRoutineMessage({
+  controls: controls.forMember(member),
+  eventId: delivery.event_id,
+  threadId: `${event.channel}:${event.thread_ts ?? event.ts}`,
+  text: event.text,
+});
+```
+
+The handler uses the event ID for command retries. Deliver its response once
+to the same DM thread. An `undefined` result leaves the message to your host.
+For a check named `health`, try `watch health every 5m for 2h`, then
+`history`, `review skill` or `stop this routine` in the same thread.
+
 ## Your own image
 
 Install an exact `@catamorphic/work-server` release in your own Bun project.

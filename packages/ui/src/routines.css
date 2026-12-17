@@ -1,0 +1,504 @@
+/* The app kit portals dialogs to the document body. Limit both sets of
+   defaults to this surface so it can also be embedded without a shell. */
+.catamorphic-routines,
+.cat-dialog-root:where(:has(.catamorphic-routine-dialog)) {
+  color-scheme: light dark;
+  --rt-bg: var(--color-bg, light-dark(#f7f8fa, #0a0a0b));
+  --rt-raised: var(--color-bg-raised, light-dark(#fff, #101012));
+  --rt-hover: var(--color-bg-overlay, light-dark(#eef0f3, #16161a));
+  --rt-fg: var(--color-fg, light-dark(#22252b, #e6e6e9));
+  --rt-muted: var(--color-fg-muted, light-dark(#555b65, #9a9aa3));
+  --rt-line: var(--color-border, light-dark(#22252b1a, #232329));
+  --rt-strong: var(--color-border-strong, light-dark(#22252b33, #33333b));
+  --rt-accent: var(--color-accent, light-dark(#d63c0c, #f95225));
+  --rt-on-accent: var(--color-accent-fg, light-dark(#fff, #1a0a05));
+  --rt-success: var(--color-success, light-dark(#4d7a3a, #7fb069));
+  --rt-danger: var(--color-danger, light-dark(#a04848, #c46d6d));
+  --rt-ease: cubic-bezier(0.2, 0, 0, 1);
+  color: var(--rt-fg);
+  font: 13px / 1.5 var(--font-sans, Inter, system-ui, sans-serif);
+  overflow-wrap: anywhere;
+
+  &,
+  & * {
+    box-sizing: border-box;
+  }
+  :where(h2, h3, h4, p, dl, dd, fieldset) {
+    margin: 0;
+  }
+  :where(h2, h3, h4, strong) {
+    font-weight: 600;
+  }
+  h2 {
+    font-size: 20px;
+    letter-spacing: -0.025em;
+  }
+  h3 {
+    font-size: 16px;
+    letter-spacing: -0.015em;
+  }
+  h4 {
+    font-size: 13px;
+  }
+  code,
+  time {
+    font:
+      12px / 1.5 var(--font-mono, "JetBrains Mono", ui-monospace, monospace);
+  }
+  svg {
+    flex: none;
+  }
+  .rt-muted,
+  dt {
+    font-size: 12px;
+    color: var(--rt-muted);
+  }
+  [role="alert"] {
+    color: var(--rt-danger);
+    font-size: 12px;
+  }
+  :is(input, select, textarea, button) {
+    font: inherit;
+    color: inherit;
+  }
+  button,
+  summary {
+    border: none;
+    padding: 0;
+    background: none;
+    cursor: pointer;
+    transition:
+      background-color 150ms var(--rt-ease),
+      color 150ms var(--rt-ease);
+  }
+  :focus-visible {
+    outline: 2px solid var(--rt-accent);
+    outline-offset: 1px;
+  }
+  button:disabled {
+    cursor: default;
+  }
+  button:disabled:not([aria-busy]) {
+    opacity: 0.6;
+  }
+  .rt-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  :is(.button-primary, .button-secondary, .button-ghost, .button-danger) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    padding: 4px 10px;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .button-primary {
+    background: var(--rt-accent);
+    color: var(--rt-on-accent);
+  }
+  .button-secondary {
+    background: var(--rt-raised);
+    border: 1px solid var(--rt-strong);
+  }
+  .button-ghost {
+    color: var(--rt-muted);
+  }
+  .button-danger {
+    background: var(--rt-danger);
+    color: light-dark(#fff, #0a0a0b);
+  }
+  :is(.button-secondary, .button-ghost):enabled:hover {
+    background: var(--rt-hover);
+    color: var(--rt-fg);
+  }
+  :is(.button-primary, .button-danger):enabled:hover {
+    filter: brightness(1.08);
+  }
+
+  /* PendingButton can be used without @catamorphic/ui/styles.css. */
+  .catamorphic-pending-stack {
+    display: grid;
+    place-items: center;
+  }
+  .catamorphic-pending-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    grid-area: 1 / 1;
+    transition: opacity 150ms var(--rt-ease);
+  }
+  .catamorphic-pending-label[aria-hidden="true"] {
+    opacity: 0;
+  }
+  .catamorphic-pending-spinner {
+    width: 14px;
+    height: 14px;
+  }
+  [aria-busy="true"] .catamorphic-pending-spinner {
+    animation: rt-spin 1s linear infinite;
+  }
+}
+
+.catamorphic-routines {
+  container: routines / inline-size;
+  background: var(--rt-bg);
+  min-width: 0;
+  --rt-gutter: clamp(16px, 3cqi, 32px);
+
+  .rt-head,
+  .rt-row,
+  .rt-choice {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .rt-head {
+    border-bottom: 1px solid var(--rt-line);
+    padding: 16px var(--rt-gutter);
+  }
+  .rt-layout {
+    display: grid;
+    grid-template-columns: clamp(228px, 27%, 320px) minmax(0, 1fr);
+  }
+  .rt-empty {
+    max-width: 560px;
+    padding: 32px var(--rt-gutter);
+    margin: 0 auto;
+  }
+  .rt-empty h3 {
+    margin-bottom: 12px;
+  }
+  .rt-choice {
+    width: 100%;
+    text-align: left;
+    padding: 12px;
+    border-top: 1px solid var(--rt-line);
+    flex-wrap: nowrap;
+  }
+  .rt-choice strong,
+  .rt-list strong {
+    display: block;
+    margin-bottom: 2px;
+  }
+  .rt-choice span span {
+    color: var(--rt-muted);
+    font-size: 12px;
+  }
+  .rt-choice:hover,
+  .rt-list button:hover,
+  summary:hover {
+    background: var(--rt-hover);
+  }
+  .rt-list {
+    border-right: 1px solid var(--rt-line);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .rt-list button {
+    position: relative;
+    text-align: left;
+    padding: 10px 12px;
+    border-radius: 6px;
+  }
+  .rt-list [aria-current] {
+    background: color-mix(in srgb, var(--rt-accent) 9%, var(--rt-bg));
+  }
+  .rt-list [aria-current]::before {
+    content: "";
+    position: absolute;
+    inset: 12px auto 12px 0;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--rt-accent);
+  }
+  .rt-meta,
+  .rt-status {
+    display: flex;
+    align-items: center;
+    color: var(--rt-muted);
+    font-size: 12px;
+  }
+  .rt-meta {
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .rt-status {
+    gap: 6px;
+  }
+  .rt-flag,
+  .rt-status::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--rt-muted);
+  }
+  :is([data-status="active"], [data-status="completed"])::before {
+    background: var(--rt-success);
+  }
+  [data-status="failed"]::before {
+    background: var(--rt-danger);
+  }
+  [data-status="paused"]::before {
+    background: transparent;
+    outline: 1px solid var(--rt-muted);
+  }
+  .rt-flag,
+  [data-status="running"]::before {
+    background: var(--color-info, light-dark(#3a6ea0, #6d9ec4));
+  }
+  .rt-detail {
+    min-width: 0;
+    padding: 24px var(--rt-gutter);
+  }
+  .rt-detail > .rt-meta {
+    margin-bottom: 8px;
+  }
+  .rt-row {
+    margin-bottom: 12px;
+  }
+  .rt-row h3 {
+    flex: 1 0 min(180px, 100%);
+  }
+  .rt-text {
+    white-space: pre-wrap;
+    line-height: 1.6;
+  }
+  .rt-facts {
+    display: flex;
+    gap: 12px 32px;
+    flex-wrap: wrap;
+    margin: 20px 0;
+  }
+  dt {
+    margin-bottom: 2px;
+  }
+  .cat-tablist {
+    display: flex;
+    border-bottom: 1px solid var(--rt-line);
+    gap: 20px;
+  }
+  .cat-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--rt-muted);
+    font-weight: 500;
+    border-bottom: 2px solid transparent;
+    padding: 8px 0;
+  }
+  .cat-tab:hover,
+  .cat-tab[aria-selected="true"] {
+    color: var(--rt-fg);
+  }
+  .cat-tab[aria-selected="true"] {
+    border-bottom-color: var(--rt-accent);
+  }
+  .cat-tabpanel {
+    padding: 16px 0;
+  }
+  .rt-review {
+    border-top: 1px solid var(--rt-line);
+    margin-top: 16px;
+    padding-top: 16px;
+  }
+  .rt-review .rt-text {
+    margin: 12px 0 16px;
+  }
+  .rt-history {
+    margin-top: -8px;
+  }
+  details + details {
+    border-top: 1px solid var(--rt-line);
+  }
+  summary {
+    display: grid;
+    grid-template-columns: 14px 88px max-content minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    border-radius: 4px;
+    padding: 10px 4px;
+    list-style: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary svg {
+    color: var(--rt-muted);
+    transition: transform 150ms var(--rt-ease);
+  }
+  details[open] summary svg {
+    transform: rotate(90deg);
+  }
+  .rt-preview {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--rt-muted);
+  }
+  details[open] .rt-preview {
+    visibility: hidden;
+  }
+  .rt-run {
+    padding: 4px 0 16px 30px;
+  }
+  .rt-run dl {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 12px;
+    margin-top: 12px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@container routines (max-width: 700px) {
+  .catamorphic-routines .rt-layout {
+    grid-template-columns: 1fr;
+  }
+  .catamorphic-routines .rt-list {
+    padding: 8px;
+    border: 0;
+    border-bottom: 1px solid var(--rt-line);
+    max-height: 196px;
+    overflow-y: auto;
+  }
+}
+
+@container routines (max-width: 800px) {
+  .catamorphic-routines summary {
+    grid-template-columns: 14px auto 1fr;
+    column-gap: 8px;
+    row-gap: 0;
+  }
+  .catamorphic-routines summary time {
+    text-align: right;
+  }
+  .catamorphic-routines .rt-preview {
+    grid-column: 2 / -1;
+  }
+  .catamorphic-routines details[open] .rt-preview {
+    display: none;
+  }
+  .catamorphic-routines .rt-run {
+    padding-left: 26px;
+  }
+}
+
+.cat-dialog-root:has(.catamorphic-routine-dialog) {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: color-mix(in srgb, var(--rt-bg) 65%, transparent);
+  .cat-dialog {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    overflow-y: auto;
+    padding: 16px;
+  }
+  .catamorphic-routine-dialog {
+    margin: auto;
+    width: min(100%, 480px);
+    padding: 20px;
+    background: var(--rt-raised);
+    border: 1px solid var(--rt-strong);
+    border-radius: 10px;
+    box-shadow: 0 16px 48px -12px rgb(0 0 0 / 35%);
+    animation: rt-dialog 200ms var(--rt-ease);
+  }
+  &[data-state="closing"] .catamorphic-routine-dialog {
+    animation: rt-close 180ms var(--rt-ease) forwards;
+  }
+  h2 {
+    margin-bottom: 16px;
+    font-size: 16px;
+  }
+  fieldset {
+    display: grid;
+    padding: 0;
+    border: none;
+    gap: 12px;
+    min-width: 0;
+  }
+  label {
+    display: grid;
+    gap: 4px;
+    font-weight: 500;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .rt-muted {
+    font-weight: 400;
+  }
+  input,
+  select,
+  textarea {
+    width: 100%;
+    min-width: 0;
+    min-height: 32px;
+    font-size: 13px;
+    font-weight: 400;
+    padding: 6px 8px;
+    border: 1px solid var(--rt-strong);
+    border-radius: 4px;
+    background: var(--rt-bg);
+  }
+  textarea {
+    line-height: 1.5;
+    resize: vertical;
+  }
+  .rt-schedule {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(152px, 100%), 1fr));
+    gap: 12px;
+  }
+  .rt-actions {
+    justify-content: end;
+  }
+  [role="alert"] {
+    min-height: 20px;
+    margin: 4px 0;
+  }
+}
+
+@keyframes rt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes rt-dialog {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+    scale: 0.98;
+  }
+}
+@keyframes rt-close {
+  to {
+    opacity: 0;
+    translate: 0 4px;
+    scale: 0.98;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .catamorphic-routines,
+  .cat-dialog-root:has(.catamorphic-routine-dialog) {
+    & * {
+      transition: none;
+      animation: none;
+    }
+  }
+}
