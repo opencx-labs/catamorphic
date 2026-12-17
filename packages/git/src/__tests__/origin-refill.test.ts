@@ -1062,7 +1062,16 @@ describe("a chat start while this machine's copy of the origin fills (ADR 0383)"
         `export const large${index} = ${index};\n`,
       );
     git(work, ["add", "-A"]);
-    git(work, ["commit", "--quiet", "-m", "A large pull request"]);
+    // Background maintenance can remove loose objects as the local bare
+    // clone below copies them.
+    git(work, [
+      "-c",
+      "maintenance.auto=false",
+      "commit",
+      "--quiet",
+      "-m",
+      "A large pull request",
+    ]);
     const large = git(work, ["rev-parse", "HEAD"]);
     git(work, ["branch", "large", large]);
     const url = path.join(temp, "large.git");

@@ -573,9 +573,12 @@ async function reportMissing(input: {
       .map((match) => match[1] ?? "")
       .filter(Boolean),
   );
-  const named = [...text.matchAll(/bad object (refs\/[^\s]+)/g)].map(
-    (match) => match[1] ?? "",
-  );
+  // Git can repeat the broken ref after the fetch error. Only that line
+  // may survive the sanitized tail returned by gitErrorText.
+  const named = [
+    ...text.matchAll(/bad object (refs\/\S+)/g),
+    ...text.matchAll(/(?:^|\s)(refs\/\S+) does not point to a valid object!/g),
+  ].map((match) => match[1] ?? "");
   if (objects.size === 0 && named.length === 0) return;
   const holding = new Set(named);
   const refs = await nativeGit(input.mirrorPath, [
