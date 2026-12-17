@@ -48,6 +48,7 @@ function turn() {
   };
   const requests: { input: RoutineCommand; eventId: string }[] = [];
   return {
+    snapshot,
     requests,
     send: (
       message: string,
@@ -157,4 +158,61 @@ it("returns only original Slack timestamps for valid distinct matches", async ()
   await expect(
     select({ matches: ["1750000000.000003"] }),
   ).rejects.toMatchObject({ name: "ZodError" });
+});
+
+it("describes routes and match counts without disclosing delivery receipts", async () => {
+  const { snapshot, send, requests } = turn();
+  const watch = snapshot.routines[0];
+  if (!watch?.route) throw new Error("Missing channel watch");
+  watch.route.topic = "Errors <@UINJECT>\n<!channel>";
+  const run = {
+    id: "test-run",
+    status: "completed",
+    createdAt: "2026-12-17T10:00:00Z",
+    startedAt: null,
+    completedAt: "2026-12-17T10:00:01Z",
+    summary: JSON.stringify({ matches: ["1750000000.000123"] }),
+  } as const;
+  watch.runs = [
+    run,
+    { ...run, id: "quiet", summary: JSON.stringify({ matches: [] }) },
+    { ...run, id: "malformed", summary: "untrusted payload" },
+  ];
+  const target = watch.id.slice(0, 8);
+  const status = await send("Status of <#GPAY|payments>", {
+    action: "status",
+    target,
+  });
+  expect(status?.reply).toContain("#payments (GPAY) → this DM");
+  expect(status?.reply).toContain("Errors &lt;@UINJECT&gt; &lt;!channel&gt;");
+  const list = await send("List my watches", { action: "list" });
+  expect(list?.reply).toContain("#GPAY → this DM");
+  for (const action of ["history", "run"]) {
+    const response = await send(action, { action, target });
+    expect(response?.reply).toContain("#GPAY → this DM");
+    expect(response?.reply).toContain("1 match");
+    expect(response?.reply).toContain("0 matches");
+    expect(response?.reply).toContain("No verified result.");
+    expect(response?.reply).not.toContain("1750000000.000123");
+    expect(response?.reply).not.toContain("untrusted payload");
+  }
+  expect(requests.map((r) => r.input.action)).toEqual(["run"]);
+});
+
+it("does not send a member without review permission to a private review panel", async () => {
+  const { snapshot, send } = turn();
+  const request = () => send("Review the skill", { action: "review" });
+  expect((await request())?.reply).toContain("panel");
+  const current = snapshot.routines;
+  snapshot.routines = current.map((routine) => ({
+    ...routine,
+    proposedSkill: null,
+  }));
+  expect((await request())?.reply).toContain("No skill changes");
+  snapshot.routines = current;
+  snapshot.routines = snapshot.routines.map((r) => ({
+    ...r,
+    canReview: false,
+  }));
+  expect((await request())?.reply).toContain("don't have permission");
 });

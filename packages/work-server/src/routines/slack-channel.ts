@@ -14,6 +14,22 @@ const auth = z.object({
   bot_id: bot,
   url: z.string().regex(/^https:\/\/[a-z0-9-]+\.slack\.com\/$/),
 });
+const member = z.object({
+  ok: z.literal(true),
+  user: z.object({
+    id: user,
+    team_id: team,
+    deleted: z.literal(false),
+    is_bot: z.literal(false),
+    is_app_user: z.literal(false),
+    is_restricted: z.literal(false),
+    is_ultra_restricted: z.literal(false),
+    // Local users can omit this flag. The workspace match remains mandatory.
+    is_stranger: z.literal(false).optional(),
+    is_email_confirmed: z.literal(true),
+    profile: z.object({ email: z.email() }),
+  }),
+});
 const info = z.object({
   ok: z.literal(true),
   channel: z.object({
@@ -142,6 +158,16 @@ export function createSlackChannelClient({
     if (!identity) await ensureTeam();
     if (!identity) throw new Error("Slack installation unavailable.");
     return identity;
+  }
+
+  async function person(userId: string) {
+    if (!user.safeParse(userId).success || userId === botId)
+      throw new Error("A Slack member is required.");
+    await installation();
+    const { user: account } = await api("users.info", member, { user: userId });
+    if (account.team_id !== teamId || account.id !== userId)
+      throw new Error("Slack member mismatch.");
+    return { team: teamId, user: userId, email: account.profile.email };
   }
 
   async function verify(
@@ -285,5 +311,5 @@ export function createSlackChannelClient({
       throw new Error("Slack receipt mismatch.");
   }
 
-  return { ensureTeam, verify, messages, notify };
+  return { ensureTeam, person, verify, messages, notify };
 }

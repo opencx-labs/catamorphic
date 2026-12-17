@@ -209,6 +209,19 @@ question for a follow-up when `result.pending` is true. An undefined result
 hands ordinary chat back to the host. Skill approval stays in the panel.
 The separate `handleRoutineMessage` helper accepts fixed commands only.
 
+To reuse existing project access, call `client.person(slackUserId)` on the
+authenticated sender and pass that result to `resolveSlackMember` with
+`server` and `projectId`. This requires Slack's `users:read` and
+`users:read.email`. Only a confirmed local human profile and a verified,
+active Work project member with private workflow access can match.
+Never use an email or identity from prompt text. Pin the workspace, app,
+sender, DM and resulting Work user ID together in host storage. Pass that ID
+as `linkedUserId` on subsequent checks. Repeat the lookup when accepting a
+request, executing a check and sending results. Missing membership, revoked
+directory access or an unavailable directory blocks the operation. Use
+[company identity](../../skills/setup-work-server/references/company-identity.md)
+for team access.
+
 For a Slack topic watch, expose a check with `routed: true` and implement
 `verifyRoute` using a [monitor](src/routines/slack-monitor.ts) bound to the
 verified member and DM. Use `createSlackChannelClient` with that installation's

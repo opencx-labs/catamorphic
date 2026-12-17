@@ -20,6 +20,17 @@ function readMatches(summary: string) {
   }
 }
 
+/** The receipt identifies messages for delivery. A reader only needs the count. */
+export function describeSlackMatches(summary: string | null) {
+  if (summary === null) return "No verified result.";
+  try {
+    const count = new Set(readMatches(summary)).size;
+    return count === 1 ? "1 match" : `${count} matches`;
+  } catch {
+    return "No verified result.";
+  }
+}
+
 function activeRoute(routine: RoutineRecord, signal?: AbortSignal) {
   if (
     routine.status !== "active" ||
@@ -83,9 +94,17 @@ export function createSlackMonitor({
     if (!messages.length) return JSON.stringify({ matches: [] });
 
     const observed = new Set(messages.map(({ ts }) => ts));
+    const { instructions, memory, skill } = routine;
+    const topic =
+      instructions || memory || skill
+        ? JSON.stringify({
+            topic: route.topic,
+            background: { instructions, memory, approvedSkill: skill },
+          })
+        : route.topic;
     let matched: string[];
     try {
-      matched = await match(route.topic, messages, signal);
+      matched = await match(topic, messages, signal);
     } catch {
       // A provider error might include private message text.
       throw new Error("Slack matching failed.");
@@ -134,5 +153,5 @@ export function createSlackMonitor({
     }
   }
 
-  return { verify, check, deliver };
+  return { verify, check, deliver, person: () => client.person(userId) };
 }

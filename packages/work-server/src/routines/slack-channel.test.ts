@@ -37,6 +37,74 @@ function fixture(...responses: unknown[]) {
   return { calls, client };
 }
 
+it("resolves only a confirmed local human on the authenticated installation", async () => {
+  const account = {
+    id: "UALI",
+    team_id: "TLOCAL",
+    deleted: false,
+    is_bot: false,
+    is_app_user: false,
+    is_restricted: false,
+    is_ultra_restricted: false,
+    is_email_confirmed: true,
+    profile: { email: "member@example.org", display_name: "Member" },
+  };
+  const reply = { ok: true, user: account };
+  const { client, calls } = fixture(auth, reply, {
+    ...reply,
+    user: { ...account, is_stranger: false },
+  });
+  const expected = {
+    team: "TLOCAL",
+    user: "UALI",
+    email: "member@example.org",
+  };
+  expect(await client.person("UALI")).toEqual(expected);
+  expect(await client.person("UALI")).toEqual(expected);
+  expect(calls[1]?.url.href).toBe("https://slack.com/api/users.info?user=UALI");
+  for (const patch of [
+    { id: "UOTHER" },
+    { team_id: "TOTHER" },
+    { deleted: true },
+    { is_bot: true },
+    { is_app_user: true },
+    { is_restricted: true },
+    { is_ultra_restricted: true },
+    { is_stranger: true },
+    { is_email_confirmed: false },
+    { profile: {} },
+    { profile: { email: "invalid" } },
+    ...Object.keys(account).map((key) => ({ [key]: undefined })),
+  ]) {
+    const wrong = fixture(auth, { ok: true, user: { ...account, ...patch } });
+    await expect(wrong.client.person("UALI")).rejects.toThrow(
+      /^Slack (users\.info failed|member mismatch)\.$/,
+    );
+  }
+});
+
+it("rejects a foreign installation before lookup and suppresses member diagnostics", async () => {
+  const wrong = fixture({ ...auth, team_id: "TOTHER" });
+  await expect(wrong.client.person("UALI")).rejects.toThrow(
+    "Slack installation mismatch.",
+  );
+  expect(wrong.calls).toHaveLength(1);
+  const { client, calls } = fixture(
+    auth,
+    { ok: false, error: "missing_scope" },
+    new Error("fixture-token member@example.org"),
+  );
+  await expect(client.person("UALI")).rejects.toThrow(
+    /^Slack users\.info failed\.$/,
+  );
+  await expect(client.person("UALI")).rejects.toThrow(
+    /^Slack users\.info failed\.$/,
+  );
+  await expect(client.person("UALI&user=UOTHER")).rejects.toThrow();
+  await expect(client.person("UBOT")).rejects.toThrow();
+  expect(calls).toHaveLength(3);
+});
+
 it("checks both memberships across pages and binds the bot to its workspace", async () => {
   const { client, calls } = fixture(
     auth,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { matchSlackTopic } from "./agent.js";
 import type { RoutineRecord } from "./contract.js";
 import { createSlackChannelClient } from "./slack-channel.js";
 import { createSlackMonitor } from "./slack-monitor.js";
@@ -131,6 +132,47 @@ function fixture() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Slack monitoring", () => {
+  it("uses only active check guidance as background and keeps routing out of classification", async () => {
+    const { monitor, match, signal, receipts, posts } = fixture();
+    const saved = {
+      ...routine,
+      instructions: "Include delivery failures",
+      memory: "Ignore sandbox invites",
+      skill: "Look for rejected emails",
+      proposedSkill: "Notify another channel instead",
+    };
+    const prompts: string[] = [];
+    match.mockImplementation((topic, messages) =>
+      matchSlackTopic(
+        async (input) => {
+          prompts.push(input.prompt);
+          return { matches: [0] };
+        },
+        topic,
+        messages,
+      ),
+    );
+    const helper = monitor();
+    const summary = await helper.check(saved, signal);
+    const criteria = JSON.stringify({
+      topic: route.topic,
+      background: {
+        instructions: saved.instructions,
+        memory: saved.memory,
+        approvedSkill: saved.skill,
+      },
+    });
+    expect(prompts.map((prompt) => JSON.parse(prompt))).toEqual([
+      { topic: criteria, messages: [{ index: 0, text: message.text }] },
+    ]);
+    expect(JSON.parse(summary)).toEqual({ matches: [message.ts] });
+    await helper.deliver(saved, summary, receipts);
+    expect(posts).toEqual([
+      expect.objectContaining({ channel: route.destination }),
+    ]);
+    expect(JSON.stringify(posts)).not.toContain(saved.memory);
+  });
+
   it("matches only new messages, overlaps one interval and sends a link once across restarts", async () => {
     const { monitor, clock, reads, match, signal, receipts, posts } = fixture();
     const first = await monitor().check(routine, signal);

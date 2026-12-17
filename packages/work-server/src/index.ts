@@ -116,6 +116,7 @@ export {
 } from "./routines/controls.js";
 export { handleRoutineMessage } from "./routines/slack.js";
 export { createSlackChannelClient } from "./routines/slack-channel.js";
+export { resolveSlackMember } from "./routines/slack-membership.js";
 export { createSlackMonitor } from "./routines/slack-monitor.js";
 export {
   createWorkServer,
