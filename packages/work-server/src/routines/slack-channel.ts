@@ -146,7 +146,12 @@ export function createSlackChannelClient({
   }
 
   let identity: z.infer<typeof auth> | undefined;
-  async function ensureTeam(): Promise<void> {
+  async function ensureTeam(expected?: {
+    teamId: string;
+    botId: string;
+  }): Promise<void> {
+    if (expected && (expected.teamId !== teamId || expected.botId !== botId))
+      throw new Error("Slack installation mismatch.");
     identity = undefined;
     const result = await api("auth.test", auth);
     if (result.team_id !== teamId || result.user_id !== botId)
@@ -311,5 +316,60 @@ export function createSlackChannelClient({
       throw new Error("Slack receipt mismatch.");
   }
 
-  return { ensureTeam, person, verify, messages, notify };
+  /** Require Slack to identify the other participant, even on a resumed DM. */
+  async function openDm(userId: string): Promise<string> {
+    await person(userId);
+    const response = z.object({
+      ok: z.literal(true),
+      channel: z.object({
+        id: z.string().regex(/^D[A-Z0-9]{2,31}$/),
+        is_im: z.literal(true),
+        is_mpim: z.literal(false).optional(),
+        is_user_deleted: z.literal(false).optional(),
+        user: z.literal(userId),
+        team_id: z.literal(teamId).optional(),
+        context_team_id: z.literal(teamId).optional(),
+      }),
+    });
+    const opened = await api("conversations.open", response, undefined, {
+      users: userId,
+      return_im: true,
+    });
+    return opened.channel.id;
+  }
+
+  /** A private acknowledgement only. A failed delivery has no public fallback. */
+  async function ephemeral(input: {
+    user: string;
+    channel: string;
+    root: string;
+    text: string;
+  }) {
+    if (
+      !timestamp.safeParse(input.root).success ||
+      !input.text.trim() ||
+      input.text.length > 3000
+    )
+      throw new Error("Invalid private Slack reply.");
+    await person(input.user);
+    await verify(input.user, input.channel);
+    await api(
+      "chat.postEphemeral",
+      z.object({ ok: z.literal(true), message_ts: timestamp }),
+      undefined,
+      {
+        channel: input.channel,
+        user: input.user,
+        thread_ts: input.root,
+        text: input.text,
+        parse: "none",
+        link_names: false,
+        mrkdwn: false,
+        unfurl_links: false,
+        unfurl_media: false,
+      },
+    );
+  }
+
+  return { ensureTeam, person, verify, messages, notify, openDm, ephemeral };
 }

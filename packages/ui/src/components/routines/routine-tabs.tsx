@@ -12,12 +12,41 @@ const runNames = {
   canceled: "Canceled",
 };
 
-function History({ runs }: Pick<Routine, "runs">) {
+function matchCount(summary: string | null) {
+  if (!summary || summary.length > 6000) return "No verified result.";
+  try {
+    const data: unknown = JSON.parse(summary);
+    if (
+      data &&
+      typeof data === "object" &&
+      Object.keys(data).length === 1 &&
+      "matches" in data &&
+      Array.isArray(data.matches) &&
+      data.matches.every(
+        (value: unknown) =>
+          typeof value === "string" && /^\d{10,12}\.\d{6}$/.test(value),
+      )
+    ) {
+      const count = new Set(data.matches).size;
+      return count === 1 ? "1 match" : `${count} matches`;
+    }
+  } catch {
+    return "No verified result.";
+  }
+  return "No verified result.";
+}
+
+function History({ runs, route }: Pick<Routine, "runs" | "route">) {
   if (!runs.length) return <p className="rt-muted">No runs yet.</p>;
   return (
     <div className="rt-history">
       {runs.map((run) => {
         const date = new Date(run.createdAt);
+        const summary = route
+          ? run.status === "completed"
+            ? matchCount(run.summary)
+            : null
+          : run.summary;
         return (
           <details key={run.id}>
             <summary>
@@ -34,10 +63,10 @@ function History({ runs }: Pick<Routine, "runs">) {
                   second: "2-digit",
                 })}
               </time>
-              <span className="rt-preview">{run.summary}</span>
+              <span className="rt-preview">{summary}</span>
             </summary>
             <div className="rt-run">
-              {run.summary && <p className="rt-text">{run.summary}</p>}
+              {summary && <p className="rt-text">{summary}</p>}
               <dl>
                 <dt>Run ID</dt>
                 <dd>
@@ -94,7 +123,7 @@ export function RoutineTabs({
         </Tab>
       </TabList>
       <TabPanel value="runs">
-        <History runs={routine.runs} />
+        <History runs={routine.runs} route={routine.route} />
       </TabPanel>
       <TabPanel value="memory">
         <div className="rt-row">

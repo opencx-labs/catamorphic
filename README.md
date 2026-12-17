@@ -112,7 +112,8 @@ providers. Invitations grant admission after sign-in, and committed project
 roles decide what each member and agent may do.
 
 Hosts can offer [routine controls](packages/work-server/README.md#routine-controls)
-in an embedded panel or a Slack DM. Members schedule approved read-only checks,
+in a panel, by Slack DM or through mentions in a designated channel.
+Members schedule approved read-only checks,
 review results and stop a check early. Each routine uses a private workflow
 and can have its own end time, notes and reviewed skill.
 

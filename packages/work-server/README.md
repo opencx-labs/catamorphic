@@ -183,7 +183,23 @@ Import `RoutinesPanel` from `@catamorphic/ui` and import
 `onCommand` that replaces it with the command response. Reject with a safe
 error message. Refresh the snapshot as runs finish.
 
-### Slack DMs
+### Watcher workspace
+
+Render `WatcherWorkspace` from `@catamorphic/ui` with the member's private
+threads, snapshot, checks, activity and host action handler. Import
+`@catamorphic/ui/watcher.css` and `@catamorphic/ui/routines.css` once. Never
+expose the sample role switcher, test posting or membership controls in a
+real deployment. The host authenticates every request independently.
+
+### Slack DMs and channel mentions
+
+For an opt-in channel, use `createWatcherChannel` on authenticated Slack
+events. Configure one channel and subscribe to app mentions. The sender
+and bot must both belong. Keep the public acknowledgement ephemeral with
+`respond`. Use `client.openDm` to resolve the sender's own private destination.
+The first private message starts a fresh DM thread. Map its Slack receipt
+back to the originating request. Persist the event before acknowledging it
+and deduplicate Slack retries. Never use the channel timestamp as a DM root.
 
 Verify the workspace, app, sender, DM and event before calling
 [the scheduling agent](src/routines/agent.ts). Exclude forwarded content,
@@ -201,6 +217,14 @@ const result = await handleRoutineTurn({
   infer, // ({ system, prompt, schema }) => Promise<unknown>
 });
 ```
+
+When the result contains `proposal`, no schedule has started. Save the exact
+command and show its topic, source, destination, interval and expiry to the
+authenticated sender. Require a bounded, single-use Start or Dismiss action
+on that proposal. Verify the sender, workspace, app, DM and message receipt
+again. Apply only the stored command with its original event ID. Read back
+the active schedule before reporting success. Do not treat a model response
+or a typed “yes” as authorization to post to a channel.
 
 Supply a structured model call without shell, service credentials or tools.
 Work validates its selection, applies it with the member's permissions and

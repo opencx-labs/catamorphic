@@ -7,6 +7,12 @@ const checks = [
   { id: "latency", label: "Latency", description: "Inspect response times." },
   { id: "queue", label: "Queue depth", description: "Count waiting jobs." },
 ];
+const slack = {
+  id: "slack",
+  label: "Slack messages",
+  description: "Watch a channel.",
+  routed: true,
+};
 const routine: Routine = {
   id: "c4f71d16-1862-413e-8c1f-203615d9b14c",
   revision: 3,
@@ -53,6 +59,114 @@ async function press(name: string) {
 }
 
 describe("RoutinesPanel", () => {
+  it("keeps channel watches out of local creation and offers a Slack starting point", async () => {
+    const send = vi.fn<RoutinesPanelProps["onCommand"]>();
+    const view = (available: RoutinesPanelProps["snapshot"]["checks"]) => (
+      <RoutinesPanel
+        snapshot={{ routines: [], checks: available }}
+        onCommand={send}
+      />
+    );
+    const { rerender } = render(view([slack, ...checks]));
+    expect(button("New routine")).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Latency/ })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /Slack messages/ })).toBeNull();
+    await press("New routine");
+    expect(screen.getByRole("option", { name: "Latency" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Slack messages" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "My check" },
+    });
+    await press("Create routine");
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "create", check: "latency" }),
+    );
+    fireEvent.animationEnd(screen.getByRole("dialog"));
+    rerender(view([slack]));
+    expect(
+      screen.getByText("Ask your assistant to start a Slack watch."),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "New routine" })).toBeNull();
+  });
+
+  it("shows the watch route and distinct matches without revealing Slack receipt data", async () => {
+    const receipt =
+      '{"matches":["1797505441.100003","1797505441.100003","1797505441.200008"]}';
+    const watch: Routine = {
+      ...routine,
+      check: slack.id,
+      name: "Blocked invites",
+      route: {
+        source: "CGENERAL",
+        destination: "CALERTS",
+        topic: "Invitation blocked by policy",
+      },
+      proposedSkill: "Ignore sandbox invites.",
+      canReview: true,
+      runs: routine.runs.map((run) => ({ ...run, summary: receipt })),
+    };
+    const send = vi
+      .fn<RoutinesPanelProps["onCommand"]>()
+      .mockResolvedValue(undefined);
+    const view = (item: Routine) => (
+      <RoutinesPanel
+        snapshot={{ routines: [item], checks: [slack] }}
+        onCommand={send}
+      />
+    );
+    const { rerender } = render(view(watch));
+    expect(screen.getByText("#CGENERAL → #CALERTS")).toBeVisible();
+    expect(screen.getByText("Invitation blocked by policy")).toBeVisible();
+    expect(screen.getAllByText("2 matches")[0]).toBeVisible();
+    fireEvent.click(screen.getByText("Completed"));
+    expect(screen.getByText("earlier-run")).toBeVisible();
+    expect(screen.queryByText(/1797505441/)).toBeNull();
+    await press("Edit");
+    await press("Save changes");
+    expect(send).toHaveBeenCalledWith({
+      action: "edit",
+      id: routine.id,
+      revision: 3,
+      name: watch.name,
+      instructions: routine.instructions,
+      everyMinutes: 10,
+      expiresAt: routine.expiresAt,
+    });
+    fireEvent.animationEnd(screen.getByRole("dialog"));
+    fireEvent.click(screen.getByRole("tab", { name: "Memory" }));
+    await press("Edit memory");
+    await press("Save memory");
+    expect(send).toHaveBeenLastCalledWith({
+      action: "memory",
+      id: routine.id,
+      revision: 3,
+      text: routine.memory,
+    });
+    fireEvent.animationEnd(screen.getByRole("dialog"));
+    fireEvent.click(screen.getByRole("tab", { name: /Skill/ }));
+    await press("Approve");
+    expect(send).toHaveBeenLastCalledWith({
+      action: "approve",
+      id: routine.id,
+      revision: 3,
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Runs" }));
+    rerender(
+      view({
+        ...watch,
+        route: {
+          source: "CGENERAL",
+          topic: "Blocked invites",
+          destination: "DME",
+        },
+        runs: watch.runs.map((run) => ({ ...run, summary: "invalid receipt" })),
+      }),
+    );
+    expect(screen.getByText("#CGENERAL → Your DM")).toBeVisible();
+    expect(screen.getAllByText("No verified result.")[0]).toBeVisible();
+    expect(screen.queryByText("invalid receipt")).toBeNull();
+  });
+
   it("creates the requested temporary check from the empty list, without changing its end while editing", async () => {
     const { send, update } = panel([]);
     fireEvent.click(screen.getByRole("button", { name: /Queue depth/ }));

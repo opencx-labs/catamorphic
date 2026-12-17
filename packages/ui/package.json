@@ -10,7 +10,8 @@
       "types": "./dist/index.d.ts"
     },
     "./styles.css": "./src/styles.css",
-    "./routines.css": "./src/routines.css"
+    "./routines.css": "./src/routines.css",
+    "./watcher.css": "./src/watcher.css"
   },
   "scripts": {
     "build": "bun ../../scripts/build-package.ts && tsc --project tsconfig.json --noEmit false --emitDeclarationOnly",

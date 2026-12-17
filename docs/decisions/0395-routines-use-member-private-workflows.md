@@ -42,6 +42,7 @@ thread, expiry calculation and record revision come from the host and
 controller. Human approval of a skill is never a model operation.
 
 A channel watch binds an immutable source, destination and topic to the
-signed record. Verify access before activation, when checking the source,
+signed record. Channel mentions receive private replies. Only the verified
+member can confirm a proposed route. Verify access before activation, when checking the source,
 and before delivering each link. A separate tool-free call may identify
 matching messages. It cannot choose the destination or perform an action.

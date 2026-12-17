@@ -44,15 +44,22 @@ function Time({ value }: { value: string }) {
  * Controlled by the host. Import @catamorphic/ui/routines.css once.
  * Pass the newest routine first and refresh the snapshot after each command.
  */
-export function RoutinesPanel({ snapshot, onCommand }: RoutinesPanelProps) {
-  const { routines, checks } = snapshot;
+export function RoutinesPanel({
+  snapshot,
+  onCommand,
+  channelName,
+}: RoutinesPanelProps) {
+  const { routines } = snapshot;
+  const checks = snapshot.checks.filter((check) => !check.routed);
+  const slackOnly = !checks.length && snapshot.checks.length > 0;
+  const guidance = "Ask your assistant to start a Slack watch.";
   const [selected, select] = useState(routines[0]?.id);
   const [editor, setEditor] = useState<Editor>();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState<RoutineCommand["action"]>();
   const [error, setError] = useState<string>();
   const routine = routines.find((item) => item.id === selected) ?? routines[0];
-  const check = checks.find((item) => item.id === routine?.check);
+  const check = snapshot.checks.find((item) => item.id === routine?.check);
   const active = routine?.status === "active";
   const editable = active || routine?.status === "paused";
   const busy = !!pending;
@@ -94,6 +101,7 @@ export function RoutinesPanel({ snapshot, onCommand }: RoutinesPanelProps) {
     <section className="catamorphic-routines" aria-label="Routines">
       <header className="rt-head">
         <h2>Routines</h2>
+        {slackOnly && routine && <p className="rt-muted">{guidance}</p>}
         {checks.length > 0 && (
           <button
             type="button"
@@ -180,6 +188,26 @@ export function RoutinesPanel({ snapshot, onCommand }: RoutinesPanelProps) {
               <p className="rt-text">{routine.instructions}</p>
             )}
             <dl className="rt-facts">
+              {routine.route && (
+                <>
+                  <div>
+                    <dt>Slack delivery</dt>
+                    <dd>
+                      {channelName?.(routine.route.source) ??
+                        `#${routine.route.source}`}{" "}
+                      →{" "}
+                      {routine.route.destination.startsWith("D")
+                        ? "Your DM"
+                        : (channelName?.(routine.route.destination) ??
+                          `#${routine.route.destination}`)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Topic</dt>
+                    <dd>{routine.route.topic}</dd>
+                  </div>
+                </>
+              )}
               <div>
                 <dt>Schedule</dt>
                 <dd>{cadence(routine.everyMinutes)}</dd>
@@ -222,7 +250,7 @@ export function RoutinesPanel({ snapshot, onCommand }: RoutinesPanelProps) {
       ) : (
         <div className="rt-empty">
           {checks.length === 0 ? (
-            <p>No checks available.</p>
+            <p>{slackOnly ? guidance : "No checks available."}</p>
           ) : (
             <>
               <h3>Choose a check to start your first routine</h3>
@@ -249,7 +277,7 @@ export function RoutinesPanel({ snapshot, onCommand }: RoutinesPanelProps) {
         <RoutineEditor
           editor={editor}
           open={open}
-          snapshot={snapshot}
+          snapshot={{ ...snapshot, checks }}
           pending={pending}
           error={error}
           submit={send}

@@ -47,21 +47,28 @@ function turn() {
     ],
   };
   const requests: { input: RoutineCommand; eventId: string }[] = [];
+  const prompts: string[] = [];
   return {
     snapshot,
     requests,
+    prompts,
     send: (
       message: string,
       call: unknown,
       pending: { prompt: string; reply: string }[] = [],
+      context: { prompt: string; reply: string }[] = [],
     ) =>
       handleRoutineTurn({
         message,
         pending,
+        context,
         eventId: "Ev123",
         threadId,
         dm: "DUSER",
-        infer: async () => ({ call }),
+        infer: async ({ prompt }) => {
+          prompts.push(prompt);
+          return { call };
+        },
         controls: {
           snapshot: async () => snapshot,
           command: async (input, eventId) => {
@@ -90,23 +97,116 @@ it("requires the sender to mention the destination, even if the model suggested 
     ),
   ).toMatchObject({ pending: true });
   expect(requests).toEqual([]);
-  await send(
-    "Send matches to <#CONCALL>",
-    { ...watch, destination: "CONCALL" },
+  const result = await send(
+    "Send matches to <#CONCALL|on-call>",
+    { ...watch, destination: "CONCALL", everyMinutes: 10 },
     pending,
   );
+  expect(result?.pending).toBe(false);
+  expect(result?.reply).toContain("#payments (GPAY) → #on-call (CONCALL)");
+  expect(result?.reply).toContain(watch.topic);
+  expect(result?.proposal).toEqual({
+    action: "create",
+    check: watch.check,
+    name: watch.name,
+    instructions: "",
+    everyMinutes: 10,
+    expiresAt: null,
+    threadId,
+    route: { source: watch.source, destination: "CONCALL", topic: watch.topic },
+  });
+  expect(requests).toEqual([]);
+});
+
+it("shows a reversed route for review and cannot activate a watch on a text reply", async () => {
+  const { send, requests } = turn();
+  const prompt = "Watch <#GPAY> for failed payments and report to <#CONCALL>";
+  const reversed = { ...watch, source: "CONCALL", destination: "GPAY" };
+  const draft = await send(prompt, reversed);
+  expect(draft?.proposal).toMatchObject({
+    route: { source: "CONCALL", destination: "GPAY", topic: watch.topic },
+  });
+  expect(draft?.reply).toContain("#CONCALL → #GPAY");
+  await send("yes", reversed, [{ prompt, reply: draft?.reply ?? "" }]);
+  await expect(send("yes", { action: "confirm" })).rejects.toMatchObject({
+    name: "ZodError",
+  });
+  expect(requests).toEqual([]);
+});
+
+it("proposes delivery to the sender's verified DM and keeps a topic from injecting another mention", async () => {
+  const { send, requests } = turn();
+  const topic = "payment declined <@UOTHER>";
+  const before = Date.now();
+  const draft = await send("Watch <#GPAY> for declines and DM me for 30m", {
+    ...watch,
+    topic,
+    destination: "dm",
+    durationMinutes: 30,
+  });
+  const proposal = draft?.proposal;
+  if (proposal?.action !== "create" || !proposal.expiresAt)
+    throw new Error("Missing timed proposal");
+  expect(proposal.route).toEqual({
+    source: watch.source,
+    destination: "DUSER",
+    topic,
+  });
+  expect(Date.parse(proposal.expiresAt)).toBeGreaterThanOrEqual(
+    before + 30 * 60_000,
+  );
+  expect(Date.parse(proposal.expiresAt)).toBeLessThanOrEqual(
+    Date.now() + 30 * 60_000,
+  );
+  expect(draft?.reply).toContain("#GPAY → this DM");
+  expect(draft?.reply).toContain("&lt;@UOTHER&gt;");
+  expect(requests).toEqual([]);
+});
+
+it("uses bounded DM history for context without letting it supply a missing channel", async () => {
+  const { requests, send, prompts } = turn();
+  const old = Array.from({ length: 12 }, (_, i) => ({
+    prompt: i ? "Old topic" : "Old topic omitted",
+    reply: "Old reply",
+  }));
+  const context = [
+    ...old,
+    { prompt: "Prior <#COTHER>", reply: "Done", metadata: "external data" },
+  ];
+  const result = await send(
+    "Watch <#GPAY> for failed payments",
+    { ...watch, destination: "COTHER" },
+    [],
+    context,
+  );
+  expect(prompts[0]).toContain("Prior <#COTHER>");
+  expect(prompts[0]).not.toContain("Old topic omitted");
+  expect(prompts[0]).not.toContain("external data");
+  expect(result?.pending).toBe(true);
+  expect(result?.proposal).toBeUndefined();
+  expect(requests).toEqual([]);
+});
+
+it("starts a non-routed health check immediately in the authenticated thread", async () => {
+  const { requests, send, snapshot } = turn();
+  snapshot.checks.push({
+    id: "health",
+    label: "Health",
+    description: "Check HTTP errors",
+  });
+  const create = { action: "create", check: "health", name: "Errors" };
+  const reply = await send("Watch the error rate", create);
+  expect(reply?.proposal).toBeUndefined();
   expect(requests).toEqual([
     {
       eventId: "Ev123",
-      input: expect.objectContaining({
-        action: "create",
+      input: {
+        ...create,
         threadId,
-        route: {
-          source: "GPAY",
-          topic: "failed payments",
-          destination: "CONCALL",
-        },
-      }),
+        everyMinutes: 5,
+        instructions: "",
+        expiresAt: null,
+      },
     },
   ]);
 });

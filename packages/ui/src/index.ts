@@ -23,6 +23,12 @@ export type {
   RoutineSnapshot,
   RoutinesPanelProps,
 } from "./components/routines/types.js";
+export type {
+  WatcherAction,
+  WatcherView,
+  WatcherWorkspaceProps,
+} from "./components/watcher/types.js";
+export { WatcherWorkspace } from "./components/watcher/workspace.js";
 export {
   formatDefaultValue,
   friendlyParamName,
