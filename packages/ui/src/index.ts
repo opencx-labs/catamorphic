@@ -42,6 +42,10 @@ export {
 } from "./display-utils.js";
 export type { RunsPanelProps } from "./runs-panel.js";
 export { RunDetail, RunsPanel } from "./runs-panel.js";
+export {
+  WorkflowDiagram,
+  type WorkflowDiagramProps,
+} from "./workflow-diagram.js";
 export type {
   WorkflowEditorControls,
   WorkflowEditorProps,

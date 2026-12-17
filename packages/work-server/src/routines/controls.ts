@@ -12,6 +12,7 @@ import {
   intersectScope,
   nextScheduledTime,
   type SessionArtifact,
+  SessionArtifactNotFoundError,
   withReplicaClaim,
 } from "@catamorphic/core";
 import { getTracer, withSpan } from "@catamorphic/otel";
@@ -23,8 +24,10 @@ import {
   type RoutineRecord,
   type RoutineRun,
   type RoutineSnapshot,
+  type RoutineWorkflow,
 } from "./contract.js";
 import { type RoutineEntry, routineClaim, routineJournal } from "./journal.js";
+import { program, readWorkflow } from "./workflow.js";
 
 export interface RoutineMember {
   identity: Identity;
@@ -59,25 +62,6 @@ export interface RoutineOptions {
 const tracer = getTracer("@catamorphic/work-server");
 const requestKey = z.string().min(1).max(240);
 const summary = z.object({ summary: z.string().max(6000) });
-
-/** The only variable code is a generated export name and a validated cadence. */
-function program(name: string, minutes: RoutineRecord["everyMinutes"]) {
-  if (!/^watch[a-f0-9]{32}$/.test(name))
-    throw new Error("Unknown routine source");
-  const cron = minutes === 60 ? "0 * * * *" : `*/${minutes} * * * *`;
-  return `import { defineWorkflow, trigger, type BoundaryContext } from "@catamorphic/workflow";
-/** @displayname Run an approved check */
-export const ${name} = defineWorkflow(({ defineBoundary }) => ({
-  permissions: ["private-state:read"],
-  triggers: [trigger("schedule", { cron: "${cron}", timezone: "UTC" })],
-  steps: [
-    /** @displayname Read evidence */
-    defineBoundary({ run: ({ host }: BoundaryContext) => host["work.routines"].check({}) }),
-    /** @displayname Return the result */
-    defineBoundary({ run: ({ input }: BoundaryContext<{ summary: string }>) => input }),
-  ],
-}));`;
-}
 
 function effectiveStatus(entry: RoutineRecord) {
   if (
@@ -427,6 +411,61 @@ export function createRoutineControls(options: RoutineOptions) {
       return { checks, routines };
     }
 
+    async function workflowSource(id: string) {
+      const { core, member, state, checks } = await load(caller);
+      const entry = state.entries.find((item) => item.routine.id === id);
+      if (!entry || entry.pendingCreate || !permitted(checks, entry.routine))
+        return null;
+      const check = checks.find((item) => item.id === entry.routine.check);
+      const source = await core.sessionArtifacts.get({
+        ...member,
+        artifactId: id,
+      });
+      if (
+        !check ||
+        source.lifetime !== "member" ||
+        source.kind !== "workflow" ||
+        source.status !== "active" ||
+        source.commitSha !== entry.pin
+      )
+        return null;
+      return { core, member, entry, source, check };
+    }
+
+    async function workflow(
+      id: string,
+      runId?: string,
+    ): Promise<RoutineWorkflow | null> {
+      if (
+        !z.uuid().safeParse(id).success ||
+        (runId !== undefined && !z.uuid().safeParse(runId).success)
+      )
+        return null;
+      try {
+        const current = await workflowSource(id);
+        if (!current) return null;
+        const result = await readWorkflow(current, runId);
+        if (!result) return null;
+        // Refresh both the member's grants and the signed source after reading run history.
+        const latest = await workflowSource(id);
+        if (
+          !latest ||
+          latest.entry.pin !== current.entry.pin ||
+          latest.entry.routine.revision !== result.revision ||
+          latest.check.label !== current.check.label
+        )
+          return null;
+        return result;
+      } catch (cause) {
+        if (
+          cause instanceof AccessDeniedError ||
+          cause instanceof SessionArtifactNotFoundError
+        )
+          return null;
+        throw cause;
+      }
+    }
+
     async function apply(
       input: RoutineCommand,
       requestId: string,
@@ -649,7 +688,7 @@ export function createRoutineControls(options: RoutineOptions) {
         },
       );
     }
-    return { snapshot, command };
+    return { snapshot, command, workflow };
   }
   return { provider, forMember };
 }

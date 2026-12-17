@@ -2,6 +2,7 @@ export {
   appApiTypesPath,
   checkProject,
   HOLE_SCHEMA_KEY,
+  parseWorkflowFromProject,
   renderAppApiTypesModule,
   validateAgainstSchema,
 } from "@catamorphic/parser";

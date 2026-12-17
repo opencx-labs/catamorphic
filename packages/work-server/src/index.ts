@@ -108,6 +108,8 @@ export {
   type RoutineRun,
   type RoutineSnapshot,
   RoutineSnapshotSchema,
+  type RoutineWorkflow,
+  RoutineWorkflowSchema,
 } from "./routines/contract.js";
 export {
   createRoutineControls,

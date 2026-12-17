@@ -45,7 +45,16 @@ function getDepth(nodeId: string, nodeMap: Map<string, WorkflowNode>): number {
   return depth;
 }
 
-export function useWorkflowGraph({ onParse }: { onParse?: OnParseCallback }) {
+type Diagram = Pick<WorkflowGraph, "nodes" | "edges">;
+
+export function useWorkflowGraph({
+  onParse,
+  diagram,
+}: {
+  onParse?: OnParseCallback;
+  /** A pre-parsed diagram only needs the public nodes and edges. */
+  diagram?: Diagram;
+}) {
   const store = useStore();
   const [code] = useAtom(codeAtom);
   const [graph, setGraph] = useAtom(graphAtom);
@@ -58,7 +67,7 @@ export function useWorkflowGraph({ onParse }: { onParse?: OnParseCallback }) {
   const [, setParseState] = useAtom(graphParseStateAtom);
 
   const applyGraph = useCallback(
-    (currentGraph: WorkflowGraph) => {
+    (currentGraph: Diagram) => {
       const nodeMap = new Map(
         currentGraph.nodes.map((node) => [node.id, node]),
       );
@@ -84,6 +93,9 @@ export function useWorkflowGraph({ onParse }: { onParse?: OnParseCallback }) {
             : node,
         );
       const visibleNodeIds = new Set(visibleNodes.map((node) => node.id));
+      const selected = store.get(selectedNodeIdAtom);
+      if (diagram && selected && !visibleNodeIds.has(selected))
+        store.set(selectedNodeIdAtom, null);
       const visibleEdges = currentGraph.edges.filter(
         (edge) =>
           visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target),
@@ -146,7 +158,7 @@ export function useWorkflowGraph({ onParse }: { onParse?: OnParseCallback }) {
       setNodes(rfNodes);
       setEdges(rfEdges);
     },
-    [collapsedNodeIds, executionState, setEdges, setNodes, store],
+    [collapsedNodeIds, diagram, executionState, setEdges, setNodes, store],
   );
 
   const buildGraph = useCallback(
@@ -212,9 +224,10 @@ export function useWorkflowGraph({ onParse }: { onParse?: OnParseCallback }) {
     [onParse, setGraph, setParseState, store],
   );
 
+  const displayed = diagram ?? graph;
   useEffect(() => {
-    if (graph) applyGraph(graph);
-  }, [graph, applyGraph]);
+    if (displayed) applyGraph(displayed);
+  }, [displayed, applyGraph]);
 
   useEffect(() => {
     if (!onParse) return;

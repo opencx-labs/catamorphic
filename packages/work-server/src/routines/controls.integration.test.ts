@@ -17,6 +17,7 @@ import {
   type RoutineCheck,
   RoutineCommandSchema,
   RoutineSnapshotSchema,
+  RoutineWorkflowSchema,
 } from "./contract.js";
 import { createRoutineControls, type RoutineOptions } from "./controls.js";
 import { handleRoutineMessage } from "./slack.js";
@@ -185,6 +186,37 @@ it("uses the same private schedule for Slack and panel actions, with fresh acces
   const id = initial.id;
   const target = { id, revision: initial.revision };
   const otherPanel = controls.forMember(other);
+  const graph = RoutineWorkflowSchema.parse(await panel.workflow(id));
+  expect(graph).toMatchObject({
+    routineId: id,
+    revision: initial.revision,
+    steps: [],
+    runId: null,
+    graph: {
+      nodes: [
+        {
+          type: "input",
+          label: initial.name,
+          triggerBindings: [
+            {
+              kind: "schedule",
+              config: { cron: "0 * * * *", timezone: "UTC" },
+            },
+          ],
+        },
+        { type: "durable-boundary", label: "Read evidence" },
+        { type: "step", label: check.label },
+        { type: "durable-boundary", label: "Return the result" },
+      ],
+    },
+  });
+  const [input, read, host, result] = graph.graph.nodes;
+  expect(host?.parentId).toBe(read?.id);
+  expect(graph.graph.edges).toMatchObject([
+    { source: input?.id, target: read?.id },
+    { source: read?.id, target: result?.id },
+  ]);
+  expect(await otherPanel.workflow(id)).toBeNull();
   expect((await otherPanel.snapshot()).routines).toHaveLength(0);
   await expect(
     otherPanel.command({ ...target, action: "stop" }, "foreign"),
@@ -232,6 +264,38 @@ it("uses the same private schedule for Slack and panel actions, with fresh acces
     }),
   );
   expect(await slack("history", "history")).toContain("Canary. Count retries.");
+  const overlay = RoutineWorkflowSchema.parse(
+    await panel.workflow(id, started.id),
+  );
+  expect(overlay.runId).toBe(started.id);
+  expect(overlay.steps).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        nodeId: read?.id,
+        status: "completed",
+        startedAt: expect.any(String),
+        completedAt: expect.any(String),
+      }),
+      expect.objectContaining({
+        nodeId: result?.id,
+        status: "completed",
+        startedAt: expect.any(String),
+        completedAt: expect.any(String),
+      }),
+    ]),
+  );
+  expect(JSON.stringify(overlay)).not.toMatch(
+    /Canary|Count retries|work\.routines|watch[a-f0-9]{32}|defineBoundary/,
+  );
+  expect(await otherPanel.workflow(id, started.id)).toBeNull();
+  const otherRoutine = (await otherPanel.command(create, "own")).routines[0];
+  if (!otherRoutine) throw new Error("Missing other member's routine");
+  expect(await otherPanel.workflow(otherRoutine.id)).not.toBeNull();
+  expect(await otherPanel.workflow(otherRoutine.id, started.id)).toBeNull();
+  await otherPanel.command(
+    { action: "stop", id: otherRoutine.id, revision: otherRoutine.revision },
+    "end",
+  );
 
   await slack("pause", "pause");
   expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
@@ -241,6 +305,11 @@ it("uses the same private schedule for Slack and panel actions, with fresh acces
     nextRunAt: null,
     everyMinutes: 30,
   });
+  expect(await panel.workflow(id, started.id)).toBeNull();
+  expect(
+    (await panel.workflow(id))?.graph.nodes[0]?.triggerBindings?.[0]?.config
+      .cron,
+  ).toBe("*/30 * * * *");
   await slack("resume", "resume");
   expect(await core.privateWorkflows.hasEnabled(owner)).toBe(true);
   // Advance the real schedule via its clock input to exercise both dispatch paths.
@@ -274,6 +343,7 @@ it("uses the same private schedule for Slack and panel actions, with fresh acces
   );
 
   access.checks = [];
+  expect(await panel.workflow(id, scheduled.id)).toBeNull();
   expect((await panel.snapshot()).routines).toHaveLength(0);
   await expect(
     panel.command({ action: "run", id, revision: resumed.revision }, "revoked"),
@@ -301,11 +371,17 @@ it("uses the same private schedule for Slack and panel actions, with fresh acces
     await expect
       .poll(() => calls.includes(inFlight), { timeout: 20_000 })
       .toBe(true);
+    const active = await panel.workflow(id, inFlight);
+    expect(active?.steps.some((step) => step.status === "running")).toBe(true);
+    expect(active?.steps.some((step) => step.status === "completed")).toBe(
+      false,
+    );
     await slack("stop this routine", "stop");
   } finally {
     gate.release.abort();
   }
   expect(await finished(inFlight)).toMatchObject({ status: "canceled" });
+  expect((await panel.workflow(id, scheduled.id))?.runId).toBe(scheduled.id);
   expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
   expect((await panel.snapshot()).routines[0]).toMatchObject({
     status: "stopped",
@@ -370,6 +446,7 @@ it("declines a changed private workflow both from the panel and at dispatch", as
   });
   expect(await finished(original.id)).toMatchObject({ status: "completed" });
   expect(calls).toContain(original.id);
+  expect(await panel.workflow(routine.id, original.id)).not.toBeNull();
 
   // Keep the same check and name while changing the independently editable revision.
   const source = (await core.sessionArtifacts.files(address))[
@@ -385,6 +462,7 @@ it("declines a changed private workflow both from the panel and at dispatch", as
   await expect(
     panel.command({ ...target, action: "run" }, "run"),
   ).rejects.toBeInstanceOf(AccessDeniedError);
+  expect(await panel.workflow(routine.id)).toBeNull();
   const changed = await core.privateWorkflows.run({
     ...address,
     revision: updated.revision,
@@ -395,6 +473,7 @@ it("declines a changed private workflow both from the panel and at dispatch", as
   });
   expect(calls).not.toContain(changed.id);
   await panel.command({ ...target, action: "stop" }, "stop");
+  expect(await panel.workflow(routine.id, changed.id)).toBeNull();
   expect(await core.privateWorkflows.hasEnabled(owner)).toBe(false);
 }, 120_000);
 
@@ -532,6 +611,7 @@ it("deduplicates a run after its receipt fails and withholds results after membe
       projectId: owner.projectId,
       externalUserId: owner.identity.externalUserId,
     });
+    expect(await panel.workflow(routine.id, first.id)).toBeNull();
     await expect(panel.snapshot()).rejects.toBeInstanceOf(AccessDeniedError);
     await expect(panel.command(run, "first")).rejects.toBeInstanceOf(
       AccessDeniedError,

@@ -196,6 +196,35 @@ from a read-only API. Do not send a global transcript feed to the browser
 for client-side filtering. The separate `RoutinesPanel` is an opt-in
 editor for hosts that intentionally support web mutations.
 
+### Read-only workflow graph
+
+Call `workflow(id, runId?)` on the authenticated member's controls. Pass the
+routine ID to get the graph for its pinned workflow version. Include a run ID
+to get the latest recorded attempt for each step in that run. The method
+returns `null` if the workflow is unavailable or the run does not belong to
+that member, routine and pinned version. Clear the previous graph in that case.
+
+Validate the response with `RoutineWorkflowSchema.nullable()` from
+`@catamorphic/work-server/routines`. Give the diagram a parent with a height.
+
+```tsx
+import { WorkflowDiagram } from "@catamorphic/ui";
+import "@catamorphic/ui/styles.css";
+import type { RoutineWorkflow } from "@catamorphic/work-server/routines";
+
+function RoutineGraph({ workflow }: { workflow: RoutineWorkflow | null }) {
+  if (!workflow) return <p>Workflow unavailable.</p>;
+  const executionState = Object.fromEntries(
+    workflow.steps.map(({ nodeId, status }) => [nodeId, status]),
+  );
+  return (
+    <div style={{ height: 480 }}>
+      <WorkflowDiagram graph={workflow.graph} executionState={executionState} />
+    </div>
+  );
+}
+```
+
 ### Slack DMs and channel mentions
 
 For an opt-in channel, use `createWatcherChannel` on authenticated Slack

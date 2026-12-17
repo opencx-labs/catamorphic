@@ -92,3 +92,58 @@ export const RoutineSnapshotSchema = z.strictObject({
 export type RoutineSnapshot = z.infer<typeof RoutineSnapshotSchema>;
 export type RoutineCheck = RoutineSnapshot["checks"][number];
 export type RoutineRun = RoutineSnapshot["routines"][number]["runs"][number];
+
+/** Read-only presentation of the retained workflow. No source, execution inputs, or host bindings. */
+export const RoutineWorkflowSchema = z.strictObject({
+  routineId: target.id,
+  revision: target.revision,
+  graph: z.strictObject({
+    nodes: z.array(
+      z.strictObject({
+        id: z.string(),
+        type: z.enum(["input", "step", "durable-boundary"]),
+        label: z.string(),
+        sourceRange: z.strictObject({
+          start: z.int(),
+          end: z.int(),
+          startLine: z.int(),
+          startColumn: z.int(),
+          endLine: z.int(),
+          endColumn: z.int(),
+        }),
+        metadata: z.record(z.string(), z.string()),
+        parentId: z.string().optional(),
+        triggerBindings: z
+          .array(
+            z.strictObject({
+              kind: z.literal("schedule"),
+              config: z.strictObject({
+                cron: z.string(),
+                timezone: z.string(),
+              }),
+            }),
+          )
+          .optional(),
+      }),
+    ),
+    edges: z.array(
+      z.strictObject({
+        id: z.string(),
+        source: z.string(),
+        target: z.string(),
+        type: z.literal("sequential"),
+      }),
+    ),
+  }),
+  runId: z.uuid().nullable(),
+  steps: z.array(
+    z.strictObject({
+      nodeId: z.string(),
+      attempt: z.int().nonnegative(),
+      status: z.string(),
+      startedAt: z.iso.datetime().nullable(),
+      completedAt: z.iso.datetime().nullable(),
+    }),
+  ),
+});
+export type RoutineWorkflow = z.infer<typeof RoutineWorkflowSchema>;
