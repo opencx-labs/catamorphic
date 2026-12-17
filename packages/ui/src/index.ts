@@ -27,7 +27,14 @@ export type {
   WatcherView,
   WatcherWorkspaceProps,
 } from "./components/watcher/types.js";
-export { WatcherWorkspace } from "./components/watcher/workspace.js";
+export {
+  useWatcher,
+  watcherRoutineDetails,
+} from "./components/watcher/use-watcher.js";
+export {
+  WatcherWorkspace,
+  watcherRunResult,
+} from "./components/watcher/workspace.js";
 export {
   formatDefaultValue,
   friendlyParamName,

@@ -187,7 +187,11 @@ error message. Refresh the snapshot as runs finish.
 
 Render `WatcherWorkspace` from `@catamorphic/ui` with the authenticated
 member's own threads and snapshot. Import `@catamorphic/ui/watcher.css`.
-This view displays routines, Slack transcripts and run history. Serve it
+This view displays routines, instructions, approved skills, scoped memory,
+Slack transcripts and run history. To use an existing design system, consume
+`useWatcher`, `watcherRoutineDetails` and `watcherRunResult` from `@catamorphic/ui`.
+Keep the original thread request separate from saved instructions. Only
+reviewers can see a proposed skill, which stays inactive until approved. Serve it
 from a read-only API. Do not send a global transcript feed to the browser
 for client-side filtering. The separate `RoutinesPanel` is an opt-in
 editor for hosts that intentionally support web mutations.

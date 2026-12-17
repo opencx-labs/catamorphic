@@ -16,10 +16,11 @@ import {
   Radio,
   ScrollText,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 import { matchCount } from "../routines/routine-tabs.js";
 import type { Routine } from "../routines/types.js";
-import type { WatcherWorkspaceProps } from "./types.js";
+import type { WatcherView, WatcherWorkspaceProps } from "./types.js";
+import { useWatcher, watcherRoutineDetails } from "./use-watcher.js";
 
 type Run = Routine["runs"][number];
 
@@ -52,7 +53,7 @@ function Status({ value }: { value: string }) {
 
 const cadence = (r: Routine) =>
   r.everyMinutes === 60 ? "Hourly" : `Every ${r.everyMinutes} min`;
-const result = (routine: Routine, run: Run) =>
+export const watcherRunResult = (routine: Routine, run: Run) =>
   routine.route
     ? run.status === "completed"
       ? matchCount(run.summary)
@@ -99,22 +100,73 @@ function Split({
   );
 }
 
+function RoutineDetails({
+  view,
+  routine,
+}: {
+  view: WatcherView;
+  routine: Routine;
+}) {
+  const details = watcherRoutineDetails(view, routine);
+  return (
+    <dl aria-label="Routine details">
+      <dt>Prompt</dt>
+      <dd>
+        <p>{details.prompt || "No saved prompt."}</p>
+        {details.source === "topic" && (
+          <span className="ww-muted">From the watch topic</span>
+        )}
+        {details.source === "check" && (
+          <span className="ww-muted">From the check description</span>
+        )}
+      </dd>
+      {details.request && (
+        <>
+          <dt>Original request</dt>
+          <dd>
+            <p>{details.request}</p>
+          </dd>
+        </>
+      )}
+      <dt>Memory</dt>
+      <dd>
+        <p>{details.memory || "No saved memory."}</p>
+      </dd>
+      <dt>Skill</dt>
+      <dd>
+        <p>{details.skill || "No approved skill."}</p>
+      </dd>
+      {details.proposedSkill && (
+        <>
+          <dt>
+            <Badge data-state="pending">Pending review</Badge>
+          </dt>
+          <dd>
+            <p>{details.proposedSkill}</p>
+          </dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
 /** Read-only projections of the current member's Slack activity. */
 export function WatcherWorkspace({ title, view }: WatcherWorkspaceProps) {
-  const [tab, select] = useState("routines");
-  const [routineId, pickRoutine] = useState<string>();
-  const [threadId, pickThread] = useState<string>();
-  const [runId, pickRun] = useState<string>();
   const {
     threads,
     snapshot: { routines },
   } = view;
-  const history = routines
-    .flatMap((routine) => routine.runs.map((run) => ({ routine, run })))
-    .sort((a, b) => Date.parse(b.run.createdAt) - Date.parse(a.run.createdAt));
-  const routine = routines.find((r) => r.id === routineId) ?? routines[0];
-  const thread = threads.find((t) => t.id === threadId) ?? threads[0];
-  const entry = history.find((item) => item.run.id === runId) ?? history[0];
+  const {
+    tab,
+    select,
+    routine,
+    thread,
+    entry,
+    history,
+    pickRoutine,
+    pickThread,
+    pickRun,
+  } = useWatcher(view);
   function transcript(id?: string | null) {
     if (!id || !threads.some((t) => t.id === id)) return null;
     return (
@@ -179,12 +231,15 @@ export function WatcherWorkspace({ title, view }: WatcherWorkspaceProps) {
                   {transcript(routine.threadId)}
                 </div>
                 <h2>{routine.name}</h2>
-                {routine.instructions && <p>{routine.instructions}</p>}
                 <dl>
                   {routine.route && (
                     <>
-                      <dt>Topic</dt>
-                      <dd>{routine.route.topic}</dd>
+                      {routine.instructions.trim() && (
+                        <>
+                          <dt>Topic</dt>
+                          <dd>{routine.route.topic}</dd>
+                        </>
+                      )}
                       <dt>Delivery</dt>
                       <dd>
                         #{routine.route.source} →{" "}
@@ -213,6 +268,7 @@ export function WatcherWorkspace({ title, view }: WatcherWorkspaceProps) {
                     </>
                   )}
                 </dl>
+                <RoutineDetails view={view} routine={routine} />
                 <h3>Run history</h3>
                 {!routine.runs.length && (
                   <p className="ww-muted">No runs yet.</p>
@@ -233,7 +289,7 @@ export function WatcherWorkspace({ title, view }: WatcherWorkspaceProps) {
                     >
                       <Status value={run.status} />
                       <Time value={run.createdAt} />
-                      <span>{result(routine, run)}</span>
+                      <span>{watcherRunResult(routine, run)}</span>
                       <ChevronRight size={15} />
                     </button>
                   ))}
@@ -324,7 +380,8 @@ export function WatcherWorkspace({ title, view }: WatcherWorkspaceProps) {
                 </dl>
                 <h3>Result</h3>
                 <p>
-                  {result(entry.routine, entry.run) || "No result available."}
+                  {watcherRunResult(entry.routine, entry.run) ||
+                    "No result available."}
                 </p>
               </>
             )}

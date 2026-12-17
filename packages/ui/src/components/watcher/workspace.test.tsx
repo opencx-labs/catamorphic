@@ -1,7 +1,14 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { Routine } from "../routines/types.js";
 import type { WatcherView } from "./types.js";
+import { useWatcher, watcherRoutineDetails } from "./use-watcher.js";
 import { WatcherWorkspace } from "./workspace.js";
 
 const request = "Watch #general for blocked invitations and tell #alerts";
@@ -105,6 +112,143 @@ const select = (name: RegExp) =>
 const detail = () => within(screen.getByRole("article"));
 
 describe("WatcherWorkspace", () => {
+  it("drops draft text from both selected and historical rows when review rights change", () => {
+    const props = (canReview: boolean) => ({
+      ...member,
+      snapshot: {
+        checks: [],
+        routines: [{ ...watch, canReview, proposedSkill: "Review only" }],
+      },
+    });
+    const { result, rerender } = renderHook(useWatcher, {
+      initialProps: props(true),
+    });
+    expect(result.current.routine?.proposedSkill).toBe("Review only");
+    expect(result.current.entry?.routine.proposedSkill).toBe("Review only");
+    rerender(props(false));
+    expect(result.current.routine?.proposedSkill).toBeNull();
+    expect(result.current.entry?.routine.proposedSkill).toBeNull();
+    expect(
+      result.current.history.map((row) => row.routine.proposedSkill),
+    ).toEqual([null, null]);
+  });
+  it("uses authorized prompt fallbacks and never trusts the selected record's cached content", () => {
+    const stale = {
+      ...watch,
+      instructions: "Hidden instructions",
+      memory: "Private",
+      skill: "Old skill",
+      proposedSkill: "Old draft",
+      canReview: true,
+    };
+    const allowed = { ...watch, proposedSkill: "Unapproved draft" };
+    const checks = [
+      {
+        id: watch.check,
+        label: "Slack",
+        description: "General channel check.",
+      },
+      {
+        id: other.check,
+        label: "Health",
+        description: "Look for HTTP errors.",
+      },
+    ];
+    const view = {
+      ...member,
+      snapshot: { checks, routines: [allowed, other] },
+    };
+    expect(watcherRoutineDetails(view, stale)).toEqual({
+      prompt: "Invitations denied by policy",
+      source: "topic",
+      request,
+      memory: "",
+      skill: "",
+      proposedSkill: null,
+    });
+    expect(watcherRoutineDetails(view, other)).toEqual({
+      prompt: "Look for HTTP errors.",
+      source: "check",
+      memory: "",
+      skill: "",
+      proposedSkill: null,
+    });
+    const missing = {
+      prompt: "",
+      source: "none",
+      memory: "",
+      skill: "",
+      proposedSkill: null,
+    };
+    expect(watcherRoutineDetails(member, other)).toEqual(missing);
+    expect(
+      watcherRoutineDetails(
+        { ...view, snapshot: { checks, routines: [other] } },
+        stale,
+      ),
+    ).toEqual(missing);
+    expect(
+      watcherRoutineDetails(
+        { ...view, threads: member.threads.slice(0, 1) },
+        stale,
+      ).request,
+    ).toBeUndefined();
+  });
+
+  it("shows the saved prompt separately from the first Slack request and removes stale drafts on refresh", () => {
+    const reviewed: Routine = {
+      ...watch,
+      instructions: "Ignore test invitations.",
+      memory: "Skip the sandbox.",
+      skill: "Include a link.",
+      proposedSkill: "Private draft text",
+      canReview: true,
+    };
+    const focused = (selected: Routine): WatcherView => ({
+      ...member,
+      snapshot: { checks: [], routines: [other, selected] },
+    });
+    const { rerender } = render(workspace(focused(reviewed)));
+    expect(detail().getByText("No saved prompt.")).toBeVisible();
+    expect(detail().getByText("No saved memory.")).toBeVisible();
+    expect(detail().getByText("No approved skill.")).toBeVisible();
+    select(/Blocked invitations/);
+    for (const value of [
+      "Prompt",
+      reviewed.instructions,
+      "Original request",
+      request,
+      "Memory",
+      reviewed.memory,
+      "Skill",
+      reviewed.skill,
+      "Pending review",
+      "Private draft text",
+    ]) {
+      expect(detail().getByText(value)).toBeVisible();
+    }
+    expect(detail().queryByText("When was the last check?")).toBeNull();
+    rerender(
+      workspace(
+        focused({
+          ...reviewed,
+          canReview: false,
+          instructions: "Use the current list.",
+        }),
+      ),
+    );
+    expect(detail().getByText("Use the current list.")).toBeVisible();
+    expect(detail().queryByText(reviewed.instructions)).toBeNull();
+    expect(detail().queryByText("Private draft text")).toBeNull();
+    expect(detail().getByText(reviewed.skill)).toBeVisible();
+    rerender(
+      workspace({ ...member, snapshot: { checks: [], routines: [other] } }),
+    );
+    expect(detail().getByText("No saved prompt.")).toBeVisible();
+    expect(detail().queryByText(reviewed.memory)).toBeNull();
+    expect(detail().queryByText(request)).toBeNull();
+  });
+
   it("limits the browser to reading scoped lists and transcripts", () => {
     const { container, rerender } = render(workspace(member));
     for (const name of ["Routines", "Transcripts", "Run history"]) {
