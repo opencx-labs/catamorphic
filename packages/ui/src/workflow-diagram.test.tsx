@@ -145,15 +145,31 @@ describe("WorkflowDiagram", () => {
 
   it("clears the inspector when a selected child is collapsed and reopens the actual steps on expansion", async () => {
     const select = vi.fn();
-    render(<WorkflowDiagram graph={graph} onSelect={select} />);
+    const { container } = render(
+      <WorkflowDiagram graph={graph} onSelect={select} />,
+    );
+    // The canvas keeps a departing copy of the child until the last frame.
+    const settled = (collapsed: boolean) =>
+      waitFor(
+        () => {
+          expect(screen.getByTestId("boundary")).toHaveAttribute(
+            "data-collapsed",
+            String(collapsed),
+          );
+          expect(
+            container.querySelector("[data-graph-transitioning]"),
+          ).toHaveAttribute("data-graph-transitioning", "false");
+        },
+        { timeout: 3000 },
+      );
     fireEvent.click(await screen.findByText("Read service samples"));
     expect(select).toHaveBeenLastCalledWith(graph.nodes[2]);
     fireEvent.click(screen.getByLabelText("Collapse Read evidence"));
     expect(select).toHaveBeenLastCalledWith(null);
-    await waitFor(() =>
-      expect(screen.queryByText("Read service samples")).toBeNull(),
-    );
+    await settled(true);
+    expect(screen.queryByText("Read service samples")).toBeNull();
     fireEvent.click(screen.getByLabelText("Expand Read evidence"));
+    await settled(false);
     expect(await screen.findByText("Read service samples")).toBeInTheDocument();
     expect(select).toHaveBeenLastCalledWith(null);
   });
