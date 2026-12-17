@@ -62,6 +62,7 @@ function estimateNodeHeight(node: WorkflowNode): number {
   if (
     node.type === "source" ||
     node.type === "sink" ||
+    (node.type === "step" && node.metadata.subtitle?.trim()) ||
     node.metadata.batchStep === "true"
   ) {
     return DESCRIBED_NODE_HEIGHT;

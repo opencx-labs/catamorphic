@@ -10,6 +10,11 @@
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
     },
+    "./routines": {
+      "bun": "./src/routines/contract.ts",
+      "import": "./dist/routines/contract.js",
+      "types": "./dist/routines/contract.d.ts"
+    },
     "./testing": {
       "bun": "./src/testing.ts",
       "import": "./dist/testing.js",
@@ -25,7 +30,8 @@
   "bundle": {
     "entry": [
       "src/index.ts",
-      "src/testing.ts"
+      "src/testing.ts",
+      "src/routines/contract.ts"
     ]
   },
   "dependencies": {

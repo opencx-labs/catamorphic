@@ -12,6 +12,8 @@ export function BoundaryNode({ data }: NodeProps) {
   const nestLevel = Math.min(node.depth ?? 0, 3);
   const collapsed = node.collapsed ?? false;
   const label = node.label || "Retry scope";
+  const executionStatus =
+    typeof data.executionStatus === "string" ? data.executionStatus : undefined;
 
   return (
     <div
@@ -23,8 +25,17 @@ export function BoundaryNode({ data }: NodeProps) {
       data-depth={nestLevel}
       data-testid="boundary"
       data-collapsed={collapsed}
+      data-execution-status={executionStatus}
     >
       <Handle type="target" position={Position.Top} />
+      {executionStatus && (
+        <span
+          className="catamorphic-node-exec-indicator"
+          data-status={executionStatus}
+          role="img"
+          aria-label={`${label}: ${executionStatus}`}
+        />
+      )}
       {(node.label || collapsed) && (
         <div className="catamorphic-boundary-header">
           <span className="catamorphic-boundary-icon">

@@ -111,6 +111,16 @@ the Work server supports local credentials and configured OAuth or OIDC
 providers. Invitations grant admission after sign-in, and committed project
 roles decide what each member and agent may do.
 
+Hosts can offer [routine controls](packages/work-server/README.md#routine-controls)
+by Slack DM or through mentions in a designated channel. Members schedule
+approved checks and stop them early from Slack. Each routine is a private
+workflow with its own schedule, optional end time, notes and reviewed skill.
+For personal checks, hosts can read evidence directly and use a separate
+step to summarize it without tools when the member has saved guidance.
+Hosts can show its graph alongside the prompt, skills, memory, Slack transcript
+and run history. Members can inspect each recorded step of a matching run
+in the read-only graph.
+
 The zero-service setup keeps PGlite, git origins, credentials, and project data
 under one data directory. A deployment can opt into real Postgres as it grows.
 The accepted multi-machine architecture uses server instances sharing one

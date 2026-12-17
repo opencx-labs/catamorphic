@@ -6,6 +6,7 @@ import {
   releaseReplicaClaim,
   takeReplicaClaim,
 } from "@catamorphic/core";
+import { WORKFLOW_PACKAGE_VERSION } from "@catamorphic/workflow";
 import { sql } from "kysely";
 import { expect, it, vi } from "vitest";
 import type {
@@ -1723,6 +1724,155 @@ it.skipIf(!process.env.DATABASE_URL)(
         }),
       ]);
       await fleet.close(chat);
+    }),
+  120_000,
+);
+
+it.skipIf(!process.env.DATABASE_URL)(
+  "a workflow command waiting for a full worker asks for another before the first agent turn, until canceled",
+  () =>
+    fleet(async (fleet) => {
+      const { core } = fleet.server.catamorphic;
+      const identity = {
+        tenantId: SERVER_TENANT_ID,
+        externalUserId: fleet.userId,
+      };
+      const deployed = await core.deployment.deploy(
+        SERVER_TENANT_ID,
+        fleet.projectId,
+        fleet.userId,
+        {
+          message: "Prepare a chat before its first turn",
+          files: {
+            ".work/project.json": JSON.stringify({
+              defaultEnvironment: "main",
+              environments: {
+                main: { workloads: ["workflow"] },
+                burst: { pool: { class: "burst" }, workloads: ["agent"] },
+              },
+            }),
+            ".work/roles/member.json": JSON.stringify({
+              version: 1,
+              name: "Member",
+              agents: ["*"],
+              environments: ["main", "burst"],
+            }),
+            ".work/package.json": JSON.stringify({
+              name: "prepare-test",
+              private: true,
+              workspaces: ["workflows"],
+            }),
+            ".work/workflows/package.json": JSON.stringify({
+              name: "@prepare/workflows",
+              private: true,
+              type: "module",
+              dependencies: {
+                "@catamorphic/workflow": WORKFLOW_PACKAGE_VERSION,
+              },
+            }),
+            ".work/workflows/src/prepare.ts": `import { defineWorkflow, type BoundaryContext } from "@catamorphic/workflow";
+              /** @displayname Prepare a workspace */
+              export const prepare = defineWorkflow(({ defineBoundary }) => ({
+                controls: { cancel: true },
+                steps: [
+                  /** @displayname Prepare the checkout */
+                  defineBoundary({
+                    run: ({ input, host }: BoundaryContext<{ sessionId: string }>) =>
+                      host["catamorphic.sessions"].exec({
+                        sessionId: input.sessionId, in: "session", command: "git status",
+                        idempotencyKey: "prepare",
+                      }),
+                  }),
+                ],
+              }));`,
+          },
+        },
+      );
+      expect(deployed.status, JSON.stringify(deployed)).toBe("deployed");
+      const machine = (name: string) => ({
+        name,
+        for: [{ user: fleet.userId }],
+        labels: { class: "burst" },
+      });
+      const first = machine("burst-1");
+      const next = machine("burst-2");
+      const seen: { work: MachinePlanFacts["work"] } = { work: [] };
+      const plan = ({ work }: MachinePlanFacts) => {
+        seen.work = work;
+        return work.length ? [first, next] : [first];
+      };
+      await fleet.plan(plan);
+      const [made] = creates(fleet.platform);
+      if (!made?.code) throw new Error("No first worker enrollment");
+      await fleet.worker({ name: first.name, code: made.code });
+      // All four workspaces are occupied. Opening a fifth chat alone
+      // requires no more machines. Its first command does.
+      for (let held = 0; held < 4; held++) await fleet.chat("burst");
+      const chat = await fleet.chat("burst");
+      expect(await fleet.allocations(chat)).toEqual([]);
+      const wait = await fleet.db
+        .selectFrom("placement_waits")
+        .select(["reason", "last_tried_at"])
+        .where("root_workload_id", "=", chat)
+        .executeTakeFirstOrThrow();
+      expect(wait.reason).toBe("capacity");
+      await fleet.plan(plan);
+      expect(seen.work).toEqual([]);
+      // The chat's wait still exists. Its command has to refresh that
+      // same wait and wake the planner, even though this is no new row.
+      const onPlacement = vi.fn();
+      const unsubscribe = core.wakeups.subscribe("placement", onPlacement);
+      const run = await core.runs.triggerProduction({
+        identity,
+        projectId: fleet.projectId,
+        workflowName: "prepare",
+        input: { sessionId: chat },
+      });
+      const status = () => core.runs.get({ identity, runId: run.id });
+      await expect
+        .poll(status, { timeout: 30_000 })
+        .toMatchObject({ status: "waiting" });
+      const refreshed = await fleet.db
+        .selectFrom("placement_waits")
+        .select("last_tried_at")
+        .where("root_workload_id", "=", chat)
+        .executeTakeFirstOrThrow();
+      expect(refreshed.last_tried_at.getTime()).toBeGreaterThan(
+        wait.last_tried_at.getTime(),
+      );
+      unsubscribe();
+      expect(onPlacement).toHaveBeenCalled();
+      expect(
+        await fleet.db
+          .selectFrom("agent_turns")
+          .select("id")
+          .where("session_id", "=", chat)
+          .execute(),
+      ).toEqual([]);
+      await expect
+        .poll(() => seen.work, { timeout: 5_000 })
+        .toMatchObject([
+          {
+            id: chat,
+            kind: "chat",
+            user: fleet.userId,
+            environment: "burst",
+            pool: { class: "burst" },
+            reason: "capacity",
+          },
+        ]);
+      await expect
+        .poll(() => creates(fleet.platform).map((e) => e.name), {
+          timeout: 5_000,
+        })
+        .toEqual([first.name, next.name]);
+      await core.runs.cancel({ identity, runId: run.id });
+      await expect
+        .poll(async () => {
+          await fleet.plan(plan);
+          return seen.work;
+        })
+        .toEqual([]);
     }),
   120_000,
 );

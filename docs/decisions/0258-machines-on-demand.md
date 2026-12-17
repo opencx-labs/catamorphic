@@ -1,6 +1,6 @@
 # 0258 — Machines on demand
 
-- **Status:** Accepted; refined by [0327](0327-machine-provisioners-are-workflows.md): machine provisioners as project workflows; amended by [0348](0348-every-lost-machine-recovers.md): a machine that served is lost by its rule's `lostMinutes`, and a drained machine's work is retired; machine policy superseded by 0349.
+- **Status:** Accepted; refined by [0327](0327-machine-provisioners-are-workflows.md): machine provisioners as project workflows; amended by [0348](0348-every-lost-machine-recovers.md): a machine that served is lost by its rule's `lostMinutes`, and a drained machine's work is retired; machine policy superseded by 0349. Under [0394](0394-workspace-commands-count-as-machine-demand.md), a command waiting for its chat's first workspace also counts as demand.
 - **Date:** 2026-10-18
 - **Refines:** 0173, 0193, 0205
 

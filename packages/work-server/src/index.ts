@@ -96,6 +96,32 @@ export {
   startMdnsResponder,
 } from "./mdns.js";
 export {
+  handleRoutineTurn,
+  matchSlackTopic,
+  type RoutineInference,
+} from "./routines/agent.js";
+export {
+  type RoutineCheck,
+  type RoutineCommand,
+  RoutineCommandSchema,
+  type RoutineRecord,
+  type RoutineRun,
+  type RoutineSnapshot,
+  RoutineSnapshotSchema,
+  type RoutineWorkflow,
+  RoutineWorkflowSchema,
+} from "./routines/contract.js";
+export {
+  createRoutineControls,
+  type RoutineMember,
+  type RoutineOptions,
+} from "./routines/controls.js";
+export { handleRoutineMessage } from "./routines/slack.js";
+export { createSlackChannelClient } from "./routines/slack-channel.js";
+export { resolveSlackMember } from "./routines/slack-membership.js";
+export { createSlackMonitor } from "./routines/slack-monitor.js";
+export { createWatcherChannel } from "./routines/watcher-channel.js";
+export {
   createWorkServer,
   SERVER_TENANT_ID,
   type WorkServer,

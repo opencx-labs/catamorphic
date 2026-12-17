@@ -17,6 +17,24 @@ export {
 export { ProjectWorkflows } from "./components/access/project-workflows.js";
 export { WorkflowEnablementPanel } from "./components/access/workflow-enablement-panel.js";
 export { WorkflowReview } from "./components/access/workflow-review.js";
+export { RoutinesPanel } from "./components/routines/routines-panel.js";
+export type {
+  RoutineCommand,
+  RoutineSnapshot,
+  RoutinesPanelProps,
+} from "./components/routines/types.js";
+export type {
+  WatcherView,
+  WatcherWorkspaceProps,
+} from "./components/watcher/types.js";
+export {
+  useWatcher,
+  watcherRoutineDetails,
+} from "./components/watcher/use-watcher.js";
+export {
+  WatcherWorkspace,
+  watcherRunResult,
+} from "./components/watcher/workspace.js";
 export {
   formatDefaultValue,
   friendlyParamName,
@@ -24,6 +42,10 @@ export {
 } from "./display-utils.js";
 export type { RunsPanelProps } from "./runs-panel.js";
 export { RunDetail, RunsPanel } from "./runs-panel.js";
+export {
+  WorkflowDiagram,
+  type WorkflowDiagramProps,
+} from "./workflow-diagram.js";
 export type {
   WorkflowEditorControls,
   WorkflowEditorProps,

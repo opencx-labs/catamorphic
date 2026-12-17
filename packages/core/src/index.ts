@@ -2,6 +2,7 @@ export {
   appApiTypesPath,
   checkProject,
   HOLE_SCHEMA_KEY,
+  parseWorkflowFromProject,
   renderAppApiTypesModule,
   validateAgainstSchema,
 } from "@catamorphic/parser";
@@ -818,7 +819,10 @@ export {
   sandboxSecretsFile,
   sandboxSecretsPrelude,
 } from "./services/sandbox-secrets.js";
-export { SchedulesService } from "./services/schedules-service.js";
+export {
+  nextScheduledTime,
+  SchedulesService,
+} from "./services/schedules-service.js";
 export { SECRETS_CAPABILITY } from "./services/secrets-capability.js";
 export {
   type SandboxSecretGap,
@@ -845,6 +849,7 @@ export {
   SessionArtifactsService,
   SessionArtifactValidationError,
 } from "./services/session-artifacts-service.js";
+export { waitingSessionExecs } from "./services/session-exec.js";
 export {
   type SessionAuthority,
   SessionAuthorityMismatchError,

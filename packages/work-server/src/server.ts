@@ -278,6 +278,8 @@ export interface WorkServer {
   workAuth: WorkAuth;
   /** Account lifecycle: directory standing, disabling, sweeps (ADR 0161). */
   accounts: AccountLifecycle;
+  /** Guest-provider accounts may view shares only (ADR 0165). */
+  isGuest(userId: string): Promise<boolean>;
   agentsDescription: string;
   /**
    * Resolves when a replica's machine lease is lost: lapsed or disabled,
@@ -1787,6 +1789,7 @@ async function createWorkServerInner(
     catamorphic,
     workAuth,
     accounts: accountLifecycle,
+    isGuest: (userId) => shares.isGuest(userId),
     agentsDescription: agents.description,
     lost: machine.lost,
     shutdown: close,

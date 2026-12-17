@@ -491,6 +491,12 @@
   overflow: hidden;
 }
 
+.catamorphic-workflow-diagram {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
 .catamorphic-editor-canvas {
   flex: 1;
   min-width: 0;
@@ -649,6 +655,13 @@
 
 .catamorphic-batch-step-node {
   min-height: 56px;
+}
+
+/* Keep both ellipsized lines inside the layout's described node height. */
+.catamorphic-step-node[data-has-subtitle] {
+  min-height: 56px;
+  padding-block: 8px;
+  line-height: 1.35;
 }
 
 .catamorphic-pause-node .catamorphic-node-icon {
@@ -1183,18 +1196,22 @@
 }
 
 /* --- Node Execution Status --- */
+.catamorphic-boundary-node[data-execution-status="running"],
 .catamorphic-node[data-execution-status="running"] {
   border-color: var(--color-accent, #f95225);
 }
 
+.catamorphic-boundary-node[data-execution-status="completed"],
 .catamorphic-node[data-execution-status="completed"] {
   border-color: var(--color-success, #4ade80);
 }
 
+.catamorphic-boundary-node[data-execution-status="failed"],
 .catamorphic-node[data-execution-status="failed"] {
   border-color: var(--color-danger, #f87171);
 }
 
+.catamorphic-boundary-node[data-execution-status="pending"],
 .catamorphic-node[data-execution-status="pending"] {
   opacity: 0.5;
 }
@@ -1207,6 +1224,10 @@
   height: 8px;
   border-radius: 50%;
   box-shadow: 0 0 0 2px var(--color-bg, #0a0a0a);
+}
+
+.catamorphic-node-exec-indicator[data-status="pending"] {
+  background: var(--color-fg-muted, #a3a3a3);
 }
 
 .catamorphic-node-exec-indicator[data-status="completed"] {

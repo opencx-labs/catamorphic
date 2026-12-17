@@ -121,6 +121,211 @@ is in the connection audit. Name `kinds` so a guard only sees the connections
 it judges. Examples:
 [secrets and the gateway](../../skills/setup-work-server/references/secrets-and-gateway.md#guards-are-host-code).
 
+## Routine controls
+
+Opt in when members should be able to schedule approved read-only checks.
+[Routine controls](src/routines/controls.ts) use Work's private workflows and
+run history. A member can set an end time or leave the check running.
+The host supplies the operations, authenticated routes and any Slack transport.
+
+```ts
+import {
+  createRoutineControls, createWorkServer, handleRoutineTurn,
+  type RoutineOptions, type WorkServer, type WorkServerConfig,
+} from "@catamorphic/work-server";
+
+async function start(config: WorkServerConfig, options: Omit<RoutineOptions, "core">) {
+  const controls = createRoutineControls({
+    ...options,
+    core: () => server.catamorphic.core,
+  });
+  const server: WorkServer = await createWorkServer({
+    config,
+    hooks: { capabilityProviders: [controls.provider] },
+  });
+  return { server, controls };
+}
+```
+
+- Keep a separate random `signingKey` of at least 32 bytes on the host,
+  stable across restarts and replicas. Losing it invalidates the signed
+  records in member-private state.
+- Resolve `controls.forMember({ identity, projectId })` from the authenticated
+  request. Preserve the caller's scope. The controller intersects it with live
+  membership. In `authorize`, return the checks currently allowed for that
+  member (`id`, `label`, `description`) and `canReview`. Remove a check to
+  revoke access. Work repeats authorization at dispatch and before returning
+  the result.
+- In `check({ routine, runId, signal, ...member })`, select a fixed operation
+  by `routine.check`. Honor cancellation, keep credentials on the host and
+  return a safe summary. Treat instructions, memory and skill text as data.
+
+Members need access to their private workflows and execution environment.
+Commands require `private-state:write` and, for scoped tokens, `documents:write`.
+Scheduling and run commands also require `sessions:run` on scoped tokens.
+Checks run every 5, 10, 15, 30 or 60 minutes on UTC clock boundaries.
+Pause and stop cancel active runs. Only a paused routine can resume.
+
+### Optional analysis for personal checks
+
+Set `RoutineOptions.analysis` to `{ read, analyze }` to give new or edited
+personal checks separate steps for reading and analysis. Earlier workflows
+keep calling `options.check` until an `edit` command. Routed checks always use
+`options.check`.
+
+- In `read`, use approved host credentials to fetch evidence directly. Return
+  only text safe to store and share with the model.
+- In `analyze`, give the model only the evidence and relevant saved
+  instructions, memory and approved skill. Keep tools, credentials and skill
+  drafts out of the model request. Return `{ summary, status: "completed" }`
+  or use `"unavailable"` with a fallback summary that includes the evidence.
+  Without saved guidance, Work skips the model call and returns the evidence.
+
+Work checks the active run, pinned workflow and current step. It rejects
+analysis if the evidence differs from the preceding step's recorded output
+or the routine revision changed. Steps can retry. Use `runId` to deduplicate
+model calls.
+
+The member's signed private state holds the current guidance. Work records
+the evidence and revision, then the summary and analysis status, as step
+outputs. The run result contains only the summary. Work does not capture
+the host's assembled model prompt.
+
+### Panel
+
+Call `snapshot()` and `command(input, requestId)` on the member's controls
+from your authenticated endpoints. Use `RoutineCommandSchema` and
+`RoutineSnapshotSchema` from `@catamorphic/work-server/routines` to validate
+requests and responses. Reuse the same request ID on retry and give each new
+command a unique ID across the member's routines and clients in this project.
+The [journal](src/routines/journal.ts) retains the last 512 receipts.
+A duplicate returns a fresh snapshot. Updates carry the routine ID and
+revision. A skill proposal stays pending until a member with review
+permission explicitly approves or rejects that revision.
+
+Import `RoutinesPanel` from `@catamorphic/ui` and import
+`@catamorphic/ui/routines.css` once. Pass the current `snapshot` and an async
+`onCommand` that replaces it with the command response. Reject with a safe
+error message. Refresh the snapshot as runs finish.
+
+### Watcher workspace
+
+Render `WatcherWorkspace` from `@catamorphic/ui` with the authenticated
+member's own threads and snapshot. Import `@catamorphic/ui/watcher.css`.
+This view displays routines, instructions, approved skills, scoped memory,
+Slack transcripts and run history. To use an existing design system, consume
+`useWatcher`, `watcherRoutineDetails` and `watcherRunResult` from `@catamorphic/ui`.
+Keep the original thread request separate from saved instructions. Only
+reviewers can see a proposed skill, which stays inactive until approved. Serve it
+from a read-only API. Do not send a global transcript feed to the browser
+for client-side filtering. The separate `RoutinesPanel` is an opt-in
+editor for hosts that intentionally support web mutations.
+
+### Read-only workflow graph
+
+Call `workflow(id, runId?)` on the authenticated member's controls. Pass the
+routine ID to get the graph for its pinned workflow version. Include a run ID
+to get the latest recorded attempt for each step in that run. The method
+returns `null` if the workflow is unavailable or the run does not belong to
+that member, routine and pinned version. Clear the previous graph in that case.
+The response's `execution` field shows the plan and short commit. For separate
+steps it also shows the recorded revision and analysis outcome (`completed`,
+`skipped` or `unavailable`) when present. The graph omits step inputs and outputs.
+
+Validate the response with `RoutineWorkflowSchema.nullable()` from
+`@catamorphic/work-server/routines`. Give the diagram a parent with a height.
+
+```tsx
+import { WorkflowDiagram } from "@catamorphic/ui";
+import "@catamorphic/ui/styles.css";
+import type { RoutineWorkflow } from "@catamorphic/work-server/routines";
+
+function RoutineGraph({ workflow }: { workflow: RoutineWorkflow | null }) {
+  if (!workflow) return <p>Workflow unavailable.</p>;
+  const executionState = Object.fromEntries(
+    workflow.steps.map(({ nodeId, status }) => [nodeId, status]),
+  );
+  return (
+    <div style={{ height: 480 }}>
+      <WorkflowDiagram graph={workflow.graph} executionState={executionState} />
+    </div>
+  );
+}
+```
+
+### Slack DMs and channel mentions
+
+For an opt-in channel, use `createWatcherChannel` on authenticated Slack
+events. Configure one channel and subscribe to app mentions. The sender
+and bot must both belong. Keep the public acknowledgement ephemeral with
+`respond`. Use `client.openDm` to resolve the sender's own private destination.
+The first private message starts a fresh DM thread. Map its Slack receipt
+back to the originating request. Persist the event before acknowledging it
+and deduplicate Slack retries. Never use the channel timestamp as a DM root.
+
+Verify the workspace, app, sender, DM and event before calling
+[the scheduling agent](src/routines/agent.ts). Exclude forwarded content,
+edits, files, quotes and bot messages. Pass only unanswered clarifications
+from this member and thread. Clear them when resolved and expire stale ones.
+
+```ts
+const result = await handleRoutineTurn({
+  controls: controls.forMember(member),
+  eventId: delivery.event_id,
+  threadId: event.thread_ts ?? event.ts,
+  dm: event.channel,
+  message: event.text,
+  pending,
+  infer, // ({ system, prompt, schema }) => Promise<unknown>
+});
+```
+
+When the result contains `proposal`, no schedule has started. Save the exact
+command and show its topic, source, destination, interval and expiry to the
+authenticated sender. Require a bounded, single-use Start or Dismiss action
+on that proposal. Verify the sender, workspace, app, DM and message receipt
+again. Apply only the stored command with its original event ID. Read back
+the active schedule before reporting success. Do not treat a model response
+or a typed “yes” as authorization to post to a channel.
+
+Supply a structured model call without shell, service credentials or tools.
+Work validates its selection, applies it with the member's permissions and
+uses the saved state for the receipt. Reply once in the same DM. Save a
+question for a follow-up when `result.pending` is true. An undefined result
+hands ordinary chat back to the host. A `review` result is a pending skill proposal. Present the exact draft as
+plain text in the member's verified DM. Accept only an explicit button on
+the original receipt with the same member, routine, revision and permission.
+Reject expired or superseded proposals and repeated decisions.
+The separate `handleRoutineMessage` helper accepts fixed commands only.
+
+To reuse existing project access, call `client.person(slackUserId)` on the
+authenticated sender and pass that result to `resolveSlackMember` with
+`server` and `projectId`. This requires Slack's `users:read` and
+`users:read.email`. Only a confirmed local human profile and a verified,
+active Work project member with private workflow access can match.
+Never use an email or identity from prompt text. Pin the workspace, app,
+sender, DM and resulting Work user ID together in host storage. Pass that ID
+as `linkedUserId` on subsequent checks. Repeat the lookup when accepting a
+request, executing a check and sending results. Missing membership, revoked
+directory access or an unavailable directory blocks the operation. Use
+[company identity](../../skills/setup-work-server/references/company-identity.md)
+for team access.
+
+For a Slack topic watch, expose a check with `routed: true` and implement
+`verifyRoute` using a [monitor](src/routines/slack-monitor.ts) bound to the
+verified member and DM. Use `createSlackChannelClient` with that installation's
+bot user ID, workspace ID and token. Require membership of both sender and
+bot in the source and destination channels. A shared destination may reveal
+that a match happened. Only internal channels can be sources.
+
+Call the monitor's `check` in the host check callback. For semantic matching,
+`matchSlackTopic` accepts a separate tool-free model call. Top-level message
+text goes to that model. The result stores only matching timestamps. For each
+completed run call `deliver` with its signed routine, a fresh activation check
+and a durable, atomic receipt reservation. Never relay the raw result. A link
+goes to the chosen destination once, even across overlapping checks.
+Changing the destination requires a new routine.
+
 ## Your own image
 
 Install an exact `@catamorphic/work-server` release in your own Bun project.
