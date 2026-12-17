@@ -13,6 +13,11 @@ const target = {
 const body = z.string().trim().max(4000);
 const check = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 const threadId = z.string().min(1).max(200);
+const route = z.strictObject({
+  source: z.string().regex(/^[CG][A-Z0-9]{2,31}$/),
+  destination: z.string().regex(/^[CGD][A-Z0-9]{2,31}$/),
+  topic: z.string().trim().min(1).max(500),
+});
 
 export const RoutineCommandSchema = z.discriminatedUnion("action", [
   z.strictObject({
@@ -20,6 +25,7 @@ export const RoutineCommandSchema = z.discriminatedUnion("action", [
     ...settings,
     check,
     threadId: threadId.optional(),
+    route: route.optional(),
   }),
   z.strictObject({ action: z.literal("edit"), ...target, ...settings }),
   z.strictObject({
@@ -44,12 +50,21 @@ export const RoutineRecordSchema = z.strictObject({
   memory: body,
   skill: body,
   proposedSkill: body.nullable(),
+  // No defaults. Earlier signed records omit these fields.
+  route: route.optional(),
+  createdAt: z.iso.datetime().optional(),
 });
 export type RoutineRecord = z.infer<typeof RoutineRecordSchema>;
 
 export const RoutineSnapshotSchema = z.strictObject({
   checks: z.array(
-    z.strictObject({ id: check, label: z.string(), description: z.string() }),
+    z.strictObject({
+      id: check,
+      label: z.string(),
+      description: z.string(),
+      /** This check needs an individually verified source and destination. */
+      routed: z.boolean().optional(),
+    }),
   ),
   routines: z.array(
     RoutineRecordSchema.extend({

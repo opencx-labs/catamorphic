@@ -32,7 +32,7 @@ function minutes(value: string) {
   return match ? Number(match[1]) * (/h/i.test(match[2] ?? "") ? 60 : 1) : 0;
 }
 
-function plain(value: string) {
+export function plain(value: string) {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -43,7 +43,7 @@ function title(routine: Routine) {
   return `${plain(routine.name)} (${routine.id.slice(0, 8)}) · ${routine.status} · every ${routine.everyMinutes}m`;
 }
 
-function status(routine: Routine) {
+export function status(routine: Routine) {
   return [
     title(routine),
     routine.nextRunAt && `Next run ${routine.nextRunAt}`,
@@ -56,7 +56,7 @@ function status(routine: Routine) {
     .join("\n");
 }
 
-function history(routine: Routine) {
+export function history(routine: Routine) {
   const runs = [...routine.runs].sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt),
   );

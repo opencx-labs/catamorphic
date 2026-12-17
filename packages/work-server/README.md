@@ -130,7 +130,7 @@ The host supplies the operations, authenticated routes and any Slack transport.
 
 ```ts
 import {
-  createRoutineControls, createWorkServer, handleRoutineMessage,
+  createRoutineControls, createWorkServer, handleRoutineTurn,
   type RoutineOptions, type WorkServer, type WorkServerConfig,
 } from "@catamorphic/work-server";
 
@@ -185,24 +185,44 @@ error message. Refresh the snapshot as runs finish.
 
 ### Slack DMs
 
-Verify the Slack delivery, workspace, app, sender and DM before calling
-[the message handler](src/routines/slack.ts). Accept original messages only.
-Exclude bots, edits and forwards. Map the sender to a Work member and
-derive the thread from the verified channel and root timestamp.
+Verify the workspace, app, sender, DM and event before calling
+[the scheduling agent](src/routines/agent.ts). Exclude forwarded content,
+edits, files, quotes and bot messages. Pass only unanswered clarifications
+from this member and thread. Clear them when resolved and expire stale ones.
 
 ```ts
-const reply = await handleRoutineMessage({
+const result = await handleRoutineTurn({
   controls: controls.forMember(member),
   eventId: delivery.event_id,
-  threadId: `${event.channel}:${event.thread_ts ?? event.ts}`,
-  text: event.text,
+  threadId: event.thread_ts ?? event.ts,
+  dm: event.channel,
+  message: event.text,
+  pending,
+  infer, // ({ system, prompt, schema }) => Promise<unknown>
 });
 ```
 
-The handler uses the event ID for command retries. Deliver its response once
-to the same DM thread. An `undefined` result leaves the message to your host.
-For a check named `health`, try `watch health every 5m for 2h`, then
-`history`, `review skill` or `stop this routine` in the same thread.
+Supply a structured model call without shell, service credentials or tools.
+Work validates its selection, applies it with the member's permissions and
+uses the saved state for the receipt. Reply once in the same DM. Save a
+question for a follow-up when `result.pending` is true. An undefined result
+hands ordinary chat back to the host. Skill approval stays in the panel.
+The separate `handleRoutineMessage` helper accepts fixed commands only.
+
+For a Slack topic watch, expose a check with `routed: true` and implement
+`verifyRoute` using a [monitor](src/routines/slack-monitor.ts) bound to the
+verified member and DM. Use `createSlackChannelClient` with that installation's
+bot user ID, workspace ID and token. Require membership of both sender and
+bot in the source and destination channels. A shared destination may reveal
+that a match happened. Only internal channels can be sources.
+
+Call the monitor's `check` in the host check callback. For semantic matching,
+`matchSlackTopic` accepts a separate tool-free model call. Top-level message
+text goes to that model. The result stores only matching timestamps. For each
+completed run call `deliver` with its signed routine, a fresh activation check
+and a durable, atomic receipt reservation. Never relay the raw result. A link
+goes to the chosen destination once, even across overlapping checks.
+Changing the destination requires a new routine.
 
 ## Your own image
 

@@ -13,7 +13,12 @@ import {
   type WorkServer,
 } from "../server.js";
 import { testServerOptions } from "../test-support.js";
-import { createRoutineControls } from "./controls.js";
+import {
+  type RoutineCheck,
+  RoutineCommandSchema,
+  RoutineSnapshotSchema,
+} from "./contract.js";
+import { createRoutineControls, type RoutineOptions } from "./controls.js";
 import { handleRoutineMessage } from "./slack.js";
 
 const operatorSecret = "routine-tests-private-operator-secret";
@@ -80,7 +85,10 @@ const create = {
   instructions: "",
 } as const;
 
-async function setup({ onTestFinished }: TestContext) {
+async function setup(
+  { onTestFinished }: TestContext,
+  verifyRoute?: RoutineOptions["verifyRoute"],
+) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "work-routines-"));
   let server: WorkServer;
   onTestFinished(async () => {
@@ -88,7 +96,7 @@ async function setup({ onTestFinished }: TestContext) {
     await server?.shutdown();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
-  const check = {
+  const check: RoutineCheck = {
     id: "health",
     label: "Service health",
     description: "Read the latest sample",
@@ -99,6 +107,7 @@ async function setup({ onTestFinished }: TestContext) {
   const controls = createRoutineControls({
     core: () => server.catamorphic.core,
     signingKey: randomBytes(32),
+    verifyRoute,
     authorize: async () => access,
     check: async ({ routine, runId, signal }) => {
       signal.throwIfAborted();
@@ -588,4 +597,197 @@ it("enrolls the promised first check even if the first scheduler poll is four se
   expect(resumed.routines[0]?.status).toBe("active");
   expect(await core.schedules.tick(owner)).toEqual({ enrolled: 0 });
   expect(calls).toEqual([run.id]);
+}, 60_000);
+
+it("binds the source, topic and destination to the member and checks permission again before returning evidence", async (ctx) => {
+  const verified: {
+    actor: string;
+    check: string;
+    source: string;
+    destination: string;
+    topic: string;
+  }[] = [];
+  const grants = new Set<string>();
+  const {
+    core,
+    owner,
+    other,
+    panel,
+    controls,
+    access,
+    check,
+    calls,
+    gate,
+    finished,
+  } = await setup(ctx, async (member, check, route) => {
+    const actor = member.identity.externalUserId;
+    verified.push({ actor, check, ...route });
+    if (
+      !grants.has(actor) ||
+      !["GSOURCE", "COTHER"].includes(route.source) ||
+      !["DUSER", "CTEAM"].includes(route.destination)
+    )
+      throw new AccessDeniedError();
+  });
+  grants.add(owner.identity.externalUserId);
+  const pair = { source: "GSOURCE", destination: "DUSER" };
+  const otherPair = { source: "COTHER", destination: "CTEAM" };
+  const routed = { ...check, id: "messages", routed: true };
+  access.checks = [check, routed];
+  const request = { ...create, check: routed.id };
+  const route = { ...pair, topic: "  Retry errors  " };
+  const command = { ...request, route };
+  expect(
+    RoutineCommandSchema.parse({
+      ...command,
+      route: { ...route, source: "CSOURCE", destination: "GTEAM" },
+    }),
+  ).toMatchObject({ route: { source: "CSOURCE", destination: "GTEAM" } });
+  await expect(panel.command(request, "missing")).rejects.toBeInstanceOf(
+    AccessDeniedError,
+  );
+  await expect(
+    panel.command({ ...create, route }, "unexpected"),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  await expect(
+    panel.command(
+      { ...command, route: { ...route, source: "CDENIED" } },
+      "source",
+    ),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  await expect(
+    panel.command(
+      { ...command, route: { ...route, destination: "CDENIED" } },
+      "destination",
+    ),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  await expect(
+    controls.forMember(other).command(command, "foreign-create"),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  verified.length = 0;
+  expect(
+    await core.sessionArtifacts.list({ ...owner, lifetime: "member" }),
+  ).toHaveLength(0);
+  for (const fields of [
+    { source: "DOTHER" },
+    { destination: "@here" },
+    { topic: "  " },
+    { topic: "a".repeat(501) },
+    { actor: "other" },
+  ])
+    expect(
+      RoutineCommandSchema.safeParse({
+        ...command,
+        route: { ...route, ...fields },
+      }).success,
+    ).toBe(false);
+  expect(
+    RoutineCommandSchema.safeParse({
+      ...command,
+      createdAt: "2000-01-01T00:00:00Z",
+    }).success,
+  ).toBe(false);
+  const startedAt = Date.now();
+  const saved = RoutineSnapshotSchema.parse(
+    await panel.command(command, "create"),
+  );
+  const first = saved.routines[0];
+  if (!first?.createdAt) throw new Error("No server creation time");
+  expect(Date.parse(first.createdAt)).toBeGreaterThanOrEqual(startedAt);
+  expect(Date.parse(first.createdAt)).toBeLessThanOrEqual(Date.now());
+  expect(first).toMatchObject({
+    route: { ...pair, topic: "Retry errors" },
+    instructions: "",
+  });
+  expect(saved.checks).toContainEqual(routed);
+  const confirmation = {
+    actor: owner.identity.externalUserId,
+    check: routed.id,
+    ...first.route,
+  };
+  expect(verified).toEqual([confirmation, confirmation]);
+  const target = { id: first.id, revision: first.revision };
+  const foreign = controls.forMember(other);
+  expect((await foreign.snapshot()).routines).toEqual([]);
+  await expect(
+    foreign.command({ ...target, action: "run" }, "foreign"),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  const edit = {
+    ...target,
+    action: "edit",
+    name: first.name,
+    everyMinutes: 15,
+    expiresAt: null,
+    instructions: "Show counts",
+  } as const;
+  expect(
+    RoutineCommandSchema.safeParse({
+      ...edit,
+      route: { ...route, ...otherPair },
+    }).success,
+  ).toBe(false);
+  const edited = (await panel.command(edit, "edit")).routines[0];
+  expect(edited).toMatchObject({
+    route: first.route,
+    createdAt: first.createdAt,
+    instructions: edit.instructions,
+  });
+  if (!edited) throw new Error("Missing edited routine");
+  const run = { ...target, revision: edited.revision, action: "run" } as const;
+  verified.length = 0;
+  gate.hold = true;
+  const started = (await panel.command(run, "first")).routines[0]?.runs[0];
+  if (!started) throw new Error("Missing routed run");
+  try {
+    await expect
+      .poll(() => calls.includes(started.id), { timeout: 20_000 })
+      .toBe(true);
+    expect(verified).toEqual([confirmation]);
+    grants.clear();
+    // No Slack call in the snapshot. It stays possible to stop this routine.
+    expect((await panel.snapshot()).routines[0]?.route).toEqual(first.route);
+    expect(verified).toEqual([confirmation]);
+  } finally {
+    gate.release.abort();
+  }
+  expect(await finished(started.id)).toMatchObject({
+    status: "failed",
+    result: null,
+    error: expect.stringContaining("Not authorized"),
+  });
+  const blocked = (await panel.command(run, "revoked")).routines[0]?.runs[0];
+  if (!blocked || blocked.id === started.id)
+    throw new Error("Missing second run");
+  expect(await finished(blocked.id)).toMatchObject({
+    status: "failed",
+    result: null,
+    error: expect.stringContaining("Not authorized"),
+  });
+  expect(calls).toEqual([started.id]);
+  expect(verified).toEqual([confirmation, confirmation, confirmation]);
+  verified.length = 0;
+  access.checks = [check, { ...routed, routed: false }];
+  expect((await panel.snapshot()).routines).toEqual([]);
+  access.checks = [check, routed];
+  const stopped = await panel.command(
+    { action: "stop", id: first.id, revision: edited.revision },
+    "stop",
+  );
+  expect(stopped.routines[0]?.status).toBe("stopped");
+  expect(verified).toEqual([]);
+}, 120_000);
+
+it("refuses routed checks when the host has no route verifier", async (ctx) => {
+  const { access, check, panel } = await setup(ctx);
+  access.checks = [{ ...check, routed: true }];
+  await expect(
+    panel.command(
+      {
+        ...create,
+        route: { source: "CSOURCE", destination: "CTEAM", topic: "Incidents" },
+      },
+      "denied",
+    ),
+  ).rejects.toBeInstanceOf(AccessDeniedError);
+  expect((await panel.snapshot()).routines).toEqual([]);
 }, 60_000);

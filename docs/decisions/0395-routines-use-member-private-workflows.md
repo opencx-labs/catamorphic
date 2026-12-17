@@ -35,3 +35,13 @@ The panel and Slack adapter share one command path. A host can add a check
 once and let members schedule it without a project deployment. The host
 must retain the signing key across restarts and replicas, verify each
 sender and handle cancellation inside its check.
+
+For free-form requests the host supplies an isolated structured inference
+call. A turn proposes a single typed operation. Its caller, event key,
+thread, expiry calculation and record revision come from the host and
+controller. Human approval of a skill is never a model operation.
+
+A channel watch binds an immutable source, destination and topic to the
+signed record. Verify access before activation, when checking the source,
+and before delivering each link. A separate tool-free call may identify
+matching messages. It cannot choose the destination or perform an action.

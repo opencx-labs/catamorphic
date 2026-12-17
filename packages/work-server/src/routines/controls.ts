@@ -40,6 +40,12 @@ export interface RoutineOptions {
     checks: RoutineCheck[];
     canReview: boolean;
   }>;
+  /** Reject unless the member and app have access to both ends of this route. */
+  verifyRoute?: (
+    member: RoutineMember,
+    check: string,
+    route: NonNullable<RoutineRecord["route"]>,
+  ) => Promise<void>;
   /** A trusted, read-only host operation. Text fields are data, never source. */
   check: (
     input: RoutineMember & {
@@ -212,8 +218,18 @@ async function currentMember(
   };
 }
 
-function allowed(checks: RoutineCheck[], id: string) {
-  if (!checks.some((check) => check.id === id)) throw new AccessDeniedError();
+type RequestedCheck = Pick<RoutineRecord, "check" | "route">;
+
+function permitted(checks: RoutineCheck[], { check, route }: RequestedCheck) {
+  const [grant, duplicate] = checks.filter(
+    (candidate) => candidate.id === check,
+  );
+  if (!grant || duplicate) return false;
+  return (grant.routed === true) === (route !== undefined);
+}
+
+function allowed(checks: RoutineCheck[], request: RequestedCheck) {
+  if (!permitted(checks, request)) throw new AccessDeniedError();
 }
 
 /** A disabled, suspended or independently changed schedule cannot run here. */
@@ -268,6 +284,17 @@ function checkDeadline(
 export function createRoutineControls(options: RoutineOptions) {
   const journal = routineJournal(options.signingKey);
 
+  // Only checks crossing a channel boundary need live membership. The
+  // owner can still inspect and stop a check after channel access changes.
+  async function verify(
+    member: RoutineMember,
+    { check, route }: RequestedCheck,
+  ) {
+    if (!route) return;
+    if (!options.verifyRoute) throw new AccessDeniedError();
+    await options.verifyRoute(member, check, { ...route });
+  }
+
   async function load(caller: RoutineMember) {
     const core = options.core();
     const member = await currentMember(core, caller);
@@ -312,7 +339,7 @@ export function createRoutineControls(options: RoutineOptions) {
       row.provenance.commitSha !== entry.pin
     )
       throw new AccessDeniedError();
-    allowed(checks, entry.routine.check);
+    allowed(checks, entry.routine);
     const source = await core.sessionArtifacts.get({
       ...member,
       artifactId: entry.routine.id,
@@ -324,6 +351,7 @@ export function createRoutineControls(options: RoutineOptions) {
       (await statusOf(core, member, entry, source)) !== "active"
     )
       throw new AccessDeniedError();
+    await verify(member, entry.routine);
     context.signal.throwIfAborted();
     return { member, routine: entry.routine };
   }
@@ -373,10 +401,7 @@ export function createRoutineControls(options: RoutineOptions) {
       for (const entry of state.entries) {
         const { routine } = entry;
         const source = byId.get(routine.id);
-        if (
-          source?.status !== "active" ||
-          !checks.some((check) => check.id === routine.check)
-        )
+        if (source?.status !== "active" || !permitted(checks, routine))
           continue;
         const status = await statusOf(core, member, entry, source);
         const next =
@@ -408,6 +433,7 @@ export function createRoutineControls(options: RoutineOptions) {
       signal: AbortSignal,
     ) {
       const { core, member, state, checks, canReview } = await load(caller);
+      if (input.action === "create") allowed(checks, input);
       if (state.requests.includes(requestId)) return;
       assertTokenScope(member.identity, "documents:write");
       if (
@@ -432,7 +458,7 @@ export function createRoutineControls(options: RoutineOptions) {
       );
       if (pending) {
         if (input.action !== "create") throw new AccessDeniedError();
-        allowed(checks, pending.routine.check);
+        allowed(checks, pending.routine);
         source = await core.sessionArtifacts.get({
           ...member,
           artifactId: pending.routine.id,
@@ -441,8 +467,8 @@ export function createRoutineControls(options: RoutineOptions) {
         next = { ...pending.routine, status: "active" };
         checkDeadline(next);
       } else if (input.action === "create") {
-        allowed(checks, input.check);
         checkDeadline(input);
+        await verify(member, input);
         const name = `watch${randomUUID().replaceAll("-", "")}`;
         signal.throwIfAborted();
         source = await core.sessionArtifacts.create({
@@ -460,6 +486,9 @@ export function createRoutineControls(options: RoutineOptions) {
           expiresAt: input.expiresAt,
           everyMinutes: input.everyMinutes,
           threadId: input.threadId ?? null,
+          ...(input.route
+            ? { route: input.route, createdAt: source.createdAt }
+            : {}),
           id: source.id,
           revision: 1,
           status: "active",
@@ -472,7 +501,7 @@ export function createRoutineControls(options: RoutineOptions) {
           (item) => item.routine.id === input.id,
         );
         if (!entry) throw new AccessDeniedError();
-        allowed(checks, entry.routine.check);
+        allowed(checks, entry.routine);
         source = await core.sessionArtifacts.get({
           ...member,
           artifactId: input.id,
@@ -554,7 +583,8 @@ export function createRoutineControls(options: RoutineOptions) {
       const preview = await core.privateWorkflows.preview(target);
       if (preview.commitSha !== entry.pin) throw new AccessDeniedError();
       const fresh = await currentMember(core, caller);
-      allowed((await options.authorize(fresh)).checks, next.check);
+      allowed((await options.authorize(fresh)).checks, next);
+      await verify(fresh, next);
       if (
         !hasProjectPermission(
           fresh.identity,
