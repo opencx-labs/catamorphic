@@ -1,6 +1,7 @@
 import { selectedNodeIdAtom } from "@catamorphic/react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useAtomValue } from "jotai";
+import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   WorkflowDiagram,
@@ -82,6 +83,33 @@ describe("WorkflowDiagram", () => {
     if (!pane) throw new Error("Missing workflow canvas");
     fireEvent.click(pane);
     expect(select).toHaveBeenLastCalledWith(null);
+  });
+
+  it("clears the native highlight from the host and lets the same step reopen without remounting", async () => {
+    const select = vi.fn();
+    const diagram = createRef<{ clearSelection(): void }>();
+    const { container } = render(
+      <>
+        <button type="button" onClick={() => diagram.current?.clearSelection()}>
+          Back to overview
+        </button>
+        <WorkflowDiagram ref={diagram} graph={graph} onSelect={select} />
+      </>,
+    );
+    const step = await screen.findByText("Read service samples");
+    const node = step.closest(".react-flow__node");
+    const viewport = container.querySelector(".react-flow__viewport");
+    expect(viewport).toBeInTheDocument();
+    fireEvent.click(step);
+    expect(select).toHaveBeenLastCalledWith(graph.nodes[2]);
+    expect(node).toHaveClass("selected");
+    fireEvent.click(screen.getByRole("button", { name: "Back to overview" }));
+    expect(select).toHaveBeenLastCalledWith(null);
+    expect(node).not.toHaveClass("selected");
+    expect(container.querySelector(".react-flow__viewport")).toBe(viewport);
+    fireEvent.click(step);
+    expect(select).toHaveBeenLastCalledWith(graph.nodes[2]);
+    expect(node).toHaveClass("selected");
   });
 
   it("preserves selection through run status updates and clears the indicator when state is omitted", async () => {

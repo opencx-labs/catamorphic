@@ -7,8 +7,14 @@ import {
   type WorkflowGraph,
 } from "@catamorphic/react";
 import type { WorkflowNode } from "@catamorphic/react/types";
-import { useAtomValue, useSetAtom } from "jotai";
-import { useEffect, useRef } from "react";
+import { useAtom, useSetAtom } from "jotai";
+import {
+  forwardRef,
+  type Ref,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+} from "react";
 import { WorkflowCanvas } from "./canvas.js";
 import { WorkflowEditorScope } from "./workflow-editor-scope.js";
 
@@ -18,15 +24,27 @@ export interface WorkflowDiagramProps {
   onSelect?: (node: WorkflowNode | null) => void;
 }
 
+interface WorkflowDiagramHandle {
+  /** Deselect the current node without resetting the viewport. */
+  clearSelection(): void;
+}
+
 function DiagramCanvas({
   graph,
   executionState,
   onSelect,
-}: WorkflowDiagramProps) {
+  diagramRef,
+}: WorkflowDiagramProps & { diagramRef: Ref<WorkflowDiagramHandle> }) {
   const setExecution = useSetAtom(executionStateAtom);
-  const selected = useAtomValue(selectedNodeIdAtom);
+  const [selected, select] = useAtom(selectedNodeIdAtom);
   const reported = useRef<string | null | undefined>(undefined);
   useWorkflowGraph({ diagram: graph });
+
+  useImperativeHandle(
+    diagramRef,
+    () => ({ clearSelection: () => select(null) }),
+    [select],
+  );
 
   useEffect(() => {
     setExecution(executionState ?? {});
@@ -41,16 +59,23 @@ function DiagramCanvas({
   return <WorkflowCanvas />;
 }
 
-/** Read-only view of an authorized graph. Give the host a height and import @catamorphic/ui/styles.css. */
-export function WorkflowDiagram(props: WorkflowDiagramProps) {
+/**
+ * Read-only view of an authorized graph. Give the host a height and import
+ * @catamorphic/ui/styles.css. When closing a host inspector, call
+ * `ref.current?.clearSelection()` to clear the highlight and notify `onSelect`.
+ */
+export const WorkflowDiagram = forwardRef<
+  WorkflowDiagramHandle,
+  WorkflowDiagramProps
+>(function WorkflowDiagram(props, ref) {
   // Revisions can reuse node IDs. Drop the old selection and any leaving
   // nodes immediately on replacement, keeping the viewport for status updates.
   const { nodes, edges } = props.graph;
   return (
     <div className="catamorphic-workflow-diagram">
       <WorkflowEditorScope isolate key={JSON.stringify([nodes, edges])}>
-        <DiagramCanvas {...props} />
+        <DiagramCanvas {...props} diagramRef={ref} />
       </WorkflowEditorScope>
     </div>
   );
-}
+});
