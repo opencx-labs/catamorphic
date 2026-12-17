@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DB, Json } from "@catamorphic/db";
 import { getTracer, withSpan } from "@catamorphic/otel";
-import { Cron } from "croner";
 import { type Kysely, sql } from "kysely";
 import type { Identity } from "../identity.js";
+import { nextRun, parseConfig, type ScheduleConfig } from "./schedule-clock.js";
 import type {
   StoredTriggerActivation,
   TriggerFireResult,
@@ -11,8 +11,6 @@ import type {
 import { WorkflowEnablementSuspendedError } from "./workflow-enablements-service.js";
 
 const tracer = getTracer("@catamorphic/core");
-
-type ScheduleConfig = { at: string } | { cron: string; timezone: string };
 
 interface ScheduleTriggerDispatcher {
   storedActiveActivations(args: {
@@ -136,21 +134,28 @@ export class SchedulesService {
         .execute();
     }
     const ids = bindings.map((binding) => binding.activationId);
-    let stale = this.db
-      .deleteFrom("schedule_bindings")
-      .where(
-        "activation_id",
-        "in",
-        this.db
-          .selectFrom("workflow_enablement_triggers as activation")
-          .innerJoin(
-            "workflow_enablements as enablement",
-            "enablement.id",
-            "activation.enablement_id",
-          )
-          .select("activation.id")
-          .where("enablement.project_id", "=", projectId),
-      );
+    let stale = this.db.deleteFrom("schedule_bindings").where(
+      "activation_id",
+      "in",
+      this.db
+        .selectFrom("workflow_enablement_triggers as activation")
+        .innerJoin(
+          "workflow_enablements as enablement",
+          "enablement.id",
+          "activation.enablement_id",
+        )
+        .select("activation.id")
+        .where("enablement.project_id", "=", projectId)
+        // A new activation can commit its first clock after this poll read
+        // its list. Only retire clocks that are still inactive in the DB.
+        .where((eb) =>
+          eb.or([
+            eb("activation.status", "!=", "active"),
+            eb("enablement.status", "=", "disabled"),
+            eb("enablement.expires_at", "<=", new Date()),
+          ]),
+        ),
+    );
     if (ids.length > 0) stale = stale.where("activation_id", "not in", ids);
     await stale.execute();
   }
@@ -439,37 +444,6 @@ export class SchedulesService {
       throw new Error("Schedule occurrence lease was lost");
     }
   }
-}
-
-function parseConfig(value: Json): ScheduleConfig {
-  if (
-    value &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    typeof value.at === "string" &&
-    Number.isFinite(Date.parse(value.at))
-  )
-    return { at: value.at };
-  if (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    typeof value.cron === "string" &&
-    typeof value.timezone === "string"
-  ) {
-    return { cron: value.cron, timezone: value.timezone };
-  }
-  throw new Error("Invalid schedule trigger config");
-}
-
-function nextRun(config: ScheduleConfig, after: Date): Date {
-  if ("at" in config) return new Date(config.at);
-  const next = new Cron(config.cron, {
-    timezone: config.timezone,
-    paused: true,
-  }).nextRun(after);
-  if (!next) throw new Error("Schedule has no next occurrence");
-  return next;
 }
 
 /** Next intended occurrence, even before the scheduler's first enrollment tick. */

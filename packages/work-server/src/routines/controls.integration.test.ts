@@ -536,3 +536,56 @@ it("deduplicates a run after its receipt fails and withholds results after membe
     error: expect.stringContaining("Not authorized"),
   });
 }, 120_000);
+
+it("enrolls the promised first check even if the first scheduler poll is four seconds late", async (ctx) => {
+  const { panel, core, owner, calls, finished } = await setup(ctx);
+  const created = await panel.command(
+    { ...create, everyMinutes: 5 },
+    "first-slot",
+  );
+  const routine = created.routines[0];
+  if (!routine?.nextRunAt) throw new Error("Missing first scheduled time");
+  const due = new Date(routine.nextRunAt);
+  const now = new Date(due.getTime() + 4_000);
+  expect(await core.schedules.tick({ ...owner, now })).toEqual({ enrolled: 1 });
+  expect(await core.schedules.tick({ ...owner, now })).toEqual({ enrolled: 0 });
+  const run = await core.db
+    .selectFrom("workflow_runs")
+    .where("session_artifact_id", "=", routine.id)
+    .select(["id", "input"])
+    .executeTakeFirstOrThrow();
+  expect(run.input).toMatchObject({ scheduledFor: routine.nextRunAt });
+  expect(await finished(run.id)).toMatchObject({ status: "completed" });
+  expect(calls).toEqual([run.id]);
+
+  // A quick pause and resume, with no scheduler poll between them, must
+  // not recover time that the member intentionally left disabled.
+  const pause = await panel.command(
+    { action: "pause", id: routine.id, revision: routine.revision },
+    "off",
+  );
+  const paused = pause.routines[0];
+  if (!paused) throw new Error("Missing paused check");
+  const prior = await core.db
+    .updateTable("schedule_bindings")
+    .set({ next_fire_at: new Date(Date.now() - 60_000) })
+    .returning("activation_id")
+    .executeTakeFirstOrThrow();
+  await core.db
+    .insertInto("schedule_occurrences")
+    .values({
+      activation_id: prior.activation_id,
+      scheduled_for: new Date(Date.now() - 120_000),
+      status: "leased",
+      lease_owner: "poller-before-pause",
+      lease_expires_at: new Date(Date.now() - 30_000),
+    })
+    .execute();
+  const resumed = await panel.command(
+    { action: "resume", id: routine.id, revision: paused.revision },
+    "on",
+  );
+  expect(resumed.routines[0]?.status).toBe("active");
+  expect(await core.schedules.tick(owner)).toEqual({ enrolled: 0 });
+  expect(calls).toEqual([run.id]);
+}, 60_000);

@@ -40,6 +40,7 @@ import {
   type ProjectEventsService,
 } from "./project-events-service.js";
 import { toJson } from "./run-coordinator.js";
+import { startRecurringSchedules } from "./schedule-clock.js";
 import {
   TriggerBindingsInvalidError,
   TriggerKindNotRegisteredError,
@@ -496,6 +497,15 @@ export class WorkflowEnablementsService {
               "created",
               null,
             );
+            if (
+              preview.triggers.some((trigger) => trigger.kind === "schedule")
+            ) {
+              await startRecurringSchedules({
+                transaction: trx,
+                enablementId: row.id,
+                resume: false,
+              });
+            }
             await input.onCreate?.({ transaction: trx, enablement: row });
             return row;
           });
@@ -1052,6 +1062,13 @@ export class WorkflowEnablementsService {
       .where("id", "=", row.id)
       .execute();
     await this.repointActivations({ trx, row, commitSha: preview.commitSha });
+    if (preview.triggers.some((trigger) => trigger.kind === "schedule")) {
+      await startRecurringSchedules({
+        transaction: trx,
+        enablementId: row.id,
+        resume: row.status === "disabled" && !input.keepStatus,
+      });
+    }
     await trx
       .deleteFrom("workflow_enablement_connections")
       .where("enablement_id", "=", row.id)
@@ -1724,6 +1741,9 @@ export class WorkflowEnablementsService {
       });
       await this.assertRetainedSourceOwner({ ...input, row, transaction: trx });
       this.assertMayManage(input.identity, row.project_id, ownerFromRow(row));
+      // Recheck under the row lock. A concurrent stop takes precedence.
+      if (status === "active" && row.status === "disabled")
+        throw new WorkflowEnablementSuspendedError(row.id, "disabled");
       await trx
         .updateTable("workflow_enablements")
         .set((eb) => ({
