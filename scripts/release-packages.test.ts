@@ -13,7 +13,9 @@ import {
   bootstrapLatestRemovals,
   NPM_REGISTRY,
   npmReleaseTag,
+  PUBLIC_PACKAGES,
   packReleasePackages,
+  publicationAccess,
   publicationOrder,
   publicationPlan,
   registeredPackage,
@@ -26,6 +28,8 @@ import {
 } from "./release-packages.js";
 
 const version = "0.1.0-alpha.30";
+// The workflow expression, not a template string.
+const READ_TOKEN_SECRET = ["$", "{{ secrets.NPM_READ_TOKEN }}"].join("");
 const directories: string[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -44,10 +48,100 @@ it("reads current publication metadata instead of a cached install snapshot", as
     .spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(Response.json(published));
 
-  expect(await registeredPackage("@catamorphic/workflow")).toEqual(published);
+  expect(
+    await registeredPackage("@catamorphic/workflow", { token: undefined }),
+  ).toEqual(published);
   expect(fetch).toHaveBeenCalledWith(
     `${NPM_REGISTRY}/@catamorphic%2fworkflow?write=true`,
   );
+});
+
+describe("reading restricted packages", () => {
+  const url = `${NPM_REGISTRY}/@catamorphic%2fcore?write=true`;
+  it("sends NPM_READ_TOKEN as a bearer token", async () => {
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ versions: {} }));
+    expect(
+      await registeredPackage("@catamorphic/core", { token: "read-token" }),
+    ).toEqual({ versions: {} });
+    expect(fetch).toHaveBeenCalledWith(url, {
+      headers: { authorization: "Bearer read-token" },
+    });
+  });
+
+  it("refuses to read a hidden restricted package as absent without a token", async () => {
+    for (const status of [401, 404]) {
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response("{}", { status }),
+      );
+      await expect(
+        registeredPackage("@catamorphic/core", { token: undefined }),
+      ).rejects.toThrow(`npm answered ${status} for restricted`);
+    }
+  });
+
+  it("treats 404 as absent for public packages, or with a token", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("{}", { status: 404 }))
+      .mockResolvedValueOnce(new Response("{}", { status: 404 }));
+    expect(
+      await registeredPackage("@catamorphic/workflow", { token: undefined }),
+    ).toEqual({});
+    expect(
+      await registeredPackage("@catamorphic/core", { token: "read-token" }),
+    ).toEqual({});
+  });
+
+  it("says when npm refuses the token", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("{}", { status: 403 }),
+    );
+    await expect(
+      registeredPackage("@catamorphic/core", { token: "expired" }),
+    ).rejects.toThrow("npm refused NPM_READ_TOKEN");
+  });
+});
+
+describe("publication access", () => {
+  it("publishes exactly the three public packages publicly", () => {
+    expect([...PUBLIC_PACKAGES].sort()).toEqual([
+      "@catamorphic/app",
+      "@catamorphic/parser",
+      "@catamorphic/workflow",
+    ]);
+    expect(
+      publicationAccess({
+        name: "@catamorphic/workflow",
+        access: "public",
+        anonymouslyReadable: true,
+      }),
+    ).toBe("public");
+    expect(() =>
+      publicationAccess({
+        name: "@catamorphic/core",
+        access: "public",
+        anonymouslyReadable: true,
+      }),
+    ).toThrow("not allowed to publish publicly");
+  });
+
+  it("never switches an existing package's access during a release", () => {
+    expect(
+      publicationAccess({
+        name: "@catamorphic/core",
+        access: "restricted",
+        anonymouslyReadable: false,
+      }),
+    ).toBe("restricted");
+    expect(() =>
+      publicationAccess({
+        name: "@catamorphic/core",
+        access: "restricted",
+        anonymouslyReadable: true,
+      }),
+    ).toThrow("npm access set status=private @catamorphic/core");
+  });
 });
 
 function fixture() {
@@ -57,37 +151,42 @@ function fixture() {
     mkdirSync(path.dirname(path.join(rootPath, filename)), { recursive: true });
     writeFileSync(path.join(rootPath, filename), content);
   };
-  const library = (
-    name: string,
-    dependencies: Record<string, string> = {},
-  ) => ({
-    name: `@catamorphic/${name}`,
-    version,
-    type: "module",
-    license: "Apache-2.0",
-    repository: {
-      type: "git",
-      url: "git+https://github.com/opencx-labs/catamorphic.git",
-      directory: `packages/${name}`,
-    },
-    publishConfig: { registry: NPM_REGISTRY, access: "public" },
-    exports: {
-      ".": {
-        bun: "./src/index.ts",
-        import: "./dist/index.js",
-        types: "./dist/index.d.ts",
+  const library = (name: string, dependencies: Record<string, string> = {}) => {
+    // Public packages ship dist only; restricted ones may ship sources.
+    const open = PUBLIC_PACKAGES.has(`@catamorphic/${name}`);
+    return {
+      name: `@catamorphic/${name}`,
+      version,
+      type: "module",
+      license: "Apache-2.0",
+      repository: {
+        type: "git",
+        url: "git+https://github.com/opencx-labs/catamorphic.git",
+        directory: `packages/${name}`,
       },
-    },
-    dependencies,
-    files: [
-      "src",
-      "dist",
-      "LICENSE.txt",
-      "!**/*.test.*",
-      "!**/__tests__/**",
-      "!**/fixtures/**",
-    ],
-  });
+      publishConfig: {
+        registry: NPM_REGISTRY,
+        access: open ? "public" : "restricted",
+      },
+      exports: {
+        ".": {
+          ...(open ? {} : { bun: "./src/index.ts" }),
+          import: "./dist/index.js",
+          types: "./dist/index.d.ts",
+        },
+      },
+      dependencies,
+      files: [
+        ...(open ? [] : ["src"]),
+        "dist",
+        "LICENSE.txt",
+        "!**/*.map",
+        "!**/*.test.*",
+        "!**/__tests__/**",
+        "!**/fixtures/**",
+      ],
+    };
+  };
   write(
     "package.json",
     JSON.stringify({ private: true, workspaces: ["packages/*", "apps/*"] }),
@@ -102,13 +201,13 @@ function fixture() {
     "apps/server/package.json",
     JSON.stringify({ name: "server", private: true, version }),
   );
-  for (const name of ["workflow", "app"]) {
+  for (const name of ["workflow", "app", "core"]) {
     write(
       `packages/${name}/package.json`,
       JSON.stringify(
         library(
           name,
-          name === "app" ? { "@catamorphic/workflow": "workspace:*" } : {},
+          name === "workflow" ? {} : { "@catamorphic/workflow": "workspace:*" },
         ),
       ),
     );
@@ -124,6 +223,7 @@ function fixture() {
       "not for publication\n",
     );
     write(`packages/${name}/src/fixtures/data.txt`, "not for publication\n");
+    write(`packages/${name}/dist/index.js.map`, "{}\n");
   }
   return { rootPath, write, library };
 }
@@ -134,7 +234,7 @@ describe("one release version", () => {
     setReleaseVersion({ rootPath, version: "0.1.0-alpha.31" });
     expect(
       workspacePackages(rootPath).map((pkg) => pkg.manifest.version),
-    ).toEqual(Array(4).fill("0.1.0-alpha.31"));
+    ).toEqual(Array(5).fill("0.1.0-alpha.31"));
     expect(verifyReleasePackages({ rootPath }).version).toBe("0.1.0-alpha.31");
     expect(() =>
       setReleaseVersion({ rootPath, version: "0.1.0-beta.1" }),
@@ -197,8 +297,48 @@ describe("one release version", () => {
       "packages/bridge/package.json",
       JSON.stringify({ name: "@catamorphic/bridge", private: true, version }),
     );
-    expect(verifyReleasePackages({ rootPath }).packages).toHaveLength(2);
-    expect(workspacePackages(rootPath)).toHaveLength(5);
+    expect(verifyReleasePackages({ rootPath }).packages).toHaveLength(3);
+    expect(workspacePackages(rootPath)).toHaveLength(6);
+  });
+
+  it("allows only the allowlist to be public, and public packages only public dependencies", () => {
+    const { rootPath, write, library } = fixture();
+    write(
+      "packages/core/package.json",
+      JSON.stringify({
+        ...library("core"),
+        publishConfig: { registry: NPM_REGISTRY, access: "public" },
+      }),
+    );
+    expect(() => verifyReleasePackages({ rootPath })).toThrow(
+      'access must be "restricted"',
+    );
+    write(
+      "packages/core/package.json",
+      JSON.stringify({
+        ...library("core"),
+        publishConfig: { registry: NPM_REGISTRY },
+      }),
+    );
+    expect(() => verifyReleasePackages({ rootPath })).toThrow("found none");
+    write("packages/core/package.json", JSON.stringify(library("core")));
+    write(
+      "packages/app/package.json",
+      JSON.stringify({
+        ...library("app"),
+        publishConfig: { registry: NPM_REGISTRY, access: "restricted" },
+      }),
+    );
+    expect(() => verifyReleasePackages({ rootPath })).toThrow(
+      'access must be "public"',
+    );
+    write(
+      "packages/app/package.json",
+      JSON.stringify(library("app", { "@catamorphic/core": "workspace:*" })),
+    );
+    expect(() => verifyReleasePackages({ rootPath })).toThrow(
+      "@catamorphic/app is public but depends on restricted @catamorphic/core",
+    );
   });
 
   it("maps previews to alpha and stable versions to latest", () => {
@@ -242,24 +382,31 @@ describe("public tarballs", () => {
     expect(inventory.packages.map((pkg) => pkg.name)).toEqual([
       "@catamorphic/workflow",
       "@catamorphic/app",
+      "@catamorphic/core",
     ]);
-    const app = inventory.packages.find(
-      (pkg) => pkg.name === "@catamorphic/app",
-    );
-    if (!app) throw new Error("Missing app artifact");
-    const archive = path.join(outputPath, app.filename);
-    const manifest = JSON.parse(
-      execFileSync("tar", ["-xOf", archive, "package/package.json"], {
-        encoding: "utf8",
-      }),
-    );
-    expect(manifest.dependencies["@catamorphic/workflow"]).toBe(version);
-    expect(manifest.exports["."].bun).toBe("./src/index.ts");
-    const files = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" });
-    expect(files).toContain("package/LICENSE.txt");
-    expect(files).toContain("package/src/index.ts");
-    expect(files).toContain("package/dist/index.js");
-    expect(files).not.toMatch(/\.test\.|__tests__|fixtures/);
+    const archiveOf = (name: string) => {
+      const artifact = inventory.packages.find((pkg) => pkg.name === name);
+      if (!artifact) throw new Error(`Missing ${name} artifact`);
+      const archive = path.join(outputPath, artifact.filename);
+      return {
+        manifest: JSON.parse(
+          execFileSync("tar", ["-xOf", archive, "package/package.json"], {
+            encoding: "utf8",
+          }),
+        ),
+        files: execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }),
+      };
+    };
+    const app = archiveOf("@catamorphic/app");
+    expect(app.manifest.dependencies["@catamorphic/workflow"]).toBe(version);
+    expect(app.files).toContain("package/LICENSE.txt");
+    expect(app.files).toContain("package/dist/index.js");
+    expect(app.files).not.toMatch(/package\/src\/|\.map$/m);
+    expect(app.files).not.toMatch(/\.test\.|__tests__|fixtures/);
+    const core = archiveOf("@catamorphic/core");
+    expect(core.manifest.publishConfig.access).toBe("restricted");
+    expect(core.manifest.exports["."].bun).toBe("./src/index.ts");
+    expect(core.files).toContain("package/src/index.ts");
     expect(() =>
       readFileSync(path.join(rootPath, "packages/app/LICENSE.txt")),
     ).toThrow();
@@ -275,6 +422,7 @@ describe("public tarballs", () => {
       name: "@catamorphic/example",
       version,
       exports: { ".": "./dist/index.js" },
+      publishConfig: { access: "restricted" },
     };
     const files = ["dist/index.js", "LICENSE.txt"];
     const verify = (change: Partial<typeof manifest>, archiveFiles = files) =>
@@ -303,7 +451,47 @@ describe("public tarballs", () => {
     ).toThrow("still uses workspace:");
   });
 
+  it("ships public packages as compiled JavaScript and declarations only", () => {
+    const manifest = {
+      name: "@catamorphic/workflow",
+      version,
+      exports: {
+        ".": { import: "./dist/index.js", types: "./dist/index.d.ts" },
+      },
+      publishConfig: { access: "public" },
+    };
+    const files = ["dist/index.js", "dist/index.d.ts", "LICENSE.txt"];
+    const verify = (
+      archiveFiles: string[],
+      exports: unknown = manifest.exports,
+    ) =>
+      verifyPackedPackage({
+        manifest: { ...manifest, exports },
+        files: archiveFiles,
+        expected: manifest,
+      });
+    expect(() => verify(files)).not.toThrow();
+    for (const leaked of [
+      "src/index.ts",
+      "dist/index.js.map",
+      "dist/index.d.ts.map",
+      "dist/helper.ts",
+    ])
+      expect(() => verify([...files, leaked])).toThrow(
+        "ships source or a source map",
+      );
+    expect(() =>
+      verify([...files, "src/index.ts"], {
+        ".": { bun: "./src/index.ts", import: "./dist/index.js" },
+      }),
+    ).toThrow("source");
+    expect(() => verify(files, { ".": { bun: "./lib/index.js" } })).toThrow(
+      "must resolve into dist/",
+    );
+  });
+
   it("ships only the replay recordings exposed by public testing helpers", () => {
+    const publishConfig = { access: "restricted" };
     for (const [name, file] of [
       ["@catamorphic/codex", "fixtures/replay/simple-reply.json"],
       ["@catamorphic/claude-code", "src/testing/fixtures/simple-reply.json"],
@@ -311,14 +499,14 @@ describe("public tarballs", () => {
       if (!name || !file) throw new Error("Missing replay case");
       expect(() =>
         verifyPackedPackage({
-          manifest: { name, version },
+          manifest: { name, version, publishConfig },
           files: ["LICENSE.txt", file],
           expected: { name, version },
         }),
       ).not.toThrow();
       expect(() =>
         verifyPackedPackage({
-          manifest: { name, version },
+          manifest: { name, version, publishConfig },
           files: ["LICENSE.txt", "fixtures/private/data.json"],
           expected: { name, version },
         }),
@@ -568,6 +756,7 @@ it("reads a repaired release inventory from its immutable commit after main adva
   );
   expect(releasePackageNamesAtCommit({ rootPath, commit, version })).toEqual([
     "@catamorphic/app",
+    "@catamorphic/core",
     "@catamorphic/workflow",
   ]);
   expect(() =>
@@ -603,6 +792,7 @@ it("keeps default dispatch read-only, isolates bootstrap repair and publishes on
           uses?: string;
           run?: string;
           with?: Record<string, string>;
+          env?: Record<string, string>;
         }>;
       }
     >;
@@ -669,6 +859,15 @@ it("keeps default dispatch read-only, isolates bootstrap repair and publishes on
     "id-token": "write",
   });
   expect(repair?.needs).toBeUndefined();
+  // Registry reads alone get the read token; code under test never does.
+  for (const job of [prepare, publish, repair])
+    for (const step of job?.steps ?? []) {
+      const readsRegistry =
+        /preflight|publish --directory|repair-bootstrap/.test(step.run ?? "");
+      expect(step.env?.NPM_READ_TOKEN).toBe(
+        readsRegistry ? READ_TOKEN_SECRET : undefined,
+      );
+    }
   const repairCommands = repair?.steps.map((step) => step.run).join("\n");
   expect(repairCommands).toContain("repair-bootstrap --run");
   expect(repairCommands).not.toMatch(

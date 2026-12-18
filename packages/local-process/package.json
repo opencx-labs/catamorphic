@@ -37,7 +37,7 @@
     "directory": "packages/local-process"
   },
   "publishConfig": {
-    "access": "public",
+    "access": "restricted",
     "registry": "https://registry.npmjs.org"
   },
   "files": [

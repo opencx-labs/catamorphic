@@ -14,7 +14,8 @@ import path from "node:path";
  * unless `splitting` is false; a build of one entry is one file. An array of builds keeps their outputs
  * apart, as when only one entry carries a `banner`. Dependencies, peer and
  * optional dependencies (and `external`) stay imports; anything else the
- * sources import is inlined.
+ * sources import is inlined. `"sourcemap": false` emits no maps, for a
+ * package that publishes compiled code only (ADR 0394).
  *
  *   bun ../../scripts/build-package.ts          build, after emptying dist/
  *   bun ../../scripts/build-package.ts --watch  build, then again on changes
@@ -25,6 +26,7 @@ export interface BundleConfig {
   splitting?: boolean;
   banner?: string;
   external?: string[];
+  sourcemap?: boolean;
 }
 
 interface PackageManifest {
@@ -52,6 +54,8 @@ export function bundleConfigs(manifest: PackageManifest): BundleConfig[] {
     for (const entry of config.entry)
       if (!/^src\/.+\.tsx?$/.test(entry))
         throw new Error(`${manifest.name}: ${entry} is not a file under src/`);
+    if (config.sourcemap !== undefined && typeof config.sourcemap !== "boolean")
+      throw new Error(`${manifest.name}: "bundle.sourcemap" is true or false`);
   }
   return configs;
 }
@@ -132,7 +136,7 @@ async function build(input: {
       target: "node",
       format: "esm",
       splitting: splits(config),
-      sourcemap: "linked",
+      sourcemap: config.sourcemap === false ? "none" : "linked",
       // Production JSX (`react/jsx-runtime`), as tsup emitted: Bun's default
       // `jsxDEV` is undefined in React's production builds.
       jsx: { development: false },

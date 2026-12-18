@@ -10,7 +10,7 @@ Work runs on the Catamorphic framework.
 
 - Product: Work, "the software for work"
 - Framework underneath: Catamorphic
-- Framework libraries: public `@catamorphic/*` npm packages, released at the same version as Work; Preview installs use `@alpha`, Stable uses `latest`
+- Framework libraries: `@catamorphic/*` npm packages, released at the same version as Work; Preview installs use `@alpha`, Stable uses `latest`. `@catamorphic/workflow`, `@catamorphic/app` and `@catamorphic/parser` are public; the rest, including the server SDK and `@catamorphic/work-server`, need `catamorphic` npm organization access
 - License: Apache-2.0
 - Price: free; no account, subscription or hosted service required
 - Platform: macOS 13 or newer on Apple silicon (desktop); a mobile web companion; the Work server, a library composed into your own deployment

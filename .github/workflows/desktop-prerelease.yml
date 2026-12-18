@@ -57,6 +57,9 @@ jobs:
           bun run release:smoke --directory "${RUNNER_TEMP}/npm-packages"
       - name: Reject stale npm channels before desktop publication
         if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          # Read-only: restricted packages answer only an organization member.
+          NPM_READ_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
         run: bun scripts/release-packages.ts preflight --directory "${RUNNER_TEMP}/npm-packages"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -336,6 +339,8 @@ jobs:
           name: npm-packages-${{ needs.prepare-npm.outputs.version }}
           path: ${{ runner.temp }}/npm-packages
       - name: Publish the verified tarballs
+        env:
+          NPM_READ_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
         run: bun scripts/release-packages.ts publish --directory "${RUNNER_TEMP}/npm-packages"
 
   repair-npm-channels:
@@ -360,5 +365,6 @@ jobs:
       - name: Verify original release artifacts and repair only bootstrap channels
         env:
           GH_TOKEN: ${{ github.token }}
+          NPM_READ_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
           REPAIR_RUN: ${{ inputs.repair_npm_run }}
         run: bun scripts/release-packages.ts repair-bootstrap --run "${REPAIR_RUN}" --directory "${RUNNER_TEMP}/npm-channel-repair"

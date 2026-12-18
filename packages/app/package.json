@@ -21,9 +21,9 @@
   },
   "files": [
     "dist",
-    "src",
     "LICENSE.txt",
     "NOTICE.txt",
+    "!**/*.map",
     "!**/*.test.*",
     "!**/*.spec.*",
     "!**/__tests__/**",
@@ -41,7 +41,8 @@
       "src/index.ts",
       "src/ui/index.ts"
     ],
-    "splitting": false
+    "splitting": false,
+    "sourcemap": false
   },
   "peerDependencies": {
     "react": "^19.3.1",

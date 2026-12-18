@@ -36,7 +36,7 @@
     "directory": "packages/s3"
   },
   "publishConfig": {
-    "access": "public",
+    "access": "restricted",
     "registry": "https://registry.npmjs.org"
   },
   "files": [

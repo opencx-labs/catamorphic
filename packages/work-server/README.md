@@ -125,7 +125,16 @@ it judges. Examples:
 
 Install an exact `@catamorphic/work-server` release in your own Bun project.
 Commit `package.json` and `bun.lock`, keep Catamorphic packages on that same
-release, and add any SDKs your hooks use. Start from the boot/listen/shutdown
+release, and add any SDKs your hooks use.
+
+`@catamorphic/work-server` and the packages it depends on are restricted to
+the `catamorphic` npm organization (ADR 0394). Installing them needs an npm
+account in that organization and a read-only granular access token for it.
+On a machine, set it with
+`npm config set //registry.npmjs.org/:_authToken <token>`; Bun reads
+`~/.npmrc`. In CI and image builds, supply the token as a build secret, as
+the Dockerfile below does. Never commit a token in the project's `.npmrc` or
+`bunfig.toml`, and never write it into an image layer. Start from the boot/listen/shutdown
 example in [`apps/server/src/index.ts`](../../apps/server/src/index.ts), or
 compose `createWorkServer` directly. Keep the operator listener on loopback,
 stop on `server.lost`, and handle SIGTERM with a bounded shutdown.
@@ -170,7 +179,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production
+# The npm token is mounted for this step only and never enters a layer.
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=true \
+  bun install --frozen-lockfile --production
 COPY . .
 RUN mkdir -p /data && chown bun:bun /data
 USER bun
@@ -179,13 +190,19 @@ EXPOSE 4700
 CMD ["bun", "server.ts"]
 ```
 
+Build it with the token as a secret, from an `.npmrc` that holds only
+`//registry.npmjs.org/:_authToken=<token>`:
+`docker build --secret id=npmrc,src=$HOME/.npmrc -t company-work .`
+(in GitHub Actions, `docker/build-push-action`'s `secret-files`).
+
 Exclude secrets and local state from the build context. Add the toolchain,
 health check and assets your deployment uses; this minimal example does not
 supply them. If serving the PWA, build that release's `apps/pwa` and supply
 its output through `config.pwaDist` or `WORK_PWA_DIST`. Verify `/readyz`, OAuth,
 SIGTERM, restart recovery, and your actual workloads in your own image.
 
-For enrolled workers, build a worker image with the same pinned library.
+For enrolled workers, build a worker image with the same pinned library,
+installed with the same build secret.
 The installer currently starts `bun apps/server/src/worker.ts`, so include
 that release's `worker.ts`, `worker-cli.ts` and `work.ts` at those paths,
 plus the complete reference manifest dependencies described above. Install a `work` command forwarding to `work.ts` for

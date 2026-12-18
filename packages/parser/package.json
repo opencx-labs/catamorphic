@@ -26,7 +26,8 @@
       "src/index.ts",
       "src/layout-entry.ts"
     ],
-    "splitting": false
+    "splitting": false,
+    "sourcemap": false
   },
   "dependencies": {
     "@catamorphic/workflow": "workspace:*",
@@ -38,9 +39,9 @@
   },
   "files": [
     "dist",
-    "src",
     "LICENSE.txt",
     "NOTICE.txt",
+    "!**/*.map",
     "!**/*.test.*",
     "!**/*.spec.*",
     "!**/__tests__/**",

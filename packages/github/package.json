@@ -32,7 +32,7 @@
     "directory": "packages/github"
   },
   "publishConfig": {
-    "access": "public",
+    "access": "restricted",
     "registry": "https://registry.npmjs.org"
   },
   "files": [

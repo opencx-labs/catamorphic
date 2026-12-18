@@ -135,7 +135,7 @@ public; write them for users rather than pasting pull request titles.
 The tag workflow rejects unsupported prerelease names and any tag that does
 not match the desktop package version. It then:
 
-1. Builds and packs every public library on Linux, checks the actual archives,
+1. Builds and packs every publishable library on Linux, checks the actual archives,
    installs them into an independent consumer with their declared host peers,
    imports their JavaScript entries with Node and Bun, checks their declarations,
    and boots a new Work server from the installed packages. The exact archives
@@ -160,7 +160,7 @@ not match the desktop package version. It then:
    validates their Ruby syntax and style, then advances the casks and channel
    feeds together in the Homebrew tap. Stable releases advance both channels
    so Preview users converge on the vetted build.
-8. Publishes those verified library tarballs to the public npm registry, in
+8. Publishes those verified library tarballs to npm with the access declared by each package, in
    dependency order, using GitHub OIDC. Preview versions use `alpha`; Stable
    versions use `latest`. This adds no package approval or token prompt to a
    release. The existing desktop environment review remains unchanged.
@@ -227,12 +227,26 @@ encryption is a one-way migration; keep it enabled in later releases.
 ## One-time npm setup
 
 The npm account must own or have publish access to the `@catamorphic` scope.
-Public scoped packages can use npm's free organization plan. First publication
-requires that account's authentication; GitHub authentication alone cannot
-create the initial npm packages.
+Use a plan that supports restricted packages. Only `@catamorphic/workflow`,
+`@catamorphic/app` and `@catamorphic/parser` are public
+([ADR 0394](../../docs/decisions/0394-three-npm-packages-stay-public-and-the-rest-are-restricted.md)).
 
-Before the first release, use an authenticated npm owner to reserve each new
-package name with [staged publishing](https://docs.npmjs.com/staged-publishing/).
+Before switching existing packages, confirm each internal image build can
+read the scope using a build secret. Set the read-only `NPM_READ_TOKEN`
+repository secret for the preflight, publication checks and channel repair.
+These jobs run outside the desktop signing environment. After merging the
+access change, an npm owner sets each restricted package private with
+`npm access set status=private <package>` before any release. Verify an
+authenticated install of the server and an anonymous install of the three
+public libraries. Preflight stops if a restricted package is still public.
+
+### First publication of a public package
+
+Reserve only public names with the following procedure. A new restricted
+package needs an owner to arrange restricted access and a trusted publisher
+before release. Never create a public placeholder for it.
+
+Use an authenticated npm owner to reserve a new public name with [staged publishing](https://docs.npmjs.com/staged-publishing/).
 Stage a minimal package at `0.0.0` with public access and record its stage id.
 npm creates a public `0.0.0-stage` placeholder for a new name. Do not stage the
 intended release version: staged and published versions share npm's uniqueness
@@ -244,7 +258,7 @@ OIDC, then reject the temporary stage by id with `npm stage reject`. Before
 that first publication, rejecting the only stage removes the name reservation
 and its trusted publisher configuration. Never approve the bootstrap stage.
 The helper runs the pinned npm client's `npm trust github` command for all
-public libraries; npm may request the owner's two-factor verification.
+publishable libraries; npm may request the owner's two-factor verification.
 Registration does not remove or replace an existing trust configuration. For
 each package, the trusted publisher is:
 
@@ -263,11 +277,8 @@ can use OIDC without package-by-package approval. See
 Verify the first OIDC publication before calling setup complete. npm requires a
 new trust configuration's first successful publication within two days; an
 unvalidated configuration expires. See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/).
-Routine releases need no npm token or package-by-package intervention. New
-libraries need one-time ownership and trust registration before their first
-automatic release too. The root and application manifests, including the
-deployed Cloudflare Worker, remain private; all importable framework libraries
-publish with public access.
+Routine releases publish via OIDC. Keep the read-only registry token current
+for metadata checks. The root and application manifests remain private.
 
 Publication and channel repair install the frozen Bun lockfile and invoke the
 repository's verified Node runtime with its locally patched npm client. They use
